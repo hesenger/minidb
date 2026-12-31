@@ -65,3 +65,7 @@ python3 compare_pages.py /tmp/pages          # speed, next to SQLite
 ```
 
 All data in the tests is made up when they run.
+
+## License
+
+[MIT](LICENSE)
