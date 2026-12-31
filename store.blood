@@ -31,6 +31,8 @@ pub enum Error {
     Duplicate { msg: str }
     /// Two transactions wait for each other, and this one gives up.
     Deadlock
+    /// Another transaction kept a lock for longer than this one waits.
+    LockTimeout
     /// A write failed midway. Reopen the database to recover.
     Poisoned
 }

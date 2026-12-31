@@ -320,3 +320,80 @@ func TestSamePage(t *testing.T) {
 		wants(t, conns[0], fmt.Sprintf("SELECT COUNT(*) FROM t WHERE v = %d", step), clients)
 	}
 }
+
+func TestLockTimeout(t *testing.T) {
+	s := fresh(t)
+	a := filled(t, s, 10)
+	b, c := s.on(t, "x"), s.on(t, "x")
+	do(t, b, "SET lock_timeout = 400", "SET")
+	do(t, a, "BEGIN", "BEGIN")
+	do(t, a, "UPDATE t SET v = 1 WHERE id = 1", "UPDATE 1")
+
+	// Waits for the time it was given, and no more. The whole transaction is undone.
+	do(t, b, "BEGIN", "BEGIN")
+	do(t, b, "UPDATE t SET v = 2 WHERE id = 2", "UPDATE 1")
+	began := time.Now()
+	gone := later(t, b, "UPDATE t SET v = 2 WHERE id = 1")
+	next := later(t, c, "UPDATE t SET v = 3 WHERE id = 1")
+	gone("55P03")
+	if took := time.Since(began); took < 400*time.Millisecond || took > 900*time.Millisecond {
+		t.Errorf("gave up after %s", took)
+	}
+	do(t, b, "SELECT id FROM t", "25P02")
+	// Its other lock is free before it says ROLLBACK.
+	do(t, a, "UPDATE t SET v = 1 WHERE id = 2", "UPDATE 1")
+	do(t, b, "ROLLBACK", "ROLLBACK")
+
+	// Who gave up left the line, so the next one gets the lock, and its own limit still counts.
+	do(t, a, "COMMIT", "COMMIT")
+	next("UPDATE 1")
+	wants(t, a, "SELECT v FROM t WHERE id = 1", 3)
+	wants(t, a, "SELECT v FROM t WHERE id = 2", 1)
+	do(t, b, "UPDATE t SET v = 4 WHERE id = 1", "UPDATE 1")
+
+	// A lock that comes in time is used, also for a key.
+	do(t, a, "BEGIN", "BEGIN")
+	do(t, a, "INSERT INTO t VALUES (50, 0, '')", "INSERT 0 1")
+	inTime := later(t, b, "INSERT INTO t VALUES (50, 0, '')")
+	do(t, a, "ROLLBACK", "ROLLBACK")
+	inTime("INSERT 0 1")
+
+	do(t, b, "SET lock_timeout TO 0", "SET")
+	do(t, a, "BEGIN", "BEGIN")
+	do(t, a, "UPDATE t SET v = 5 WHERE id = 1", "UPDATE 1")
+	forever := later(t, b, "UPDATE t SET v = 6 WHERE id = 1")
+	time.Sleep(600 * time.Millisecond)
+	do(t, a, "COMMIT", "COMMIT")
+	forever("UPDATE 1")
+}
+
+// Locks that come at the same moment as the limit are neither lost nor given twice.
+func TestLockTimeoutRace(t *testing.T) {
+	s := fresh(t)
+	filled(t, s, 1)
+	var won, late atomic.Int64
+	var wg sync.WaitGroup
+	for range 12 {
+		c := s.on(t, "x")
+		do(t, c, "SET lock_timeout = 8", "SET")
+		wg.Go(func() {
+			for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
+				_, err := c.Exec(ctx, "UPDATE t SET v = 1 WHERE id = 0")
+				if err == nil {
+					won.Add(1)
+				} else if code(err) == "55P03" {
+					late.Add(1)
+				} else {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	t.Logf("%d in time, %d late", won.Load(), late.Load())
+	if won.Load() == 0 || late.Load() == 0 {
+		t.Error("there was no race")
+	}
+	do(t, s.on(t, "x"), "UPDATE t SET v = 2 WHERE id = 0", "UPDATE 1")
+}

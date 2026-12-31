@@ -167,6 +167,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
         .Insert { .. } => "INSERT 0 ${save(c, mut db, stmt)?}"
         .Update { .. } => "UPDATE ${save(c, mut db, stmt)?}"
         .Delete { .. } => "DELETE ${save(c, mut db, stmt)?}"
+        .SetLockTimeout(ms) => { db.locks.timeout = ms; "SET" }
         .Begin => { c.state = 'T'; "BEGIN" }
         .Commit => finish(mut c, mut db, true)?
         .Rollback => finish(mut c, mut db, false)?
@@ -301,6 +302,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
             minidb.store.Error.Duplicate(msg) => .Some(("23505", move msg))
             minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
             minidb.store.Error.Deadlock => .Some(("40P01", "two transactions wait for each other, and this one was undone"))
+            minidb.store.Error.LockTimeout => .Some(("55P03", "another transaction kept the row or key locked for longer than lock_timeout"))
             minidb.store.Error.Poisoned => .Some(("58030", "a write failed; to recover, disconnect every client of this database or restart the server"))
             minidb.databases.Refused { code, msg } => .Some((move code, move msg))
             std.sys.IoError { path, kind } => .Some(("58030", "$path: $kind"))
@@ -348,7 +350,7 @@ fn attend(sock: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.At
         minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
         minidb.store.Error.Sql(msg) => .Some(("58030", move msg))
         minidb.store.Error.Duplicate(msg) => .Some(("58030", move msg))
-        minidb.store.Error.Deadlock | minidb.store.Error.Poisoned => .Some(("58030", "a write failed"))
+        minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Poisoned => .Some(("58030", "a write failed"))
         minidb.wire.Fault.Protocol(msg) => .Some(("08P01", move msg))
         minidb.wire.Fault.Unsupported(msg) => .Some(("0A000", move msg))
     }

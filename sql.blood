@@ -78,6 +78,8 @@ pub enum Stmt {
     Begin
     Commit
     Rollback
+    /// In milliseconds; 0 waits for as long as it takes.
+    SetLockTimeout(u64)
 }
 
 @derive(Eq)
@@ -519,6 +521,9 @@ fn Parser.joins(mut p: Parser) -> Vec<Join> fails { minidb.store.Error } {
     out
 }
 
+/// A day.
+const MAX_TIMEOUT: u64 = 86_400_000
+
 /// `BEGIN`, `COMMIT` or `ROLLBACK`, with the other names Postgres has for them.
 fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { minidb.store.Error } {
     let starting = p.take("start")
@@ -533,6 +538,13 @@ fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { minidb.store.Error 
 
 fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
     if p.transaction()? is .Some(stmt) { return stmt.clone() }
+    if p.take("set") {
+        p.expect("lock_timeout")?
+        if !p.take("to") { p.expect("=")? }
+        let ms = p.size()?
+        if ms > MAX_TIMEOUT { fail bad("lock_timeout goes up to $MAX_TIMEOUT milliseconds") }
+        return .SetLockTimeout(ms)
+    }
     if p.take("create") {
         if p.take("database") {
             let name = p.name()?
