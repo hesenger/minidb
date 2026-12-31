@@ -84,6 +84,9 @@ fn Range.has(r: Range, bytes: [u8]) -> bool {
     if n == r.cell { r.equal } else if n < r.cell { r.below } else { r.above }
 }
 
+/// Whether there is nothing to test.
+pub fn Gates.is_empty(g: Gates) -> bool { g.ranges.is_empty() && g.roots.is_empty() }
+
 /// Whether `n` is among `cells`, which are in order.
 pub fn has(cells: Vec<i64>, n: i64) -> bool {
     let low: u64 = 0

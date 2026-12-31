@@ -31,6 +31,15 @@ pub fn set_last(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(8, n.to_u32()) }
 pub fn nslots(p: [u8]) -> u64 { u16_at(p, 12) }
 fn free_end(p: [u8]) -> u64 { u16_at(p, 14) }
 
+/// Brings the whole page near the processor at once. Without it a scan waits for the memory at
+/// each row.
+pub fn warm(p: [u8]) {
+    let all: u64 = 0
+    let at: u64 = 0
+    while at < SIZE { all |= std.bytes.load_u64_le(p, at); at += 64 }
+    let _ = std.u64.black_box(all)
+}
+
 /// Writes the checksum of everything after it. Called once per page, at commit.
 pub fn seal(mut p: std.bytes.Bytes) {
     let crc = std.hash.crc32c(p.view_range(4, SIZE))

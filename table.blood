@@ -14,13 +14,15 @@ struct Scan {
     filter: minidb.filter.Filter
     /// Where the table's columns start in the joined row the filter was bound to.
     offset: u64
-    window: minidb.store.Window
-    /// Whether the rows found stay in `row`, instead of only the last one.
+    /// Whether the rows found stay in `row`, instead of only the ones of the last page.
     keep: bool
     row: minidb.cells.Row
     page_no: u64
-    slot: u64
-    slots: u64
+    /// The slots of the rows found in this page, and the next one to answer.
+    found: Vec<u64>
+    at: u64
+    /// The page to read next, or 0 at the end.
+    next: u64
     end_page: u64
     end_slots: u64
 }
@@ -138,56 +140,61 @@ fn all_columns(t: Table) -> Vec<bool> { Vec.filled(t.columns.len(), true) }
 
 /// `needed` can leave out the columns that only gates use.
 fn start_scan(db: minidb.store.Db, t: Table, move conds: minidb.filter.Filter, move needed: Vec<bool>, offset: u64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let end_page = minidb.page.last(minidb.store.read(db, t.first)?.view_of())
-    let end_slots = minidb.page.nslots(minidb.store.read(db, end_page)?.view_of())
-    let window = minidb.store.Window.new()
-    minidb.store.turn(db, mut window, t.first)?
-    let slots = if t.first == end_page { end_slots } else { minidb.page.nslots(window.page()) }
+    let end_page = minidb.store.view(db, t.first) { p => minidb.page.last(p.view_of()) }?
+    let end_slots = minidb.store.view(db, end_page) { p => minidb.page.nslots(p.view_of()) }?
     let filter = move conds
     let gates = filter.take_gates(t.columns, offset)?
     Scan {
-        gates: move gates, filter: move filter, offset, window: move window, keep: false, row: minidb.cells.new(t.columns, needed),
-        page_no: t.first, slot: 0, slots, end_page, end_slots,
+        gates: move gates, filter: move filter, offset, keep: false, row: minidb.cells.new(t.columns, needed),
+        page_no: 0, found: [], at: 0, next: t.first, end_page, end_slots,
     }
 }
 
 /// Moves `s.row` to the next row that passes the filter.
 fn next_match(db: minidb.store.Db, mut s: Scan) -> Option<Found> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if !s.keep { s.row.clear() }
-    while true {
-        while s.slot < s.slots {
-            let slot = s.slot
-            s.slot += 1
-            let .Some(bytes) = minidb.page.row(s.window.page(), slot) else { continue }
-            if !s.gates.pass(bytes) { continue }
-            s.row.read(bytes)
-            if s.filter.passes(s.row, s.offset)? { return .Some(Found { page_no: s.page_no, slot }) }
-            s.row.unread()
-        }
-        if !next_page(db, mut s)? { return .None }
+    while s.at == s.found.len() {
+        if s.next == 0 { return .None }
+        if !s.keep { s.row.clear() }
+        s.page_no = s.next
+        s.found.clear()
+        s.at = 0
+        (minidb.store.view(db, s.page_no) { p => try s.read_page(p.view_of()) }?)?
     }
-    .None
+    s.row.at[0] = s.row.count(0) - s.found.len() + s.at
+    s.at += 1
+    .Some(Found { page_no: s.page_no, slot: s.found[s.at - 1] })
 }
 
-/// Moves to the next page of the table, or answers `false` at the end.
-fn next_page(db: minidb.store.Db, mut s: Scan) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if s.page_no == s.end_page { return false }
-    s.page_no = minidb.page.next(s.window.page())
-    minidb.store.turn(db, mut s.window, s.page_no)?
-    s.slot = 0
-    s.slots = if s.page_no == s.end_page { s.end_slots } else { minidb.page.nslots(s.window.page()) }
-    true
+/// Reads the rows of a page that pass the filter.
+fn Scan.read_page(mut s: Scan, page: [u8]) fails { minidb.store.Error } {
+    minidb.page.warm(page)
+    let last = s.page_no == s.end_page
+    s.next = if last { 0 } else { minidb.page.next(page) }
+    for slot in 0..(if last { s.end_slots } else { minidb.page.nslots(page) }) {
+        let .Some(bytes) = minidb.page.row(page, slot) else { continue }
+        if !s.gates.pass(bytes) { continue }
+        s.row.read(bytes)
+        if s.filter.passes(s.row, s.offset)? { s.found.push(slot) } else { s.row.unread() }
+    }
 }
 
 /// How many rows pass the gates, without reading any.
 fn count_rows(db: minidb.store.Db, mut s: Scan) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let count: i64 = 0
-    while true {
-        let page = s.window.page()
-        for i in 0..s.slots {
-            if minidb.page.row(page, i) is .Some(bytes) { if s.gates.pass(bytes) { count += 1 } }
-        }
-        if !next_page(db, mut s)? { return count }
+    while s.next != 0 {
+        s.page_no = s.next
+        count += minidb.store.view(db, s.page_no) { p => s.count_page(p.view_of()) }?
+    }
+    count
+}
+
+fn Scan.count_page(mut s: Scan, page: [u8]) -> i64 {
+    if !s.gates.is_empty() { minidb.page.warm(page) }
+    let last = s.page_no == s.end_page
+    s.next = if last { 0 } else { minidb.page.next(page) }
+    let count: i64 = 0
+    for slot in 0..(if last { s.end_slots } else { minidb.page.nslots(page) }) {
+        if minidb.page.row(page, slot) is .Some(bytes) { if s.gates.pass(bytes) { count += 1 } }
     }
     count
 }

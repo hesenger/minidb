@@ -1,0 +1,188 @@
+/// The pages in memory, shared by the clients and the databases of a server.
+///
+/// A page is never changed in place: whoever commits puts a new version of it, and the statements
+/// that began before go on reading the old one. So reading copies nothing and waits for no one.
+/// The data file only gets the new versions at a checkpoint; until then they stay here.
+namespace minidb.pool
+
+/// Unless the server is told another size.
+pub const MEMORY: u64 = 134_217_728
+/// Locks, so that clients seldom wait for each other. Neighbour pages have different ones.
+const SHARDS: u64 = 64
+/// Instead of a commit, to read the newest version of every page.
+pub const NEWEST: u64 = std.u64.MAX
+
+/// A version of a page that a newer one replaced, and the commit that wrote it.
+linear struct Older { since: u64, page: Shared<std.bytes.Bytes> }
+
+linear struct Frame {
+    key: u64
+    /// The commit that wrote this version, or 0 when it came from the data file.
+    since: u64
+    page: Shared<std.bytes.Bytes>
+    /// Oldest first.
+    older: Vec<Older>
+    /// Whether the data file does not have it yet.
+    unsaved: bool
+    /// Whether it was read since a place was last wanted.
+    recent: bool
+}
+
+/// `places` says which frame has a page.
+linear struct Shard { places: Map<u64, u64>, frames: Vec<Frame>, turn: u64 }
+
+/// One handle, for one database. The pages live until the last handle is closed.
+pub linear struct Pool { priv owner: u64, priv room: u64, priv shards: Vec<Shared<Mutex<Shard>>> }
+
+/// Keeps up to `memory` bytes of pages that can be read again from the disk. The ones not saved
+/// yet and the old versions still in use stay even above it.
+pub fn new(memory: u64) -> Pool {
+    let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
+    for _ in 0..SHARDS { shards.push_linear(Shared.new_mutex(Shard { places: Map.new(), frames: Vec.new_linear<Frame>(), turn: 0 })) }
+    Pool { owner: 0, room: std.num.max(memory / minidb.page.SIZE / SHARDS, 2), shards: move shards }
+}
+
+/// Another handle, for the database numbered `owner`, from 1.
+pub fn Pool.share(p: Pool, owner: u64) -> Pool {
+    let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
+    for i in 0..SHARDS { shards.push_linear(p.shards[i].share()) }
+    Pool { owner, room: p.room, shards: move shards }
+}
+
+/// Another handle for the same database.
+pub fn Pool.again(p: Pool) -> Pool { p.share(p.owner) }
+
+pub fn Pool.close(move p: Pool) {
+    let Pool { shards, .. } = move p
+    Vec.drain_with(move shards) { move s =>
+        Shared.release_mutex_with(move s) { move shard =>
+            let Shard { frames, .. } = move shard
+            Vec.drain_with(move frames) { move f => f.release() }
+        }
+    }
+}
+
+/// Drops every page of this database, saved or not. No one may be reading it.
+pub fn Pool.forget(p: Pool) {
+    for i in 0..SHARDS {
+        Shared.with_mutex(p.shards[i]) { mut s =>
+            let at: u64 = 0
+            while at < s.frames.len() {
+                if s.frames[at].key >> 32 == p.owner { s.remove(at) } else { at += 1 }
+            }
+        }
+    }
+}
+
+fn Frame.release(move f: Frame) {
+    let Frame { page, older, .. } = move f
+    Shared.release(move page)
+    Vec.drain_with(move older) { move o => o.release() }
+}
+
+fn Older.release(move o: Older) {
+    let Older { page, .. } = move o
+    Shared.release(move page)
+}
+
+/// Takes out frame `at`; the last one goes to its place.
+fn Shard.remove(mut s: Shard, at: u64) {
+    let _ = s.places.remove(s.frames[at].key)
+    let f = s.frames.swap_remove(at) catch { _ => return }
+    f.release()
+    if at < s.frames.len() { s.places.insert(s.frames[at].key, at) }
+}
+
+/// Makes room for one more page. Pages leave at random among the ones not read lately: a scan of
+/// more than fits would otherwise throw away each page just before needing it again.
+fn Shard.make_room(mut s: Shard, room: u64) {
+    if s.frames.len() < room { return }
+    let count = s.frames.len()
+    s.turn += 1
+    let start = std.hash.mix64(s.turn) % count
+    for second in [false, true] {
+        for i in 0..count {
+            let at = (start + i) % count
+            if s.frames[at].unsaved || !s.frames[at].older.is_empty() { continue }
+            if s.frames[at].recent && !second { s.frames[at].recent = false; continue }
+            s.remove(at)
+            return
+        }
+    }
+}
+
+fn Shard.add(mut s: Shard, key: u64, room: u64, move page: std.bytes.Bytes) -> u64 {
+    s.make_room(room)
+    let at = s.frames.len()
+    s.frames.push_linear(Frame { key, since: 0, page: Shared.new(move page), older: Vec.new_linear<Older>(), unsaved: false, recent: false })
+    s.places.insert(key, at)
+    at
+}
+
+/// The key of page `n`, whose numbers have 32 bits.
+fn Pool.key(p: Pool, n: u64) -> u64 { p.owner << 32 | n }
+
+/// Page `n` as commit `at` left it. `load` reads it from the disk when it is not here; no one can
+/// change or save the page in the meantime.
+pub fn Pool.get(p: Pool, n: u64, at: u64, load: || -> std.bytes.Bytes fails E) -> Shared<std.bytes.Bytes> fails E {
+    let key = p.key(n)
+    let page = Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+        let found = (try s.places.get(key)).ok()
+        if found is .None { let fresh = load()?; let _ = s.add(key, p.room, move fresh) }
+        s.version(key, at)
+    }
+    page
+}
+
+/// The version of a page that is here, as commit `at` left it.
+fn Shard.version(mut s: Shard, key: u64, at: u64) -> Shared<std.bytes.Bytes> {
+    let place = s.places.get(key) ?? 0
+    s.frames[place].recent = true
+    if s.frames[place].since <= at { s.frames[place].page.share() } else { s.frames[place].before(at) }
+}
+
+fn Frame.before(f: Frame, at: u64) -> Shared<std.bytes.Bytes> {
+    let i = f.older.len()
+    while i > 1 && f.older[i - 1].since > at { i -= 1 }
+    f.older[i - 1].page.share()
+}
+
+/// Puts the version of page `n` that commit `since` wrote, and answers the commit of the one it
+/// replaces, which stays until `drop_older`. The page must have been read or be a new one, for
+/// which `load` answers no bytes.
+pub fn Pool.put(p: Pool, n: u64, since: u64, move page: std.bytes.Bytes, load: || -> std.bytes.Bytes fails E) -> u64 fails E {
+    let key = p.key(n)
+    Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+        let place = match (try s.places.get(key)).ok() {
+            .Some(i) => i
+            .None => { let before = load()?; s.add(key, p.room, move before) }
+        }
+        let before = s.frames[place].since
+        let old = std.mem.replace(mut s.frames[place].page, Shared.new(move page))
+        s.frames[place].older.push_linear(Older { since: before, page: move old })
+        s.frames[place].since = since
+        s.frames[place].unsaved = true
+        before
+    }
+}
+
+/// Drops the version of page `n` that commit `since` wrote and another one replaced.
+pub fn Pool.drop_older(p: Pool, n: u64, since: u64) {
+    Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+        let .Some(place) = (try s.places.get(p.key(n))).ok() else { return }
+        for i in 0..s.frames[place].older.len() {
+            if s.frames[place].older[i].since == since {
+                let old = s.frames[place].older.remove(i) catch { _ => return }
+                old.release()
+                return
+            }
+        }
+    }
+}
+
+/// Notes that the data file has the newest version of page `n`.
+pub fn Pool.saved(p: Pool, n: u64) {
+    Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+        if (try s.places.get(p.key(n))).ok() is .Some(place) { s.frames[place].unsaved = false }
+    }
+}

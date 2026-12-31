@@ -387,12 +387,8 @@ func TestBrokenBytes(t *testing.T) {
 	}
 }
 
-// A client that asks for much and does not read must not stop the writes for good.
+// A client that stops reading in the middle of an answer does not hold back the writes.
 func TestStalledClient(t *testing.T) {
-	if testing.Short() {
-		t.Skip("takes 30 s")
-	}
-	t.Parallel()
 	s := fresh(t)
 	p := s.pool(t, 2)
 	must(t, p, "CREATE TABLE t (n INT, x TEXT)")
@@ -411,9 +407,7 @@ func TestStalledClient(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	began := time.Now()
 	must(t, p, "INSERT INTO t VALUES (2, 'a')")
-	d := time.Since(began)
-	t.Logf("write waited %s", d.Round(time.Second))
-	if d > 40*time.Second {
-		t.Error("too long")
+	if d := time.Since(began); d > 5*time.Second {
+		t.Errorf("the write waited %s", d)
 	}
 }

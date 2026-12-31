@@ -432,3 +432,36 @@ test "sort keys order as the values do" {
         }
     }
 }
+
+test "a statement keeps seeing the pages as they were, in any amount of memory" {
+    for memory in [1u64, 4_194_304] {
+        provide { std.sys.MemFs } {
+            let pool = minidb.pool.new(memory)
+            defer pool.close()
+            let db = minidb.store.open_in("/t.db", pool, 7)?
+            defer minidb.store.retire(move db)
+            run(mut db, "CREATE TABLE t (id INT, v INT, filler TEXT)")?
+            let rows: Vec<str> = []
+            // More pages than the smallest memory.
+            for i in 0..400u64 { rows.push("($i, 0, '${"x".repeat(minidb.page.SIZE / 3)}')") }
+            run(mut db, "INSERT INTO t VALUES ${std.text.join(rows, ", ")}")?
+            let first = minidb.store.reader(db)?
+            defer minidb.store.close(move first)
+            let second = minidb.store.reader(db)?
+            defer minidb.store.close(move second)
+            minidb.store.begin(mut first)
+            for v in 1..6u64 {
+                run(mut db, "UPDATE t SET v = $v")?
+                if v == 3 { minidb.store.begin(mut second); minidb.store.checkpoint(mut db)? }
+                assert all(first, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "0|0|400"
+                if v >= 3 { assert all(second, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "3|3|400" }
+                assert all(db, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "$v|$v|400"
+            }
+            minidb.store.end(mut first)
+            minidb.store.end(mut second)
+            minidb.store.begin(mut first)
+            assert all(first, "SELECT MIN(v), MAX(v) FROM t")? == "5|5"
+            minidb.store.end(mut first)
+        }
+    }
+}

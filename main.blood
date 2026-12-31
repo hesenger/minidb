@@ -1,12 +1,14 @@
-/// `minidb FOLDER [PORT]`: serves the databases of a folder to Postgres clients on this machine, on
-/// port 5433 unless given.
+/// `minidb FOLDER [PORT] [MEMORY]`: serves the databases of a folder to Postgres clients on this machine, on
+/// port 5433 unless given. MEMORY is how many megabytes of pages to keep, 128 unless given.
 namespace minidb
 
 fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
-    if args.is_empty() || args.len() > 2 { fail .Sql("usage: minidb FOLDER [PORT]") }
-    let port = if args.len() == 2 { std.num.parse_u64(args[1]) catch { _ => fail minidb.store.Error.Sql("bad port") } } else { 5433 }
+    if args.is_empty() || args.len() > 3 { fail .Sql("usage: minidb FOLDER [PORT] [MEMORY]") }
+    let port = if args.len() > 1 { std.num.parse_u64(args[1]) catch { _ => fail minidb.store.Error.Sql("bad port") } } else { 5433 }
     if port > 65_535 { fail .Sql("bad port") }
-    minidb.server.serve(args[0], port.to_u16())?
+    let memory = if args.len() > 2 { std.num.parse_u64(args[2]) catch { _ => 0 } } else { minidb.pool.MEMORY / 1_048_576 }
+    if memory == 0 || memory > 1_048_576 { fail .Sql("bad memory") }
+    minidb.server.serve(args[0], port.to_u16(), memory * 1_048_576)?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } {

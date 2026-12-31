@@ -34,33 +34,8 @@ fn Queue.enter(q: Queue) -> u64 {
 
 fn Queue.leave(q: Queue, ticket: u64) { q.places[(ticket + 1) % minidb.server.THREADS].release(1) }
 
-/// Lets many reads or one publication in. Reads that arrive while a publication waits go after it.
-struct Gate { priv turn: Queue, priv readers: std.sync.Semaphore }
-
-fn Gate.new() -> Gate { Gate { turn: Queue.new(), readers: std.sync.Semaphore.new(minidb.server.THREADS) } }
-
-fn Gate.enter(g: Gate) {
-    let ticket = g.turn.enter()
-    g.readers.acquire(1)
-    g.turn.leave(ticket)
-}
-
-fn Gate.leave(g: Gate) { g.readers.release(1) }
-
-/// Waits for the reads in progress and keeps new ones out until `open`.
-fn Gate.close(g: Gate) -> u64 {
-    let ticket = g.turn.enter()
-    g.readers.acquire(minidb.server.THREADS)
-    ticket
-}
-
-fn Gate.open(g: Gate, ticket: u64) {
-    g.readers.release(minidb.server.THREADS)
-    g.turn.leave(ticket)
-}
-
 /// A database that is open, or room for one.
-linear struct Slot { db: Mutex<Option<minidb.store.Db>>, queue: Queue, gate: Gate }
+linear struct Slot { db: Mutex<Option<minidb.store.Db>>, queue: Queue }
 
 /// What is in each slot. `users` counts the clients in it.
 @derive(Copy)
@@ -72,13 +47,13 @@ struct Registry {
     /// The database in each slot, empty when free.
     names: Vec<str>,
     uses: Vec<Use>,
-    /// Tells apart the pages in the cache: each opening gets a new number.
+    /// Tells apart the pages in memory: each opening gets a new number.
     owners: u64,
 }
 
 pub linear struct Databases {
     priv folder: str
-    priv pages: minidb.cache.Cache
+    priv pages: minidb.pool.Pool
     priv slots: Vec<Slot>
     priv registry: Mutex<Registry>
     /// Creating and dropping, one at a time.
@@ -89,16 +64,16 @@ pub linear struct Databases {
 @derive(Copy)
 pub struct Place { slot: u64, owner: u64 }
 
-/// Opens the folder, creating it and `main` when they are not there.
-pub fn open(folder: str) -> Databases needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+/// Opens the folder, creating it and `main` when they are not there. `memory` is for the pages.
+pub fn open(folder: str, memory: u64) -> Databases needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) {
         fail .Sql("$folder is a file, and minidb serves a folder")
     }
     std.sys.Fs.make_dir_all(folder)?
     let slots = Vec.new_linear<Slot>()
-    for _ in 0..SLOTS { slots.push_linear(Slot { db: Mutex.new(Option<minidb.store.Db>.None), queue: Queue.new(), gate: Gate.new() }) }
+    for _ in 0..SLOTS { slots.push_linear(Slot { db: Mutex.new(Option<minidb.store.Db>.None), queue: Queue.new() }) }
     let d = Databases {
-        folder: folder.clone(), pages: minidb.cache.new(), slots: move slots, admin: Queue.new(),
+        folder: folder.clone(), pages: minidb.pool.new(memory), slots: move slots, admin: Queue.new(),
         registry: Mutex.new(Registry { known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0 }),
     }
     errdefer d.close()
@@ -120,7 +95,7 @@ pub fn Databases.close(move d: Databases) needs { std.sys.Fs } {
 
 fn close_db(move db: Option<minidb.store.Db>) needs { std.sys.Fs } {
     match move db {
-        .Some(old) => minidb.store.close(move old)
+        .Some(old) => minidb.store.retire(move old)
         .None => {}
     }
 }
@@ -151,9 +126,8 @@ fn Databases.start(d: Databases, mut r: Registry, slot: u64, name: str) needs { 
         if !std.sys.Fs.exists(path)? && std.sys.Fs.exists("${path}.new")? { finish(path)? }
         if !std.sys.Fs.exists(path)? { fail .Corrupt("the file of database $name is missing") }
     }
-    let db = minidb.store.open(path)?
     r.owners += 1
-    minidb.store.use_pages(mut db, d.pages, r.owners)
+    let db = minidb.store.open_in(path, d.pages, r.owners)?
     d.slots[slot].db.with { mut held => close_db(std.mem.replace(mut held, .Some(move db))) }
     r.names[slot] = name.clone()
     r.uses[slot] = Use { users: 0, owner: r.owners }
@@ -197,34 +171,21 @@ fn Databases.broken(d: Databases, slot: u64) -> bool {
 }
 
 /// A handle that reads, for one client.
-pub fn Databases.reader(d: Databases, p: Place, name: str) -> minidb.store.Db needs { std.sys.Fs } fails { std.sys.IoError } {
-    minidb.store.open_reader(d.path(name), d.pages, p.owner)?
+pub fn Databases.reader(d: Databases, p: Place) -> minidb.store.Db needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    d.slots[p.slot].db.with { mut held =>
+        if held is .Some(db) { minidb.store.reader(db)? } else { fail minidb.store.Error.Corrupt("the database is not open") }
+    }
 }
 
-/// Keeps commits from showing up while a statement reads, until `end_read`.
-pub fn Databases.begin_read(d: Databases, p: Place) { d.slots[p.slot].gate.enter() }
-
-pub fn Databases.end_read(d: Databases, p: Place) { d.slots[p.slot].gate.leave() }
-
-/// Runs a statement that writes. Only `publish` keeps the reads out.
+/// Runs a statement that writes. The reads go on, and see it when it is done.
 pub fn Databases.save(d: Databases, p: Place, stmt: minidb.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let ticket = d.slots[p.slot].queue.enter()
     defer d.slots[p.slot].queue.leave(ticket)
     d.slots[p.slot].db.with { mut held =>
         let .Some(db) = std.mem.replace(mut held, .None) else { fail minidb.store.Error.Corrupt("the database is not open") }
         defer close_db(std.mem.replace(mut held, .Some(move db)))
-        let count = minidb.change(mut db, stmt, system)?
-        let record = minidb.store.log_changes(mut db)?
-        publish(mut db, d.slots[p.slot].gate, record)?
-        minidb.store.trim_log(mut db)?
-        count
+        minidb.exec(mut db, stmt, system)?
     }
-}
-
-fn publish(mut db: minidb.store.Db, gate: Gate, record: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let ticket = gate.close()
-    defer gate.open(ticket)
-    minidb.store.publish(mut db, record)?
 }
 
 /// Letters without accents, digits and `_`, so a name never leads out of the folder.

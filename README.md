@@ -28,7 +28,7 @@ CREATE DATABASE copy FROM '/path/a.db'; -- a copy of a file no one has open
 DROP DATABASE copy;                     -- for good, when no client is connected to it
 ```
 
-Each database has a data file and a log in the folder, and its own queue of writes. All of them share 60 clients and 64 MB of page cache.
+Each database has a data file and a log in the folder, and its own queue of writes. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./minidb data 5433 512`.
 
 ## SQL
 
@@ -42,11 +42,12 @@ Not there yet: transactions of several statements, indexes, `ALTER TABLE`, users
 ## How it works
 
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
-- `store.blood`: the data file and the log. A commit is durable once its pages are in the log; only then is the data file changed, so a crash leaves each transaction whole or absent
+- `store.blood`: the data file and the log. A commit is durable once its pages are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
+- `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
 - `keys.blood`: a cuckoo filter that tells most new primary keys without reading the table
-- `databases.blood`, `server.blood`, `wire.blood`, `cache.blood`: the server
+- `databases.blood`, `server.blood`, `wire.blood`: the server
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
 - `sql.blood`, `filter.blood`, `report.blood`: the parser, `WHERE` and totals
 

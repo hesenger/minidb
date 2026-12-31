@@ -1,0 +1,68 @@
+/// Which commits the running statements see, to know when an old version of a page can go.
+namespace minidb.snaps
+
+/// Version `since` of page `page`, replaced by commit `until`: only a statement between them needs it.
+@derive(Copy)
+pub struct Old { pub page: u64, pub since: u64, until: u64 }
+
+struct Table {
+    /// The last commit new statements see.
+    last: u64
+    /// What each running statement sees.
+    running: Vec<u64>
+    replaced: Vec<Old>
+    /// How many are worth looking through.
+    enough: u64
+}
+
+pub linear struct Snaps { priv table: Shared<Mutex<Table>> }
+
+pub fn new(last: u64) -> Snaps { Snaps { table: Shared.new_mutex(Table { last, running: [], replaced: [], enough: 0 }) } }
+
+pub fn Snaps.share(s: Snaps) -> Snaps { Snaps { table: s.table.share() } }
+
+pub fn Snaps.close(move s: Snaps) {
+    let Snaps { table } = move s
+    Shared.release_mutex(move table)
+}
+
+/// Starts a statement and answers the commit it sees.
+pub fn Snaps.begin(s: Snaps) -> u64 {
+    Shared.with_mutex(s.table) { mut t => t.running.push(t.last); t.last }
+}
+
+/// Ends a statement that saw commit `at`. The versions answered are of no use to anyone.
+pub fn Snaps.end(s: Snaps, at: u64) -> Vec<Old> {
+    Shared.with_mutex(s.table) { mut t =>
+        let place = t.running.find_index { x => x == at }
+        if place is .Some(i) { let _ = t.running.try_remove(i) }
+        t.useless()
+    }
+}
+
+/// Shows commit `last` to the statements that begin from now on.
+pub fn Snaps.advance(s: Snaps, last: u64, replaced: Vec<Old>) -> Vec<Old> {
+    Shared.with_mutex(s.table) { mut t =>
+        t.last = last
+        for o in replaced { t.replaced.push(o) }
+        t.useless()
+    }
+}
+
+pub fn old(page: u64, since: u64, until: u64) -> Old { Old { page, since, until } }
+
+/// Takes out the versions no statement can read. Looking costs a walk over all of them, so it
+/// waits until they doubled, unless nothing is running.
+fn Table.useless(mut t: Table) -> Vec<Old> {
+    if t.replaced.is_empty() || (!t.running.is_empty() && t.replaced.len() < t.enough) { return [] }
+    let out: Vec<Old> = []
+    let kept: Vec<Old> = []
+    for o in t.replaced {
+        let used = o.until > t.last
+        for at in t.running { if at >= o.since && at < o.until { used = true } }
+        if used { kept.push(o) } else { out.push(o) }
+    }
+    t.enough = kept.len() * 2 + 64
+    t.replaced = move kept
+    out
+}
