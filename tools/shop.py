@@ -1,14 +1,14 @@
 """Creates a small shop with made-up data and runs reports on it, checking each against SQLite.
 
-usage: python3 examples/shop.py NEW_FILE [SCALE]
+usage: python3 tools/shop.py [SCALE]
 
 SCALE multiplies the rows; without it there are 10 cities, 40 customers, 300 sales and 30 refunds.
 """
-import os, random, sqlite3, subprocess, sys, time
+import random, sqlite3, sys, time
 from datetime import date, timedelta
 from decimal import Decimal
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "minidb")
+import client
 
 TABLES = {
     "city": "city_id INT, name TEXT",
@@ -73,37 +73,32 @@ def inserts(name, rows):
 
 
 def same(a, b):
-    if b is None: return a == "NULL"
+    if a is None or b is None: return a is b
     # SQLite answers a decimal as a float, or as an integer when it has no cents.
     if isinstance(b, (int, float)): return Decimal(a) == Decimal(str(round(b, 2)))
-    return a == str(b)
+    return a == b
 
 
-def main(db, scale):
-    if os.path.exists(db): sys.exit(f"{db} already exists")
-
-    def mini(sql):
-        r = subprocess.run([BIN, db, "-"], input=sql, capture_output=True, text=True)
-        if r.returncode: sys.exit(r.stderr)
-        return [l.split("\t") for l in r.stdout.split("\n")[:-1]]
-
+def main(scale):
     lite = sqlite3.connect(":memory:")
-    for name, rows in data(scale):
-        mini(f"CREATE TABLE {name} ({TABLES[name]})")
-        lite.execute(f"CREATE TABLE {name} ({TABLES[name]})")
-        lite.executemany(f"INSERT INTO {name} VALUES ({','.join('?' * len(rows[0]))})", rows)
-        for s in inserts(name, rows): mini(s)
-        print(f"{name}: {len(rows)} rows")
-    for title, sql in REPORTS.items():
-        t = time.perf_counter(); names, *got = mini(sql); mini_ms = (time.perf_counter() - t) * 1000
-        t = time.perf_counter(); want = lite.execute(sql).fetchall(); lite_ms = (time.perf_counter() - t) * 1000
-        ok = len(got) == len(want) and all(same(a, b) for g, w in zip(got, want) for a, b in zip(g, w))
-        print(f"\n{title}\n  minidb {mini_ms:.0f} ms, sqlite in memory {lite_ms:.0f} ms, " + ("equal" if ok else "DIFFERENT"))
-        widths = [max(len(l[i]) for l in [names] + got) for i in range(len(names))]
-        for l in [names] + got: print("  " + "  ".join(c.ljust(n) for c, n in zip(l, widths)))
-        if not ok: sys.exit(1)
+    with client.Server() as server:
+        db = server.create("shop")
+        for name, rows in data(scale):
+            for c in (db.query, lite.execute): c(f"CREATE TABLE {name} ({TABLES[name]})")
+            lite.executemany(f"INSERT INTO {name} VALUES ({','.join('?' * len(rows[0]))})", rows)
+            for s in inserts(name, rows): db.query(s)
+            print(f"{name}: {len(rows)} rows")
+        for title, sql in REPORTS.items():
+            t = time.perf_counter(); names, got = db.query(sql); mini_ms = (time.perf_counter() - t) * 1000
+            t = time.perf_counter(); want = lite.execute(sql).fetchall(); lite_ms = (time.perf_counter() - t) * 1000
+            ok = len(got) == len(want) and all(same(a, b) for g, w in zip(got, want) for a, b in zip(g, w))
+            print(f"\n{title}\n  minidb {mini_ms:.1f} ms, sqlite in memory {lite_ms:.1f} ms, " + ("equal" if ok else "DIFFERENT"))
+            shown = [names] + [["NULL" if v is None else v for v in r] for r in got]
+            widths = [max(len(l[i]) for l in shown) for i in range(len(names))]
+            for l in shown: print("  " + "  ".join(c.ljust(n) for c, n in zip(l, widths)))
+            if not ok: sys.exit(1)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3): sys.exit(__doc__)
-    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1)
+    if len(sys.argv) > 2: sys.exit(__doc__)
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else 1)

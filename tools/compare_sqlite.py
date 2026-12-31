@@ -1,11 +1,12 @@
 """Runs random queries in minidb and in SQLite and compares the answers.
 
-usage: python3 compare_sqlite.py [SECONDS] [SEED]
+usage: python3 tools/compare_sqlite.py [SECONDS] [SEED]
 """
-import os, random, sqlite3, subprocess, sys, tempfile, time
+import random, sqlite3, sys, time
 from decimal import Decimal
 
-here = os.path.dirname(os.path.abspath(__file__))
+import client
+
 seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 20
 seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(10**6)
 rnd = random.Random(seed)
@@ -58,16 +59,18 @@ def query():
 
 def plain(x):
     """One spelling for each value: SQLite answers decimals as floats."""
-    if x is None or x == "NULL": return "NULL"
-    try: return str(Decimal(str(x)).quantize(Decimal("0.01")))
+    if x is None: return "NULL"
+    # Adding zero turns the -0.00 of a sum of floats into 0.00.
+    try: return str(Decimal(str(x)).quantize(Decimal("0.01")) + 0)
     except Exception: return str(x)
 
 
-with tempfile.TemporaryDirectory() as d:
+with client.Server() as server:
+    db = server.create("t")
+
     def mini(sql):
-        r = subprocess.run([f"{here}/minidb", f"{d}/t.db", "-"], input=sql, capture_output=True, text=True)
-        assert r.returncode == 0, (seed, sql, r.stderr)
-        return [tuple(map(plain, l.split("\t"))) for l in r.stdout.split("\n")[1:-1]]
+        try: return [tuple(map(plain, r)) for r in db.query(sql)[1]]
+        except client.Error as e: sys.exit(f"seed {seed}\n{sql}\n{e}")
 
     lite = sqlite3.connect(":memory:")
     for t in TABLES:
@@ -80,7 +83,7 @@ with tempfile.TemporaryDirectory() as d:
     while time.time() < end:
         sql, ordered = query()
         got, want = mini(sql), [tuple(map(plain, r)) for r in lite.execute(sql)]
-        assert sorted(got) == sorted(want), f"seed {seed}\n{sql}\nminidb {sorted(got)[:5]}\nsqlite {sorted(want)[:5]}"
+        assert sorted(got) == sorted(want), f"seed {seed}\n{sql}\nonly minidb {sorted(set(got) - set(want))[:5]}\nonly sqlite {sorted(set(want) - set(got))[:5]}"
         if ordered: assert [r[0] for r in got] == [r[0] for r in want], f"order, seed {seed}\n{sql}"
         n, filled = n + 1, filled + bool(want)
     print(f"{n} queries equal to SQLite, {filled} with rows, seed {seed}")

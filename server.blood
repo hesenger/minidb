@@ -25,6 +25,7 @@ const CANCEL_REQUEST: u32 = 80_877_102
 const PROTOCOL_3: u32 = 196_608
 
 /// The client left or its socket failed.
+@derive(Copy)
 struct Gone {}
 
 /// `Parse`: a statement and the types its parameters were announced with.

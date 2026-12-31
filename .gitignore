@@ -7,7 +7,6 @@
 *.o
 *.obj
 /minidb
-/bench
 __pycache__/
 *.db
 *.db.log

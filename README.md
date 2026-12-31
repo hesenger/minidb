@@ -9,13 +9,10 @@ Needs Blood 0.0.28.
 ```sh
 blood build -o minidb
 
-# One file, from the command line. A terminal only shows errors, so send the answer to a file or program.
-./minidb shop.db "CREATE TABLE city (id INT PRIMARY KEY, name TEXT)"
-./minidb shop.db "INSERT INTO city VALUES (1, 'Lisbon'), (2, 'Recife')"
-./minidb shop.db "SELECT * FROM city WHERE id > ?" 1 | cat
+# Serves the databases of the folder `data`, on port 5433 of this machine.
+./minidb data
 
-# A server for a folder of databases, on port 5433 of this machine.
-./minidb data serve
+# From another terminal, with any Postgres client.
 psql "host=127.0.0.1 port=5433 dbname=main"
 ```
 
@@ -57,11 +54,11 @@ Joined tables, except the first, and groups are held in memory without a limit.
 ## Tests
 
 ```sh
-blood test                                   # includes a crash at every disk operation
-python3 compare_sqlite.py                    # random queries, compared with SQLite
+blood test                                      # includes a crash at every disk operation
+python3 tools/compare_sqlite.py                 # random queries, compared with SQLite
+python3 tools/shop.py                           # reports on a small shop with made-up data
+python3 tools/compare_pages.py /tmp/pages       # speed, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
-python3 examples/shop.py /tmp/shop.db        # a small shop with made-up data
-python3 compare_pages.py /tmp/pages          # speed, next to SQLite
 ```
 
 All data in the tests is made up when they run.

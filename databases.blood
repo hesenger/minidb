@@ -92,7 +92,7 @@ pub struct Place { slot: u64, owner: u64 }
 /// Opens the folder, creating it and `main` when they are not there.
 pub fn open(folder: str) -> Databases needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) {
-        fail .Sql("serve takes the folder of the databases, and $folder is a file")
+        fail .Sql("$folder is a file, and minidb serves a folder")
     }
     std.sys.Fs.make_dir_all(folder)?
     let slots = Vec.new_linear<Slot>()

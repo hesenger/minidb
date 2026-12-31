@@ -3,7 +3,6 @@ package server
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -138,12 +137,16 @@ func TestCreateAndDrop(t *testing.T) {
 
 func TestCopyAFile(t *testing.T) {
 	dir := t.TempDir()
-	file := filepath.Join(dir, "old.db")
-	for _, q := range []string{"CREATE TABLE t (n INT)", "INSERT INTO t VALUES (7)"} {
-		if out, err := exec.Command("../minidb", file, q).CombinedOutput(); err != nil {
-			t.Fatal(string(out))
-		}
-	}
+	old := start(t, filepath.Join(dir, "old"))
+	c := old.on(t, "main")
+	run(t, c, "CREATE DATABASE shop", "")
+	c = old.on(t, "shop")
+	run(t, c, "CREATE TABLE t (n INT)", "")
+	run(t, c, "INSERT INTO t VALUES (7)", "")
+	// The rows are still in the log.
+	old.cmd.Process.Kill()
+	old.cmd.Wait()
+	file := filepath.Join(old.folder, "shop.db")
 	text := filepath.Join(dir, "text")
 	os.WriteFile(text, []byte("not a database"), 0o644)
 	s := start(t, filepath.Join(dir, "data"))
