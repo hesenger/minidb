@@ -41,6 +41,7 @@ pub linear struct Db {
     priv cache: Option<minidb.cache.Cache>
 }
 
+@derive(Copy)
 struct KeyChange { table: u64, hash: u64, added: bool }
 
 /// Opens or creates the database at `path`. Fails `WouldBlock` when another process has it open.

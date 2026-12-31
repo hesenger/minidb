@@ -23,6 +23,7 @@ struct Scan {
     end_slots: u64
 }
 
+@derive(Copy)
 struct Found { page_no: u64, slot: u64 }
 
 /// How to find the rows of a joined table: a hash table over the ones in memory.

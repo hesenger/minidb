@@ -1,6 +1,7 @@
 /// `GROUP BY`, totals and `ORDER BY`. Groups and sorted rows are held in memory.
 namespace minidb.report
 
+@derive(Copy)
 enum Piece {
     /// The value of a grouped column, by its place in the key.
     Key { at: u64 }
