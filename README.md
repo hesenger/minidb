@@ -64,6 +64,7 @@ python3 tools/compare_sqlite.py                 # random queries, compared with 
 python3 tools/shop.py                           # reports on a small shop with made-up data
 python3 tools/compare_pages.py /tmp/pages       # speed, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
+(cd bench && go run .)                          # clients changing the same rows and pages, and SQLite doing the same
 ```
 
 All data in the tests is made up when they run.
