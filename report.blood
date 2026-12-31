@@ -1,0 +1,139 @@
+/// `GROUP BY`, totals and `ORDER BY`. Groups and sorted rows are held in memory.
+namespace minidb.report
+
+enum Piece {
+    /// The value of a grouped column, by its place in the key.
+    Key { at: u64 }
+    /// A total over input `at`; `.None` counts rows.
+    Total { total: minidb.sql.Total, at: Option<u64> }
+}
+
+/// How to build the answer from the joined rows, which hold the group's columns and then the
+/// columns being totalled.
+pub struct Plan { pub inputs: Vec<u64>, keys: u64, pieces: Vec<Piece> }
+
+pub fn plan(scope: Vec<minidb.filter.Source>, q: minidb.sql.Query) -> Plan fails { minidb.store.Error } {
+    let inputs: Vec<u64> = []
+    for c in q.group { inputs.push(minidb.filter.resolve(scope, c)?) }
+    let keys = inputs.len()
+    let pieces: Vec<Piece> = []
+    for o in q.outputs {
+        match o.item {
+            .Column(c) => {
+                let column = minidb.filter.resolve(scope, c)?
+                let at = inputs.slice(0, keys).find_index { i => i == column }
+                pieces.push(.Key(at ?? fail .Sql("column ${c.name} must be in GROUP BY")))
+            }
+            .Total { total, of } => {
+                if of is .Some(c) {
+                    let column = minidb.filter.resolve(scope, c)?
+                    let kind = minidb.filter.column_at(scope, column).kind
+                    if total is .Sum && !(kind is .Int | .Decimal { .. }) { fail .Sql("cannot SUM ${c.name}") }
+                    pieces.push(.Total { total, at: .Some(inputs.len()) })
+                    inputs.push(column)
+                } else { pieces.push(.Total { total, at: .None }) }
+            }
+        }
+    }
+    Plan { inputs: move inputs, keys, pieces: move pieces }
+}
+
+/// The answer so far for each group, in the order the groups appeared.
+pub struct Groups { priv plan: Plan, priv rows: Vec<Vec<minidb.row.Value>>, priv by_key: Map<Vec<u8>, u64>, priv key: std.bytes.Bytes }
+
+pub fn Groups.new(plan: Plan) -> Groups { Groups { plan: plan.clone(), rows: [], by_key: Map.new(), key: std.bytes.Bytes.new() } }
+
+fn Groups.start(mut g: Groups, row: Vec<minidb.row.Value>) {
+    let first: Vec<minidb.row.Value> = []
+    for p in g.plan.pieces {
+        match p {
+            .Key(at) => first.push(row[at].clone())
+            .Total { total, .. } => if total is .Count { first.push(.Int(0)) } else { first.push(.Null) }
+        }
+    }
+    g.rows.push(move first)
+}
+
+pub fn Groups.add(mut g: Groups, row: Vec<minidb.row.Value>) fails { minidb.store.Error } {
+    g.key.clear()
+    for i in 0..g.plan.keys { minidb.row.push_key(mut g.key, row[i]) }
+    // Groups enter the map in order and never leave it, so the place there is the number.
+    let n = g.rows.len()
+    if g.by_key.index_of_slice_opt(g.key.view_of()) is .Some(found) { n = found } else {
+        g.by_key.insert(g.key.view_of().to_vec(), n)
+        g.start(row)
+    }
+    for i in 0..g.plan.pieces.len() {
+        match g.plan.pieces[i] {
+            .Key(_) => {}
+            .Total { total, at } => {
+                let next = match at {
+                    .None => plus(g.rows[n][i], .Int(1))?
+                    .Some(input) => totalled(total, g.rows[n][i], row[input])?
+                }
+                g.rows[n][i] = move next
+            }
+        }
+    }
+}
+
+/// Without `GROUP BY` there is always one row, even over nothing.
+pub fn Groups.finish(move g: Groups) -> Vec<Vec<minidb.row.Value>> {
+    if g.plan.keys == 0 && g.rows.is_empty() { g.start([]) }
+    g.rows.clone()
+}
+
+/// `NULL` counts for nothing in every total.
+fn totalled(total: minidb.sql.Total, so_far: minidb.row.Value, v: minidb.row.Value) -> minidb.row.Value fails { minidb.store.Error } {
+    if v is .Null { return so_far.clone() }
+    if total is .Count { return plus(so_far, .Int(1))? }
+    if so_far is .Null { return v.clone() }
+    if total is .Sum { return plus(so_far, v)? }
+    let wanted: Ordering = if total is .Min { .Less } else { .Greater }
+    if minidb.row.compare(v, so_far) == .Some(wanted) { v.clone() } else { so_far.clone() }
+}
+
+/// Both come from one column, so decimals have the same scale.
+fn plus(a: minidb.row.Value, b: minidb.row.Value) -> minidb.row.Value fails { minidb.store.Error } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => .Int(checked_add(x, y)?)
+        (.Decimal { units: x, scale }, .Decimal { units: y, .. }) => .Decimal { units: checked_add(x, y)?, scale }
+        _ => fail .Sql("cannot add these values")
+    }
+}
+
+fn checked_add(x: i64, y: i64) -> i64 fails { minidb.store.Error } {
+    if (y > 0 && x > std.i64.MAX - y) || (y < 0 && x < std.i64.MIN - y) { fail .Sql("SUM is too large") }
+    x + y
+}
+
+/// With totals, only answered columns can be sorted by.
+pub fn order_of_outputs(names: Vec<str>, q: minidb.sql.Query) -> Vec<(u64, bool)> fails { minidb.store.Error } {
+    let out: Vec<(u64, bool)> = []
+    for o in q.order {
+        let at = names.find_index { n => n == o.by.name }
+        out.push((at ?? fail .Sql("ORDER BY ${o.by.name} is not one of the answered columns"), o.descending))
+    }
+    out
+}
+
+/// `NULL` comes first, as in SQL Server.
+fn order_values(a: minidb.row.Value, b: minidb.row.Value) -> Ordering {
+    if a is .Null { return if b is .Null { .Equal } else { .Less } }
+    if b is .Null { return .Greater }
+    minidb.row.compare(a, b) ?? .Equal
+}
+
+/// Sorts by the columns of `order`, each ascending or descending.
+pub fn sort(mut rows: Vec<Vec<minidb.row.Value>>, order: Vec<(u64, bool)>) {
+    if order.is_empty() { return }
+    rows.sort_by { a, b => compare_rows(a, b, order) }
+}
+
+fn compare_rows(a: Vec<minidb.row.Value>, b: Vec<minidb.row.Value>, order: Vec<(u64, bool)>) -> Ordering {
+    for o in order {
+        let c = if o.1 { order_values(b[o.0], a[o.0]) } else { order_values(a[o.0], b[o.0]) }
+        if !(c is .Equal) { return c }
+    }
+    .Equal
+}

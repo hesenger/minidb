@@ -1,0 +1,74 @@
+/// `minidb FILE SQL [PARAM...]`: runs one statement. A parameter fills a `?` and
+/// takes the type of its column.
+/// `-` as SQL reads the statement from standard input, the way to send a large one.
+/// The answer goes to a file or another program; a terminal only gets the errors.
+/// `minidb FOLDER serve [PORT]`: serves the databases of a folder to Postgres clients on this
+/// machine, on port 5433 unless given.
+namespace minidb
+
+/// Bytes of the answer written at a time.
+const OUTPUT: u64 = 65_536
+
+/// Writes to a file or another program. On a terminal only errors are shown.
+fn say(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(1) { std.sys.Stdio.write_out(bytes)? }
+}
+
+fn run(mut db: minidb.store.Db, stmt: minidb.sql.Stmt) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, minidb.store.Error } {
+    if stmt is .Select { .. } {
+        let rows = select(db, stmt)?
+        defer rows.close()
+        let out = std.bytes.Bytes.new()
+        out.push_str("${std.text.join(rows.names, "\t")}\n")
+        while rows.next(db)? is .Some(values) {
+            for i in 0..values.len() {
+                if i > 0 { out.push_byte('\t') }
+                if values[i] is .Text(t) { out.push_str(t) } else { out.push_str(minidb.row.show(values[i])) }
+            }
+            out.push_byte('\n')
+            if out.len() >= OUTPUT { say(out.view_of())?; out.clear() }
+        }
+        say(out.view_of())?
+    } else {
+        let count = exec(mut db, stmt)?
+        say("$count rows\n")?
+    }
+}
+
+fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
+    if args.len() < 2 { fail .Sql("usage: minidb FILE SQL [PARAM...] | minidb FOLDER serve [PORT]") }
+    if args[1] == "serve" {
+        let port = if args.len() > 2 { std.num.parse_u64(args[2]) catch { _ => fail minidb.store.Error.Sql("bad port") } } else { 5433 }
+        if port > 65_535 { fail .Sql("bad port") }
+        minidb.server.serve(args[0], port.to_u16())?
+        return
+    }
+    let params: Vec<minidb.row.Value> = []
+    for i in 2..args.len() {
+        params.push(.Text(args[i].clone()))
+    }
+    let text = if args[1] == "-" {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str() catch { _ => fail minidb.store.Error.Sql("the statement is not UTF-8") }
+    } else { args[1].clone() }
+    let stmt = minidb.sql.parse(text, params)?
+    let db = minidb.store.open(args[0])?
+    defer minidb.store.close(move db)
+    run(mut db, stmt)?
+    minidb.store.checkpoint(mut db)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    try {
+        provide { std.tasks.PoolTasks } { start(std.os.args())? }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            if kind is .WouldBlock { std.sys.Stdio.eprintln("database is open in another process") } else { std.sys.Stdio.eprintln("$path: $kind") }
+            1
+        }
+        minidb.store.Error.Sql(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+        minidb.store.Error.Duplicate(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+        minidb.store.Error.Corrupt(msg) => { std.sys.Stdio.eprintln("corrupt: $msg"); 1 }
+        minidb.store.Error.Poisoned => { std.sys.Stdio.eprintln("a write failed; reopen to recover"); 1 }
+    }
+}

@@ -1,0 +1,627 @@
+/// A small SQL parser. One statement per call; `?` takes the next parameter and `$2` the second.
+namespace minidb.sql
+
+/// What the Postgres protocol can count.
+const MAX_PARAMS: u64 = 65_535
+
+@derive(Copy, Eq)
+pub enum Type { Int, Text, Date, Decimal { precision: u64, scale: u64 } }
+
+@derive(Eq)
+pub struct Column {
+    pub name: str
+    pub kind: Type
+    /// `PRIMARY KEY`: never null and never repeated. One column per table.
+    pub key: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Op { Eq, Ne, Lt, Le, Gt, Ge }
+
+/// `column`, or `table.column`; `table` is empty when it was not written.
+pub struct ColumnRef { pub table: str, pub name: str }
+
+pub enum Operand { Column { c: ColumnRef }, Value { v: minidb.row.Value } }
+
+/// One step of a `WHERE`. Steps name others by their index, and the last one is the whole clause.
+pub enum Cond {
+    And { a: u64, b: u64 }
+    Or { a: u64, b: u64 }
+    Not { a: u64 }
+    Compare { column: ColumnRef, op: Op, to: Operand }
+    IsNull { column: ColumnRef }
+    In { column: ColumnRef, values: Vec<minidb.row.Value> }
+}
+
+pub struct Assign { pub column: str, pub value: minidb.row.Value }
+
+pub struct Source { pub table: str, pub alias: str }
+
+/// `[LEFT] JOIN source ON a = b AND ..`
+pub struct Join { pub source: Source, pub left: bool, pub on: Vec<(ColumnRef, ColumnRef)> }
+
+@derive(Copy, Eq)
+pub enum Total { Count, Sum, Min, Max }
+
+pub enum Item {
+    Column { c: ColumnRef }
+    /// `.None` is `COUNT(*)`.
+    Total { total: Total, of: Option<ColumnRef> }
+}
+
+/// One answered column and its title.
+pub struct Output { pub item: Item, pub name: str }
+
+pub struct Order { pub by: ColumnRef, pub descending: bool }
+
+pub struct Query {
+    /// Empty means `*`.
+    pub outputs: Vec<Output>
+    pub from: Source
+    pub joins: Vec<Join>
+    pub conds: Vec<Cond>
+    pub group: Vec<ColumnRef>
+    pub order: Vec<Order>
+    pub limit: Option<u64>
+}
+
+pub enum Stmt {
+    Create { table: str, columns: Vec<Column> }
+    /// Empty `columns` means all, in table order.
+    Insert { table: str, columns: Vec<str>, rows: Vec<Vec<minidb.row.Value>> }
+    Select { query: Query }
+    Update { table: str, sets: Vec<Assign>, conds: Vec<Cond> }
+    Delete { table: str, conds: Vec<Cond> }
+    /// `from` is a file to copy.
+    CreateDatabase { name: str, from: Option<str> }
+    DropDatabase { name: str }
+}
+
+@derive(Eq)
+enum Token {
+    Word { s: str }
+    Number { s: str }
+    Text { s: str }
+    Symbol { s: str }
+    /// `$1` is 1.
+    Param { n: u64 }
+    End
+}
+
+/// Where a parameter goes, which gives its type.
+pub enum Place {
+    Column { c: ColumnRef }
+    /// In an `INSERT` without a column list.
+    Position { i: u64 }
+}
+
+pub struct Slot { pub param: u64, pub place: Place }
+
+/// A statement read before its parameters are known; they are `NULL` in `stmt`.
+pub struct Prepared { pub stmt: Stmt, pub params: u64, pub slots: Vec<Slot> }
+
+struct Parser {
+    tokens: Vec<Token>
+    at: u64
+    params: Vec<minidb.row.Value>
+    /// Parameters taken by `?`.
+    used: u64
+    /// Highest parameter named.
+    highest: u64
+    /// Accept parameters without values.
+    preparing: bool
+    /// Where the value being read goes.
+    place: Place
+    slots: Vec<Slot>
+}
+
+fn Parser.new(text: str, params: Vec<minidb.row.Value>, preparing: bool) -> Parser fails { minidb.store.Error } {
+    Parser { tokens: tokenize(text)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [] }
+}
+
+fn bad(msg: str) -> minidb.store.Error { .Sql(msg.clone()) }
+
+fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let start = i
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '-' && i + 1 < s.len() && s.byte(i + 1) == '-' {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+        } else if c == '$' {
+            i += 1
+            while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+            let n = std.num.parse_u64(s[start + 1..i]) catch { _ => fail bad("bad parameter at byte $start") }
+            if n == 0 || n > MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }
+            out.push(.Param(n))
+        } else if is_letter(c) {
+            while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
+            out.push(.Word(s[start..i].clone()))
+        } else if is_digit(c) || (c == '-' && i + 1 < s.len() && is_digit(s.byte(i + 1))) {
+            i += 1
+            while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+            if i + 1 < s.len() && s.byte(i) == '.' && is_digit(s.byte(i + 1)) {
+                i += 1
+                while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+            }
+            out.push(.Number(s[start..i].clone()))
+        } else if c == '\'' {
+            let text = ""
+            i += 1
+            while true {
+                let end = s.find_from("'", i) catch { NotFound { .. } => fail bad("unclosed text") }
+                text.push(s[i..end])
+                i = end + 1
+                // '' inside a text is one quote.
+                if i < s.len() && s.byte(i) == '\'' { text.push("'"); i += 1 } else { break }
+            }
+            out.push(.Text(move text))
+        } else {
+            if c >= 128 { fail bad("unexpected character at byte $i") }
+            let two = if i + 1 < s.len() && s.is_char_boundary(i + 2) { s[i..i + 2].clone() } else { "" }
+            if two == "<=" || two == ">=" || two == "<>" || two == "!=" {
+                out.push(.Symbol(move two))
+                i += 2
+            } else if "(),*=<>?;.".contains(s[i..i + 1]) {
+                out.push(.Symbol(s[i..i + 1].clone()))
+                i += 1
+            } else { fail bad("unexpected character at byte $i") }
+        }
+    }
+    out.push(.End)
+    out
+}
+
+fn Token.show(t: Token) -> str {
+    match t {
+        .Word(s) => s.clone()
+        .Number(s) => s.clone()
+        .Text(s) => "'$s'"
+        .Symbol(s) => s.clone()
+        .Param(n) => "$$${n}"
+        .End => "end of statement"
+    }
+}
+
+fn Parser.peek(p: Parser) -> Token { p.tokens[p.at].clone() }
+
+fn Parser.fail_at(p: Parser, wanted: str) -> minidb.store.Error {
+    let found = p.peek().show()
+    .Sql("expected $wanted, found $found")
+}
+
+/// Consumes `word` (a keyword or a symbol) when it comes next.
+fn Parser.take(mut p: Parser, word: str) -> bool {
+    let hit = match p.peek() {
+        .Word(s) => std.text.eq_ignore_ascii_case(s, word)
+        .Symbol(s) => s == word
+        _ => false
+    }
+    if hit { p.at += 1 }
+    hit
+}
+
+fn Parser.expect(mut p: Parser, word: str) fails { minidb.store.Error } {
+    if !p.take(word) { fail p.fail_at(word) }
+}
+
+/// Names are case-insensitive and kept in lower case.
+fn Parser.name(mut p: Parser) -> str fails { minidb.store.Error } {
+    if p.peek() is .Word(s) {
+        p.at += 1
+        return std.text.ascii_lower_str(s)
+    }
+    fail p.fail_at("a name")
+}
+
+fn Parser.value(mut p: Parser) -> minidb.row.Value fails { minidb.store.Error } {
+    if p.take("null") { return .Null }
+    let number: u64 = 0
+    if p.take("?") {
+        p.used += 1
+        number = p.used
+    } else if p.peek() is .Param(n) {
+        p.at += 1
+        number = n
+    }
+    if number > 0 {
+        p.highest = std.num.max(p.highest, number)
+        if p.preparing {
+            p.slots.push(Slot { param: number - 1, place: p.place.clone() })
+            return .Null
+        }
+        return p.params.get_cloned(number - 1) ?? fail bad("missing parameter $number")
+    }
+    match p.peek() {
+        .Number(s) => {
+            p.at += 1
+            minidb.row.parse_number(s) ?? fail bad("$s has too many digits")
+        }
+        .Text(s) => {
+            p.at += 1
+            .Text(s.clone())
+        }
+        _ => fail p.fail_at("a value")
+    }
+}
+
+/// The values of one inserted row; `columns` is empty when the statement did not list them.
+fn Parser.row_values(mut p: Parser, columns: Vec<str>) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
+    p.expect("(")?
+    let out: Vec<minidb.row.Value> = []
+    while true {
+        let i = out.len()
+        p.place = if i < columns.len() { .Column(ColumnRef { table: "", name: columns[i].clone() }) } else { .Position(i) }
+        out.push(p.value()?)
+        if !p.take(",") { break }
+    }
+    p.expect(")")?
+    out
+}
+
+fn Parser.values(mut p: Parser) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
+    p.expect("(")?
+    let out: Vec<minidb.row.Value> = []
+    while true {
+        out.push(p.value()?)
+        if !p.take(",") { break }
+    }
+    p.expect(")")?
+    out
+}
+
+fn Parser.names(mut p: Parser) -> Vec<str> fails { minidb.store.Error } {
+    let out: Vec<str> = []
+    while true {
+        out.push(p.name()?)
+        if !p.take(",") { break }
+    }
+    out
+}
+
+fn Parser.size(mut p: Parser) -> u64 fails { minidb.store.Error } {
+    if p.peek() is .Number(s) {
+        p.at += 1
+        return std.num.parse_u64(s) catch { _ => fail bad("$s is not a size") }
+    }
+    fail p.fail_at("a size")
+}
+
+fn Parser.column_type(mut p: Parser) -> Type fails { minidb.store.Error } {
+    if p.take("int") { return .Int }
+    if p.take("text") { return .Text }
+    if p.take("date") { return .Date }
+    if !p.take("decimal") { fail p.fail_at("INT, TEXT, DATE or DECIMAL") }
+    p.expect("(")?
+    let precision = p.size()?
+    p.expect(",")?
+    let scale = p.size()?
+    p.expect(")")?
+    if precision == 0 || precision > minidb.row.MAX_DIGITS || scale > precision {
+        fail bad("DECIMAL takes up to ${minidb.row.MAX_DIGITS} digits, and no more decimals than digits")
+    }
+    .Decimal { precision, scale }
+}
+
+fn Parser.columns(mut p: Parser) -> Vec<Column> fails { minidb.store.Error } {
+    let out: Vec<Column> = []
+    while true {
+        let name = p.name()?
+        let kind = p.column_type()?
+        for c in out { if c.name == name { fail bad("column $name appears twice") } }
+        let key = p.take("primary")
+        if key {
+            p.expect("key")?
+            for c in out { if c.key { fail bad("the primary key has one column") } }
+        }
+        out.push(Column { name: move name, kind, key })
+        if !p.take(",") { break }
+    }
+    out
+}
+
+fn Parser.column_ref(mut p: Parser) -> ColumnRef fails { minidb.store.Error } {
+    let first = p.name()?
+    if p.take(".") { ColumnRef { table: move first, name: p.name()? } } else { ColumnRef { table: "", name: move first } }
+}
+
+fn Parser.column_refs(mut p: Parser) -> Vec<ColumnRef> fails { minidb.store.Error } {
+    let out: Vec<ColumnRef> = []
+    while true {
+        out.push(p.column_ref()?)
+        if !p.take(",") { break }
+    }
+    out
+}
+
+fn total_named(s: str) -> Option<Total> {
+    match std.text.ascii_lower_str(s) {
+        "count" => .Some(.Count)
+        "sum" => .Some(.Sum)
+        "min" => .Some(.Min)
+        "max" => .Some(.Max)
+        _ => .None
+    }
+}
+
+fn Parser.output(mut p: Parser) -> Output fails { minidb.store.Error } {
+    let called = p.at + 1 < p.tokens.len() && p.tokens[p.at + 1] == .Symbol("(")
+    let item: Item = if called {
+        let word = p.name()?
+        let total = total_named(word) ?? fail bad("no function $word")
+        p.expect("(")?
+        let of: Option<ColumnRef> = if total is .Count && p.take("*") { .None } else { .Some(p.column_ref()?) }
+        p.expect(")")?
+        .Total { total, of: move of }
+    } else { .Column(p.column_ref()?) }
+    let name = if p.take("as") { p.name()? } else {
+        match item {
+            .Column(c) => c.name.clone()
+            .Total { total, .. } => match total { .Count => "count", .Sum => "sum", .Min => "min", .Max => "max" }
+        }
+    }
+    Output { item: move item, name: move name }
+}
+
+/// What follows `SELECT`.
+fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
+    let outputs: Vec<Output> = []
+    if !p.take("*") {
+        while true {
+            outputs.push(p.output()?)
+            if !p.take(",") { break }
+        }
+    }
+    p.expect("from")?
+    let from = p.source()?
+    let joins = p.joins()?
+    let conds = p.where_clause()?
+    let group: Vec<ColumnRef> = []
+    if p.take("group") {
+        p.expect("by")?
+        group = p.column_refs()?
+    }
+    let order: Vec<Order> = []
+    if p.take("order") {
+        p.expect("by")?
+        while true {
+            let by = p.column_ref()?
+            let descending = p.take("desc")
+            if !descending { let _ = p.take("asc") }
+            order.push(Order { by: move by, descending })
+            if !p.take(",") { break }
+        }
+    }
+    let limit: Option<u64> = if p.take("limit") { .Some(p.size()?) } else { .None }
+    Query { outputs: move outputs, from: move from, joins: move joins, conds: move conds, group: move group, order: move order, limit }
+}
+
+fn Parser.op(mut p: Parser) -> Op fails { minidb.store.Error } {
+    if p.take("=") { return .Eq }
+    if p.take("!=") || p.take("<>") { return .Ne }
+    if p.take("<=") { return .Le }
+    if p.take("<") { return .Lt }
+    if p.take(">=") { return .Ge }
+    if p.take(">") { return .Gt }
+    fail p.fail_at("a comparison")
+}
+
+/// Adds a step and answers its index.
+fn add(mut out: Vec<Cond>, move c: Cond) -> u64 {
+    out.push(move c)
+    out.len() - 1
+}
+
+fn Parser.any_of(mut p: Parser, mut out: Vec<Cond>) -> u64 fails { minidb.store.Error } {
+    let a = p.all_of(mut out)?
+    while p.take("or") {
+        let b = p.all_of(mut out)?
+        a = add(mut out, .Or { a, b })
+    }
+    a
+}
+
+fn Parser.all_of(mut p: Parser, mut out: Vec<Cond>) -> u64 fails { minidb.store.Error } {
+    let a = p.condition(mut out)?
+    while p.take("and") {
+        let b = p.condition(mut out)?
+        a = add(mut out, .And { a, b })
+    }
+    a
+}
+
+fn Parser.condition(mut p: Parser, mut out: Vec<Cond>) -> u64 fails { minidb.store.Error } {
+    if p.take("not") {
+        let a = p.condition(mut out)?
+        return add(mut out, .Not(a))
+    }
+    if p.take("(") {
+        let a = p.any_of(mut out)?
+        p.expect(")")?
+        return a
+    }
+    let column = p.column_ref()?
+    p.place = .Column(column.clone())
+    if p.take("is") {
+        let negated = p.take("not")
+        p.expect("null")?
+        let a = add(mut out, .IsNull(move column))
+        return if negated { add(mut out, .Not(a)) } else { a }
+    }
+    let negated = p.take("not")
+    if p.take("in") {
+        let a = add(mut out, .In { column: move column, values: p.values()? })
+        return if negated { add(mut out, .Not(a)) } else { a }
+    }
+    if p.take("between") {
+        let low = p.value()?
+        p.expect("and")?
+        let high = p.value()?
+        let a = add(mut out, .Compare { column: column.clone(), op: .Ge, to: .Value(move low) })
+        let b = add(mut out, .Compare { column: move column, op: .Le, to: .Value(move high) })
+        let both = add(mut out, .And { a, b })
+        return if negated { add(mut out, .Not(both)) } else { both }
+    }
+    if negated { fail p.fail_at("IN or BETWEEN") }
+    let op = p.op()?
+    let is_column = match p.peek() { .Word(s) => !std.text.eq_ignore_ascii_case(s, "null"), _ => false }
+    let to: Operand = if is_column { .Column(p.column_ref()?) } else { .Value(p.value()?) }
+    add(mut out, .Compare { column: move column, op, to: move to })
+}
+
+/// Empty when there is no `WHERE`.
+fn Parser.where_clause(mut p: Parser) -> Vec<Cond> fails { minidb.store.Error } {
+    let out: Vec<Cond> = []
+    if p.take("where") { let _ = p.any_of(mut out)? }
+    out
+}
+
+/// `table [[AS] alias]`.
+fn Parser.source(mut p: Parser) -> Source fails { minidb.store.Error } {
+    let table = p.name()?
+    let plain = match p.peek() {
+        .Word(s) => match std.text.ascii_lower_str(s) { "where" | "join" | "inner" | "left" | "on" | "group" | "order" | "limit" => true, _ => false }
+        _ => true
+    }
+    let named = p.take("as")
+    let alias = if named || !plain { p.name()? } else { table.clone() }
+    Source { table: move table, alias: move alias }
+}
+
+fn Parser.joins(mut p: Parser) -> Vec<Join> fails { minidb.store.Error } {
+    let out: Vec<Join> = []
+    while true {
+        let left = p.take("left")
+        if left { let _ = p.take("outer"); p.expect("join")? }
+        else if p.take("inner") { p.expect("join")? }
+        else if !p.take("join") { break }
+        let source = p.source()?
+        p.expect("on")?
+        let on: Vec<(ColumnRef, ColumnRef)> = []
+        while true {
+            let a = p.column_ref()?
+            p.expect("=")?
+            let b = p.column_ref()?
+            on.push((move a, move b))
+            if !p.take("and") { break }
+        }
+        out.push(Join { source: move source, left, on: move on })
+    }
+    out
+}
+
+fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
+    if p.take("create") {
+        if p.take("database") {
+            let name = p.name()?
+            if !p.take("from") { return .CreateDatabase { name: move name, from: .None } }
+            let .Text(from) = p.peek() else { fail p.fail_at("a file name between quotes") }
+            p.at += 1
+            return .CreateDatabase { name: move name, from: .Some(from.clone()) }
+        }
+        p.expect("table")?
+        let table = p.name()?
+        p.expect("(")?
+        let columns = p.columns()?
+        p.expect(")")?
+        return .Create { table: move table, columns: move columns }
+    }
+    if p.take("drop") {
+        p.expect("database")?
+        return .DropDatabase(p.name()?)
+    }
+    if p.take("insert") {
+        p.expect("into")?
+        let table = p.name()?
+        let columns: Vec<str> = []
+        if p.take("(") {
+            columns = p.names()?
+            p.expect(")")?
+        }
+        p.expect("values")?
+        let rows: Vec<Vec<minidb.row.Value>> = []
+        while true {
+            rows.push(p.row_values(columns)?)
+            if !p.take(",") { break }
+        }
+        return .Insert { table: move table, columns: move columns, rows: move rows }
+    }
+    if p.take("select") {
+        return .Select(p.query()?)
+    }
+    if p.take("update") {
+        let table = p.name()?
+        p.expect("set")?
+        let sets: Vec<Assign> = []
+        while true {
+            let column = p.name()?
+            p.expect("=")?
+            p.place = .Column(ColumnRef { table: "", name: column.clone() })
+            let value = p.value()?
+            sets.push(Assign { column: move column, value: move value })
+            if !p.take(",") { break }
+        }
+        let conds = p.where_clause()?
+        return .Update { table: move table, sets: move sets, conds: move conds }
+    }
+    if p.take("delete") {
+        p.expect("from")?
+        let table = p.name()?
+        let conds = p.where_clause()?
+        return .Delete { table: move table, conds: move conds }
+    }
+    fail p.fail_at("CREATE, DROP, INSERT, SELECT, UPDATE or DELETE")
+}
+
+pub fn parse(text: str, params: Vec<minidb.row.Value> = []) -> Stmt fails { minidb.store.Error } {
+    let p = Parser.new(text, params, false)?
+    let stmt = p.whole()?
+    if p.highest < p.params.len() { fail bad("too many parameters") }
+    stmt
+}
+
+/// Reads a statement whose parameters come later.
+pub fn prepare(text: str) -> Prepared fails { minidb.store.Error } {
+    let p = Parser.new(text, [], true)?
+    let stmt = p.whole()?
+    Prepared { stmt: move stmt, params: p.highest, slots: p.slots.clone() }
+}
+
+/// Whether the text holds no statement: only spaces, comments or `;`.
+pub fn is_blank(text: str) -> bool fails { minidb.store.Error } {
+    for t in tokenize(text)? { if !(t is .End) && t != .Symbol(";") { return false } }
+    true
+}
+
+fn Parser.whole(mut p: Parser) -> Stmt fails { minidb.store.Error } {
+    let stmt = p.statement()?
+    let _ = p.take(";")
+    if p.peek() != .End { fail p.fail_at("end of statement") }
+    stmt
+}
+
+/// The columns as the catalog stores them: `id INT, name TEXT`.
+pub fn show_columns(columns: Vec<Column>) -> str {
+    let parts: Vec<str> = []
+    for c in columns {
+        let kind = match c.kind {
+            .Int => "INT"
+            .Text => "TEXT"
+            .Date => "DATE"
+            .Decimal { precision, scale } => "DECIMAL($precision,$scale)"
+        }
+        parts.push(if c.key { "${c.name} $kind PRIMARY KEY" } else { "${c.name} $kind" })
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn parse_columns(text: str) -> Vec<Column> fails { minidb.store.Error } {
+    let p = Parser.new(text, [], false)?
+    p.columns()?
+}

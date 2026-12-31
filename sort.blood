@@ -1,0 +1,311 @@
+/// Sorts any number of rows in a fixed amount of memory.
+///
+/// Rows gather in memory. When they pass the limit they are sorted and written to a temporary
+/// file as one run, and at the end the runs are merged, reading a little of each at a time.
+/// With a `LIMIT` that fits in memory nothing is written: only the best rows so far are kept.
+namespace minidb.sort
+
+/// Memory for the rows of one `ORDER BY`.
+pub const MEMORY: u64 = 4_194_304
+/// Read from each run at a time.
+const CHUNK: u64 = 65_536
+/// What an entry takes besides its record.
+const ENTRY: u64 = 24
+/// Before a record: the length of its key and of its row.
+const LENGTHS: u64 = 8
+/// Rows gathered before sorting only to drop the ones past the limit.
+const FEW: u64 = 1024
+
+/// A record in memory: where it is and the first 16 bytes of its key, which settle most
+/// comparisons. Records are in the order they came.
+@derive(Copy)
+struct Entry { a: u64, b: u64, at: u64 }
+
+@derive(Copy)
+struct Run { at: u64, end: u64 }
+
+/// Where the merge is in one run: its next record is at `used`, and `whole` is 0 at the end.
+struct Cursor { run: Run, buffer: std.bytes.Bytes, used: u64, whole: u64, a: u64, b: u64 }
+
+/// Give it rows with `add`, call `finish`, take them in order with `next`, and `close` it.
+///
+/// A record is `[key length u32][row length u32][key][row]`. The key orders as plain bytes and the
+/// row is laid out as in a page, so sorting moves no values and a run is the records as they are.
+pub linear struct Sorter {
+    /// Where the temporary file goes. It is made only when needed and has no name after that, so
+    /// it vanishes even if the process is killed.
+    priv path: str
+    priv file: Option<std.os.Fd>
+    priv file_len: u64
+    /// Columns answered: what they are, and their numbers in the joined row.
+    priv columns: Vec<minidb.sql.Column>
+    priv picked: Vec<u64>
+    /// Numbers of the columns to sort by, and whether each descends.
+    priv order: Vec<(u64, bool)>
+    /// Rows wanted.
+    priv limit: u64
+    priv memory: u64
+    priv entries: Vec<Entry>
+    priv records: std.bytes.Bytes
+    /// The key of the row being added.
+    priv key: std.bytes.Bytes
+    /// The last key of the best `limit` rows seen, once there are that many, or empty. What is not
+    /// before it is out.
+    priv worst: std.bytes.Bytes
+    /// Next of `entries` to answer.
+    priv at: u64
+    priv runs: Vec<Run>
+    priv cursors: Vec<Cursor>
+    /// Cursors with records left, as a binary heap: the one with the smallest key comes first.
+    priv heap: Vec<u64>
+}
+
+pub fn new(path: str, columns: Vec<minidb.sql.Column>, picked: Vec<u64>, order: Vec<(u64, bool)>, limit: u64, memory: u64) -> Sorter {
+    Sorter {
+        path: path.clone(), file: .None, file_len: 0, columns: columns.clone(), picked: picked.clone(), order: order.clone(),
+        limit, memory, entries: [], records: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), worst: std.bytes.Bytes.new(),
+        at: 0, runs: [], cursors: [], heap: [],
+    }
+}
+
+pub fn Sorter.close(move s: Sorter) needs { std.sys.Fs } {
+    let Sorter { file, .. } = move s
+    close_file(move file)
+}
+
+fn close_file(move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move file {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+/// Bytes `at..at + 8` of a key as a number, with zeros past its end. No key is the beginning of
+/// another, so the zeros never decide.
+fn word(key: [u8], at: u64) -> u64 {
+    if at + 8 <= key.len { return std.bytes.load_u64_be(key, at) }
+    let out: u64 = 0
+    for i in at..at + 8 { out = out << 8 | (if i < key.len { key[i].to_u64() } else { 0 }) }
+    out
+}
+
+fn key_at(records: std.bytes.Bytes, at: u64) -> [u8] {
+    let size = std.bytes.load_u32_le(records.view_of(), at).to_u64()
+    records.view_range(at + LENGTHS, at + LENGTHS + size)
+}
+
+/// Length of the whole record.
+fn size_at(records: std.bytes.Bytes, at: u64) -> u64 {
+    LENGTHS + std.bytes.load_u32_le(records.view_of(), at).to_u64() + std.bytes.load_u32_le(records.view_of(), at + 4).to_u64()
+}
+
+fn row_at(records: std.bytes.Bytes, at: u64, columns: Vec<minidb.sql.Column>) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
+    let from = at + LENGTHS + std.bytes.load_u32_le(records.view_of(), at).to_u64()
+    minidb.row.decode(records.view_range(from, at + size_at(records, at)), columns, Vec.filled(columns.len(), true)) catch {
+        _ => fail minidb.store.Error.Corrupt("a text is not UTF-8")
+    }
+}
+
+fn compare(a: Entry, b: Entry, records: std.bytes.Bytes) -> Ordering {
+    if a.a != b.a { return a.a.cmp(b.a) }
+    if a.b != b.b { return a.b.cmp(b.b) }
+    let c = std.bytes.cmp(key_at(records, a.at), key_at(records, b.at))
+    // Equal rows keep the order they came in.
+    if c is .Equal { a.at.cmp(b.at) } else { c }
+}
+
+/// Adds the row `row` stands on.
+pub fn Sorter.add(mut s: Sorter, row: minidb.cells.Row) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.key.clear()
+    for o in s.order { row.push_order(o.0, o.1, mut s.key) }
+    if !s.worst.is_empty() && !(std.bytes.cmp(s.key.view_of(), s.worst.view_of()) is .Less) { return }
+    let at = s.records.len()
+    s.entries.push(Entry { a: word(s.key.view_of(), 0), b: word(s.key.view_of(), 8), at })
+    s.records.push_u32_le(s.key.len().to_u32())
+    s.records.push_u32_le(0)
+    s.records.push_bytes(s.key.view_of())
+    let from = s.records.len()
+    row.pack(s.picked, mut s.records)
+    let size = s.records.len() - from
+    s.records.put_u32_le(at + 4, size.to_u32())
+
+    let full = s.used() > s.memory
+    if !full && (s.entries.len() < FEW || s.entries.len() / 2 < s.limit) { return }
+    s.settle()
+    // Leaves room for more, so sorting again is worth it.
+    if s.used() > s.memory / 2 { s.spill()? }
+}
+
+fn Sorter.used(s: Sorter) -> u64 { s.records.len() + s.entries.len() * ENTRY }
+
+/// Sorts the rows in memory and drops the ones past the limit.
+fn Sorter.settle(mut s: Sorter) {
+    let entries = std.mem.replace(mut s.entries, [])
+    entries.sort_unstable_by { a, b => compare(a, b, s.records) }
+    if entries.len() > s.limit {
+        entries.truncate(s.limit)
+        let kept = std.bytes.Bytes.new()
+        for i in 0..entries.len() {
+            let at = entries[i].at
+            entries[i].at = kept.len()
+            kept.push_bytes(s.records.view_range(at, at + size_at(s.records, at)))
+        }
+        s.records = move kept
+    }
+    if s.limit > 0 && entries.len() == s.limit {
+        s.worst.clear()
+        s.worst.push_bytes(key_at(s.records, entries[s.limit - 1].at))
+    }
+    s.entries = move entries
+}
+
+/// Appends to the temporary file, making it first if needed.
+fn Sorter.write(mut s: Sorter, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.file is .None {
+        let name = "${s.path}.sort-${std.sync.next_unique_id()}"
+        let made: Option<std.os.Fd> = .Some(std.sys.Fs.open(name, .ReadWriteCreateNew)?)
+        close_file(std.mem.replace(mut s.file, move made))
+        std.sys.Fs.remove(name)?
+    }
+    if s.file is .Some(fd) { let _ = std.sys.Fs.write_at(fd, s.file_len, bytes)? }
+    s.file_len += bytes.len()
+}
+
+/// Writes the rows in memory, already sorted, as a run.
+fn Sorter.spill(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.entries.is_empty() { return }
+    let start = s.file_len
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.entries.len() {
+        let at = s.entries[i].at
+        out.push_bytes(s.records.view_range(at, at + size_at(s.records, at)))
+        if out.len() >= CHUNK { s.write(out.view_of())?; out.clear() }
+    }
+    s.write(out.view_of())?
+    s.runs.push(Run { at: start, end: s.file_len })
+    s.entries.clear()
+    s.records.clear()
+}
+
+/// No more rows: prepares to answer.
+pub fn Sorter.finish(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    s.settle()
+    if s.runs.is_empty() { return }
+    s.spill()?
+    s.entries = []
+    s.records = std.bytes.Bytes.new()
+    // Merging holds one chunk of each run, so with too many runs neighbours are joined first.
+    let most = std.num.max(s.memory / CHUNK, 2)
+    while s.runs.len() > most {
+        let old = std.mem.replace(mut s.runs, [])
+        for group in 0..(old.len() + most - 1) / most {
+            s.start_merge(old.slice(group * most, std.num.min((group + 1) * most, old.len())))?
+            let start = s.file_len
+            let out = std.bytes.Bytes.new()
+            let left = s.limit
+            while left > 0 && !s.heap.is_empty() {
+                let from = s.cursors[s.heap[0]].used
+                out.push_bytes(s.cursors[s.heap[0]].buffer.view_range(from, from + s.cursors[s.heap[0]].whole))
+                s.pass()?
+                if out.len() >= CHUNK { s.write(out.view_of())?; out.clear() }
+                left -= 1
+            }
+            s.write(out.view_of())?
+            s.runs.push(Run { at: start, end: s.file_len })
+        }
+    }
+    s.start_merge(s.runs.clone())?
+}
+
+/// The next row in order. Call it at most `limit` times.
+pub fn Sorter.next(mut s: Sorter) -> Option<Vec<minidb.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if s.runs.is_empty() {
+        if s.at == s.entries.len() { return .None }
+        s.at += 1
+        return .Some(row_at(s.records, s.entries[s.at - 1].at, s.columns)?)
+    }
+    if s.heap.is_empty() { return .None }
+    let first = s.heap[0]
+    let row = row_at(s.cursors[first].buffer, s.cursors[first].used, s.columns)?
+    s.pass()?
+    .Some(move row)
+}
+
+fn Sorter.start_merge(mut s: Sorter, runs: Vec<Run>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    s.cursors = []
+    s.heap = []
+    for i in 0..runs.len() {
+        s.cursors.push(Cursor { run: runs[i], buffer: std.bytes.Bytes.new(), used: 0, whole: 0, a: 0, b: 0 })
+        s.advance(i)?
+        s.heap.push(i)
+    }
+    for i in 0..runs.len() / 2 { s.sink(runs.len() / 2 - 1 - i) }
+}
+
+/// Leaves the smallest record behind.
+fn Sorter.pass(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let first = s.heap[0]
+    s.advance(first)?
+    if s.cursors[first].whole == 0 {
+        let last = s.heap.len() - 1
+        s.heap[0] = s.heap[last]
+        s.heap.truncate(last)
+    }
+    s.sink(0)
+}
+
+/// Whether cursor `x` goes before `y`. Equal rows keep the order they came in.
+fn Sorter.before(s: Sorter, x: u64, y: u64) -> bool {
+    if s.cursors[x].a != s.cursors[y].a { return s.cursors[x].a < s.cursors[y].a }
+    if s.cursors[x].b != s.cursors[y].b { return s.cursors[x].b < s.cursors[y].b }
+    match std.bytes.cmp(key_at(s.cursors[x].buffer, s.cursors[x].used), key_at(s.cursors[y].buffer, s.cursors[y].used)) {
+        .Less => true
+        .Greater => false
+        .Equal => x < y
+    }
+}
+
+/// Moves the entry at `i` down to its place in the heap.
+fn Sorter.sink(mut s: Sorter, i: u64) {
+    let at = i
+    while at * 2 + 1 < s.heap.len() {
+        let child = at * 2 + 1
+        if child + 1 < s.heap.len() && s.before(s.heap[child + 1], s.heap[child]) { child += 1 }
+        if s.before(s.heap[at], s.heap[child]) { return }
+        let moved = s.heap[at]
+        s.heap[at] = s.heap[child]
+        s.heap[child] = moved
+        at = child
+    }
+}
+
+/// Moves cursor `i` to its next record.
+fn Sorter.advance(mut s: Sorter, i: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    s.cursors[i].used += s.cursors[i].whole
+    s.cursors[i].whole = 0
+    if s.cursors[i].used == s.cursors[i].buffer.len() && s.cursors[i].run.at == s.cursors[i].run.end { return }
+    s.fetch(i, LENGTHS)?
+    let size = size_at(s.cursors[i].buffer, s.cursors[i].used)
+    s.fetch(i, size)?
+    let a = word(key_at(s.cursors[i].buffer, s.cursors[i].used), 0)
+    let b = word(key_at(s.cursors[i].buffer, s.cursors[i].used), 8)
+    s.cursors[i].whole = size
+    s.cursors[i].a = a
+    s.cursors[i].b = b
+}
+
+/// Makes sure `n` bytes of cursor `i` are in memory.
+fn Sorter.fetch(mut s: Sorter, i: u64, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if s.cursors[i].buffer.len() - s.cursors[i].used >= n { return }
+    let used = s.cursors[i].used
+    s.cursors[i].buffer.consume(used)
+    s.cursors[i].used = 0
+    let run = s.cursors[i].run
+    let missing = std.num.max(n - s.cursors[i].buffer.len(), CHUNK)
+    let size = std.num.min(missing, run.end - run.at)
+    let .Some(fd) = s.file else { fail minidb.store.Error.Corrupt("no temporary file") }
+    let bytes = std.sys.Fs.read_exact_at(fd, run.at, size)?
+    s.cursors[i].buffer.push_bytes(bytes.view_of())
+    s.cursors[i].run.at += size
+    if s.cursors[i].buffer.len() < n { fail .Corrupt("a temporary file was cut short") }
+}

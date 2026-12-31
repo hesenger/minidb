@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/minidb
+/bench
+__pycache__/
+*.db
+*.db.log

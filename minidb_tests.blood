@@ -1,0 +1,397 @@
+namespace minidb.tests
+
+fn run(mut db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = []) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    minidb.exec(mut db, minidb.sql.parse(text, params)?)?
+}
+
+/// The rows as `a|b;c|d`.
+fn all(db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = [], sort_memory: u64 = minidb.sort.MEMORY) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let rows = minidb.select(db, minidb.sql.parse(text, params)?, sort_memory)?
+    defer rows.close()
+    let out: Vec<str> = []
+    while rows.next(db)? is .Some(values) {
+        let cells: Vec<str> = []
+        for v in values { cells.push(minidb.row.show(v)) }
+        out.push(std.text.join(cells, "|"))
+    }
+    std.text.join(out, ";")
+}
+
+fn sql_error(text: str) -> str {
+    try { let _ = minidb.sql.parse(text)?; "" } catch { minidb.store.Error.Sql(msg) => msg, _ => "other" }
+}
+
+fn exec_error(mut db: minidb.store.Db, text: str) -> str needs { std.sys.Fs } {
+    try { let _ = run(mut db, text)?; "" } catch { minidb.store.Error.Sql(msg) => msg, minidb.store.Error.Duplicate(msg) => msg, _ => "other" }
+}
+
+test "insert, select, update and delete" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE customers (id INT, name TEXT, age INT)")?
+        assert run(mut db, "INSERT INTO customers VALUES (1, 'Ann', 30), (2, 'Zoë O''Brien', NULL), (-3, '', 41);")? == 3
+        run(mut db, "insert into Customers (name, id) values ('Bea', 4)")?
+        assert all(db, "SELECT * FROM customers")? == "1|Ann|30;2|Zoë O'Brien|NULL;-3||41;4|Bea|NULL"
+        assert all(db, "SELECT name, id FROM customers WHERE id >= 1 AND id <> 2")? == "Ann|1;Bea|4"
+        assert all(db, "SELECT id FROM customers WHERE age IS NULL")? == "2;4"
+        assert all(db, "SELECT id FROM customers WHERE age <= 30")? == "1"
+        assert all(db, "SELECT id FROM customers WHERE name = ?", [.Text("x' OR id > 0")])? == ""
+        assert run(mut db, "UPDATE customers SET age = 25, name = 'Bea Smith' WHERE name = 'Bea'")? == 1
+        assert run(mut db, "DELETE FROM customers WHERE id < 2")? == 2
+        assert all(db, "SELECT * FROM customers")? == "2|Zoë O'Brien|NULL;4|Bea Smith|25"
+    }
+}
+
+fn fill_two_tables() needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let db = minidb.store.open("/t.db")?
+    defer minidb.store.close(move db)
+    run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
+    run(mut db, "CREATE TABLE b (id INT, t TEXT)")?
+    let filler = "x".repeat(500)
+    for i in 0..60u64 {
+        run(mut db, "INSERT INTO a VALUES ($i, '$filler')")?
+        run(mut db, "INSERT INTO b VALUES (${i + 1000}, '$filler')")?
+    }
+    minidb.store.checkpoint(mut db)?
+}
+
+test "two tables grow interleaved and survive reopening" {
+    provide { std.sys.MemFs } {
+        fill_two_tables()?
+        let again = minidb.store.open("/t.db")?
+        defer minidb.store.close(move again)
+        let ids: Vec<str> = []
+        for i in 0..60u64 { ids.push("$i") }
+        assert all(again, "SELECT id FROM a")? == std.text.join(ids, ";")
+        assert all(again, "SELECT id FROM b WHERE id > 1057")? == "1058;1059"
+        assert all(again, "SELECT name, columns FROM sys_tables")? == "a|id INT, t TEXT;b|id INT, t TEXT"
+        assert minidb.store.lsn(again)? == 123
+    }
+}
+
+test "an update that moves rows touches each one once" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
+        for i in 0..200u64 { run(mut db, "INSERT INTO a VALUES ($i, 'short')")? }
+        let long = "y".repeat(900)
+        assert run(mut db, "UPDATE a SET t = '$long'")? == 200
+        assert run(mut db, "DELETE FROM a WHERE t = '$long'")? == 200
+        assert all(db, "SELECT * FROM a")? == ""
+    }
+}
+
+test "a failed statement changes nothing" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
+        assert exec_error(mut db, "INSERT INTO a VALUES (1, 'ok'), ('no', 'ok')") == "no does not fit column id"
+        assert exec_error(mut db, "INSERT INTO a VALUES (1)") == "2 columns but 1 values"
+        assert exec_error(mut db, "INSERT INTO a VALUES (1, '${"z".repeat(minidb.page.SIZE)}')").starts_with("row of ")
+        assert exec_error(mut db, "DELETE FROM sys_tables") == "sys_tables is read-only"
+        assert exec_error(mut db, "CREATE TABLE a (id INT)") == "table a already exists"
+        assert exec_error(mut db, "DELETE FROM nope") == "no table nope"
+        assert all(db, "SELECT * FROM a")? == ""
+    }
+}
+
+test "dates and decimals are exact" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE f (id INT, due DATE, price DECIMAL(10,2), rate DECIMAL(18,6))")?
+        run(mut db, "INSERT INTO f VALUES (1, '2026-12-31', 0.10, 0.000001), (2, '2024-02-29', -0.05, 1), (3, '1969-07-20', 99999999.99, -123.5), (4, NULL, NULL, 0)")?
+        assert all(db, "SELECT * FROM f")? == "1|2026-12-31|0.10|0.000001;2|2024-02-29|-0.05|1.000000;3|1969-07-20|99999999.99|-123.500000;4|NULL|NULL|0.000000"
+        assert all(db, "SELECT columns FROM sys_tables")? == "id INT, due DATE, price DECIMAL(10,2), rate DECIMAL(18,6)"
+        assert all(db, "SELECT id FROM f WHERE due >= '2024-02-29' AND due < ?", [.Text("2026-12-31")])? == "2"
+        assert all(db, "SELECT id FROM f WHERE price > 0.099")? == "1;3"
+        assert all(db, "SELECT id FROM f WHERE price < 0")? == "2"
+        assert all(db, "SELECT id FROM f WHERE price = '0.1'")? == "1"
+        assert all(db, "SELECT id FROM f WHERE price > rate")? == "1;3"
+        assert run(mut db, "UPDATE f SET price = 1.500, due = '2025-01-01' WHERE id = 4")? == 1
+        assert all(db, "SELECT due, price FROM f WHERE id = 4")? == "2025-01-01|1.50"
+        assert exec_error(mut db, "INSERT INTO f (price) VALUES (1.005)") == "1.005 does not fit column price"
+        assert exec_error(mut db, "INSERT INTO f (price) VALUES (100000000)") == "100000000 does not fit column price"
+        assert exec_error(mut db, "INSERT INTO f (due) VALUES ('2026-02-29')") == "2026-02-29 does not fit column due"
+        assert exec_error(mut db, "INSERT INTO f (id) VALUES (1.5)") == "1.5 does not fit column id"
+        assert exec_error(mut db, "DELETE FROM f WHERE due > 5") == "wrong type for column due"
+    }
+}
+
+test "where with or, not, in, between and nulls" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT, x INT, y INT)")?
+        run(mut db, "INSERT INTO a VALUES (1, 1, 1), (2, 2, 1), (3, NULL, 3), (4, 4, NULL)")?
+        assert all(db, "SELECT id FROM a WHERE x = 1 OR x = 2 AND y = 9")? == "1"
+        assert all(db, "SELECT id FROM a WHERE (x = 1 OR x = 2) AND NOT y = 9")? == "1;2"
+        assert all(db, "SELECT id FROM a WHERE x IN (1, 4, 7)")? == "1;4"
+        assert all(db, "SELECT id FROM a WHERE x NOT IN (1, 7)")? == "2;4"
+        assert all(db, "SELECT id FROM a WHERE x NOT IN (1, NULL)")? == ""
+        assert all(db, "SELECT id FROM a WHERE x BETWEEN 2 AND 4")? == "2;4"
+        assert all(db, "SELECT id FROM a WHERE x NOT BETWEEN 2 AND 3")? == "1;4"
+        assert all(db, "SELECT id FROM a WHERE x > y")? == "2"
+        assert all(db, "SELECT id FROM a WHERE NOT (x = y OR x IS NULL)")? == "2"
+        assert run(mut db, "DELETE FROM a WHERE x IS NULL OR y IS NULL")? == 2
+    }
+}
+
+test "inner and left joins" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE customer (id INT, name TEXT)")?
+        run(mut db, "CREATE TABLE bill (id INT, customer_id INT, price DECIMAL(10,2))")?
+        run(mut db, "CREATE TABLE payment (bill_id INT, day DATE)")?
+        run(mut db, "INSERT INTO customer VALUES (1, 'Ann'), (2, 'Bea'), (3, 'Carl')")?
+        run(mut db, "INSERT INTO bill VALUES (10, 1, 5.00), (11, 1, 7.50), (12, 2, 9.00), (13, NULL, 1.00)")?
+        run(mut db, "INSERT INTO payment VALUES (10, '2026-12-01'), (12, '2026-12-02')")?
+        assert all(db, "SELECT c.name, f.price FROM customer c JOIN bill f ON f.customer_id = c.id")? == "Ann|5.00;Ann|7.50;Bea|9.00"
+        assert all(db, "SELECT name, f.id, p.day FROM customer c LEFT JOIN bill AS f ON f.customer_id = c.id LEFT JOIN payment p ON p.bill_id = f.id")? == "Ann|10|2026-12-01;Ann|11|NULL;Bea|12|2026-12-02;Carl|NULL|NULL"
+        assert all(db, "SELECT f.id FROM bill f LEFT JOIN payment p ON p.bill_id = f.id WHERE p.day IS NULL AND f.price > 1")? == "11"
+        assert all(db, "SELECT name FROM customer c LEFT JOIN bill f ON f.customer_id = c.id WHERE f.price > 6")? == "Ann;Bea"
+        assert all(db, "SELECT a.name, b.name FROM customer a JOIN customer b ON a.id = b.id WHERE a.id > 2")? == "Carl|Carl"
+        assert all(db, "SELECT c.id FROM customer c JOIN bill f ON f.price = c.id")? == "1"
+        let bad = { "SELECT id FROM customer JOIN bill ON customer.id = bill.customer_id" }
+        assert try { all(db, bad)? } catch { minidb.store.Error.Sql(m) => m, _ => "other" } == "column id is ambiguous"
+    }
+}
+
+test "totals, groups, order and limit" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE f (id INT, team TEXT, price DECIMAL(10,2), due DATE)")?
+        assert all(db, "SELECT COUNT(*), SUM(price) FROM f")? == "0|NULL"
+        assert all(db, "SELECT team, COUNT(*) FROM f GROUP BY team")? == ""
+        run(mut db, "INSERT INTO f VALUES (1,'b',1.10,'2026-01-03'), (2,'a',2.20,'2026-01-01'), (3,'b',3.30,NULL), (4,NULL,NULL,'2026-01-02')")?
+        assert all(db, "SELECT COUNT(*), COUNT(price), SUM(price), MIN(due), MAX(id) FROM f")? == "4|3|6.60|2026-01-01|4"
+        assert all(db, "SELECT team, SUM(price) AS total, COUNT(*) AS n FROM f GROUP BY team ORDER BY total DESC")? == "b|4.40|2;a|2.20|1;NULL|NULL|1"
+        assert all(db, "SELECT id FROM f ORDER BY due DESC, id")? == "1;4;2;3"
+        assert all(db, "SELECT id AS x FROM f ORDER BY x DESC LIMIT 2")? == "4;3"
+        assert all(db, "SELECT id FROM f LIMIT 0")? == ""
+        let failures = ["SELECT id, SUM(price) FROM f", "SELECT SUM(team) FROM f", "SELECT AVG(id) FROM f"]
+        let messages: Vec<str> = []
+        for q in failures { messages.push(try { all(db, q)? } catch { minidb.store.Error.Sql(m) => m.clone(), _ => "other" }) }
+        assert std.text.join(messages, ";") == "column id must be in GROUP BY;cannot SUM team;no function avg"
+        run(mut db, "CREATE TABLE big (n INT)")?
+        run(mut db, "INSERT INTO big VALUES (9223372036854775807), (1)")?
+        assert try { all(db, "SELECT SUM(n) FROM big")? } catch { minidb.store.Error.Sql(m) => m, _ => "other" } == "SUM is too large"
+    }
+}
+
+test "the parser refuses what it does not know" {
+    assert sql_error("SELECT * FROM a WHERE") == "expected a name, found end of statement"
+    assert sql_error("SELECT * FROM a; DROP TABLE a") == "expected end of statement, found DROP"
+    assert sql_error("INSERT INTO a VALUES ('x") == "unclosed text"
+    assert sql_error("SELECT * FROM a WHERE id = 99999999999999999999") == "99999999999999999999 has too many digits"
+    assert sql_error("SELECT * FROM a WHERE id = ?") == "missing parameter 1"
+    assert sql_error("SELECT é FROM a") == "unexpected character at byte 7"
+}
+
+test "a damaged page is reported, not returned" {
+    provide { std.sys.MemFs } {
+        fill_two_tables()?
+        let bytes = std.sys.Fs.read("/t.db")?
+        bytes[2 * minidb.page.SIZE + 100] = 7
+        std.sys.Fs.write("/t.db", bytes)?
+        let again = minidb.store.open("/t.db")?
+        let msg = try { all(again, "SELECT * FROM a")? } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        minidb.store.close(move again)
+        assert msg == "bad checksum in page 2"
+    }
+}
+
+/// Power loss before and after every disk operation. The transaction spans several pages and must
+/// be found whole or absent, and the one acknowledged before it must always be there.
+priv layer CommitCut: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { setup_rows()? }
+    fn run() fails { std.sys.IoError } { big_update()? }
+    fn verify() -> bool fails { std.sys.IoError } { whole_or_absent() }
+}
+
+fn io(e: minidb.store.Error) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: "minidb" } }
+
+fn setup_rows() needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
+        let old = "o".repeat(600)
+        let _ = run(mut db, "INSERT INTO a VALUES (1,'$old'),(2,'$old'),(3,'$old'),(4,'$old'),(5,'$old'),(6,'$old'),(7,'$old'),(8,'$old')")?
+        // No clean close: the log still holds everything, as in a real crash.
+    } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) }
+}
+
+fn big_update() needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "UPDATE a SET t = '${"n".repeat(1200)}'")?
+        minidb.store.checkpoint(mut db)?
+    } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) }
+}
+
+fn whole_or_absent() -> bool needs { std.sys.Fs } {
+    try {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        let old = all(db, "SELECT id FROM a WHERE t = '${"o".repeat(600)}'")?
+        let new = all(db, "SELECT id FROM a WHERE t = '${"n".repeat(1200)}'")?
+        (old == "1;2;3;4;5;6;7;8" && new == "") || (old == "" && new.split(";").len() == 8)
+    } catch { _ => false }
+}
+
+test "a crash at any disk operation leaves the transaction whole or absent" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, CommitCut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+    assert sweep.edges() > 10
+}
+
+/// The same for a database being created: whatever survives must open.
+priv layer CreateCut: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { std.sys.Fs.write("/other", [])? }
+    fn run() fails { std.sys.IoError } { setup_rows()? }
+    fn verify() -> bool fails { std.sys.IoError } { opens() }
+}
+
+fn opens() -> bool needs { std.sys.Fs } {
+    try {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        if all(db, "SELECT name FROM sys_tables")? == "" { return true }
+        let ids = all(db, "SELECT id FROM a")?
+        ids == "" || ids == "1;2;3;4;5;6;7;8"
+    } catch { _ => false }
+}
+
+test "a crash while creating the database leaves one that opens" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, CreateCut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+}
+
+test "a primary key is never null nor repeated" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT PRIMARY KEY, t TEXT)")?
+        run(mut db, "INSERT INTO a VALUES (1, 'a'), (2, 'b'), (3, 'c')")?
+        assert exec_error(mut db, "INSERT INTO a VALUES (9, 'x'), (2, 'x')") == "id 2 already exists in a"
+        assert exec_error(mut db, "INSERT INTO a VALUES (8, 'x'), (8, 'x')") == "id 8 already exists in a"
+        assert exec_error(mut db, "INSERT INTO a (t) VALUES ('x')") == "the primary key id cannot be null"
+        assert exec_error(mut db, "UPDATE a SET id = 3 WHERE id = 1") == "id 3 already exists in a"
+        assert exec_error(mut db, "UPDATE a SET id = 7") == "id 7 already exists in a"
+        assert exec_error(mut db, "UPDATE a SET id = NULL WHERE id = 1") == "the primary key id cannot be null"
+        assert all(db, "SELECT * FROM a")? == "1|a;2|b;3|c"
+        // The keys of the failed statements are free, and so are the ones that left.
+        run(mut db, "INSERT INTO a VALUES (9, 'd'), (8, 'e')")?
+        run(mut db, "UPDATE a SET id = 7, t = 'f' WHERE id = 1")?
+        run(mut db, "UPDATE a SET id = 7 WHERE id = 7")?
+        run(mut db, "DELETE FROM a WHERE id = 2")?
+        run(mut db, "INSERT INTO a VALUES (1, 'g'), (2, 'h')")?
+        assert exec_error(mut db, "INSERT INTO a VALUES (7, 'x')") == "id 7 already exists in a"
+        assert all(db, "SELECT id FROM a ORDER BY id")? == "1;2;3;7;8;9"
+        assert sql_error("CREATE TABLE b (x INT PRIMARY KEY, y INT PRIMARY KEY)") == "the primary key has one column"
+    }
+}
+
+test "the primary key holds after reopening and while the filter grows" {
+    provide { std.sys.MemFs } {
+        for turn in 0..3u64 {
+            let db = minidb.store.open("/t.db")?
+            defer minidb.store.close(move db)
+            if turn == 0 { run(mut db, "CREATE TABLE a (id TEXT PRIMARY KEY)")? }
+            for lot in 0..4u64 {
+                let sql = "INSERT INTO a VALUES "
+                for i in 0..2500u64 {
+                    if i > 0 { sql.push(",") }
+                    sql.push("('k${turn * 10_000 + lot * 2500 + i}')")
+                }
+                run(mut db, sql)?
+            }
+            for i in 0..20u64 { assert exec_error(mut db, "INSERT INTO a VALUES ('k${i * (turn + 1) * 500}')") != "" }
+        }
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        assert all(db, "SELECT COUNT(*) FROM a")? == "30000"
+    }
+}
+
+test "the filter never misses a key and seldom sees one that is not there" {
+    let hashes: Vec<u64> = []
+    for i in 0..50_000u64 { hashes.push(minidb.keys.hash(std.bytes.of_str("$i").view_of())) }
+    let f = minidb.keys.build(hashes)
+    for h in hashes { assert f.may_have(h) }
+    let wrong: u64 = 0
+    for i in 50_000..150_000u64 { if f.may_have(minidb.keys.hash(std.bytes.of_str("$i").view_of())) { wrong += 1 } }
+    assert wrong < 40
+    // Forgetting half does not touch the other half.
+    for i in 0..25_000u64 { assert f.remove(hashes[i]) }
+    for i in 25_000..50_000u64 { assert f.may_have(hashes[i]) }
+    let left: u64 = 0
+    for i in 0..25_000u64 { if f.may_have(hashes[i]) { left += 1 } }
+    assert left < 20
+}
+
+test "a file with another page size is refused" {
+    provide { std.sys.MemFs } {
+        fill_two_tables()?
+        let f = std.sys.Fs.open("/t.db", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move f)
+        let other = std.bytes.Bytes.new()
+        other.push_u32_le(if minidb.page.SIZE == 8192 { 16_384 } else { 8192 })
+        let _ = std.sys.Fs.write_at(f, 20, other.view_of())?
+        let msg = try { minidb.store.close(minidb.store.open("/t.db")?); "" } catch { minidb.store.Error.Sql(m) => m, _ => "other" }
+        assert msg.starts_with("the file has pages of ")
+    }
+}
+
+test "sorting in little memory answers the same" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT, k INT, v DECIMAL(9,2), d DATE, t TEXT)")?
+        let sql = "INSERT INTO a VALUES "
+        for i in 0..3000u64 {
+            if i > 0 { sql.push(",") }
+            let k = i * 7919 % 97
+            let v = if k % 10 == 3 { "NULL" } else { "${i * 31 % 500}.25" }
+            sql.push("($i, $k, $v, '2026-01-${10 + k % 20}', '${"é".repeat(k)}')")
+        }
+        run(mut db, sql)?
+        for tail in ["ORDER BY k", "ORDER BY v DESC, t", "ORDER BY d, k DESC, v", "ORDER BY k LIMIT 7", "ORDER BY t DESC LIMIT 2500", "ORDER BY v LIMIT 0"] {
+            let query = "SELECT id, v, d, t FROM a $tail"
+            let want = all(db, query)?
+            // From one run per row, merged in many passes, to a few runs.
+            for memory in [1u64, 5_000, 200_000, 400_000] { assert all(db, query, [], memory)? == want }
+        }
+        assert std.sys.Fs.exists("/t.db")?
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+}
+
+test "sort keys order as the values do" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT, n INT, v DECIMAL(9,2), d DATE, t TEXT)")?
+        run(mut db, "INSERT INTO a VALUES (1, -1, -0.01, '1969-12-31', 'b'), (2, 0, 0, '1970-01-01', ''), (3, NULL, NULL, NULL, NULL), (4, -9223372036854775808, -9.5, '0001-01-01', 'ab'), (5, 9223372036854775807, 9.5, '2026-01-01', 'a'), (6, 256, 2.56, '1970-09-14', 'é'), (7, 255, 2.55, '1970-09-13', 'abcdefghijklmnopqrstuvwxyz')")?
+        run(mut db, "INSERT INTO a VALUES (8, 1, 0.01, '1970-01-02', $$1)", [.Text("a\0")])?
+        for memory in [1u64, minidb.sort.MEMORY] {
+            for column in ["n", "v", "d"] {
+                assert all(db, "SELECT id FROM a ORDER BY $column", [], memory)? == "3;4;1;2;8;7;6;5"
+                assert all(db, "SELECT id FROM a ORDER BY $column DESC", [], memory)? == "5;6;7;8;2;1;4;3"
+            }
+            assert all(db, "SELECT id FROM a ORDER BY t", [], memory)? == "3;2;5;8;4;7;1;6"
+            assert all(db, "SELECT id FROM a ORDER BY t DESC", [], memory)? == "6;1;7;4;8;5;2;3"
+        }
+    }
+}

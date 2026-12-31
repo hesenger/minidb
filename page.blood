@@ -1,0 +1,105 @@
+/// Slotted pages: slots grow right, rows grow left, and the page is full when they meet.
+///
+/// `[crc u32][next u32][last u32][nslots u16][free_end u16][slot 0][slot 1]..  free  ..[row 1][row 0]`
+///
+/// `next` links the pages of one table (0 ends the list). `last` counts only in the table's first
+/// page. A slot is `(offset u16, size u16)`; size 0 marks a deleted row, so slot numbers never move.
+namespace minidb.page
+
+/// 4096, 8192 or 16384. A database only opens with the size it was created with.
+pub const SIZE: u64 = 4096
+const HEADER: u64 = 16
+const SLOT: u64 = 4
+/// The longest row one page can hold.
+pub const MAX_ROW: u64 = SIZE - HEADER - SLOT
+
+pub fn blank() -> std.bytes.Bytes { std.bytes.Bytes.from_vec(Vec.filled(SIZE, 0)) }
+
+pub fn new() -> std.bytes.Bytes {
+    let p = blank()
+    p.put_u16_le(14, SIZE.to_u16())
+    p
+}
+
+pub fn u32_at(p: [u8], at: u64) -> u64 { std.bytes.load_u32_le(p, at).to_u64() }
+fn u16_at(p: [u8], at: u64) -> u64 { std.bytes.load_u16_le(p, at).to_u64() }
+
+pub fn next(p: [u8]) -> u64 { u32_at(p, 4) }
+pub fn set_next(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(4, n.to_u32()) }
+pub fn last(p: [u8]) -> u64 { u32_at(p, 8) }
+pub fn set_last(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(8, n.to_u32()) }
+pub fn nslots(p: [u8]) -> u64 { u16_at(p, 12) }
+fn free_end(p: [u8]) -> u64 { u16_at(p, 14) }
+
+/// Writes the checksum of everything after it. Called once per page, at commit.
+pub fn seal(mut p: std.bytes.Bytes) {
+    let crc = std.hash.crc32c(p.view_range(4, SIZE))
+    p.put_u32_le(0, crc)
+}
+
+pub fn is_sound(p: [u8]) -> bool {
+    p.len == SIZE && std.bytes.load_u32_le(p, 0) == std.hash.crc32c(p[4..SIZE])
+}
+
+fn slot(p: [u8], i: u64) -> (u64, u64) {
+    let at = HEADER + i * SLOT
+    (u16_at(p, at), u16_at(p, at + 2))
+}
+
+fn set_slot(mut p: std.bytes.Bytes, i: u64, off: u64, size: u64) {
+    let at = HEADER + i * SLOT
+    p.put_u16_le(at, off.to_u16())
+    p.put_u16_le(at + 2, size.to_u16())
+}
+
+/// The bytes of row `i`, or `.None` when it was deleted.
+pub fn row(p: [u8], i: u64) -> Option<[u8]> {
+    let (off, size) = slot(p, i)
+    if size == 0 { .None } else { .Some(p[off..off + size]) }
+}
+
+pub fn delete(mut p: std.bytes.Bytes, i: u64) { set_slot(mut p, i, 0, 0) }
+
+fn room(p: std.bytes.Bytes) -> u64 { free_end(p.view_of()) - (HEADER + nslots(p.view_of()) * SLOT) }
+
+/// Copies `bytes` below the other rows and answers their offset. The caller checked `room`.
+fn place(mut p: std.bytes.Bytes, bytes: [u8]) -> u64 {
+    let off = free_end(p.view_of()) - bytes.len()
+    let _ = std.slice.copy_bytes(mut p.slice_mut(off, off + bytes.len()), bytes)
+    p.put_u16_le(14, off.to_u16())
+    off
+}
+
+/// Rewrites the rows side by side, so the holes left by deletes and updates become free space.
+fn compact(mut p: std.bytes.Bytes) {
+    let old = p.clone()
+    p.put_u16_le(14, SIZE.to_u16())
+    for i in 0..nslots(old.view_of()) {
+        if row(old.view_of(), i) is .Some(bytes) {
+            let off = place(mut p, bytes)
+            set_slot(mut p, i, off, bytes.len())
+        }
+    }
+}
+
+/// Adds a row, or answers `false` when it does not fit.
+pub fn insert(mut p: std.bytes.Bytes, bytes: [u8]) -> bool {
+    let need = bytes.len() + SLOT
+    if room(p) < need { compact(mut p) }
+    if room(p) < need { return false }
+    let i = nslots(p.view_of())
+    let off = place(mut p, bytes)
+    set_slot(mut p, i, off, bytes.len())
+    p.put_u16_le(12, (i + 1).to_u16())
+    true
+}
+
+/// Replaces row `i` in this page. On `false` the row is gone and belongs in another page.
+pub fn update(mut p: std.bytes.Bytes, i: u64, bytes: [u8]) -> bool {
+    delete(mut p, i)
+    if room(p) < bytes.len() { compact(mut p) }
+    if room(p) < bytes.len() { return false }
+    let off = place(mut p, bytes)
+    set_slot(mut p, i, off, bytes.len())
+    true
+}

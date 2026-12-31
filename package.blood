@@ -1,0 +1,5 @@
+Package {
+    name: "minidb"
+    version: "0.1.0"
+    entry: "minidb.main"
+}

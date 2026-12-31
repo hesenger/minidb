@@ -1,0 +1,249 @@
+/// Rows being read, kept as plain numbers side by side, so a row costs no allocation.
+///
+/// Only the columns a statement uses are here. A joined row is not a copy either: it is the place
+/// of one row in the batch of each table.
+namespace minidb.cells
+
+/// Instead of a place, when there is none.
+pub const NONE: u64 = std.u64.MAX
+
+/// How to get past one stored column, and which cell keeps it, or `NONE`.
+@derive(Copy)
+struct Step { size: u64, text: bool, cell: u64 }
+
+/// Rows of one table. A cell is the number, the days of a date, the units of a decimal, or where
+/// a text is in `text`: `offset * 65536 + length`.
+struct Batch { steps: Vec<Step>, width: u64, len: u64, cells: Vec<i64>, nulls: Vec<bool>, text: std.bytes.Bytes }
+
+/// Where a column is.
+@derive(Copy)
+struct Place { table: u64, cell: u64, kind: minidb.sql.Type }
+
+/// One row of each table. Columns are numbered across the tables, in order.
+pub struct Row { priv places: Vec<Place>, priv batches: Vec<Batch>, pub at: Vec<u64> }
+
+/// A row of one table, which only has the `needed` columns; the others read as `NULL`.
+pub fn new(columns: Vec<minidb.sql.Column>, needed: Vec<bool>) -> Row {
+    let places: Vec<Place> = []
+    let steps: Vec<Step> = []
+    let width: u64 = 0
+    let used: u64 = 0
+    for i in 0..columns.len() {
+        let kind = columns[i].kind
+        let cell = if needed[i] { width } else { NONE }
+        places.push(Place { table: 0, cell, kind })
+        steps.push(Step { size: if kind is .Date { 4 } else { 8 }, text: kind is .Text, cell })
+        if needed[i] { width += 1; used = i + 1 }
+    }
+    // Nothing after the last used column needs reading.
+    steps.truncate(used)
+    let batch = Batch { steps: move steps, width, len: 0, cells: [], nulls: [], text: std.bytes.Bytes.new() }
+    Row { places: move places, batches: [move batch], at: [NONE] }
+}
+
+/// Puts the tables of `other` after the ones here.
+pub fn Row.join(mut r: Row, move other: Row) {
+    let tables = r.batches.len()
+    let Row { places, batches, .. } = move other
+    for p in places { r.places.push(Place { table: tables + p.table, cell: p.cell, kind: p.kind }) }
+    for b in move batches { r.batches.push(move b); r.at.push(NONE) }
+}
+
+/// Rows held of a table.
+pub fn Row.count(r: Row, table: u64) -> u64 { r.batches[table].len }
+
+/// Forgets the rows of the first table.
+pub fn Row.clear(mut r: Row) {
+    r.batches[0].len = 0
+    r.batches[0].cells.clear()
+    r.batches[0].nulls.clear()
+    r.batches[0].text.clear()
+}
+
+/// Reads a stored row, as `minidb.row.encode` wrote it, onto the first table, and stands on it.
+pub fn Row.read(mut r: Row, bytes: [u8]) {
+    r.at[0] = r.batches[0].len
+    r.batches[0].read(bytes)
+}
+
+fn Batch.read(mut b: Batch, bytes: [u8]) {
+    let stored = std.bytes.load_u16_le(bytes, 0).to_u64()
+    let at = 2 + (stored + 7) / 8
+    b.len += 1
+    for i in 0..b.steps.len() {
+        let s = b.steps[i]
+        // A row written before a column existed has `NULL` there.
+        if i >= stored || (bytes[2 + i / 8] >> (i % 8).to_u8()) & 1 == 1 {
+            if s.cell != NONE { b.cells.push(0); b.nulls.push(true) }
+            continue
+        }
+        if s.text {
+            let size = std.bytes.load_u32_le(bytes, at).to_u64()
+            if s.cell != NONE {
+                b.cells.push((b.text.len() * 65_536 + size).to_i64())
+                b.nulls.push(false)
+                b.text.push_bytes(bytes[at + 4..at + 4 + size])
+            }
+            at += 4 + size
+            continue
+        }
+        if s.cell != NONE {
+            b.cells.push(if s.size == 8 { std.bytes.load_i64_le(bytes, at) } else { std.bytes.load_i32_le(bytes, at).to_i64() })
+            b.nulls.push(false)
+        }
+        at += s.size
+    }
+}
+
+/// Undoes the last `read`.
+pub fn Row.unread(mut r: Row) {
+    let b = r.batches[0].len - 1
+    let from = b * r.batches[0].width
+    // Its first text, if any, is where the texts of the row begin.
+    for s in r.batches[0].steps {
+        if s.text && s.cell != NONE && !r.batches[0].nulls[from + s.cell] {
+            let start = r.batches[0].cells[from + s.cell].to_u64() / 65_536
+            r.batches[0].text.truncate(start)
+            break
+        }
+    }
+    r.batches[0].cells.truncate(from)
+    r.batches[0].nulls.truncate(from)
+    r.batches[0].len = b
+}
+
+@inline
+pub fn Row.is_null(r: Row, column: u64) -> bool {
+    let p = r.places[column]
+    let at = r.at[p.table]
+    if at == NONE || p.cell == NONE { return true }
+    r.batches[p.table].nulls[at * r.batches[p.table].width + p.cell]
+}
+
+/// The cell of a column that is not null.
+@inline
+pub fn Row.cell(r: Row, column: u64) -> i64 {
+    let p = r.places[column]
+    r.batches[p.table].cells[r.at[p.table] * r.batches[p.table].width + p.cell]
+}
+
+/// The bytes of a text that is not null.
+fn Row.text(r: Row, column: u64) -> [u8] {
+    let c = r.cell(column).to_u64()
+    r.batches[r.places[column].table].text.view_range(c / 65_536, c / 65_536 + c % 65_536)
+}
+
+pub fn Row.value(r: Row, column: u64) -> minidb.row.Value fails { minidb.store.Error } {
+    if r.is_null(column) { return .Null }
+    match r.places[column].kind {
+        .Int => .Int(r.cell(column))
+        .Decimal { scale, .. } => .Decimal { units: r.cell(column), scale }
+        .Date => .Date(r.cell(column))
+        .Text => .Text(std.text.from_utf8_slice(r.text(column)) catch { _ => fail minidb.store.Error.Corrupt("a text is not UTF-8") })
+    }
+}
+
+/// Every column, in order.
+pub fn Row.values(r: Row) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
+    let out: Vec<minidb.row.Value> = Vec.with_capacity(r.places.len())
+    for i in 0..r.places.len() { out.push(r.value(i)?) }
+    out
+}
+
+/// `.None` when either side is `NULL`.
+pub fn Row.compare(r: Row, column: u64, v: minidb.row.Value) -> Option<Ordering> fails { minidb.store.Error } {
+    if r.is_null(column) { return .None }
+    if v is .Text(s) {
+        let b: [u8] = s
+        return .Some(std.bytes.cmp(r.text(column), b))
+    }
+    minidb.row.compare(r.value(column)?, v)
+}
+
+/// Whether two columns are stored alike, so equal values have equal cells.
+fn Row.alike(r: Row, a: u64, b: u64) -> bool {
+    match (r.places[a].kind, r.places[b].kind) {
+        (.Decimal { scale: x, .. }, .Decimal { scale: y, .. }) => x == y
+        (.Int, .Int) | (.Date, .Date) => true
+        _ => false
+    }
+}
+
+/// Whether two columns that are not null are equal.
+pub fn Row.same(r: Row, a: u64, b: u64) -> bool fails { minidb.store.Error } {
+    if r.alike(a, b) { return r.cell(a) == r.cell(b) }
+    if r.places[a].kind is .Text { return std.bytes.eq(r.text(a), r.text(b)) }
+    minidb.row.compare(r.value(a)?, r.value(b)?) == .Some(.Equal)
+}
+
+/// A hash of these columns, equal for equal values of any numeric type, or `.None` when one is
+/// null, which equals nothing.
+pub fn Row.hash(r: Row, columns: Vec<u64>) -> Option<u64> {
+    let h: u64 = 0
+    for c in columns {
+        if r.is_null(c) { return .None }
+        let x = match r.places[c].kind {
+            .Text => minidb.keys.hash(r.text(c))
+            .Decimal { scale, .. } => {
+                // `5.00` as `5`.
+                let units = r.cell(c)
+                let decimals = scale
+                while decimals > 0 && units % 10 == 0 { units /= 10; decimals -= 1 }
+                units.to_u64()
+            }
+            _ => r.cell(c).to_u64()
+        }
+        h = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        h = h ^ (h >> 32)
+    }
+    .Some(h)
+}
+
+/// Adds the row to `out` as `minidb.row.encode` would, with only these columns.
+pub fn Row.pack(r: Row, columns: Vec<u64>, mut out: std.bytes.Bytes) {
+    out.push_u16_le(columns.len().to_u16())
+    for start in 0..(columns.len() + 7) / 8 {
+        let bits: u8 = 0
+        for i in 0..8u64 {
+            let at = start * 8 + i
+            if at < columns.len() && r.is_null(columns[at]) { bits |= 1u8 << i.to_u8() }
+        }
+        out.push_byte(bits)
+    }
+    for c in columns {
+        if r.is_null(c) { continue }
+        match r.places[c].kind {
+            .Date => out.push_u32_le(r.cell(c).to_i32().to_u32())
+            .Text => {
+                let t = r.text(c)
+                out.push_u32_le(t.len.to_u32())
+                out.push_bytes(t)
+            }
+            _ => out.push_u64_le(r.cell(c).to_u64())
+        }
+    }
+}
+
+/// Adds a column to a sort key. Keys compare as bytes, in the order of the values, with `NULL`
+/// first; descending is every bit the other way.
+pub fn Row.push_order(r: Row, column: u64, descending: bool, mut key: std.bytes.Bytes) {
+    let flip: u8 = if descending { 0xff } else { 0 }
+    if r.is_null(column) {
+        key.push_byte(flip)
+        return
+    }
+    key.push_byte(1u8 ^ flip)
+    if r.places[column].kind is .Text {
+        // A zero inside a text is followed by 255, and two zeros end it.
+        for b in r.text(column) {
+            key.push_byte(b ^ flip)
+            if b == 0 { key.push_byte(255u8 ^ flip) }
+        }
+        key.push_byte(flip)
+        key.push_byte(flip)
+        return
+    }
+    // The sign bit is turned so that negative numbers come first.
+    let n = r.cell(column).to_u64() ^ 0x8000_0000_0000_0000
+    key.push_u64_be(if descending { n ^ 0xffff_ffff_ffff_ffff } else { n })
+}

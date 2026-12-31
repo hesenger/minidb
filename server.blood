@@ -1,0 +1,351 @@
+/// Serves the databases of one folder to many clients over the Postgres protocol, on this machine
+/// only. A client works with the database it named when it connected.
+///
+/// Each client has a thread. Reads run side by side. In each database writes run one at a time and
+/// next to the reads: a transaction is computed in memory and logged while others read, and only copying its
+/// pages over the data file waits for the reads in progress to end. So a statement sees the
+/// database as it was at one instant.
+///
+/// There are no transactions across statements, and no password: any program on this machine
+/// can connect.
+namespace minidb.server
+
+pub const MAX_CLIENTS: u64 = 60
+/// Threads. The ones over `MAX_CLIENTS` turn clients away.
+pub const THREADS: u64 = 64
+const MAX_MESSAGE: u64 = 67_108_864
+/// Answered bytes gathered before sending.
+const BATCH: u64 = 65_536
+/// A client that stops reading holds back the writes, so it is dropped after this long.
+const SEND_TIMEOUT_S: i64 = 30
+
+const SSL_REQUEST: u32 = 80_877_103
+const GSS_REQUEST: u32 = 80_877_104
+const CANCEL_REQUEST: u32 = 80_877_102
+const PROTOCOL_3: u32 = 196_608
+
+/// The client left or its socket failed.
+struct Gone {}
+
+/// `Parse`: a statement and the types its parameters were announced with.
+struct Statement { text: str, oids: Vec<u32>, columns: Vec<minidb.sql.Column> }
+
+/// `Bind`: a statement with its parameters.
+struct Portal { text: str, params: Vec<minidb.row.Value>, columns: Vec<minidb.sql.Column>, formats: Vec<u64> }
+
+struct Client {
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    statements: Map<str, Statement>
+    portals: Map<str, Portal>
+}
+
+fn receive(sock: std.os.Fd, mut c: Client) needs { std.sys.Net } fails { Gone } {
+    let n = std.sys.Net.recv_upto(sock, mut c.input, BATCH) catch { std.sys.IoError { .. } => fail Gone {} }
+    if n == 0 { fail Gone {} }
+}
+
+fn flush(sock: std.os.Fd, mut c: Client) needs { std.sys.Net, std.tasks.Tasks } fails { Gone } {
+    if c.output.is_empty() { return }
+    try {
+        with_timeout(std.time.seconds(SEND_TIMEOUT_S)) { std.sys.Net.send(sock, c.output.view_of())? }
+    } catch {
+        std.sys.IoError { .. } | std.tasks.Timeout { .. } => fail Gone {}
+    }
+    c.output.clear()
+}
+
+/// Waits for `n` bytes and takes them out of the input.
+fn take(sock: std.os.Fd, mut c: Client, n: u64) -> minidb.wire.Fields needs { std.sys.Net } fails { Gone } {
+    while c.input.len() < n { receive(sock, mut c)? }
+    let f = minidb.wire.Fields.of(c.input.view_range(0, n))
+    c.input.consume(n)
+    f
+}
+
+/// Reads up to the end of the startup message and answers the database asked for, `main` unless
+/// given, or `.None` when the client only came to cancel.
+fn greet(sock: std.os.Fd, mut c: Client) -> Option<str> needs { std.sys.Net, std.tasks.Tasks } fails { Gone, minidb.wire.Fault } {
+    while true {
+        let head = take(sock, mut c, 4)?
+        let size = head.int32()?.to_u64()
+        if size < 8 || size > 10_000 { fail .Protocol("not a Postgres client") }
+        let f = take(sock, mut c, size - 4)?
+        let code = f.int32()?
+        if code == SSL_REQUEST || code == GSS_REQUEST {
+            // No encryption: the client goes on in the clear, or leaves.
+            c.output.push_byte('N')
+            flush(sock, mut c)?
+        } else if code == CANCEL_REQUEST {
+            return .None
+        } else if code == PROTOCOL_3 {
+            let database = minidb.databases.MAIN.clone()
+            while true {
+                let name = f.text()?
+                if name.is_empty() { break }
+                let value = f.text()?
+                if name == "database" { database = std.text.ascii_lower_str(value) }
+            }
+            return .Some(move database)
+        } else { fail .Unsupported("only version 3.0 of the protocol") }
+    }
+    .None
+}
+
+fn welcome(mut out: std.bytes.Bytes) {
+    let auth = minidb.wire.begin(mut out, 'R')
+    out.push_u32_be(0)
+    minidb.wire.end(mut out, auth)
+    let settings: Vec<(str, str)> = [
+        ("server_version", "16.0"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"),
+        ("DateStyle", "ISO, YMD"), ("integer_datetimes", "on"), ("standard_conforming_strings", "on"), ("TimeZone", "UTC"),
+    ]
+    for s in settings {
+        let at = minidb.wire.begin(mut out, 'S')
+        minidb.wire.push_text(mut out, s.0)
+        minidb.wire.push_text(mut out, s.1)
+        minidb.wire.end(mut out, at)
+    }
+    let key = minidb.wire.begin(mut out, 'K')
+    out.push_u64_be(0)
+    minidb.wire.end(mut out, key)
+}
+
+fn push_ready(mut out: std.bytes.Bytes) {
+    let at = minidb.wire.begin(mut out, 'Z')
+    // Always outside a transaction.
+    out.push_byte('I')
+    minidb.wire.end(mut out, at)
+}
+
+/// Runs one statement and answers its rows and how it ended. `described` sends the columns first.
+fn run(sock: std.os.Fd, mut c: Client, db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, p: Portal, described: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Gone } {
+    if minidb.sql.is_blank(p.text)? { minidb.wire.push_empty(mut c.output, 'I'); return }
+    let stmt = minidb.sql.parse(p.text, p.params)?
+    let tag = match stmt {
+        .Select { .. } => {
+            let count: u64 = 0
+            dbs.begin_read(place)
+            defer dbs.end_read(place)
+            if described { minidb.wire.push_columns(mut c.output, minidb.answer_columns(db, stmt)?, p.formats) }
+            let rows = minidb.select(db, stmt)?
+            defer rows.close()
+            while rows.next(db)? is .Some(values) {
+                minidb.wire.push_row(mut c.output, values, p.formats)
+                count += 1
+                if c.output.len() >= BATCH { flush(sock, mut c)? }
+            }
+            "SELECT $count"
+        }
+        .Create { .. } => { let _ = dbs.save(place, stmt)?; "CREATE TABLE" }
+        .Insert { .. } => "INSERT 0 ${dbs.save(place, stmt)?}"
+        .Update { .. } => "UPDATE ${dbs.save(place, stmt)?}"
+        .Delete { .. } => "DELETE ${dbs.save(place, stmt)?}"
+        .CreateDatabase { name, from } => { dbs.create(place, name, from)?; "CREATE DATABASE" }
+        .DropDatabase(name) => { dbs.drop(place, name)?; "DROP DATABASE" }
+    }
+    let at = minidb.wire.begin(mut c.output, 'C')
+    minidb.wire.push_text(mut c.output, tag)
+    minidb.wire.end(mut c.output, at)
+}
+
+fn parse(mut c: Client, db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, mut f: minidb.wire.Fields) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error, minidb.wire.Fault } {
+    let name = f.text()?
+    let text = f.text()?
+    let oids: Vec<u32> = []
+    for _ in 0..f.int16()? { oids.push(f.int32()?) }
+    let columns: Vec<minidb.sql.Column> = []
+    if !minidb.sql.is_blank(text)? {
+        let prepared = minidb.sql.prepare(text)?
+        dbs.begin_read(place)
+        defer dbs.end_read(place)
+        let kinds = minidb.param_kinds(db, prepared)?
+        for i in 0..kinds.len() {
+            if i >= oids.len() { oids.push(0) }
+            if oids[i] == 0 { oids[i] = minidb.wire.oid(kinds[i]) }
+        }
+        columns = minidb.answer_columns(db, prepared.stmt)?
+    }
+    if !name.is_empty() && c.statements.contains(name) { fail minidb.store.Error.Sql("statement $name already exists") }
+    c.statements.insert(move name, Statement { text: move text, oids: move oids, columns: move columns })
+    minidb.wire.push_empty(mut c.output, '1')
+}
+
+fn formats(mut f: minidb.wire.Fields) -> Vec<u64> fails { minidb.wire.Fault } {
+    let out: Vec<u64> = []
+    for _ in 0..f.int16()? { out.push(f.int16()?) }
+    out
+}
+
+fn check_formats(given: Vec<u64>, wanted: u64) fails { minidb.wire.Fault } {
+    if given.len() > 1 && given.len() != wanted { fail .Protocol("$wanted columns or parameters but ${given.len()} formats") }
+}
+
+fn bind(mut c: Client, mut f: minidb.wire.Fields) fails { minidb.store.Error, minidb.wire.Fault } {
+    let name = f.text()?
+    let of = f.text()?
+    let s = c.statements.get(of) ?? fail minidb.store.Error.Sql("no statement $of")
+    let sent = formats(mut f)?
+    let count = f.int16()?
+    if count != s.oids.len() { fail .Protocol("${s.oids.len()} parameters but $count values") }
+    check_formats(sent, count)?
+    let params: Vec<minidb.row.Value> = []
+    for i in 0..count {
+        let size = f.int32()?
+        if size == std.u32.MAX { params.push(.Null); continue }
+        let binary = if sent.is_empty() { false } else if sent.len() == 1 { sent[0] == 1 } else { sent[i] == 1 }
+        params.push(minidb.wire.read_param(f.take(size.to_u64())?, binary, s.oids[i])?)
+    }
+    let wanted = formats(mut f)?
+    check_formats(wanted, s.columns.len())?
+    c.portals.insert(move name, Portal { text: s.text.clone(), params: move params, columns: s.columns.clone(), formats: move wanted })
+    minidb.wire.push_empty(mut c.output, '2')
+}
+
+fn describe(mut c: Client, mut f: minidb.wire.Fields) fails { minidb.store.Error, minidb.wire.Fault } {
+    let kind = f.byte()?
+    let name = f.text()?
+    if kind == 'P' {
+        let p = c.portals.get(name) ?? fail minidb.store.Error.Sql("no portal $name")
+        minidb.wire.push_columns(mut c.output, p.columns, p.formats)
+        return
+    }
+    let s = c.statements.get(name) ?? fail minidb.store.Error.Sql("no statement $name")
+    let at = minidb.wire.begin(mut c.output, 't')
+    c.output.push_u16_be(s.oids.len().to_u16())
+    for o in s.oids { c.output.push_u32_be(o) }
+    minidb.wire.end(mut c.output, at)
+    minidb.wire.push_columns(mut c.output, s.columns, [])
+}
+
+/// Answers one message. True when what follows an error must be skipped until `Sync`.
+fn answer(sock: std.os.Fd, mut c: Client, db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, kind: u8, mut f: minidb.wire.Fields)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, minidb.wire.Fault, Gone } {
+    match kind {
+        'Q' => {
+            let p = Portal { text: f.text()?, params: [], columns: [], formats: [] }
+            run(sock, mut c, db, dbs, place, p, true)?
+        }
+        'P' => parse(mut c, db, dbs, place, mut f)?
+        'B' => bind(mut c, mut f)?
+        'D' => describe(mut c, mut f)?
+        'E' => {
+            let name = f.text()?
+            if f.int32()? != 0 { fail .Unsupported("reading a portal in parts") }
+            let p = c.portals.get(name) ?? fail minidb.store.Error.Sql("no portal $name")
+            run(sock, mut c, db, dbs, place, p, false)?
+        }
+        'C' => {
+            let what = f.byte()?
+            let name = f.text()?
+            if what == 'P' { let _ = c.portals.remove(name) } else { let _ = c.statements.remove(name) }
+            minidb.wire.push_empty(mut c.output, '3')
+        }
+        _ => fail .Protocol("unknown message $kind")
+    }
+}
+
+/// Talks to one client until it leaves.
+fn talk(sock: std.os.Fd, mut c: Client, db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Gone, minidb.wire.Fault } {
+    let skipping = false
+    while true {
+        let head = take(sock, mut c, 5)?
+        let kind = head.byte()?
+        let size = head.int32()?.to_u64()
+        if size < 4 || size > MAX_MESSAGE { fail .Protocol("message of $size bytes") }
+        let body = take(sock, mut c, size - 4)?
+        if kind == 'X' { return }
+        if kind == 'S' {
+            skipping = false
+            push_ready(mut c.output)
+            flush(sock, mut c)?
+            continue
+        }
+        if kind == 'H' { flush(sock, mut c)?; continue }
+        if skipping { continue }
+        let failed: Option<(str, str)> = try {
+            answer(sock, mut c, db, dbs, place, kind, mut body)?
+            .None
+        } catch {
+            minidb.store.Error.Sql(msg) => .Some(("42000", move msg))
+            minidb.store.Error.Duplicate(msg) => .Some(("23505", move msg))
+            minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
+            minidb.store.Error.Poisoned => .Some(("58030", "a write failed; to recover, disconnect every client of this database or restart the server"))
+            minidb.databases.Refused { code, msg } => .Some((move code, move msg))
+            std.sys.IoError { path, kind } => .Some(("58030", "$path: $kind"))
+            minidb.wire.Fault.Unsupported(msg) => .Some(("0A000", "not supported: $msg"))
+            minidb.wire.Fault.Protocol(msg) => fail minidb.wire.Fault.Protocol(move msg)
+            Gone {} => fail Gone {}
+        }
+        if failed is .Some(e) { minidb.wire.push_error(mut c.output, "ERROR", e.0, e.1) }
+        if kind == 'Q' {
+            push_ready(mut c.output)
+            flush(sock, mut c)?
+        } else if failed is .Some(_) { skipping = true }
+        if c.output.len() >= BATCH { flush(sock, mut c)? }
+    }
+}
+
+fn attend(sock: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new() }
+    let n = clients.fetch_add(1, .AcqRel)
+    defer { let _ = clients.fetch_sub(1, .AcqRel) }
+    let last: Option<(str, str)> = try {
+        if greet(sock, mut c)? is .Some(name) {
+            if n >= MAX_CLIENTS { .Some(("53300", "too many clients; the limit is $MAX_CLIENTS")) } else {
+                let place = dbs.enter(name)?
+                defer dbs.leave(place)
+                let db = dbs.reader(place, name)?
+                defer minidb.store.close(move db)
+                welcome(mut c.output)
+                push_ready(mut c.output)
+                flush(sock, mut c)?
+                talk(sock, mut c, db, dbs, place)?
+                .None
+            }
+        } else { .None }
+    } catch {
+        Gone {} => .None
+        std.sys.IoError { path, kind } => .Some(("58030", "$path: $kind"))
+        minidb.databases.Refused { code, msg } => .Some((move code, move msg))
+        minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
+        minidb.store.Error.Sql(msg) => .Some(("58030", move msg))
+        minidb.store.Error.Duplicate(msg) => .Some(("58030", move msg))
+        minidb.store.Error.Poisoned => .Some(("58030", "a write failed"))
+        minidb.wire.Fault.Protocol(msg) => .Some(("08P01", move msg))
+        minidb.wire.Fault.Unsupported(msg) => .Some(("0A000", move msg))
+    }
+    if last is .Some(e) {
+        minidb.wire.push_error(mut c.output, "FATAL", e.0, e.1)
+        try { flush(sock, mut c)? } catch { Gone {} => {} }
+    }
+}
+
+/// Serves the databases in `folder` on `127.0.0.1:port` until the process ends. Killing it is
+/// safe: opening a database replays its log.
+pub fn serve(folder: str, port: u16) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
+    let dbs = minidb.databases.open(folder)?
+    defer dbs.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    let clients = std.sync.Atomic.new(0u64)
+    // On a terminal only errors are shown.
+    if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
+    std.tasks.for_n_unordered(THREADS, THREADS) { _ =>
+        while true {
+            let sock = std.sys.Net.accept(listener) catch {
+                // Out of descriptors, for example: wait for a client to leave.
+                e => {
+                    std.sys.Stdio.eprintln("accept: ${e.kind}")
+                    std.tasks.sleep(std.time.millis(200)) catch { _ => return }
+                    continue
+                }
+            }
+            attend(sock, dbs, clients)
+            std.sys.Net.close_quiet(move sock)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+}
