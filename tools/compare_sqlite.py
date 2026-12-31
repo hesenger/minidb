@@ -47,6 +47,7 @@ def query():
     if rnd.random() < 0.8: sql += " WHERE " + condition(used)
     if rnd.random() < 0.4:
         g = [f"{rnd.choice(used)}.{rnd.choice(['k', 's', 'd'])}"] if rnd.random() < 0.8 else []
+        if not g and rnd.random() < 0.5: return "SELECT COUNT(*)" + sql, None
         t = rnd.choice(used)
         sql = "SELECT " + ", ".join(g + ["COUNT(*)", f"SUM({t}.v)", f"MIN({t}.d)", f"MAX({t}.s)", f"COUNT({t}.k)"]) + sql
         return sql + (f" GROUP BY {g[0]}" if g else ""), None

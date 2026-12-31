@@ -39,6 +39,9 @@ pub fn plan(scope: Vec<minidb.filter.Source>, q: minidb.sql.Query) -> Plan fails
     Plan { inputs: move inputs, keys, pieces: move pieces }
 }
 
+/// Whether the answer is only `COUNT(*)`, over everything.
+pub fn Plan.only_counts_rows(p: Plan) -> bool { p.keys == 0 && p.inputs.is_empty() }
+
 /// The answer so far for each group, in the order the groups appeared.
 pub struct Groups { priv plan: Plan, priv rows: Vec<Vec<minidb.row.Value>>, priv by_key: Map<Vec<u8>, u64>, priv key: std.bytes.Bytes }
 
@@ -77,6 +80,9 @@ pub fn Groups.add(mut g: Groups, row: Vec<minidb.row.Value>) fails { minidb.stor
         }
     }
 }
+
+/// The whole answer of a plan that `only_counts_rows`.
+pub fn Groups.set_count(mut g: Groups, count: i64) { g.rows.push(Vec.filled(g.plan.pieces.len(), .Int(count))) }
 
 /// Without `GROUP BY` there is always one row, even over nothing.
 pub fn Groups.finish(move g: Groups) -> Vec<Vec<minidb.row.Value>> {

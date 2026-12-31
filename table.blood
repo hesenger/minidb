@@ -179,6 +179,19 @@ fn next_page(db: minidb.store.Db, mut s: Scan) -> bool needs { std.sys.Fs } fail
     true
 }
 
+/// How many rows pass the gates, without reading any.
+fn count_rows(db: minidb.store.Db, mut s: Scan) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let count: i64 = 0
+    while true {
+        let page = s.window.page()
+        for i in 0..s.slots {
+            if minidb.page.row(page, i) is .Some(bytes) { if s.gates.pass(bytes) { count += 1 } }
+        }
+        if !next_page(db, mut s)? { return count }
+    }
+    count
+}
+
 /// Adds a row to the table's last page, or to a new page linked after it.
 fn append(mut db: minidb.store.Db, first: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if bytes.len() > minidb.page.MAX_ROW { fail .Sql("row of ${bytes.len()} bytes; the limit is ${minidb.page.MAX_ROW}") }
@@ -291,8 +304,12 @@ pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = min
         let plan = minidb.report.plan(scope, q)?
         let source = join_tables(db, tables, scope, q, plan.inputs.clone())?
         let ready = minidb.report.Groups.new(plan)
-        let row: Vec<minidb.row.Value> = []
-        while next_joined(db, mut source, mut row)? { ready.add(row)? }
+        if plan.only_counts_rows() && source.sides.is_empty() && source.scan.filter.roots.is_empty() {
+            ready.set_count(count_rows(db, mut source.scan)?)
+        } else {
+            let row: Vec<minidb.row.Value> = []
+            while next_joined(db, mut source, mut row)? { ready.add(row)? }
+        }
         let order = minidb.report.order_of_outputs(names, q)?
         let rows = ready.finish()
         minidb.report.sort(mut rows, order)
