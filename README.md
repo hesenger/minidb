@@ -28,16 +28,17 @@ CREATE DATABASE copy FROM '/path/a.db'; -- a copy of a file no one has open
 DROP DATABASE copy;                     -- for good, when no client is connected to it
 ```
 
-Each database has a data file and a log in the folder, and its own queue of writes. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./minidb data 5433 512`.
+Each database has a data file and a log in the folder, and its own locks. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./minidb data 5433 512`.
 
 ## SQL
 
-- `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`, one statement per transaction
+- `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
+- `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
 - `SELECT` with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `COUNT`, `SUM`, `MIN`, `MAX`, `ORDER BY`, `LIMIT`
 - Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `TEXT`, and `PRIMARY KEY` on one column
 - Parameters `?` and `$1`
 
-Not there yet: transactions of several statements, indexes, `ALTER TABLE`, users.
+Not there yet: indexes, `ALTER TABLE`, users.
 
 ## How it works
 
@@ -45,6 +46,7 @@ Not there yet: transactions of several statements, indexes, `ALTER TABLE`, users
 - `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
 - `wal.blood`: the log. Clients that commit at the same time share one sync
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
+- `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
 - `keys.blood`: a cuckoo filter that tells most new primary keys without reading the table

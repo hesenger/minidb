@@ -169,6 +169,13 @@ pub fn Pool.put(p: Pool, n: u64, since: u64, move page: std.bytes.Bytes, load: |
     }
 }
 
+/// The commit that wrote the newest version of page `n`, or 0 when the data file has it.
+pub fn Pool.since(p: Pool, n: u64) -> u64 {
+    Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+        if (try s.places.get(p.key(n))).ok() is .Some(place) { s.frames[place].since } else { 0 }
+    }
+}
+
 /// Drops the version of page `n` that commit `since` wrote and another one replaced.
 pub fn Pool.drop_older(p: Pool, n: u64, since: u64) {
     Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>

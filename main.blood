@@ -23,6 +23,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env,
         minidb.store.Error.Sql(msg) => { std.sys.Stdio.eprintln(msg); 1 }
         minidb.store.Error.Duplicate(msg) => { std.sys.Stdio.eprintln(msg); 1 }
         minidb.store.Error.Corrupt(msg) => { std.sys.Stdio.eprintln("corrupt: $msg"); 1 }
-        minidb.store.Error.Poisoned => { std.sys.Stdio.eprintln("a write failed; reopen to recover"); 1 }
+        minidb.store.Error.Deadlock | minidb.store.Error.Poisoned => { std.sys.Stdio.eprintln("a write failed; reopen to recover"); 1 }
     }
 }

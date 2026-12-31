@@ -1,0 +1,58 @@
+/// What a transaction changed and only it can see. It enters the pages when the transaction
+/// commits, so the pages never have a row that might be undone.
+namespace minidb.tx
+
+/// Instead of a page, for the rows this transaction added; the slot is the place in `added`.
+pub const OWN: u64 = 1u64 << 40
+
+/// The new contents of a row, or `.None` when it was deleted.
+pub struct Change { pub page: u64, pub slot: u64, pub row: Option<Vec<u8>> }
+
+pub struct KeyChange { pub hash: u64, pub added: bool }
+
+pub struct Writes {
+    /// The first page of the table.
+    pub table: u64
+    pub changes: Vec<Change>
+    /// Where each row is in `changes`, by `minidb.locks.row`.
+    priv places: Map<u64, u64>
+    /// `.None` when it was deleted later.
+    pub added: Vec<Option<Vec<u8>>>
+    /// Primary keys this transaction added, or removed.
+    pub keys: Map<Vec<u8>, bool>
+    /// The same, in order.
+    pub key_changes: Vec<KeyChange>
+}
+
+pub struct NewTable { pub name: str, pub columns: str }
+
+pub struct Tx { pub tables: Vec<Writes>, pub created: Vec<NewTable> }
+
+pub fn new() -> Tx { Tx { tables: [], created: [] } }
+
+pub fn Tx.is_empty(t: Tx) -> bool { t.tables.is_empty() && t.created.is_empty() }
+
+/// Where the changes to a table are, if there are any.
+pub fn Tx.find(t: Tx, table: u64) -> Option<u64> { t.tables.find_index { w => w.table == table } }
+
+/// Where the changes to a table are.
+pub fn Tx.on(mut t: Tx, table: u64) -> u64 {
+    if t.find(table) is .Some(i) { return i }
+    t.tables.push(Writes { table, changes: [], places: Map.new(), added: [], keys: Map.new(), key_changes: [] })
+    t.tables.len() - 1
+}
+
+/// Where the change to a row of a page is in `changes`.
+@inline
+pub fn Writes.at(w: Writes, page: u64, slot: u64) -> Option<u64> {
+    if w.changes.is_empty() { return .None }
+    (try w.places.get(minidb.locks.row(page, slot))).ok()
+}
+
+/// Notes the new contents of a row.
+pub fn Writes.set(mut w: Writes, page: u64, slot: u64, move row: Option<Vec<u8>>) {
+    if page == OWN { w.added[slot] = move row; return }
+    if w.at(page, slot) is .Some(i) { w.changes[i].row = move row; return }
+    w.places.insert(minidb.locks.row(page, slot), w.changes.len())
+    w.changes.push(Change { page, slot, row: move row })
+}

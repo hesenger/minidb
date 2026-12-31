@@ -5,19 +5,25 @@ namespace minidb.snaps
 @derive(Copy)
 pub struct Old { pub page: u64, pub since: u64, until: u64 }
 
+@derive(Copy)
+struct Moved { to: u64, until: u64 }
+
 struct Table {
     /// The last commit new statements see.
     last: u64
     /// What each running statement sees.
     running: Vec<u64>
     replaced: Vec<Old>
+    /// Where rows that left their page went, and in which commit, for the statements that saw them
+    /// in the old place.
+    moved: Map<u64, Moved>
     /// How many are worth looking through.
     enough: u64
 }
 
 pub linear struct Snaps { priv table: Shared<Mutex<Table>> }
 
-pub fn new(last: u64) -> Snaps { Snaps { table: Shared.new_mutex(Table { last, running: [], replaced: [], enough: 0 }) } }
+pub fn new(last: u64) -> Snaps { Snaps { table: Shared.new_mutex(Table { last, running: [], replaced: [], moved: Map.new(), enough: 0 }) } }
 
 pub fn Snaps.share(s: Snaps) -> Snaps { Snaps { table: s.table.share() } }
 
@@ -40,9 +46,17 @@ pub fn Snaps.end(s: Snaps, at: u64) -> Vec<Old> {
     }
 }
 
-/// Notes the versions a commit replaced, before anyone sees it.
-pub fn Snaps.replace(s: Snaps, replaced: Vec<Old>) {
-    Shared.with_mutex(s.table) { mut t => for o in replaced { t.replaced.push(o) } }
+/// Notes the versions that commit `lsn` replaced and the rows it moved, before anyone sees it.
+pub fn Snaps.replace(s: Snaps, replaced: Vec<Old>, moved: Vec<(u64, u64)>, lsn: u64) {
+    Shared.with_mutex(s.table) { mut t =>
+        for o in replaced { t.replaced.push(o) }
+        for m in moved { t.moved.insert(m.0, Moved { to: m.1, until: lsn }) }
+    }
+}
+
+/// Where a row went when it left its page.
+pub fn Snaps.moved_to(s: Snaps, row: u64) -> Option<u64> {
+    Shared.with_mutex(s.table) { mut t => if t.moved.get_view(row) is .Some(m) { .Some(m.to) } else { .None } }
 }
 
 /// Shows commit `last` to the statements that begin from now on. The versions answered are of no
@@ -65,6 +79,9 @@ fn Table.useless(mut t: Table) -> Vec<Old> {
         if used { kept.push(o) } else { out.push(o) }
     }
     t.enough = kept.len() * 2 + 64
+    let oldest = t.last
+    for at in t.running { oldest = std.num.min(oldest, at) }
+    t.moved.retain { _, m => m.until > oldest }
     t.replaced = move kept
     out
 }

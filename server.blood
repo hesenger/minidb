@@ -1,11 +1,11 @@
 /// Serves the databases of one folder to many clients over the Postgres protocol, on this machine
 /// only. A client works with the database it named when it connected.
 ///
-/// Each client has a thread. Reads run side by side and next to the writes, and a statement sees
-/// the database as it was when it began. In each database writes run one at a time.
+/// Each client has a thread. A statement sees what was committed when it began, and what its own
+/// transaction changed. Reads wait for no one. Who changes a row locks it until the transaction
+/// ends, and who wants to change the same row waits, and then works on what it finds.
 ///
-/// There are no transactions across statements, and no password: any program on this machine
-/// can connect.
+/// There is no password: any program on this machine can connect.
 namespace minidb.server
 
 pub const MAX_CLIENTS: u64 = 60
@@ -37,6 +37,9 @@ struct Client {
     output: std.bytes.Bytes
     statements: Map<str, Statement>
     portals: Map<str, Portal>
+    /// As `ReadyForQuery` says it: `I` outside a transaction, `T` in one, and `E` in one that
+    /// failed, which only ends.
+    state: u8
 }
 
 fn receive(sock: std.os.Fd, mut c: Client) needs { std.sys.Net } fails { Gone } {
@@ -110,11 +113,27 @@ fn welcome(mut out: std.bytes.Bytes) {
     minidb.wire.end(mut out, key)
 }
 
-fn push_ready(mut out: std.bytes.Bytes) {
-    let at = minidb.wire.begin(mut out, 'Z')
-    // Always outside a transaction.
-    out.push_byte('I')
-    minidb.wire.end(mut out, at)
+fn push_ready(mut c: Client) {
+    let at = minidb.wire.begin(mut c.output, 'Z')
+    c.output.push_byte(c.state)
+    minidb.wire.end(mut c.output, at)
+}
+
+/// Runs a statement that changes rows, and commits it when it is not in a transaction.
+fn save(c: Client, mut db: minidb.store.Db, stmt: minidb.sql.Stmt) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if c.state == 'I' { minidb.exec(mut db, stmt)? } else { minidb.change(mut db, stmt)? }
+}
+
+/// Ends the transaction of the client and answers how: a failed one is undone whatever was asked.
+fn finish(mut c: Client, mut db: minidb.store.Db, keep: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let state = std.mem.replace(mut c.state, 'I')
+    if keep && state != 'E' {
+        minidb.store.commit(mut db)?
+        "COMMIT"
+    } else {
+        minidb.store.rollback(mut db)
+        "ROLLBACK"
+    }
 }
 
 /// Runs one statement and answers its rows and how it ended. `described` sends the columns first.
@@ -122,6 +141,13 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Gone } {
     if minidb.sql.is_blank(p.text)? { minidb.wire.push_empty(mut c.output, 'I'); return }
     let stmt = minidb.sql.parse(p.text, p.params)?
+    if c.state == 'E' && !(stmt is .Commit | .Rollback) {
+        fail minidb.databases.Refused { code: "25P02", msg: "the transaction failed; it only accepts ROLLBACK" }
+    }
+    // These take effect at once, so they cannot be undone with the rest.
+    if c.state == 'T' && stmt is .Create { .. } | .CreateDatabase { .. } | .DropDatabase(_) {
+        fail minidb.databases.Refused { code: "25001", msg: "tables and databases are created and dropped outside a transaction" }
+    }
     let tag = match stmt {
         .Select { .. } => {
             let count: u64 = 0
@@ -137,12 +163,15 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
             }
             "SELECT $count"
         }
-        .Create { .. } => { let _ = dbs.save(place, db, stmt)?; "CREATE TABLE" }
-        .Insert { .. } => "INSERT 0 ${dbs.save(place, db, stmt)?}"
-        .Update { .. } => "UPDATE ${dbs.save(place, db, stmt)?}"
-        .Delete { .. } => "DELETE ${dbs.save(place, db, stmt)?}"
-        .CreateDatabase { name, from } => { dbs.create(place, db, name, from)?; "CREATE DATABASE" }
-        .DropDatabase(name) => { dbs.drop(place, db, name)?; "DROP DATABASE" }
+        .Create { .. } => { let _ = save(c, mut db, stmt)?; "CREATE TABLE" }
+        .Insert { .. } => "INSERT 0 ${save(c, mut db, stmt)?}"
+        .Update { .. } => "UPDATE ${save(c, mut db, stmt)?}"
+        .Delete { .. } => "DELETE ${save(c, mut db, stmt)?}"
+        .Begin => { c.state = 'T'; "BEGIN" }
+        .Commit => finish(mut c, mut db, true)?
+        .Rollback => finish(mut c, mut db, false)?
+        .CreateDatabase { name, from } => { dbs.create(place, mut db, name, from)?; "CREATE DATABASE" }
+        .DropDatabase(name) => { dbs.drop(place, mut db, name)?; "DROP DATABASE" }
     }
     let at = minidb.wire.begin(mut c.output, 'C')
     minidb.wire.push_text(mut c.output, tag)
@@ -258,7 +287,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
         if kind == 'X' { return }
         if kind == 'S' {
             skipping = false
-            push_ready(mut c.output)
+            push_ready(mut c)
             flush(sock, mut c)?
             continue
         }
@@ -271,6 +300,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
             minidb.store.Error.Sql(msg) => .Some(("42000", move msg))
             minidb.store.Error.Duplicate(msg) => .Some(("23505", move msg))
             minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
+            minidb.store.Error.Deadlock => .Some(("40P01", "two transactions wait for each other, and this one was undone"))
             minidb.store.Error.Poisoned => .Some(("58030", "a write failed; to recover, disconnect every client of this database or restart the server"))
             minidb.databases.Refused { code, msg } => .Some((move code, move msg))
             std.sys.IoError { path, kind } => .Some(("58030", "$path: $kind"))
@@ -278,9 +308,14 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
             minidb.wire.Fault.Protocol(msg) => fail minidb.wire.Fault.Protocol(move msg)
             Gone {} => fail Gone {}
         }
-        if failed is .Some(e) { minidb.wire.push_error(mut c.output, "ERROR", e.0, e.1) }
+        if failed is .Some(e) {
+            minidb.wire.push_error(mut c.output, "ERROR", e.0, e.1)
+            // The locks go at once, without waiting for the client to end the transaction.
+            minidb.store.rollback(mut db)
+            if c.state == 'T' { c.state = 'E' }
+        }
         if kind == 'Q' {
-            push_ready(mut c.output)
+            push_ready(mut c)
             flush(sock, mut c)?
         } else if failed is .Some(_) { skipping = true }
         if c.output.len() >= BATCH { flush(sock, mut c)? }
@@ -289,7 +324,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
 
 fn attend(sock: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
-    let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new() }
+    let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new(), state: 'I' }
     let n = clients.fetch_add(1, .AcqRel)
     defer { let _ = clients.fetch_sub(1, .AcqRel) }
     let last: Option<(str, str)> = try {
@@ -297,10 +332,10 @@ fn attend(sock: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.At
             if n >= MAX_CLIENTS { .Some(("53300", "too many clients; the limit is $MAX_CLIENTS")) } else {
                 let place = dbs.enter(name)?
                 defer dbs.leave(place)
-                let db = dbs.reader(place)?
+                let db = dbs.handle(place)?
                 defer minidb.store.close(move db)
                 welcome(mut c.output)
-                push_ready(mut c.output)
+                push_ready(mut c)
                 flush(sock, mut c)?
                 talk(sock, mut c, mut db, dbs, place)?
                 .None
@@ -313,7 +348,7 @@ fn attend(sock: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.At
         minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
         minidb.store.Error.Sql(msg) => .Some(("58030", move msg))
         minidb.store.Error.Duplicate(msg) => .Some(("58030", move msg))
-        minidb.store.Error.Poisoned => .Some(("58030", "a write failed"))
+        minidb.store.Error.Deadlock | minidb.store.Error.Poisoned => .Some(("58030", "a write failed"))
         minidb.wire.Fault.Protocol(msg) => .Some(("08P01", move msg))
         minidb.wire.Fault.Unsupported(msg) => .Some(("0A000", move msg))
     }

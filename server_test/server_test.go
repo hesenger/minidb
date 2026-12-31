@@ -164,7 +164,7 @@ func TestErrors(t *testing.T) {
 	p := s.pool(t, 1)
 	must(t, p, "CREATE TABLE t (id INT, amount DECIMAL(5,2))")
 	for q, want := range map[string]string{
-		"SELECT x FROM t": "42000", "SELECT * FROM nothing": "42000", "BEGIN": "42000", "SELEC": "42000",
+		"SELECT x FROM t": "42000", "SELECT * FROM nothing": "42000", "SELEC": "42000",
 		"CREATE TABLE t (id INT)": "42000", "INSERT INTO t VALUES (1, 1.005)": "42000", "INSERT INTO t VALUES (1, 'a')": "42000",
 	} {
 		for _, m := range []pgx.QueryExecMode{pgx.QueryExecModeDescribeExec, pgx.QueryExecModeSimpleProtocol} {

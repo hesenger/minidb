@@ -1,0 +1,132 @@
+/// Locks on rows and on primary keys, held until a transaction ends. Reads take none.
+///
+/// Whoever waits is served in order of arrival: the lock passes to the next one directly.
+namespace minidb.locks
+
+/// Handles of one database, among them the clients.
+pub const HANDLES: u64 = 2 * minidb.queue.THREADS
+const NOTHING: u64 = 0
+/// Apart from the rows, whose numbers have 48 bits.
+const KEYS: u64 = 1u64 << 63
+
+struct Lock { owner: u64, waiting: Vec<u64> }
+
+struct Table {
+    held: Map<u64, Lock>
+    /// What each handle waits for, or `NOTHING`.
+    wanted: Vec<u64>
+    taken: Vec<bool>
+}
+
+/// The locks of one database, for the handle numbered `me`. `mine` are the ones it has.
+pub linear struct Locks {
+    priv table: Shared<Mutex<Table>>
+    /// Where each handle sleeps while it waits.
+    priv beds: Shared<Vec<std.sync.Semaphore>>
+    priv me: u64
+    priv mine: Vec<u64>
+}
+
+@derive(Copy, Eq)
+enum Answer { Had, Got, Wait, Deadlock }
+
+/// A row, by its page and slot.
+pub fn row(page: u64, slot: u64) -> u64 { (page << 16 | slot) + 1 }
+
+/// The page and slot of a row.
+pub fn place(row: u64) -> (u64, u64) { ((row - 1) >> 16, (row - 1) & 0xffff) }
+
+/// A primary key of a table, or a table by its name, from its hash. Two that share a number only
+/// wait for each other more than they should.
+pub fn key(table: u64, hash: u64) -> u64 { std.hash.mix64(hash ^ std.hash.mix64(table)) | KEYS }
+
+pub fn new() -> Locks {
+    let beds: Vec<std.sync.Semaphore> = []
+    for _ in 0..HANDLES { beds.push(std.sync.Semaphore.new(0)) }
+    let taken: Vec<bool> = Vec.filled(HANDLES, false)
+    taken[0] = true
+    Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), me: 0, mine: [] }
+}
+
+pub fn Locks.share(l: Locks) -> Locks fails { minidb.store.Error } {
+    let me = Shared.with_mutex(l.table) { mut t =>
+        let free = t.taken.find_index { x => !x }
+        if free is .Some(i) { t.taken[i] = true }
+        free
+    }
+    Locks { table: l.table.share(), beds: l.beds.share(), me: me ?? fail .Sql("too many handles"), mine: [] }
+}
+
+pub fn Locks.close(move l: Locks) {
+    l.release()
+    let Locks { table, beds, me, .. } = move l
+    Shared.with_mutex(table) { mut t => t.taken[me] = false }
+    Shared.release_mutex(move table)
+    Shared.release(move beds)
+}
+
+/// Takes a lock, waiting while another transaction has it, and answers whether it is new here.
+/// Fails when waiting would never end, because someone ahead waits for this one.
+pub fn Locks.take(mut l: Locks, what: u64) -> bool fails { minidb.store.Error } {
+    let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me) }
+    if answer == .Had { return false }
+    if answer == .Deadlock { fail .Deadlock }
+    if answer == .Wait { Shared.with(l.beds) { b => b[l.me].acquire(1) } }
+    l.mine.push(what)
+    true
+}
+
+/// Gives back every lock.
+pub fn Locks.release(mut l: Locks) {
+    if l.mine.is_empty() { return }
+    let next: Vec<u64> = []
+    Shared.with_mutex(l.table) { mut t =>
+        for what in l.mine { if t.pass_on(what) is .Some(n) { next.push(n) } }
+    }
+    Shared.with(l.beds) { b => for n in next { b[n].release(1) } }
+    l.mine = []
+}
+
+fn Table.take(mut t: Table, what: u64, me: u64) -> Answer {
+    let at = t.held.get_view(what)
+    if at is .None {
+        t.held.insert(what, Lock { owner: me, waiting: [] })
+        return .Got
+    }
+    if at is .Some(k) { if k.owner == me { return .Had } }
+    if t.leads_to(what, me) { return .Deadlock }
+    let k = t.held.remove(what) ?? Lock { owner: me, waiting: [] }
+    k.waiting.push(me)
+    t.held.insert(what, move k)
+    t.wanted[me] = what
+    .Wait
+}
+
+/// Whether someone who has `what`, or waits for it, waits for something of `me`, even through others.
+fn Table.leads_to(t: Table, what: u64, me: u64) -> bool {
+    let open: Vec<u64> = [what]
+    let seen: Vec<bool> = Vec.filled(HANDLES, false)
+    while (try open.pop()).ok() is .Some(w) {
+        let .Some(k) = t.held.get_view(w) else { continue }
+        for i in 0..k.waiting.len() + 1 {
+            let who = if i == 0 { k.owner } else { k.waiting[i - 1] }
+            if who == me { return true }
+            if seen[who] { continue }
+            seen[who] = true
+            if t.wanted[who] != NOTHING { open.push(t.wanted[who]) }
+        }
+    }
+    false
+}
+
+/// Gives a lock to the first one waiting, and answers who.
+fn Table.pass_on(mut t: Table, what: u64) -> Option<u64> {
+    let .Some(k) = t.held.remove(what) else { return .None }
+    let next = k.waiting.try_remove(0)
+    if next is .Some(n) {
+        t.wanted[n] = NOTHING
+        k.owner = n
+        t.held.insert(what, move k)
+    }
+    next
+}

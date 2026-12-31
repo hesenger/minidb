@@ -75,6 +75,9 @@ pub enum Stmt {
     /// `from` is a file to copy.
     CreateDatabase { name: str, from: Option<str> }
     DropDatabase { name: str }
+    Begin
+    Commit
+    Rollback
 }
 
 @derive(Eq)
@@ -516,7 +519,20 @@ fn Parser.joins(mut p: Parser) -> Vec<Join> fails { minidb.store.Error } {
     out
 }
 
+/// `BEGIN`, `COMMIT` or `ROLLBACK`, with the other names Postgres has for them.
+fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { minidb.store.Error } {
+    let starting = p.take("start")
+    let stmt: Stmt = if starting || p.take("begin") { .Begin } else if p.take("commit") || p.take("end") { .Commit } else if p.take("rollback") || p.take("abort") { .Rollback } else { return .None }
+    if starting { p.expect("transaction")? } else if !p.take("transaction") { let _ = p.take("work") }
+    if stmt is .Begin && p.take("isolation") {
+        p.expect("level")?
+        if !p.take("read") || !p.take("committed") { fail bad("the only isolation level is READ COMMITTED") }
+    }
+    .Some(move stmt)
+}
+
 fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
+    if p.transaction()? is .Some(stmt) { return stmt.clone() }
     if p.take("create") {
         if p.take("database") {
             let name = p.name()?

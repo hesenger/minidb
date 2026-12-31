@@ -29,38 +29,47 @@ pub enum Error {
     Corrupt { msg: str }
     /// A primary key that already exists.
     Duplicate { msg: str }
+    /// Two transactions wait for each other, and this one gives up.
+    Deadlock
     /// A write failed midway. Reopen the database to recover.
     Poisoned
 }
 
-/// A page changed by the current statement.
+/// A page changed by the commit in progress.
 struct Changed { n: u64, bytes: std.bytes.Bytes }
 
+/// What the handles of a database share, besides the pages.
+struct Common {
+    /// The key filters in use, by the first page of the table. They hold the committed keys.
+    keys: Map<u64, minidb.keys.Filter>
+    /// Pages committed since the last checkpoint, which the data file does not have.
+    unsaved: Map<u64, bool>
+}
+
+/// A handle, for one thread. Each has its own transaction.
 pub linear struct Db {
     /// Where the database is; temporary files go beside it.
     pub path: str
     priv data: std.os.Fd
     priv log: minidb.wal.Log
+    /// The pages of the databases of a server are together.
+    priv pool: minidb.pool.Pool
+    priv snaps: minidb.snaps.Snaps
+    priv common: Shared<Mutex<Common>>
+    /// For whoever changes pages: one commit or checkpoint at a time.
+    priv turn: Shared<minidb.queue.Queue>
+    pub locks: minidb.locks.Locks
+    pub tx: minidb.tx.Tx
+    /// The commit the running statement sees, or the newest one outside a statement.
+    priv at: u64
     priv changed: Vec<Changed>
     /// Where each page is in `changed`.
     priv places: Map<u64, u64>
     /// The same changes, for the log.
     priv changes: std.bytes.Bytes
-    /// The key filters in use, by the first page of the table. They hold the committed keys.
-    priv keys: Map<u64, minidb.keys.Filter>
-    /// Keys the current statement adds and removes.
-    priv key_changes: Vec<KeyChange>
-    /// Pages committed since the last checkpoint, which the data file does not have.
-    priv unsaved: Map<u64, bool>
-    /// Shared by the handles of one database, and the pages by all the databases of a server.
-    priv pool: minidb.pool.Pool
-    priv snaps: minidb.snaps.Snaps
-    /// The commit the running statement sees. The handle that writes sees them all.
-    priv at: u64
+    /// Rows that left their page, and where they went, by `minidb.locks.row`.
+    priv moved: Vec<(u64, u64)>
 }
-
-@derive(Copy)
-struct KeyChange { table: u64, hash: u64, added: bool }
 
 /// Opens or creates the database at `path`. Fails `WouldBlock` when another process has it open.
 pub fn open(path: str) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -75,7 +84,8 @@ pub fn open_in(path: str, pool: minidb.pool.Pool, owner: u64) -> Db needs { std.
     let log = minidb.wal.open("${path}.log") catch {
         e => { std.sys.Fs.close_quiet(move data); fail e }
     }
-    let db = handle(path, move data, move log, pool.share(owner), minidb.snaps.new(0), minidb.pool.NEWEST)
+    let common = Shared.new_mutex(Common { keys: Map.new(), unsaved: Map.new() })
+    let db = handle(path, move data, move log, pool.share(owner), minidb.snaps.new(0), move common, Shared.new(minidb.queue.new()), minidb.locks.new())
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
     let dir = std.path.parent(path) ?? "."
@@ -106,10 +116,13 @@ pub fn open_in(path: str, pool: minidb.pool.Pool, owner: u64) -> Db needs { std.
     db
 }
 
-fn handle(path: str, move data: std.os.Fd, move log: minidb.wal.Log, move pool: minidb.pool.Pool, move snaps: minidb.snaps.Snaps, at: u64) -> Db {
+fn handle(
+    path: str, move data: std.os.Fd, move log: minidb.wal.Log, move pool: minidb.pool.Pool, move snaps: minidb.snaps.Snaps,
+    move common: Shared<Mutex<Common>>, move turn: Shared<minidb.queue.Queue>, move locks: minidb.locks.Locks,
+) -> Db {
     Db {
-        path: path.clone(), data: move data, log: move log, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(),
-        keys: Map.new(), key_changes: [], unsaved: Map.new(), pool: move pool, snaps: move snaps, at,
+        path: path.clone(), data: move data, log: move log, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
+        tx: minidb.tx.new(), at: minidb.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [],
     }
 }
 
@@ -184,27 +197,35 @@ pub fn is_database(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.read_at(fd, 0, 8, mut head)? == 8 && std.bytes.load_u32_le(head.view_of(), 4).to_u64() == MAGIC
 }
 
-/// Another handle, for another thread. Each statement goes between `begin` and `end`.
-pub fn reader(db: Db) -> Db needs { std.sys.Fs } fails { std.sys.IoError } {
-    let data = std.sys.Fs.open(db.path, .Read)?
+/// Another handle, for another thread.
+pub fn share(db: Db) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let locks = db.locks.share()?
+    let data = std.sys.Fs.open(db.path, .ReadWrite) catch { e => { locks.close(); fail e } }
     let log = db.log.share("${db.path}.log") catch {
-        e => { std.sys.Fs.close_quiet(move data); fail e }
+        e => { locks.close(); std.sys.Fs.close_quiet(move data); fail e }
     }
-    handle(db.path, move data, move log, db.pool.again(), db.snaps.share(), 0)
+    handle(db.path, move data, move log, db.pool.again(), db.snaps.share(), db.common.share(), db.turn.share(), move locks)
 }
 
-/// Until `end`, the handle sees the database as it is now, whatever is committed meanwhile.
+/// Until `end`, the handle sees the database as it is now, whatever others commit meanwhile.
 pub fn begin(mut db: Db) { db.at = db.snaps.begin() }
 
 pub fn end(mut db: Db) {
-    for o in db.snaps.end(db.at) { db.pool.drop_older(o.page, o.since) }
+    let at = std.mem.replace(mut db.at, minidb.pool.NEWEST)
+    if at == minidb.pool.NEWEST { return }
+    for o in db.snaps.end(at) { db.pool.drop_older(o.page, o.since) }
 }
 
-/// Closes the files. Commits since the last checkpoint stay in the log for the next `open`.
+/// Closes the handle, forgetting what its transaction changed. Commits since the last checkpoint
+/// stay in the log for the next `open`.
 pub fn close(move db: Db) needs { std.sys.Fs } {
-    let Db { data, log, pool, snaps, .. } = move db
+    end(mut db)
+    let Db { data, log, pool, snaps, common, turn, locks, .. } = move db
+    locks.close()
     pool.close()
     snaps.close()
+    Shared.release_mutex(move common)
+    Shared.release(move turn)
     std.sys.Fs.close_quiet(move data)
     log.close()
 }
@@ -268,7 +289,7 @@ fn note(mut db: Db, kind: u8, table: u64, page: u64, slot: u64, row: [u8]) {
 }
 
 /// Makes an empty table and answers its first page.
-pub fn new_table(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+fn new_table(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, NEW_TABLE, 0, 0, 0, [])
     let n = alloc(mut db)?
     let i = own(mut db, n)?
@@ -277,105 +298,174 @@ pub fn new_table(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 /// Adds a row at the end of a table.
-pub fn insert(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    check_row(row)?
+fn insert(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, INSERT, table, 0, 0, row)
-    append(mut db, table, row)?
+    let _ = append(mut db, table, row)?
 }
 
-pub fn update(mut db: Db, table: u64, page: u64, slot: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    check_row(row)?
+fn update(mut db: Db, table: u64, page: u64, slot: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, UPDATE, table, page, slot, row)
     let i = own(mut db, page)?
-    if !minidb.page.update(mut db.changed[i].bytes, slot, row) { append(mut db, table, row)? }
+    if !minidb.page.update(mut db.changed[i].bytes, slot, row) {
+        let to = append(mut db, table, row)?
+        db.moved.push((minidb.locks.row(page, slot), to))
+    }
 }
 
-pub fn delete(mut db: Db, page: u64, slot: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+fn delete(mut db: Db, page: u64, slot: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, DELETE, 0, page, slot, [])
     let i = own(mut db, page)?
     minidb.page.delete(mut db.changed[i].bytes, slot)
 }
 
-fn check_row(row: [u8]) fails { Error } {
-    if row.len > minidb.page.MAX_ROW { fail .Sql("row of ${row.len} bytes; the limit is ${minidb.page.MAX_ROW}") }
+/// Puts a row in the table's last page, or in a new page linked after it, and answers where.
+fn append(mut db: Db, table: u64, row: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let n = view(db, table) { p => minidb.page.last(p.view_of()) }?
+    let i = own(mut db, n)?
+    if !minidb.page.insert(mut db.changed[i].bytes, row) {
+        let fresh = alloc(mut db)?
+        minidb.page.set_next(mut db.changed[i].bytes, fresh)
+        let first = own(mut db, table)?
+        minidb.page.set_last(mut db.changed[first].bytes, fresh)
+        n = fresh
+        i = own(mut db, n)?
+        let _ = minidb.page.insert(mut db.changed[i].bytes, row)
+    }
+    minidb.locks.row(n, minidb.page.nslots(db.changed[i].bytes.view_of()) - 1)
 }
 
-/// Puts a row in the table's last page, or in a new page linked after it.
-fn append(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let last = view(db, table) { p => minidb.page.last(p.view_of()) }?
-    let i = own(mut db, last)?
-    if minidb.page.insert(mut db.changed[i].bytes, row) { return }
-    let n = alloc(mut db)?
-    let fresh = own(mut db, n)?
-    let _ = minidb.page.insert(mut db.changed[fresh].bytes, row)
-    minidb.page.set_next(mut db.changed[i].bytes, n)
-    let first = own(mut db, table)?
-    minidb.page.set_last(mut db.changed[first].bytes, n)
-}
-
+/// Forgets what the transaction changed.
 pub fn rollback(mut db: Db) {
+    db.tx = minidb.tx.new()
+    db.locks.release()
+}
+
+/// Forgets the pages of a commit that did not go on.
+fn discard(mut db: Db) {
     db.changed = []
     db.places = Map.new()
     db.changes.clear()
-    db.key_changes = []
+    db.moved = []
 }
 
-pub fn has_keys(db: Db, table: u64) -> bool { db.keys.contains(table) }
+/// Whether the row in this place may not be the one the statement sees. Take its lock before.
+pub fn may_have_changed(db: Db, page: u64) -> bool { db.pool.since(page) > db.at }
 
-/// Starts using a filter with all the committed keys of the table.
-pub fn put_keys(mut db: Db, table: u64, move f: minidb.keys.Filter) { db.keys.insert(table, move f) }
-
-/// False only when no committed row has the key. Call it with the filter in place.
-pub fn may_have_key(db: Db, table: u64, hash: u64) -> bool {
-    if db.keys.get_view(table) is .Some(f) { f.may_have(hash) } else { true }
+/// The newest contents of a row, or where it went, or neither when it was deleted.
+pub fn newest(db: Db, page: u64, slot: u64) -> (Option<Vec<u8>>, Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let p = db.pool.get(page, minidb.pool.NEWEST) { => load(db.data, page)? }?
+    let row: Option<Vec<u8>> = Shared.with(p) { b =>
+        if minidb.page.row(b.view_of(), slot) is .Some(bytes) { .Some(bytes.to_vec()) } else { .None }
+    }
+    Shared.release(move p)
+    if row is .Some(_) { return (move row, .None) }
+    (.None, db.snaps.moved_to(minidb.locks.row(page, slot)))
 }
 
-/// Records a key added or removed by the current statement, for when it commits.
-pub fn note_key(mut db: Db, table: u64, hash: u64, added: bool) {
-    if has_keys(db, table) { db.key_changes.push(KeyChange { table, hash, added }) }
+pub fn has_keys(db: Db, table: u64) -> bool { Shared.with_mutex(db.common) { mut c => c.keys.contains(table) } }
+
+/// Makes the commits wait, and shows the newest pages, until `let_commits` gets what this answers.
+pub fn hold_commits(mut db: Db) -> (u64, u64) {
+    let ticket = Shared.with(db.turn) { q => q.enter() }
+    (ticket, std.mem.replace(mut db.at, minidb.pool.NEWEST))
+}
+
+pub fn let_commits(mut db: Db, held: (u64, u64)) {
+    db.at = held.1
+    Shared.with(db.turn) { q => q.leave(held.0) }
+}
+
+/// Keeps the filter of a table, made from the hashes of its keys. Call it while holding the commits.
+pub fn put_keys(db: Db, table: u64, hashes: Vec<u64>) {
+    let f = minidb.keys.build(hashes)
+    Shared.with_mutex(db.common) { mut c => c.keys.insert(table, move f) }
+}
+
+/// The ones that a committed row may have. Call it with the filter in place.
+pub fn doubtful(db: Db, table: u64, hashes: Vec<u64>) -> Vec<bool> {
+    Shared.with_mutex(db.common) { mut c =>
+        let f = c.keys.get_view(table)
+        let out: Vec<bool> = Vec.with_capacity(hashes.len())
+        for h in hashes { out.push(if f is .Some(x) { x.may_have(h) } else { true }) }
+        out
+    }
+}
+
+/// Shows what is committed by now, instead of when the statement began, until `look_back` gets what
+/// this answers.
+pub fn look_now(mut db: Db) -> u64 {
+    let before = std.mem.replace(mut db.at, minidb.pool.NEWEST)
+    begin(mut db)
+    before
+}
+
+pub fn look_back(mut db: Db, before: u64) {
+    end(mut db)
+    db.at = before
 }
 
 /// Brings the filters up to date with a commit. One that is full or wrong is dropped, and built
 /// again when needed.
-fn settle_keys(mut db: Db) {
-    let changes = std.mem.replace(mut db.key_changes, [])
-    if changes.is_empty() { return }
-    // One statement changes one table.
-    let table = changes[0].table
-    let .Some(f) = db.keys.remove(table) else { return }
-    for c in changes {
-        if !(if c.added { f.add(c.hash) } else { f.remove(c.hash) }) { return }
+fn settle_keys(db: Db, tx: minidb.tx.Tx) {
+    Shared.with_mutex(db.common) { mut c =>
+        for w in tx.tables {
+            let .Some(f) = c.keys.remove(w.table) else { continue }
+            let whole = true
+            for k in w.key_changes {
+                if !(if k.added { f.add(k.hash) } else { f.remove(k.hash) }) { whole = false; break }
+            }
+            if whole { c.keys.insert(w.table, move f) }
+        }
     }
-    db.keys.insert(table, move f)
 }
 
 pub fn check_usable(db: Db) fails { Error } { if db.log.is_broken() { fail .Poisoned } }
 
-/// Makes the changes permanent, all or none.
+/// Makes the changes of the transaction permanent, all or none, and gives back its locks.
+///
+/// Only putting them in the pages needs the turn. Waiting for the disk does not, so one sync serves
+/// the commits that arrived during the last.
 pub fn commit(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    defer rollback(mut db)
+    if db.tx.is_empty() { return }
     let lsn = stage(mut db)?
-    settle(db, lsn)?
-    trim(mut db)?
+    db.log.flush(lsn) { last => reveal(db, last) }?
+    if is_trim_due(db) { trim(mut db)? }
 }
 
-/// First step of a commit: the next statement that writes sees it, but no one else does and a
-/// crash would undo it. Answers its number, or 0 when nothing changed.
-pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// Puts the changes in the pages, in the order of the log, and answers the number of the commit.
+/// The next commit builds on it, but no one sees it and a crash would undo it.
+fn stage(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let ticket = Shared.with(db.turn) { q => q.enter() }
+    defer Shared.with(db.turn) { q => q.leave(ticket) }
     check_usable(db)?
-    if db.changed.is_empty() { return 0 }
+    let tx = std.mem.replace(mut db.tx, minidb.tx.new())
+    {
+        errdefer discard(mut db)
+        make(mut db, tx)?
+    }
     let lsn = db.log.last() + 1
     errdefer db.log.break_off()
     show(mut db, lsn)?
-    db.log.add(db.changes.view_of(), db.unsaved.len())
-    db.changes.clear()
-    settle_keys(mut db)
+    let unsaved = Shared.with_mutex(db.common) { mut c => c.unsaved.len() }
+    db.log.add(db.changes.view_of(), unsaved)
+    discard(mut db)
+    settle_keys(db, tx)
     lsn
 }
 
-/// Second step: waits until commit `lsn` is on the disk, and then everyone sees it. Any handle can
-/// do it, so the next statement does not have to wait.
-pub fn settle(db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    if lsn > 0 { db.log.flush(lsn) { last => reveal(db, last) }? }
+fn make(mut db: Db, tx: minidb.tx.Tx) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    for t in tx.created {
+        let first = new_table(mut db)?
+        let row: Vec<minidb.row.Value> = [.Text(t.name.clone()), .Text(t.columns.clone()), .Int(first.to_i64())]
+        insert(mut db, CATALOG, minidb.row.encode(row).view_of())?
+    }
+    for w in tx.tables {
+        for c in w.changes {
+            if c.row is .Some(row) { update(mut db, w.table, c.page, c.slot, row.view_of())? } else { delete(mut db, c.page, c.slot)? }
+        }
+        for a in w.added { if a is .Some(row) { insert(mut db, w.table, row.view_of())? } }
+    }
 }
 
 fn reveal(db: Db, last: u64) {
@@ -385,6 +475,7 @@ fn reveal(db: Db, last: u64) {
 /// Puts the changed pages in memory as versions of commit `lsn`.
 fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let replaced: Vec<minidb.snaps.Old> = []
+    let numbers: Vec<u64> = []
     let end = std.sys.Fs.size(db.data)? / minidb.page.SIZE
     db.places = Map.new()
     let changed = std.mem.replace(mut db.changed, [])
@@ -392,17 +483,20 @@ fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Erro
         let Changed { n, bytes } = move c
         let since = db.pool.put(n, lsn, move bytes) { => if n < end { load(db.data, n)? } else { std.bytes.Bytes.new() } }?
         replaced.push(minidb.snaps.old(n, since, lsn))
-        db.unsaved.insert(n, true)
+        numbers.push(n)
     }
-    db.snaps.replace(replaced)
+    Shared.with_mutex(db.common) { mut c => for n in numbers { c.unsaved.insert(n, true) } }
+    db.snaps.replace(replaced, db.moved, lsn)
 }
 
-/// Whether it is time for `trim`.
-pub fn is_trim_due(db: Db) -> bool { db.log.size() >= LOG_LIMIT || db.log.pages() * minidb.page.SIZE >= std.num.min(LOG_LIMIT, db.pool.memory() / 2) }
+/// Whether there is enough to save for a checkpoint.
+fn is_trim_due(db: Db) -> bool { db.log.size() >= LOG_LIMIT || db.log.pages() * minidb.page.SIZE >= std.num.min(LOG_LIMIT, db.pool.memory() / 2) }
 
-/// Last step: a checkpoint, when there is enough to save.
-pub fn trim(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    if is_trim_due(db) { checkpoint(mut db)? }
+fn trim(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let ticket = Shared.with(db.turn) { q => q.enter() }
+    defer Shared.with(db.turn) { q => q.leave(ticket) }
+    // Someone else may have done it while this one waited.
+    if is_trim_due(db) { save_all(mut db)? }
 }
 
 /// Copies pages, each after its number, over the data file.
@@ -419,12 +513,21 @@ fn save(data: std.os.Fd, pages: [u8]) needs { std.sys.Fs } fails { std.sys.IoErr
 /// Brings the data file up to date, after which the log is no longer needed and is emptied. Reads
 /// go on: they find these pages in memory.
 pub fn checkpoint(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let ticket = Shared.with(db.turn) { q => q.enter() }
+    defer Shared.with(db.turn) { q => q.leave(ticket) }
+    save_all(mut db)?
+}
+
+/// A checkpoint. The caller has the turn.
+fn save_all(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     check_usable(db)?
-    if db.unsaved.len() == 0 { return }
+    let numbers = Shared.with_mutex(db.common) { mut c => c.unsaved.keys() }
+    if numbers.is_empty() { return }
     // The first page says which commit the file has.
-    db.unsaved.insert(0, true)
-    let numbers = db.unsaved.keys()
+    if !numbers.contains(0) { numbers.push(0) }
     numbers.sort()
+    let at = std.mem.replace(mut db.at, minidb.pool.NEWEST)
+    defer db.at = at
     let pages = std.bytes.Bytes.with_capacity(numbers.len() * (minidb.page.SIZE + 4))
     for n in numbers {
         pages.push_u32_le(n.to_u32())
@@ -439,5 +542,5 @@ pub fn checkpoint(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Erro
     save(db.data, pages.view_of())?
     db.log.clear()?
     for n in numbers { db.pool.saved(n) }
-    db.unsaved = Map.new()
+    Shared.with_mutex(db.common) { mut c => c.unsaved = Map.new() }
 }

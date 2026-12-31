@@ -447,9 +447,9 @@ test "a statement keeps seeing the pages as they were, in any amount of memory" 
             run(mut db, "INSERT INTO t VALUES ${std.text.join(rows, ", ")}")?
             run(mut db, "CREATE TABLE other (id INT, v INT, filler TEXT)")?
             run(mut db, "INSERT INTO other VALUES ${std.text.join(rows, ", ")}")?
-            let first = minidb.store.reader(db)?
+            let first = minidb.store.share(db)?
             defer minidb.store.close(move first)
-            let second = minidb.store.reader(db)?
+            let second = minidb.store.share(db)?
             defer minidb.store.close(move second)
             minidb.store.begin(mut first)
             for v in 1..6u64 {

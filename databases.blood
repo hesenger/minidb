@@ -11,9 +11,6 @@ const SLOTS: u64 = minidb.server.THREADS + 1
 /// What the server cannot do now, with its Postgres code.
 pub struct Refused { pub code: str, pub msg: str }
 
-/// A database that is open, or room for one.
-linear struct Slot { db: Mutex<Option<minidb.store.Db>>, queue: minidb.queue.Queue }
-
 /// What is in each slot. `users` counts the clients in it.
 @derive(Copy)
 struct Use { users: u64, owner: u64 }
@@ -31,7 +28,8 @@ struct Registry {
 pub linear struct Databases {
     priv folder: str
     priv pages: minidb.pool.Pool
-    priv slots: Vec<Slot>
+    /// The databases that are open, and room for more. Each client has its own handle.
+    priv slots: Vec<Mutex<Option<minidb.store.Db>>>
     priv registry: Mutex<Registry>
     /// Creating and dropping, one at a time.
     priv admin: minidb.queue.Queue
@@ -47,8 +45,8 @@ pub fn open(folder: str, memory: u64) -> Databases needs { std.sys.Fs } fails { 
         fail .Sql("$folder is a file, and minidb serves a folder")
     }
     std.sys.Fs.make_dir_all(folder)?
-    let slots = Vec.new_linear<Slot>()
-    for _ in 0..SLOTS { slots.push_linear(Slot { db: Mutex.new(Option<minidb.store.Db>.None), queue: minidb.queue.new() }) }
+    let slots = Vec.new_linear<Mutex<Option<minidb.store.Db>>>()
+    for _ in 0..SLOTS { slots.push_linear(Mutex.new(Option<minidb.store.Db>.None)) }
     let d = Databases {
         folder: folder.clone(), pages: minidb.pool.new(memory), slots: move slots, admin: minidb.queue.new(),
         registry: Mutex.new(Registry { known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0 }),
@@ -63,10 +61,7 @@ pub fn open(folder: str, memory: u64) -> Databases needs { std.sys.Fs } fails { 
 pub fn Databases.close(move d: Databases) needs { std.sys.Fs } {
     let Databases { pages, slots, registry, .. } = move d
     let _ = Mutex.into_inner(move registry)
-    Vec.drain_with(move slots) { move s =>
-        let Slot { db, .. } = move s
-        close_db(Mutex.into_inner(move db))
-    }
+    Vec.drain_with(move slots) { move s => close_db(Mutex.into_inner(move s)) }
     pages.close()
 }
 
@@ -81,7 +76,7 @@ fn Databases.path(d: Databases, name: str) -> str { "${d.folder}/${name}.db" }
 
 /// The names in `sys_databases`, which is created the first time.
 fn Databases.listed(d: Databases) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    d.slots[0].db.with { mut held =>
+    d.slots[0].with { mut held =>
         let .Some(db) = std.mem.replace(mut held, .None) else { fail minidb.store.Error.Corrupt("main is not open") }
         defer close_db(std.mem.replace(mut held, .Some(move db)))
         if !minidb.has_table(db, "sys_databases")? {
@@ -105,13 +100,13 @@ fn Databases.start(d: Databases, mut r: Registry, slot: u64, name: str) needs { 
     }
     r.owners += 1
     let db = minidb.store.open_in(path, d.pages, r.owners)?
-    d.slots[slot].db.with { mut held => close_db(std.mem.replace(mut held, .Some(move db))) }
+    d.slots[slot].with { mut held => close_db(std.mem.replace(mut held, .Some(move db))) }
     r.names[slot] = name.clone()
     r.uses[slot] = Use { users: 0, owner: r.owners }
 }
 
 fn Databases.stop(d: Databases, mut r: Registry, slot: u64) needs { std.sys.Fs } {
-    d.slots[slot].db.with { mut held => close_db(std.mem.replace(mut held, .None)) }
+    d.slots[slot].with { mut held => close_db(std.mem.replace(mut held, .None)) }
     r.names[slot] = ""
 }
 
@@ -142,47 +137,15 @@ pub fn Databases.enter(d: Databases, name: str) -> Place needs { std.sys.Fs } fa
 pub fn Databases.leave(d: Databases, p: Place) { d.registry.with { mut r => r.uses[p.slot].users -= 1 } }
 
 fn Databases.broken(d: Databases, slot: u64) -> bool {
-    d.slots[slot].db.with { mut held =>
+    d.slots[slot].with { mut held =>
         if held is .Some(db) { try { minidb.store.check_usable(db)?; false } catch { _ => true } } else { false }
     }
 }
 
-/// A handle that reads, for one client.
-pub fn Databases.reader(d: Databases, p: Place) -> minidb.store.Db needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    d.slots[p.slot].db.with { mut held =>
-        if held is .Some(db) { minidb.store.reader(db)? } else { fail minidb.store.Error.Corrupt("the database is not open") }
-    }
-}
-
-/// Runs a statement that writes, for the client with this handle. The reads go on, and see it when
-/// it is done. The next write does not wait for the disk either: one sync serves all the ones that
-/// arrived during the last.
-pub fn Databases.save(d: Databases, p: Place, client: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let (count, lsn) = d.write(p, stmt, system)?
-    minidb.store.settle(client, lsn)?
-    if minidb.store.is_trim_due(client) { d.trim(p)? }
-    count
-}
-
-/// Runs a statement up to `stage`, and answers what it touched and the commit to wait for.
-fn Databases.write(d: Databases, p: Place, stmt: minidb.sql.Stmt, system: bool) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let ticket = d.slots[p.slot].queue.enter()
-    defer d.slots[p.slot].queue.leave(ticket)
-    d.slots[p.slot].db.with { mut held =>
-        let .Some(db) = std.mem.replace(mut held, .None) else { fail minidb.store.Error.Corrupt("the database is not open") }
-        defer close_db(std.mem.replace(mut held, .Some(move db)))
-        let count = minidb.change(mut db, stmt, system)?
-        (count, minidb.store.stage(mut db)?)
-    }
-}
-
-fn Databases.trim(d: Databases, p: Place) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let ticket = d.slots[p.slot].queue.enter()
-    defer d.slots[p.slot].queue.leave(ticket)
-    d.slots[p.slot].db.with { mut held =>
-        let .Some(db) = std.mem.replace(mut held, .None) else { fail minidb.store.Error.Corrupt("the database is not open") }
-        defer close_db(std.mem.replace(mut held, .Some(move db)))
-        minidb.store.trim(mut db)?
+/// A handle for one client.
+pub fn Databases.handle(d: Databases, p: Place) -> minidb.store.Db needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    d.slots[p.slot].with { mut held =>
+        if held is .Some(db) { minidb.store.share(db)? } else { fail minidb.store.Error.Corrupt("the database is not open") }
     }
 }
 
@@ -204,7 +167,7 @@ fn only_from_main(p: Place) fails { Refused } {
 ///
 /// The files are made as `NAME.db.new`, which counts for nothing, and only take their name after
 /// the commit in `main`. If the server stops in between, `start` finishes it.
-pub fn Databases.create(d: Databases, p: Place, client: minidb.store.Db, name: str, from: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, Refused } {
+pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, name: str, from: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, Refused } {
     only_from_main(p)?
     check_name(name)?
     let ticket = d.admin.enter()
@@ -224,7 +187,7 @@ pub fn Databases.create(d: Databases, p: Place, client: minidb.store.Db, name: s
         minidb.store.checkpoint(mut db)?
     }
     let today = std.time.format_date(std.time.at_offset(std.sys.Clock.wall(), 0).date)
-    let _ = d.save(p, client, minidb.sql.parse("INSERT INTO sys_databases VALUES (?, ?)", [.Text(name.clone()), .Text(today)])?, true)?
+    let _ = minidb.exec(mut client, minidb.sql.parse("INSERT INTO sys_databases VALUES (?, ?)", [.Text(name.clone()), .Text(today)])?, true)?
     finish(path)?
     d.registry.with { mut r => r.known.push(name.clone()) }
 }
@@ -257,7 +220,7 @@ fn copy(source: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, mini
 }
 
 /// Removes a database no client is in, for good.
-pub fn Databases.drop(d: Databases, p: Place, client: minidb.store.Db, name: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error, Refused } {
+pub fn Databases.drop(d: Databases, p: Place, mut client: minidb.store.Db, name: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error, Refused } {
     only_from_main(p)?
     if name == MAIN { fail Refused { code: "0A000", msg: "main cannot be dropped" } }
     let ticket = d.admin.enter()
@@ -272,7 +235,7 @@ pub fn Databases.drop(d: Databases, p: Place, client: minidb.store.Db, name: str
         }
         r.known.retain { n => n != name }
     }
-    let _ = d.save(p, client, minidb.sql.parse("DELETE FROM sys_databases WHERE name = ?", [.Text(name.clone())])?, true) catch {
+    let _ = minidb.exec(mut client, minidb.sql.parse("DELETE FROM sys_databases WHERE name = ?", [.Text(name.clone())])?, true) catch {
         e => { d.registry.with { mut r => r.known.push(name.clone()) }; fail e }
     }
     let path = d.path(name)
