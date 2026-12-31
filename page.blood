@@ -40,12 +40,6 @@ pub fn warm(p: [u8]) {
     let _ = std.u64.black_box(all)
 }
 
-/// Writes the checksum of everything after it. Called once per page, at commit.
-pub fn seal(mut p: std.bytes.Bytes) {
-    let crc = std.hash.crc32c(p.view_range(4, SIZE))
-    p.put_u32_le(0, crc)
-}
-
 pub fn is_sound(p: [u8]) -> bool {
     p.len == SIZE && std.bytes.load_u32_le(p, 0) == std.hash.crc32c(p[4..SIZE])
 }

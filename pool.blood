@@ -52,6 +52,9 @@ pub fn Pool.share(p: Pool, owner: u64) -> Pool {
 /// Another handle for the same database.
 pub fn Pool.again(p: Pool) -> Pool { p.share(p.owner) }
 
+/// The limit it was made with.
+pub fn Pool.memory(p: Pool) -> u64 { p.room * SHARDS * minidb.page.SIZE }
+
 pub fn Pool.close(move p: Pool) {
     let Pool { shards, .. } = move p
     Vec.drain_with(move shards) { move s =>

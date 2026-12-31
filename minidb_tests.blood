@@ -66,7 +66,7 @@ test "two tables grow interleaved and survive reopening" {
         assert all(again, "SELECT id FROM a")? == std.text.join(ids, ";")
         assert all(again, "SELECT id FROM b WHERE id > 1057")? == "1058;1059"
         assert all(again, "SELECT name, columns FROM sys_tables")? == "a|id INT, t TEXT;b|id INT, t TEXT"
-        assert minidb.store.lsn(again)? == 123
+        assert minidb.store.lsn(again) == 122
     }
 }
 
@@ -445,6 +445,8 @@ test "a statement keeps seeing the pages as they were, in any amount of memory" 
             // More pages than the smallest memory.
             for i in 0..400u64 { rows.push("($i, 0, '${"x".repeat(minidb.page.SIZE / 3)}')") }
             run(mut db, "INSERT INTO t VALUES ${std.text.join(rows, ", ")}")?
+            run(mut db, "CREATE TABLE other (id INT, v INT, filler TEXT)")?
+            run(mut db, "INSERT INTO other VALUES ${std.text.join(rows, ", ")}")?
             let first = minidb.store.reader(db)?
             defer minidb.store.close(move first)
             let second = minidb.store.reader(db)?
@@ -453,6 +455,8 @@ test "a statement keeps seeing the pages as they were, in any amount of memory" 
             for v in 1..6u64 {
                 run(mut db, "UPDATE t SET v = $v")?
                 if v == 3 { minidb.store.begin(mut second); minidb.store.checkpoint(mut db)? }
+                // Wants the places of the other pages.
+                assert all(db, "SELECT COUNT(*) FROM other WHERE v = 0")? == "400"
                 assert all(first, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "0|0|400"
                 if v >= 3 { assert all(second, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "3|3|400" }
                 assert all(db, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "$v|$v|400"
@@ -463,5 +467,40 @@ test "a statement keeps seeing the pages as they were, in any amount of memory" 
             assert all(first, "SELECT MIN(v), MAX(v) FROM t")? == "5|5"
             minidb.store.end(mut first)
         }
+    }
+}
+
+test "the log is repeated in order, and one of an older version is refused" {
+    provide { std.sys.MemFs } {
+        fill_two_tables()?
+        {
+            let db = minidb.store.open("/t.db")?
+            defer minidb.store.close(move db)
+            // Rows that grow and leave their page, new pages and a new table, all only in the log.
+            run(mut db, "UPDATE a SET t = '${"y".repeat(900)}' WHERE id < 30")?
+            run(mut db, "DELETE FROM b WHERE id < 1020")?
+            run(mut db, "CREATE TABLE c (id INT, t TEXT)")?
+            for i in 0..50u64 { run(mut db, "INSERT INTO c VALUES ($i, '${"z".repeat(300)}')")? }
+            run(mut db, "UPDATE a SET id = 1000 WHERE id = 3")?
+        }
+        {
+            let db = minidb.store.open("/t.db")?
+            defer minidb.store.close(move db)
+            assert all(db, "SELECT COUNT(*), MAX(id) FROM a WHERE t = '${"y".repeat(900)}'")? == "30|1000"
+            assert all(db, "SELECT COUNT(*), MIN(id) FROM b")? == "40|1020"
+            assert all(db, "SELECT COUNT(*), MAX(id) FROM c")? == "50|49"
+            assert minidb.store.lsn(db) == 122 + 54
+        }
+        let old = std.bytes.Bytes.new()
+        old.push_u32_le(0)
+        old.push_u64_le(9)
+        old.push_u32_le(1)
+        old.push_u32_le(0)
+        old.push_bytes(minidb.page.blank().view_of())
+        let crc = std.hash.crc32c(old.view_range(4, old.len()))
+        old.put_u32_le(0, crc)
+        std.sys.Fs.write("/t.db.log", old.view_of().to_vec())?
+        let msg = try { minidb.store.close(minidb.store.open("/t.db")?); "" } catch { minidb.store.Error.Sql(m) => m, _ => "other" }
+        assert msg.starts_with("the log of /t.db is from an older version")
     }
 }

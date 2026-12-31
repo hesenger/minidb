@@ -1,0 +1,159 @@
+/// The log of one database: every commit since the last checkpoint, in order.
+///
+/// Clients add their commits here in memory, and whoever gets the turn writes and syncs all the
+/// ones waiting. So a sync, which takes milliseconds, serves everyone who arrived during the last.
+///
+/// Record: `[crc u32][kind u32][lsn u64][size u64]` and then `size` bytes.
+namespace minidb.wal
+
+const HEADER: u64 = 24
+/// The changes of a commit, one after another.
+pub const CHANGES: u64 = 0x6368_6731
+/// Every page the data file lacks, and so all the commits before it.
+pub const PAGES: u64 = 0x7067_7331
+
+struct State {
+    /// Records not written yet.
+    waiting: std.bytes.Bytes
+    /// The last commit added, and the last one on the disk.
+    last: u64
+    durable: u64
+    size: u64
+    /// Pages the data file lacks.
+    pages: u64
+    /// After a failed write the state of the files is unknown.
+    broken: bool
+}
+
+/// One handle, for one thread at a time.
+pub linear struct Log { priv file: std.os.Fd, priv state: Shared<Mutex<State>>, priv turn: Shared<minidb.queue.Queue> }
+
+/// A record read back.
+pub struct Record { pub kind: u64, pub lsn: u64, pub body: std.bytes.Bytes, pub next: u64 }
+
+pub fn open(path: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    let state = State { waiting: std.bytes.Bytes.new(), last: 0, durable: 0, size: 0, pages: 0, broken: false }
+    Log { file: move file, state: Shared.new_mutex(state), turn: Shared.new(minidb.queue.new()) }
+}
+
+/// Another handle for the log at `path`.
+pub fn Log.share(l: Log, path: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    Log { file: move file, state: l.state.share(), turn: l.turn.share() }
+}
+
+pub fn Log.close(move l: Log) needs { std.sys.Fs } {
+    let Log { file, state, turn } = move l
+    Shared.release_mutex(move state)
+    Shared.release(move turn)
+    std.sys.Fs.close_quiet(move file)
+}
+
+pub fn Log.is_broken(l: Log) -> bool { Shared.with_mutex(l.state) { mut s => s.broken } }
+
+pub fn Log.break_off(l: Log) { Shared.with_mutex(l.state) { mut s => s.broken = true } }
+
+/// Bytes written and waiting.
+pub fn Log.size(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.size + s.waiting.len() } }
+
+pub fn Log.pages(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.pages } }
+
+pub fn Log.last(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.last } }
+
+/// Says which is the last commit so far, and where its record ends.
+pub fn Log.start_from(l: Log, lsn: u64, size: u64) { Shared.with_mutex(l.state) { mut s => s.last = lsn; s.durable = lsn; s.size = size } }
+
+/// Adds the next commit, which only counts after `flush`.
+/// `pages` is how many the data file lacks by now.
+pub fn Log.add(l: Log, changes: [u8], pages: u64) {
+    Shared.with_mutex(l.state) { mut s =>
+        s.last += 1
+        s.pages = pages
+        push(mut s.waiting, CHANGES, s.last, changes)
+    }
+}
+
+fn push(mut out: std.bytes.Bytes, kind: u64, lsn: u64, body: [u8]) {
+    let start = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(kind.to_u32())
+    out.push_u64_le(lsn)
+    out.push_u64_le(body.len)
+    out.push_bytes(body)
+    let crc = std.hash.crc32c(out.view_range(start + 4, out.len()))
+    out.put_u32_le(start, crc)
+}
+
+/// Waits until commit `lsn` is on the disk. `show` is told of each new last commit there.
+pub fn Log.flush(l: Log, lsn: u64, show: |u64| -> ()) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let turn = l.enter()
+    defer l.leave(turn)
+    let done = Shared.with_mutex(l.state) { mut s => s.durable >= lsn }
+    if done { return }
+    show(l.write_waiting()?)
+}
+
+fn Log.enter(l: Log) -> u64 { Shared.with(l.turn) { q => q.enter() } }
+pub fn Log.leave(l: Log, ticket: u64) { Shared.with(l.turn) { q => q.leave(ticket) } }
+
+/// Writes and syncs what is waiting and answers the last commit in it. The caller has the turn.
+fn Log.write_waiting(l: Log) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if l.is_broken() { fail minidb.store.Error.Poisoned }
+    errdefer l.break_off()
+    let (bytes, at, last) = Shared.with_mutex(l.state) { mut s => (std.mem.replace(mut s.waiting, std.bytes.Bytes.new()), s.size, s.last) }
+    if !bytes.is_empty() {
+        let _ = std.sys.Fs.write_at(l.file, at, bytes.view_of())?
+        std.sys.Fs.sync(l.file, .Stable)?
+    }
+    Shared.with_mutex(l.state) { mut s => s.size = at + bytes.len(); s.durable = last }
+    last
+}
+
+/// Writes here `pages`, which are all the data file lacks, so that a crash while they go to the
+/// data file can be repaired. Then `clear` empties the log, and `leave` lets the commits go on: the
+/// caller keeps the turn answered here until then.
+pub fn Log.protect(l: Log, pages: [u8], show: |u64| -> ()) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let turn = l.enter()
+    errdefer l.leave(turn)
+    show(l.write_waiting()?)
+    errdefer l.break_off()
+    let (at, last) = Shared.with_mutex(l.state) { mut s => (s.size, s.last) }
+    let record = std.bytes.Bytes.with_capacity(HEADER + pages.len)
+    push(mut record, PAGES, last, pages)
+    let _ = std.sys.Fs.write_at(l.file, at, record.view_of())?
+    std.sys.Fs.sync(l.file, .Stable)?
+    turn
+}
+
+pub fn Log.clear(l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.truncate(l.file, 0)?
+    std.sys.Fs.sync(l.file, .Stable)?
+    Shared.with_mutex(l.state) { mut s => s.size = 0; s.pages = 0 }
+}
+
+/// The record at `at`, or `.None` at the end or at one cut by a crash, which was never answered.
+pub fn Log.read(l: Log, at: u64) -> Option<Record> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(l.file)?
+    if at + HEADER > size { return .None }
+    let head = std.sys.Fs.read_exact_at(l.file, at, HEADER)?
+    let kind = std.bytes.load_u32_le(head.view_of(), 4).to_u64()
+    let len = std.bytes.load_u64_le(head.view_of(), 16)
+    if (kind != CHANGES && kind != PAGES) || len > size - at - HEADER { return .None }
+    let whole = std.sys.Fs.read_exact_at(l.file, at, HEADER + len)?
+    if std.bytes.load_u32_le(whole.view_of(), 0) != std.hash.crc32c(whole.view_range(4, HEADER + len)) { return .None }
+    let body = std.bytes.Bytes.from_vec(whole.view_range(HEADER, HEADER + len).to_vec())
+    .Some(Record { kind, lsn: std.bytes.load_u64_le(head.view_of(), 8), body: move body, next: at + HEADER + len })
+}
+
+/// Whether the log begins as the first versions wrote it: `[crc u32][lsn u64][count u32]` and
+/// `count` pages.
+pub fn Log.is_old(l: Log) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(l.file)?
+    if size < 16 { return false }
+    let head = std.sys.Fs.read_exact_at(l.file, 0, 16)?
+    let len = 16 + std.bytes.load_u32_le(head.view_of(), 12).to_u64() * (minidb.page.SIZE + 4)
+    if len > size { return false }
+    let whole = std.sys.Fs.read_exact_at(l.file, 0, len)?
+    std.bytes.load_u32_le(whole.view_of(), 0) == std.hash.crc32c(whole.view_range(4, len))
+}

@@ -42,12 +42,13 @@ Not there yet: transactions of several statements, indexes, `ALTER TABLE`, users
 ## How it works
 
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
-- `store.blood`: the data file and the log. A commit is durable once its pages are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
+- `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
+- `wal.blood`: the log. Clients that commit at the same time share one sync
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
 - `keys.blood`: a cuckoo filter that tells most new primary keys without reading the table
-- `databases.blood`, `server.blood`, `wire.blood`: the server
+- `databases.blood`, `server.blood`, `queue.blood`, `wire.blood`: the server
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
 - `sql.blood`, `filter.blood`, `report.blood`: the parser, `WHERE` and totals
 

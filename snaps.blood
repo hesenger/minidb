@@ -40,13 +40,15 @@ pub fn Snaps.end(s: Snaps, at: u64) -> Vec<Old> {
     }
 }
 
-/// Shows commit `last` to the statements that begin from now on.
-pub fn Snaps.advance(s: Snaps, last: u64, replaced: Vec<Old>) -> Vec<Old> {
-    Shared.with_mutex(s.table) { mut t =>
-        t.last = last
-        for o in replaced { t.replaced.push(o) }
-        t.useless()
-    }
+/// Notes the versions a commit replaced, before anyone sees it.
+pub fn Snaps.replace(s: Snaps, replaced: Vec<Old>) {
+    Shared.with_mutex(s.table) { mut t => for o in replaced { t.replaced.push(o) } }
+}
+
+/// Shows commit `last` to the statements that begin from now on. The versions answered are of no
+/// use to anyone.
+pub fn Snaps.advance(s: Snaps, last: u64) -> Vec<Old> {
+    Shared.with_mutex(s.table) { mut t => t.last = last; t.useless() }
 }
 
 pub fn old(page: u64, since: u64, until: u64) -> Old { Old { page, since, until } }

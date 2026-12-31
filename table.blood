@@ -199,27 +199,6 @@ fn Scan.count_page(mut s: Scan, page: [u8]) -> i64 {
     count
 }
 
-/// Adds a row to the table's last page, or to a new page linked after it.
-fn append(mut db: minidb.store.Db, first: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if bytes.len() > minidb.page.MAX_ROW { fail .Sql("row of ${bytes.len()} bytes; the limit is ${minidb.page.MAX_ROW}") }
-    let last_no = minidb.page.last(minidb.store.read(db, first)?.view_of())
-    let last = minidb.store.read(db, last_no)?
-    if minidb.page.insert(mut last, bytes) {
-        minidb.store.write(mut db, last_no, move last)
-        return
-    }
-    let new_no = minidb.store.alloc(mut db)?
-    let fresh = minidb.page.new()
-    let _ = minidb.page.insert(mut fresh, bytes)
-    minidb.store.write(mut db, new_no, move fresh)
-    minidb.page.set_next(mut last, new_no)
-    minidb.store.write(mut db, last_no, move last)
-    // Read again: the first page may be the last one, changed just above.
-    let head = minidb.store.read(db, first)?
-    minidb.page.set_last(mut head, new_no)
-    minidb.store.write(mut db, first, move head)
-}
-
 /// The tables of a query, and their columns side by side as one row.
 fn open_tables(db: minidb.store.Db, q: minidb.sql.Query) -> (Vec<Table>, Vec<minidb.filter.Source>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let tables: Vec<Table> = [open_table(db, q.from.table)?]
@@ -523,12 +502,9 @@ pub fn change(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = fal
 
 fn create(mut db: minidb.store.Db, name: str, columns: Vec<minidb.sql.Column>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if find_table(db, name)? is .Some(_) { fail .Sql("table $name already exists") }
-    let first = minidb.store.alloc(mut db)?
-    let p = minidb.page.new()
-    minidb.page.set_last(mut p, first)
-    minidb.store.write(mut db, first, move p)
+    let first = minidb.store.new_table(mut db)?
     let row: Vec<minidb.row.Value> = [.Text(name.clone()), .Text(minidb.sql.show_columns(columns)), .Int(first.to_i64())]
-    append(mut db, minidb.store.CATALOG, minidb.row.encode(row).view_of())?
+    minidb.store.insert(mut db, minidb.store.CATALOG, minidb.row.encode(row).view_of())?
     0
 }
 
@@ -554,7 +530,7 @@ fn insert(mut db: minidb.store.Db, name: str, columns: Vec<str>, rows: Vec<Vec<m
         ready.push(minidb.row.encode(full))
     }
     if key is .Some(k) { add_keys(mut db, t, k, keys)? }
-    for bytes in ready { append(mut db, t.first, bytes.view_of())? }
+    for bytes in ready { minidb.store.insert(mut db, t.first, bytes.view_of())? }
     rows.len()
 }
 
@@ -637,11 +613,7 @@ fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, cond
             }
         }
         for i in 0..sets.len() { values[targets[i]] = changes[i].clone() }
-        let bytes = minidb.row.encode(values)
-        let p = minidb.store.read(db, found.page_no)?
-        let fits = minidb.page.update(mut p, found.slot, bytes.view_of())
-        minidb.store.write(mut db, found.page_no, move p)
-        if !fits { append(mut db, t.first, bytes.view_of())? }
+        minidb.store.update(mut db, t.first, found.page_no, found.slot, minidb.row.encode(values).view_of())?
         count += 1
     }
     count
@@ -654,9 +626,7 @@ fn delete(mut db: minidb.store.Db, name: str, conds: Vec<minidb.sql.Cond>) -> u6
     let key = key_column(t)
     while next_match(db, mut scan)? is .Some(found) {
         if key is .Some(k) { note_key(mut db, t, scan.row.value(k)?, false) }
-        let p = minidb.store.read(db, found.page_no)?
-        minidb.page.delete(mut p, found.slot)
-        minidb.store.write(mut db, found.page_no, move p)
+        minidb.store.delete(mut db, found.page_no, found.slot)?
         count += 1
     }
     count

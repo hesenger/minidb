@@ -10,7 +10,7 @@ namespace minidb.server
 
 pub const MAX_CLIENTS: u64 = 60
 /// Threads. The ones over `MAX_CLIENTS` turn clients away.
-pub const THREADS: u64 = 64
+pub const THREADS: u64 = minidb.queue.THREADS
 const MAX_MESSAGE: u64 = 67_108_864
 /// Answered bytes gathered before sending.
 const BATCH: u64 = 65_536
@@ -137,12 +137,12 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
             }
             "SELECT $count"
         }
-        .Create { .. } => { let _ = dbs.save(place, stmt)?; "CREATE TABLE" }
-        .Insert { .. } => "INSERT 0 ${dbs.save(place, stmt)?}"
-        .Update { .. } => "UPDATE ${dbs.save(place, stmt)?}"
-        .Delete { .. } => "DELETE ${dbs.save(place, stmt)?}"
-        .CreateDatabase { name, from } => { dbs.create(place, name, from)?; "CREATE DATABASE" }
-        .DropDatabase(name) => { dbs.drop(place, name)?; "DROP DATABASE" }
+        .Create { .. } => { let _ = dbs.save(place, db, stmt)?; "CREATE TABLE" }
+        .Insert { .. } => "INSERT 0 ${dbs.save(place, db, stmt)?}"
+        .Update { .. } => "UPDATE ${dbs.save(place, db, stmt)?}"
+        .Delete { .. } => "DELETE ${dbs.save(place, db, stmt)?}"
+        .CreateDatabase { name, from } => { dbs.create(place, db, name, from)?; "CREATE DATABASE" }
+        .DropDatabase(name) => { dbs.drop(place, db, name)?; "DROP DATABASE" }
     }
     let at = minidb.wire.begin(mut c.output, 'C')
     minidb.wire.push_text(mut c.output, tag)

@@ -1,0 +1,27 @@
+/// One thread at a time, in order of arrival. The locks of `std` let whoever is running take the
+/// turn again, and a client could wait for seconds.
+namespace minidb.queue
+
+/// The most threads that can be waiting.
+pub const THREADS: u64 = 64
+
+pub struct Queue {
+    /// One place per thread; the turn goes round them.
+    priv places: Vec<std.sync.Semaphore>
+    priv next: std.sync.Atomic<u64>
+}
+
+pub fn new() -> Queue {
+    let places: Vec<std.sync.Semaphore> = []
+    for i in 0..THREADS { places.push(std.sync.Semaphore.new(if i == 0 { 1 } else { 0 })) }
+    Queue { places: move places, next: std.sync.Atomic.new(0u64) }
+}
+
+/// Waits for the turn and answers the ticket to give back to `leave`.
+pub fn Queue.enter(q: Queue) -> u64 {
+    let ticket = q.next.fetch_add(1, .AcqRel)
+    q.places[ticket % THREADS].acquire(1)
+    ticket
+}
+
+pub fn Queue.leave(q: Queue, ticket: u64) { q.places[(ticket + 1) % THREADS].release(1) }
