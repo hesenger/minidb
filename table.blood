@@ -10,7 +10,7 @@ struct Table { name: str, columns: Vec<minidb.sql.Column>, first: u64 }
 /// again a row it moved to the end.
 struct Scan {
     /// The conditions tested before reading a row, and the others.
-    gates: Vec<minidb.cells.Gate>
+    gates: minidb.gates.Gates
     filter: minidb.filter.Filter
     /// Where the table's columns start in the joined row the filter was bound to.
     offset: u64
@@ -144,17 +144,11 @@ fn start_scan(db: minidb.store.Db, t: Table, move conds: minidb.filter.Filter, m
     minidb.store.turn(db, mut window, t.first)?
     let slots = if t.first == end_page { end_slots } else { minidb.page.nslots(window.page()) }
     let filter = move conds
-    let gates = filter.take_gates(t.columns, offset)
+    let gates = filter.take_gates(t.columns, offset)?
     Scan {
         gates: move gates, filter: move filter, offset, window: move window, keep: false, row: minidb.cells.new(t.columns, needed),
         page_no: t.first, slot: 0, slots, end_page, end_slots,
     }
-}
-
-@inline
-fn Scan.is_open(s: Scan, bytes: [u8]) -> bool {
-    for i in 0..s.gates.len() { if !s.gates[i].passes(bytes) { return false } }
-    true
 }
 
 /// Moves `s.row` to the next row that passes the filter.
@@ -165,18 +159,24 @@ fn next_match(db: minidb.store.Db, mut s: Scan) -> Option<Found> needs { std.sys
             let slot = s.slot
             s.slot += 1
             let .Some(bytes) = minidb.page.row(s.window.page(), slot) else { continue }
-            if !s.is_open(bytes) { continue }
+            if !s.gates.pass(bytes) { continue }
             s.row.read(bytes)
             if s.filter.passes(s.row, s.offset)? { return .Some(Found { page_no: s.page_no, slot }) }
             s.row.unread()
         }
-        if s.page_no == s.end_page { return .None }
-        s.page_no = minidb.page.next(s.window.page())
-        minidb.store.turn(db, mut s.window, s.page_no)?
-        s.slot = 0
-        s.slots = if s.page_no == s.end_page { s.end_slots } else { minidb.page.nslots(s.window.page()) }
+        if !next_page(db, mut s)? { return .None }
     }
     .None
+}
+
+/// Moves to the next page of the table, or answers `false` at the end.
+fn next_page(db: minidb.store.Db, mut s: Scan) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if s.page_no == s.end_page { return false }
+    s.page_no = minidb.page.next(s.window.page())
+    minidb.store.turn(db, mut s.window, s.page_no)?
+    s.slot = 0
+    s.slots = if s.page_no == s.end_page { s.end_slots } else { minidb.page.nslots(s.window.page()) }
+    true
 }
 
 /// Adds a row to the table's last page, or to a new page linked after it.

@@ -47,6 +47,7 @@ Not there yet: transactions of several statements, indexes, `ALTER TABLE`, users
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
 - `keys.blood`: a cuckoo filter that tells most new primary keys without reading the table
 - `databases.blood`, `server.blood`, `wire.blood`, `cache.blood`: the server
+- `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
 - `sql.blood`, `filter.blood`, `report.blood`: the parser, `WHERE` and totals
 
 Joined tables, except the first, and groups are held in memory without a limit.

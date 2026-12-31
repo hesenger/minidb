@@ -1,0 +1,125 @@
+/// Conditions tested on a stored row, before anything is read from it: the ones that only need
+/// numbers, dates and which columns are null.
+namespace minidb.gates
+
+/// Instead of a number of bytes, when each row has its own.
+const VARIES: u64 = std.u64.MAX
+
+/// How to find one column in a stored row.
+pub struct Spot {
+    /// The bytes of each column before it; 0 is a text, which says its own.
+    before: Vec<u64>
+    /// The bytes of them all, when none is a text or null, or `VARIES`.
+    skip: u64
+    size: u64
+}
+
+/// Whether a value below, equal to or above `cell` passes.
+pub struct Range { pub spot: Spot, pub cell: i64, pub below: bool, pub equal: bool, pub above: bool }
+
+/// Whether a row certainly passes. There is no `NOT`: whoever builds the checks turns the ones
+/// under it around, so a comparison with `NULL` is `false` either way.
+pub enum Check {
+    Range { r: Range }
+    /// Whether the value is among `cells`, which are in order, or is not.
+    In { spot: Spot, cells: Vec<i64>, wanted: bool }
+    /// Whether it is null, or is not.
+    Null { spot: Spot, wanted: bool }
+    Both { a: u64, b: u64 }
+    Either { a: u64, b: u64 }
+}
+
+/// A row passes when it is in every one of `ranges`, which is what most conditions are, and every
+/// one of `roots` holds.
+pub struct Gates { priv ranges: Vec<Range>, priv checks: Vec<Check>, priv roots: Vec<u64> }
+
+pub fn new() -> Gates { Gates { ranges: [], checks: [], roots: [] } }
+
+pub fn spot(columns: Vec<minidb.sql.Column>, column: u64) -> Spot {
+    let before: Vec<u64> = []
+    let skip: u64 = 0
+    for i in 0..column {
+        let size: u64 = match columns[i].kind { .Text => 0, .Date => 4, _ => 8 }
+        before.push(size)
+        skip = if size == 0 || skip == VARIES { VARIES } else { skip + size }
+    }
+    Spot { before: move before, skip, size: if columns[column].kind is .Date { 4 } else { 8 } }
+}
+
+pub fn Gates.check(mut g: Gates, move c: Check) -> u64 {
+    g.checks.push(move c)
+    g.checks.len() - 1
+}
+
+pub fn Gates.require(mut g: Gates, check: u64) {
+    if g.checks[check] is .Range(r) { g.ranges.push(r.clone()) } else { g.roots.push(check) }
+}
+
+@inline
+pub fn Gates.pass(g: Gates, bytes: [u8]) -> bool {
+    for i in 0..g.ranges.len() { if !g.ranges[i].has(bytes) { return false } }
+    for i in 0..g.roots.len() { if !g.holds(g.roots[i], bytes) { return false } }
+    true
+}
+
+fn Gates.holds(g: Gates, i: u64, bytes: [u8]) -> bool {
+    match g.checks[i] {
+        .Range(r) => r.has(bytes)
+        .In { spot, cells, wanted } => {
+            let at = spot.find(bytes)
+            if at == 0 { return false }
+            has(cells, spot.load(bytes, at)) == wanted
+        }
+        .Null { spot, wanted } => (spot.find(bytes) == 0) == wanted
+        .Both { a, b } => g.holds(a, bytes) && g.holds(b, bytes)
+        .Either { a, b } => g.holds(a, bytes) || g.holds(b, bytes)
+    }
+}
+
+@inline
+fn Range.has(r: Range, bytes: [u8]) -> bool {
+    let at = r.spot.find(bytes)
+    if at == 0 { return false }
+    let n = r.spot.load(bytes, at)
+    if n == r.cell { r.equal } else if n < r.cell { r.below } else { r.above }
+}
+
+/// Whether `n` is among `cells`, which are in order.
+pub fn has(cells: Vec<i64>, n: i64) -> bool {
+    let low: u64 = 0
+    let high = cells.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if cells[middle] == n { return true }
+        if cells[middle] < n { low = middle + 1 } else { high = middle }
+    }
+    false
+}
+
+/// Where the value begins, or 0 when it is null.
+@inline
+fn Spot.find(s: Spot, bytes: [u8]) -> u64 {
+    let column = s.before.len()
+    let stored = std.bytes.load_u16_le(bytes, 0).to_u64()
+    // A row written before a column existed has `NULL` there.
+    if column >= stored { return 0 }
+    let nulls = bytes[2 + column / 8].to_u64() & ((2u64 << (column % 8)) - 1)
+    if nulls >> (column % 8) == 1 { return 0 }
+    let at = 2 + (stored + 7) / 8
+    if s.skip != VARIES && nulls == 0 && column < 8 { at + s.skip } else { s.walk(bytes, at) }
+}
+
+/// Goes from the first column, at `start`, to this one.
+fn Spot.walk(s: Spot, bytes: [u8], start: u64) -> u64 {
+    let at = start
+    for i in 0..s.before.len() {
+        if (bytes[2 + i / 8] >> (i % 8).to_u8()) & 1 == 1 { continue }
+        at += if s.before[i] == 0 { 4 + std.bytes.load_u32_le(bytes, at).to_u64() } else { s.before[i] }
+    }
+    at
+}
+
+@inline
+fn Spot.load(s: Spot, bytes: [u8], at: u64) -> i64 {
+    if s.size == 8 { std.bytes.load_i64_le(bytes, at) } else { std.bytes.load_i32_le(bytes, at).to_i64() }
+}

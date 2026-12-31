@@ -31,7 +31,7 @@ def condition(tables, depth=0):
     t, c = rnd.choice(tables), rnd.choice(TABLES["a"])
     ref, kind = f"{t}.{c}", rnd.random()
     if kind < 0.15: return f"{ref} IS {rnd.choice(['', 'NOT '])}NULL"
-    if kind < 0.3: return f"{ref} {rnd.choice(['', 'NOT '])}IN ({', '.join(value(c) for _ in range(3))})"
+    if kind < 0.3: return f"{ref} {rnd.choice(['', 'NOT '])}IN ({', '.join(value(c) for _ in range(rnd.randint(1, 6)))})"
     if kind < 0.45: return f"{ref} {rnd.choice(['', 'NOT '])}BETWEEN {literal(c)} AND {literal(c)}"
     op = rnd.choice(["=", "<>", "<", "<=", ">", ">="])
     if kind < 0.6: return f"{ref} {op} {rnd.choice(tables)}.{c}"
