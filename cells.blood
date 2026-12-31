@@ -11,6 +11,20 @@ pub const NONE: u64 = std.u64.MAX
 @derive(Copy)
 struct Step { size: u64, text: bool, cell: u64 }
 
+/// A condition on a number or a date, tested on the stored row before anything is read from it.
+pub struct Gate {
+    /// The bytes of each column before this one; 0 is a text, which says its own.
+    before: Vec<u64>
+    /// The bytes of them all, when none is a text or null, or `NONE`.
+    skip: u64
+    size: u64
+    cell: i64
+    /// Whether a value below, equal to or above `cell` passes.
+    below: bool
+    equal: bool
+    above: bool
+}
+
 /// Rows of one table. A cell is the number, the days of a date, the units of a decimal, or where
 /// a text is in `text`: `offset * 65536 + length`.
 struct Batch { steps: Vec<Step>, width: u64, len: u64, cells: Vec<i64>, nulls: Vec<bool>, text: std.bytes.Bytes }
@@ -39,6 +53,42 @@ pub fn new(columns: Vec<minidb.sql.Column>, needed: Vec<bool>) -> Row {
     steps.truncate(used)
     let batch = Batch { steps: move steps, width, len: 0, cells: [], nulls: [], text: std.bytes.Bytes.new() }
     Row { places: move places, batches: [move batch], at: [NONE] }
+}
+
+/// A gate on `column`, which is not a text.
+pub fn gate(columns: Vec<minidb.sql.Column>, column: u64, cell: i64, below: bool, equal: bool, above: bool) -> Gate {
+    let before: Vec<u64> = []
+    let skip: u64 = 0
+    for i in 0..column {
+        let size: u64 = match columns[i].kind { .Text => 0, .Date => 4, _ => 8 }
+        before.push(size)
+        skip = if size == 0 || skip == NONE { NONE } else { skip + size }
+    }
+    Gate { before: move before, skip, size: if columns[column].kind is .Date { 4 } else { 8 }, cell, below, equal, above }
+}
+
+/// Whether a stored row passes. `NULL` never does.
+@inline
+pub fn Gate.passes(g: Gate, bytes: [u8]) -> bool {
+    let column = g.before.len()
+    let stored = std.bytes.load_u16_le(bytes, 0).to_u64()
+    if column >= stored { return false }
+    let nulls = bytes[2 + column / 8].to_u64() & ((2u64 << (column % 8)) - 1)
+    if nulls >> (column % 8) == 1 { return false }
+    let at = 2 + (stored + 7) / 8
+    if g.skip != NONE && nulls == 0 && column < 8 { at += g.skip } else { at = g.find(bytes, at) }
+    let n = if g.size == 8 { std.bytes.load_i64_le(bytes, at) } else { std.bytes.load_i32_le(bytes, at).to_i64() }
+    if n == g.cell { g.equal } else if n < g.cell { g.below } else { g.above }
+}
+
+/// Walks from the first column, at `start`, to the one of the gate.
+fn Gate.find(g: Gate, bytes: [u8], start: u64) -> u64 {
+    let at = start
+    for i in 0..g.before.len() {
+        if (bytes[2 + i / 8] >> (i % 8).to_u8()) & 1 == 1 { continue }
+        at += if g.before[i] == 0 { 4 + std.bytes.load_u32_le(bytes, at).to_u64() } else { g.before[i] }
+    }
+    at
 }
 
 /// Puts the tables of `other` after the ones here.

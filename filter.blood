@@ -111,6 +111,23 @@ pub fn bind(scope: Vec<Source>, conds: Vec<minidb.sql.Cond>) -> Filter fails { m
     f
 }
 
+/// Whether the test at `root` can be a gate.
+pub fn Filter.is_gate(f: Filter, root: u64) -> bool { f.tests[root] is .CompareCell { .. } }
+
+/// Takes out the roots that can be gates of a table, whose columns start at `offset`.
+pub fn Filter.take_gates(mut f: Filter, columns: Vec<minidb.sql.Column>, offset: u64) -> Vec<minidb.cells.Gate> {
+    let gates: Vec<minidb.cells.Gate> = []
+    let others: Vec<u64> = []
+    for r in f.roots {
+        match f.tests[r] {
+            .CompareCell { column, op, cell } => gates.push(minidb.cells.gate(columns, column - offset, cell, holds(op, .Less), holds(op, .Equal), holds(op, .Greater)))
+            _ => others.push(r)
+        }
+    }
+    f.roots = move others
+    gates
+}
+
 /// Every column the test at `root` reads.
 pub fn Filter.columns(f: Filter, root: u64) -> Vec<u64> {
     let out: Vec<u64> = []

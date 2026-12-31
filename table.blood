@@ -9,6 +9,8 @@ struct Table { name: str, columns: Vec<minidb.sql.Column>, first: u64 }
 /// A walk over one table. It ends where the table ended when it began, so an `UPDATE` never meets
 /// again a row it moved to the end.
 struct Scan {
+    /// The conditions tested before reading a row, and the others.
+    gates: Vec<minidb.cells.Gate>
     filter: minidb.filter.Filter
     /// Where the table's columns start in the joined row the filter was bound to.
     offset: u64
@@ -134,16 +136,25 @@ fn everything(t: Table) -> minidb.filter.Filter fails { minidb.store.Error } { m
 
 fn all_columns(t: Table) -> Vec<bool> { Vec.filled(t.columns.len(), true) }
 
-fn start_scan(db: minidb.store.Db, t: Table, move filter: minidb.filter.Filter, move needed: Vec<bool>, offset: u64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+/// `needed` can leave out the columns that only gates use.
+fn start_scan(db: minidb.store.Db, t: Table, move conds: minidb.filter.Filter, move needed: Vec<bool>, offset: u64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let end_page = minidb.page.last(minidb.store.read(db, t.first)?.view_of())
     let end_slots = minidb.page.nslots(minidb.store.read(db, end_page)?.view_of())
     let window = minidb.store.Window.new()
     minidb.store.turn(db, mut window, t.first)?
     let slots = if t.first == end_page { end_slots } else { minidb.page.nslots(window.page()) }
+    let filter = move conds
+    let gates = filter.take_gates(t.columns, offset)
     Scan {
-        filter: move filter, offset, window: move window, keep: false, row: minidb.cells.new(t.columns, needed),
+        gates: move gates, filter: move filter, offset, window: move window, keep: false, row: minidb.cells.new(t.columns, needed),
         page_no: t.first, slot: 0, slots, end_page, end_slots,
     }
+}
+
+@inline
+fn Scan.is_open(s: Scan, bytes: [u8]) -> bool {
+    for i in 0..s.gates.len() { if !s.gates[i].passes(bytes) { return false } }
+    true
 }
 
 /// Moves `s.row` to the next row that passes the filter.
@@ -154,6 +165,7 @@ fn next_match(db: minidb.store.Db, mut s: Scan) -> Option<Found> needs { std.sys
             let slot = s.slot
             s.slot += 1
             let .Some(bytes) = minidb.page.row(s.window.page(), slot) else { continue }
+            if !s.is_open(bytes) { continue }
             s.row.read(bytes)
             if s.filter.passes(s.row, s.offset)? { return .Some(Found { page_no: s.page_no, slot }) }
             s.row.unread()
@@ -342,10 +354,8 @@ fn join_tables(db: minidb.store.Db, tables: Vec<Table>, scope: Vec<minidb.filter
         let used = filter.columns(root)
         let t = minidb.filter.table_of(scope, used[0])
         let single = t == 0 || !joins[t - 1].left
-        for c in used {
-            needed[c] = true
-            if minidb.filter.table_of(scope, c) != t { single = false }
-        }
+        for c in used { if minidb.filter.table_of(scope, c) != t { single = false } }
+        if !single || !filter.is_gate(root) { for c in used { needed[c] = true } }
         if single { early[t].push(root) } else { late.push(root) }
     }
 

@@ -140,6 +140,30 @@ test "where with or, not, in, between and nulls" {
     }
 }
 
+test "where on a column after texts, nulls and eight others" {
+    provide { std.sys.MemFs } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE t (a INT, d DATE, s TEXT, b INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, z INT)")?
+        run(mut db, "CREATE TABLE n (a INT, d DATE, b INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, z INT)")?
+        for row in ["1, '2026-01-01', 'x', 10, 0, 0, 0, 0, 0, 100", "2, NULL, 'longer', 20, 0, 0, 0, 0, 0, 200", "NULL, '2026-01-03', NULL, 30, 0, 0, NULL, 0, 0, 300", "4, '2026-01-04', '', NULL, 0, 0, 0, 0, 0, NULL"] {
+            run(mut db, "INSERT INTO t VALUES ($row)")?
+        }
+        for row in ["1, '2026-01-01', 10, 0, 0, 0, 0, 0, 0, 100", "2, NULL, 20, 0, 0, 0, 0, 0, 0, 200", "3, '2026-01-03', 30, 0, 0, 0, 0, 0, NULL, 300"] {
+            run(mut db, "INSERT INTO n VALUES ($row)")?
+        }
+        assert all(db, "SELECT s FROM t WHERE b = 20")? == "longer"
+        assert all(db, "SELECT b FROM t WHERE b >= 10 AND b <> 20")? == "10;30"
+        assert all(db, "SELECT z FROM t WHERE z > 100")? == "200;300"
+        assert all(db, "SELECT b FROM t WHERE d > '2026-01-01' AND a IS NULL")? == "30"
+        assert all(db, "SELECT z FROM n WHERE b <= 20")? == "100;200"
+        assert all(db, "SELECT a FROM n WHERE z >= 200")? == "2;3"
+        assert run(mut db, "UPDATE t SET s = 'new' WHERE z = 300")? == 1
+        assert run(mut db, "DELETE FROM t WHERE z < 300")? == 2
+        assert all(db, "SELECT s, b, z FROM t")? == "new|30|300;|NULL|NULL"
+    }
+}
+
 test "inner and left joins" {
     provide { std.sys.MemFs } {
         let db = minidb.store.open("/t.db")?

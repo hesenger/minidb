@@ -74,9 +74,15 @@ with client.Server() as server:
 
     lite = sqlite3.connect(":memory:")
     for t in TABLES:
-        mini(f"CREATE TABLE {t} (id INT, k INT, v DECIMAL(10,2), d DATE, s TEXT)")
-        lite.execute(f"CREATE TABLE {t} (id INT, k INT, v NUMERIC, d TEXT, s TEXT)")
-        rows = ", ".join("(" + ", ".join(value(c) for c in TABLES[t]) + ")" for _ in range(25))
+        # Any order, among others that no query reads: where a column is changes how it is found.
+        extra = {f"x{i}": rnd.choice(["k", "d", "s"]) for i in range(rnd.randint(0, 9))}
+        order = TABLES[t] + list(extra)
+        rnd.shuffle(order)
+        kinds = {"id": "INT", "k": "INT", "v": "DECIMAL(10,2)", "d": "DATE", "s": "TEXT"}
+        create = f"CREATE TABLE {t} ({', '.join(f'{c} {kinds[extra.get(c, c)]}' for c in order)})"
+        mini(create)
+        lite.execute(create.replace("DECIMAL(10,2)", "NUMERIC").replace("DATE", "TEXT"))
+        rows = ", ".join("(" + ", ".join(value(extra.get(c, c)) for c in order) + ")" for _ in range(25))
         mini(f"INSERT INTO {t} VALUES {rows}")
         lite.execute(f"INSERT INTO {t} VALUES {rows}")
     end, n, filled = time.time() + seconds, 0, 0
