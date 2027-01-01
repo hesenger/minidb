@@ -14,6 +14,14 @@ pub enum What {
 
     Value { v: minidb.row.Value }
     Add, Subtract, Multiply, Divide, Modulo, Negate
+    /// A condition and its value, as many times as needed, and then the value when none is true.
+    /// Without that one it is `NULL`.
+    Case
+    /// The first argument that is not null. `Isnull` has two, and the type of the first one.
+    Coalesce, Isnull
+    /// To the type of the expression. `size` is the most characters of a text or the bits of an
+    /// `INT`, or 0 without a limit, and a text that is `fixed` always has that many.
+    Convert { size: u64, fixed: bool }
     /// Without an argument it is `COUNT(*)`.
     Total { total: Total }
 
@@ -27,8 +35,6 @@ pub enum What {
     Like
 
     // And these are only made by `minidb.expr`.
-    /// To the type of the expression.
-    Convert
     /// A text after another, which `+` also means.
     Append
     /// By its place in the joined row.
@@ -182,10 +188,33 @@ fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
 
 /// What begins with a word: a column or a function.
 fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
+    if p.take("case") { return p.cases()? }
     if is_reserved(word) { fail p.fail_at("an expression") }
     if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
     let name = p.name()?
     p.expect("(")?
+    match name {
+        "cast" => {
+            let of = p.expr()?
+            p.expect("as")?
+            let out = p.conversion(move of)?
+            p.expect(")")?
+            return out
+        }
+        "coalesce" | "isnull" | "nullif" | "iif" => {
+            let args = p.exprs()?
+            p.expect(")")?
+            let wanted = match name { "coalesce" => args.len() > 1, "iif" => args.len() == 3, _ => args.len() == 2 }
+            if !wanted { fail bad("$name with ${args.len()} arguments") }
+            return match name {
+                "coalesce" => expr(.Coalesce, move args)
+                "isnull" => expr(.Isnull, move args)
+                "nullif" => expr(.Case, [expr(.Compare(.Eq), [args[0].clone(), args[1].clone()]), expr(.Value(.Null), []), args[0].clone()])
+                _ => expr(.Case, move args)
+            }
+        }
+        _ => {}
+    }
     let total = total_named(name) ?? fail bad("no function $name")
     if total == .Count && p.take("*") {
         p.expect(")")?
@@ -194,6 +223,57 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
     let of = p.expr()?
     p.expect(")")?
     expr(.Total(total), [move of])
+}
+
+/// What follows `CASE`.
+fn Parser.cases(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    let depth = p.depth
+    p.deeper()?
+    let subject: Option<Expr> = if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "when") { .None } else { .Some(p.expr()?) } } else { .Some(p.expr()?) }
+    let args: Vec<Expr> = []
+    while p.take("when") {
+        let c = p.expr()?
+        args.push(if subject is .Some(s) { expr(.Compare(.Eq), [s.clone(), move c]) } else { c })
+        p.expect("then")?
+        args.push(p.expr()?)
+    }
+    if args.is_empty() { fail p.fail_at("WHEN") }
+    if p.take("else") { args.push(p.expr()?) }
+    p.expect("end")?
+    p.depth = depth
+    expr(.Case, move args)
+}
+
+/// Reads a type and converts `of` to it.
+fn Parser.conversion(mut p: Parser, move of: Expr) -> Expr fails { minidb.store.Error } {
+    let name = p.name()?
+    let (kind, size, fixed): (Type, u64, bool) = match name {
+        "int" | "integer" => (Type.Int, 32u64, false)
+        "bigint" => (.Int, 0, false)
+        "smallint" => (.Int, 16, false)
+        "date" => (.Date, 0, false)
+        "datetime" | "datetime2" => (.DateTime, 0, false)
+        "text" => (.Text, 0, false)
+        // 30 is what SQL Server takes when a conversion does not say.
+        "varchar" | "nvarchar" => (.Text, p.length()?, false)
+        "char" | "nchar" => (.Text, p.length()?, true)
+        "decimal" | "numeric" => (p.digits()?, 0, false)
+        _ => fail bad("type $name is not supported")
+    }
+    if kind is .DateTime && p.take("(") { let _ = p.size()?; p.expect(")")? }
+    Expr { what: .Convert { size, fixed }, args: [move of], kind }
+}
+
+/// The `(n)` or `(MAX)` of a text, which is 0.
+fn Parser.length(mut p: Parser) -> u64 fails { minidb.store.Error } {
+    if !p.take("(") { return 30 }
+    let n: u64 = if p.take("max") { 0 } else {
+        let n = p.size()?
+        if n == 0 { fail bad("a text of 0 characters") }
+        n
+    }
+    p.expect(")")?
+    n
 }
 
 fn total_named(s: str) -> Option<Total> {

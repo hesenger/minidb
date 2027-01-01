@@ -8,6 +8,24 @@ fn after(s: str, at: u64) -> u64 {
     end
 }
 
+/// The bytes that the first `n` characters take.
+fn bytes_of(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        if at == s.len() { break }
+        at = after(s, at)
+    }
+    at
+}
+
+pub fn length(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+pub fn left(s: str, n: u64) -> str { s[0..bytes_of(s, n)].clone() }
+
 /// Whether all of `s` is as `pattern` says: `%` is any text, `_` any character, and `[a-c]` or `[^a-c]`
 /// one that is among them or not. Spaces that `s` has at its end besides are ignored.
 /// https://learn.microsoft.com/sql/t-sql/language-elements/like-transact-sql

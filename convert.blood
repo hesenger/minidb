@@ -39,3 +39,19 @@ fn decimal(v: minidb.row.Value, units: i64, from: u64, precision: u64, scale: u6
     if n >= limit || n <= -limit { fail wrong(v, .Decimal { precision, scale }) }
     .Decimal { units: n, scale }
 }
+
+/// `out`, which was `v`, in a text of `size` characters or an integer of `size` bits. Only a text
+/// that already was one can be cut.
+pub fn within(v: minidb.row.Value, move out: minidb.row.Value, size: u64, fixed: bool) -> minidb.row.Value fails { minidb.store.Error } {
+    if out is .Int(n) {
+        let limit: i64 = if size == 16 { 32_768 } else { 2_147_483_648 }
+        if n >= limit || n < -limit { fail .Sql("$n does not fit an integer of $size bits") }
+    }
+    let .Text(s) = out else { return out }
+    let length = minidb.texts.length(s)
+    if length > size {
+        if !(v is .Text(_)) { fail .Sql("$s does not fit $size characters") }
+        return .Text(minidb.texts.left(s, size))
+    }
+    if fixed { .Text("$s${" ".repeat(size - length)}") } else { out }
+}

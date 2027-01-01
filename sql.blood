@@ -288,11 +288,15 @@ fn Parser.column_type(mut p: Parser) -> Type fails { minidb.store.Error } {
     if p.take("text") { return .Text }
     if p.take("date") { return .Date }
     if p.take("datetime") { return .DateTime }
-    if !p.take("decimal") { fail p.fail_at("INT, TEXT, DATE, DATETIME or DECIMAL") }
-    p.expect("(")?
+    if p.take("decimal") { return p.digits()? }
+    fail p.fail_at("INT, TEXT, DATE, DATETIME or DECIMAL")
+}
+
+/// The `(p,s)` of a decimal: 18 and 0 unless it says.
+fn Parser.digits(mut p: Parser) -> Type fails { minidb.store.Error } {
+    if !p.take("(") { return .Decimal { precision: minidb.row.MAX_DIGITS, scale: 0 } }
     let precision = p.size()?
-    p.expect(",")?
-    let scale = p.size()?
+    let scale = if p.take(",") { p.size()? } else { 0 }
     p.expect(")")?
     if precision == 0 || precision > minidb.row.MAX_DIGITS || scale > precision {
         fail bad("DECIMAL takes up to ${minidb.row.MAX_DIGITS} digits, and no more decimals than digits")

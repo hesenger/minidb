@@ -177,3 +177,58 @@ test "spaces at the end count for nothing in a comparison" {
         assert all(db, "SELECT id FROM city WHERE name LIKE 'a' ESCAPE '!'") == "error: ESCAPE is not supported"
     }
 }
+
+// https://learn.microsoft.com/sql/t-sql/language-elements/case-transact-sql
+// https://learn.microsoft.com/sql/t-sql/language-elements/coalesce-transact-sql
+// https://learn.microsoft.com/sql/t-sql/functions/isnull-transact-sql
+test "case, iif, coalesce, isnull and nullif" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer minidb.store.close(move db)
+        let cases: Vec<(str, str)> = [
+            ("CASE WHEN 1 = 2 THEN 'a' WHEN 2 = 2 THEN 'b' ELSE 'c' END", "b"), ("CASE 3 WHEN 1 THEN 'a' WHEN 2 THEN 'b' END", "NULL")
+            // NULL is equal to nothing, not even to another.
+            ("CASE NULL WHEN NULL THEN 'a' ELSE 'b' END", "b"), ("IIF(NULL = 1, 'yes', 'no')", "no"), ("IIF(NOT (NULL = 1), 'yes', 'no')", "no")
+            // The type is the strongest of all the values, also of the ones not taken.
+            ("CASE WHEN 1 = 1 THEN 1 ELSE 2.50 END", "1.00"), ("COALESCE(NULL, 1, 2.5)", "1.0"), ("IIF(1 = 1, '5', 0)", "5"), ("IIF(1 = 1, 'x', 0)", "error: cannot convert x to INT")
+            // ISNULL has the type of the first.
+            ("ISNULL(NULL, 2.5)", "2.5"), ("ISNULL(NULLIF(1, 1), 2.9)", "2"), ("COALESCE(NULLIF(1, 1), 2.9)", "2.9"), ("NULLIF('a', 'a ')", "NULL"), ("NULLIF(3, 4)", "3")
+            // What is not taken is not worked out.
+            ("IIF(1 = 1, 0, 1 / 0)", "0"), ("CASE WHEN id = 1 THEN 7 ELSE id / 0 END", "7"), ("COALESCE(id, id / 0)", "1")
+            ("COALESCE(CAST(NULL AS DATE), '20260228')", "2026-02-28")
+            ("CASE WHEN 1 THEN 2 END", "error: expected a condition, found a value"), ("IIF(1 = 1, 2)", "error: iif with 2 arguments"), ("CASE END", "error: expected an expression, found END")
+        ]
+        for c in cases { assert "${c.0} = ${one(db, c.0)}" == "${c.0} = ${c.1}" }
+        assert all(db, "SELECT id, CASE WHEN units > 2 THEN 'many' WHEN units >= 0 THEN 'few' ELSE 'unknown' END FROM sale") == "1|many;2|unknown;3|few;4|few;5|many"
+        assert all(db, "SELECT id FROM sale WHERE CASE WHEN units IS NULL THEN amount ELSE units END > 5") == "2;5"
+        assert all(db, "SELECT id FROM sale WHERE ISNULL(units, 0) = 0") == "2;4"
+        assert all(db, "SELECT SUM(IIF(units > 2, amount, 0)), SUM(CASE WHEN units > 2 THEN 1 END) FROM sale") == "109.99|2"
+        assert all(db, "SELECT IIF(units > 2, 'many', 'few'), COUNT(*) FROM sale GROUP BY IIF(units > 2, 'many', 'few')") == "many|2;few|3"
+        assert all(db, "SELECT ISNULL(SUM(amount), 0) FROM sale WHERE id = 99") == "0.00"
+        assert all(db, "SELECT id FROM sale WHERE COALESCE(at, '2026-02-28 12:30') = '2026-02-28 12:30'") == "3;4"
+    }
+}
+
+// https://learn.microsoft.com/sql/t-sql/functions/cast-and-convert-transact-sql
+test "cast" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer minidb.store.close(move db)
+        let cases: Vec<(str, str)> = [
+            // To INT it cuts, and to fewer decimals it rounds.
+            ("CAST(10.6496 AS INT)", "10"), ("CAST(-10.6496 AS INT)", "-10"), ("CAST(10.6496 AS DECIMAL(10,2))", "10.65"), ("CAST(-0.125 AS DECIMAL(10, 2))", "-0.13"), ("CAST(2.5 AS DECIMAL)", "3")
+            ("CAST(7 AS DECIMAL(3,1))", "7.0"), ("CAST(100 AS DECIMAL(4,2))", "error: cannot convert 100 to DECIMAL(4,2)"), ("CAST(99.995 AS DECIMAL(4,2))", "error: cannot convert 99.995 to DECIMAL(4,2)")
+            ("CAST(' 12 ' AS INT)", "12"), ("CAST('' AS INT)", "0"), ("CAST('1.5' AS INT)", "error: cannot convert 1.5 to INT"), ("CAST('1.555' AS DECIMAL(5,2))", "1.56"), ("CAST('' AS DECIMAL(5,2))", "error: cannot convert  to DECIMAL(5,2)")
+            ("CAST(2147483648 AS INT)", "error: 2147483648 does not fit an integer of 32 bits"), ("CAST(2147483648 AS BIGINT)", "2147483648")
+            ("CAST('2026-02-28 23:59' AS DATE)", "2026-02-28"), ("CAST('20260228' AS DATETIME)", "2026-02-28 00:00:00"), ("CAST('02.28.2026' AS DATE)", "2026-02-28"), ("CAST('28.02.2026' AS DATE)", "error: cannot convert 28.02.2026 to DATE"), ("CAST(5 AS DATE)", "error: cannot convert 5 to DATE")
+            ("CAST('1969-12-31 10:00' AS DATE)", "1969-12-31"), ("CAST(CAST('2026-02-28' AS DATE) AS DATETIME2(0))", "2026-02-28 00:00:00")
+            ("CAST('abcdef' AS VARCHAR(3))", "abc"), ("CAST('é1234567890123456789012345678901' AS NVARCHAR)", "é12345678901234567890123456789"), ("CAST(12.50 AS VARCHAR(5))", "12.50"), ("CAST(12.50 AS VARCHAR(4))", "error: 12.50 does not fit 4 characters")
+            ("CAST(1 AS CHAR(3)) + '|'", "1  |"), ("CAST('x' AS NVARCHAR(MAX))", "x"), ("CAST(NULL AS DATE)", "NULL"), ("CAST(1 AS FLOAT)", "error: type float is not supported"), ("CAST(1 AS BIT)", "error: type bit is not supported")
+        ]
+        for c in cases { assert "${c.0} = ${one(db, c.0)}" == "${c.0} = ${c.1}" }
+        assert all(db, "SELECT id FROM sale WHERE CAST(at AS DATE) = '2026-01-31'") == "1"
+        assert all(db, "SELECT CAST(at AS DATE), COUNT(*) FROM sale WHERE at IS NOT NULL GROUP BY CAST(at AS DATE) ORDER BY CAST(at AS DATE)") == "2024-02-29|1;2026-01-31|1;2026-02-01|1;2026-02-28|1"
+        assert all(db, "SELECT amount * CAST(? AS DECIMAL(4,3)) FROM sale WHERE id = 1", [.Text("0.075")]) == "0.75000"
+        assert all(db, "SELECT CAST(? AS NVARCHAR(50)) FROM city WHERE id = 1", [.Text("x")]) == "x"
+    }
+}

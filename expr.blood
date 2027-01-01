@@ -25,6 +25,9 @@ pub fn is_condition(e: minidb.sql.Expr) -> bool {
 
 fn is_null(e: minidb.sql.Expr) -> bool { if e.what is .Value(v) { v is .Null } else { false } }
 
+/// The word `NULL`, which has no type. A `NULL` that was worked out has one.
+fn is_plain_null(source: minidb.sql.Expr) -> bool { source.what == .Value(.Null) }
+
 /// Of two types, the one that SQL Server converts the other to.
 fn stronger(a: minidb.sql.Type, b: minidb.sql.Type) -> minidb.sql.Type {
     if a is .Decimal { precision: p, scale: s } {
@@ -82,6 +85,26 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
             let kind = a.kind
             make(.Negate, [move a], kind)
         }
+        .Case => b.cases(e)?
+        .Coalesce => {
+            let args = b.unified(e.args)?
+            let kind = args[0].kind
+            make(.Coalesce, move args, kind)
+        }
+        .Isnull => {
+            let a = b.value(e.args[0])?
+            let c = b.param(e.args[1], a.kind)?
+            if is_plain_null(e.args[0]) { a.kind = c.kind }
+            let kind = a.kind
+            make(.Isnull, [move a, converted(move c, kind)], kind)
+        }
+        .Convert { .. } => {
+            let a = if e.args[0].what is .Param { n, v } {
+                b.seen(n, e.kind)
+                constant(v.clone(), type_of(v))
+            } else { b.value(e.args[0])? }
+            make(e.what.clone(), [move a], e.kind)
+        }
         .Total(total) => b.total(e, total)?
         .And | .Or | .Not => {
             let args: Vec<minidb.sql.Expr> = []
@@ -119,7 +142,7 @@ fn Binder.alike(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr>
     for e in es {
         if e.what is .Param { .. } { ready.push(.None); continue }
         let a = b.value(e)?
-        if !is_null(a) { kind = .Some(if kind is .Some(k) { stronger(k, a.kind) } else { a.kind }) }
+        if !is_plain_null(e) { kind = .Some(if kind is .Some(k) { stronger(k, a.kind) } else { a.kind }) }
         ready.push(.Some(move a))
     }
     let out: Vec<minidb.sql.Expr> = []
@@ -127,17 +150,40 @@ fn Binder.alike(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr>
         let a = if ready[i] is .Some(a) { a.clone() } else { b.param(es[i], kind ?? .Text)? }
         if kind is .Some(k) {
             // A text among numbers or dates is one of them.
-            if is_null(a) { a.kind = k } else if a.kind is .Text && !(k is .Text) { a = converted(move a, k) }
+            if is_plain_null(es[i]) { a.kind = k } else if a.kind is .Text && !(k is .Text) { a = converted(move a, k) }
         }
         out.push(move a)
     }
     out
 }
 
+/// `alike`, and all of the same type.
+fn Binder.unified(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr> fails { minidb.store.Error } {
+    let args = b.alike(es)?
+    let kind: Option<minidb.sql.Type> = .None
+    for i in 0..args.len() { if !is_plain_null(es[i]) { kind = .Some(if kind is .Some(k) { stronger(k, args[i].kind) } else { args[i].kind }) } }
+    [converted(a.clone(), kind ?? a.kind) for a in args]
+}
+
+/// The conditions stay where they are and the values get one type.
+fn Binder.cases(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+    let args: Vec<minidb.sql.Expr> = []
+    let values: Vec<minidb.sql.Expr> = []
+    for i in 0..e.args.len() {
+        if i % 2 == 1 || i + 1 == e.args.len() { values.push(e.args[i].clone()) }
+    }
+    values = b.unified(values)?
+    let kind = values[0].kind
+    for i in 0..e.args.len() {
+        args.push(if i % 2 == 0 && i + 1 < e.args.len() { b.condition(e.args[i])? } else { values[i / 2].clone() })
+    }
+    make(.Case, move args, kind)
+}
+
 /// `e` as a value of type `kind`.
 fn converted(move e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr {
     if e.kind == kind { return e }
-    folded(make(.Convert, [move e], kind))
+    folded(make(.Convert { size: 0, fixed: false }, [move e], kind))
 }
 
 fn Binder.total(mut b: Binder, e: minidb.sql.Expr, total: minidb.sql.Total) -> minidb.sql.Expr fails { minidb.store.Error } {
@@ -321,7 +367,26 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
             (.Text(a), .Text(b)) => .Text("$a$b")
             _ => .Null
         }
-        .Convert => minidb.convert.to(value(e.args[0], row)?, e.kind)?
+        .Case => {
+            let i: u64 = 0
+            while i + 1 < e.args.len() {
+                if truth(e.args[i], row)? == .Some(true) { return value(e.args[i + 1], row)? }
+                i += 2
+            }
+            if i < e.args.len() { value(e.args[i], row)? } else { .Null }
+        }
+        .Coalesce | .Isnull => {
+            for a in e.args {
+                let v = value(a, row)?
+                if !(v is .Null) { return v }
+            }
+            .Null
+        }
+        .Convert { size, fixed } => {
+            let v = value(e.args[0], row)?
+            let out = minidb.convert.to(v, e.kind)?
+            if size == 0 { out } else { minidb.convert.within(v, move out, size, fixed)? }
+        }
         _ => fail not_ready()
     }
 }
