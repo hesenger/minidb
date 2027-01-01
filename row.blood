@@ -77,7 +77,8 @@ pub fn decode(bytes: [u8], columns: Vec<minidb.sql.Column>, needed: Vec<bool>) -
     out
 }
 
-fn power(n: u64) -> i64 {
+/// 10^n, for up to 18.
+pub fn power(n: u64) -> i64 {
     let out: i64 = 1
     for _ in 0..n { out *= 10 }
     out

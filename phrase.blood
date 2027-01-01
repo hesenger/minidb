@@ -1,0 +1,209 @@
+/// Expressions: what they are made of and how they are read.
+namespace minidb.sql
+
+@derive(Copy, Eq)
+pub enum Total { Count, Sum, Min, Max }
+
+/// What an expression does with its arguments. `minidb.expr` turns the ones that the parser makes
+/// into the ones that can be evaluated.
+@derive(Eq)
+pub enum What {
+    /// From the parser only: a name and a parameter, which is `NULL` until its value is known.
+    Name { c: ColumnRef }
+    Param { n: u64, v: minidb.row.Value }
+
+    Value { v: minidb.row.Value }
+    Add, Subtract, Multiply, Divide, Modulo, Negate
+    /// Without an argument it is `COUNT(*)`.
+    Total { total: Total }
+
+    // The ones below are conditions: true, false or unknown.
+    And, Or, Not
+    Compare { op: Op }
+    IsNull
+    /// Whether the first argument is among the others.
+    In
+
+    // And these are only made by `minidb.expr`.
+    /// To the type of the expression.
+    Convert
+    /// By its place in the joined row.
+    Column { at: u64 }
+    /// `.None` is unknown.
+    Known { truth: Option<bool> }
+    /// A column compared with what it would keep in its cell.
+    Cell { op: Op, cell: i64 }
+    /// Whether a column is among cells, which are in order. `unknown` is whether the list had a `NULL`.
+    Among { cells: Vec<i64>, unknown: bool }
+}
+
+@derive(Eq)
+pub struct Expr {
+    pub what: What
+    pub args: Vec<Expr>
+    /// The type of its value, which only `minidb.expr` knows. Conditions have none.
+    pub kind: Type = .Int
+}
+
+pub fn expr(move what: What, move args: Vec<Expr>) -> Expr { Expr { what: move what, args: move args } }
+
+/// Each level takes some of the stack of the thread, when it is read and when it is evaluated.
+const MAX_DEPTH: u64 = 200
+
+fn Parser.deeper(mut p: Parser) fails { minidb.store.Error } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail bad("the expression has more than $MAX_DEPTH levels") }
+}
+
+/// A value or a condition, whatever comes.
+fn Parser.expr(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    let depth = p.depth
+    p.deeper()?
+    let parts: Vec<Expr> = [p.all_of()?]
+    while p.take("or") { parts.push(p.all_of()?) }
+    p.depth = depth
+    joined(.Or, move parts)
+}
+
+fn joined(move what: What, move parts: Vec<Expr>) -> Expr {
+    if parts.len() == 1 { parts[0].clone() } else { expr(move what, move parts) }
+}
+
+fn Parser.all_of(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    let parts: Vec<Expr> = [p.negation()?]
+    while p.take("and") { parts.push(p.negation()?) }
+    joined(.And, move parts)
+}
+
+fn Parser.negation(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    if !p.take("not") { return p.comparison()? }
+    p.deeper()?
+    let a = p.negation()?
+    p.depth -= 1
+    expr(.Not, [move a])
+}
+
+fn Parser.comparison(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    let a = p.sum()?
+    if p.take("is") {
+        let negated = p.take("not")
+        p.expect("null")?
+        return negate(negated, expr(.IsNull, [move a]))
+    }
+    let negated = p.take("not")
+    if p.take("in") {
+        p.expect("(")?
+        let args: Vec<Expr> = [move a]
+        while true {
+            args.push(p.sum()?)
+            if !p.take(",") { break }
+        }
+        p.expect(")")?
+        return negate(negated, expr(.In, move args))
+    }
+    if p.take("between") {
+        let low = p.sum()?
+        p.expect("and")?
+        let high = p.sum()?
+        let above = expr(.Compare(.Ge), [a.clone(), move low])
+        return negate(negated, expr(.And, [move above, expr(.Compare(.Le), [move a, move high])]))
+    }
+    if negated { fail p.fail_at("IN or BETWEEN") }
+    if p.op() is .Some(op) { return expr(.Compare(op), [move a, p.sum()?]) }
+    a
+}
+
+fn negate(negated: bool, move e: Expr) -> Expr { if negated { expr(.Not, [move e]) } else { e } }
+
+fn Parser.op(mut p: Parser) -> Option<Op> {
+    if p.take("=") { return .Some(.Eq) }
+    if p.take("!=") || p.take("<>") { return .Some(.Ne) }
+    if p.take("<=") { return .Some(.Le) }
+    if p.take("<") { return .Some(.Lt) }
+    if p.take(">=") { return .Some(.Ge) }
+    if p.take(">") { return .Some(.Gt) }
+    .None
+}
+
+fn Parser.sum(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    let depth = p.depth
+    let a = p.product()?
+    while true {
+        let what: What = if p.take("+") { .Add } else if p.take("-") { .Subtract } else { break }
+        p.deeper()?
+        a = expr(move what, [move a, p.product()?])
+    }
+    p.depth = depth
+    a
+}
+
+fn Parser.product(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    let depth = p.depth
+    let a = p.signed()?
+    while true {
+        let what: What = if p.take("*") { .Multiply } else if p.take("/") { .Divide } else if p.take("%") { .Modulo } else { break }
+        p.deeper()?
+        a = expr(move what, [move a, p.signed()?])
+    }
+    p.depth = depth
+    a
+}
+
+fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    if p.peek() == .Symbol("-") && !(p.tokens[p.at + 1] is .Number(_)) {
+        p.at += 1
+        p.deeper()?
+        let a = p.signed()?
+        p.depth -= 1
+        return expr(.Negate, [move a])
+    }
+    if p.take("(") {
+        let a = p.expr()?
+        p.expect(")")?
+        return a
+    }
+    if p.peek() is .Word(s) {
+        if !std.text.eq_ignore_ascii_case(s, "null") { return p.named(s)? }
+    }
+    if p.parameter()? is .Some(n) {
+        return expr(.Param { n, v: if p.preparing { .Null } else { p.given(n)? } }, [])
+    }
+    expr(.Value(p.literal()?), [])
+}
+
+/// What begins with a word: a column or a function.
+fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
+    if is_reserved(word) { fail p.fail_at("an expression") }
+    if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
+    let name = p.name()?
+    p.expect("(")?
+    let total = total_named(name) ?? fail bad("no function $name")
+    if total == .Count && p.take("*") {
+        p.expect(")")?
+        return expr(.Total(total), [])
+    }
+    let of = p.expr()?
+    p.expect(")")?
+    expr(.Total(total), [move of])
+}
+
+fn total_named(s: str) -> Option<Total> {
+    match s {
+        "count" => .Some(.Count)
+        "sum" => .Some(.Sum)
+        "min" => .Some(.Min)
+        "max" => .Some(.Max)
+        _ => .None
+    }
+}
+
+/// Words that are not names, so that what is missing or not supported is noticed where it is.
+fn is_reserved(word: str) -> bool {
+    match std.text.ascii_lower_str(word) {
+        "select" | "from" | "where" | "group" | "having" | "order" | "by" | "limit" | "option" | "union" | "except" | "intersect" => true
+        "join" | "inner" | "left" | "right" | "full" | "outer" | "cross" | "on" | "as" | "with" | "for" | "over" | "into" => true
+        "and" | "or" | "not" | "in" | "is" | "null" | "like" | "between" | "exists" | "case" | "when" | "then" | "else" | "end" => true
+        "asc" | "desc" | "distinct" | "top" => true
+        _ => false
+    }
+}

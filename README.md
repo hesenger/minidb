@@ -59,6 +59,7 @@ This is not finished: when the first one fails, the second does not take its pla
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
 - `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
 - `SELECT` with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `COUNT`, `SUM`, `MIN`, `MAX`, `ORDER BY`, `LIMIT`
+- Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `IS NULL`. In `INSERT` and `SET` there are only plain values
 - Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `DATETIME` (whole seconds without a time zone: a fraction is cut, towards the past), `TEXT`, and `PRIMARY KEY` on one column
 - Parameters `?` and `$1`
 
@@ -80,8 +81,10 @@ Not there yet: indexes, `ALTER TABLE`, users.
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
 - `keys.blood`: a cuckoo filter that tells most new primary keys without reading the table
 - `databases.blood`, `server.blood`, `queue.blood`, `wire.blood`: the server
+- `phrase.blood`, `expr.blood`: expressions, as they are read and as they are worked out. What is known before the first row is worked out once
+- `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
-- `sql.blood`, `filter.blood`, `report.blood`: the parser, `WHERE` and totals
+- `sql.blood`, `plan.blood`, `filter.blood`, `report.blood`: the parser, what a `SELECT` has to do, `WHERE` and totals
 
 Joined tables, except the first, and groups are held in memory without a limit.
 

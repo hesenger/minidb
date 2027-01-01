@@ -1,25 +1,11 @@
-/// `WHERE` over rows: columns resolved to positions and literals converted to the column's type.
+/// The tables of a statement, and its conditions as what is tested in each row.
 namespace minidb.filter
 
 /// A table taking part in a statement. Its columns start at `offset` in the joined row.
 pub struct Source { pub alias: str, pub columns: Vec<minidb.sql.Column>, pub offset: u64 }
 
-enum Test {
-    And { a: u64, b: u64 }
-    Or { a: u64, b: u64 }
-    Not { a: u64 }
-    Compare { column: u64, op: minidb.sql.Op, value: minidb.row.Value }
-    /// The value is what the column would keep in its cell.
-    CompareCell { column: u64, op: minidb.sql.Op, cell: i64 }
-    CompareColumns { column: u64, op: minidb.sql.Op, other: u64 }
-    IsNull { column: u64 }
-    In { column: u64, values: Vec<minidb.row.Value> }
-    /// The same over cells, in order. `unknown` is whether the list has a `NULL`.
-    InCells { column: u64, cells: Vec<i64>, unknown: bool }
-}
-
-/// A row passes when every one of `roots` is true.
-pub struct Filter { priv tests: Vec<Test>, pub roots: Vec<u64> }
+/// A row passes when every one of these conditions is true.
+pub struct Filter { pub parts: Vec<minidb.sql.Expr> }
 
 /// The position of a column in the joined row.
 pub fn resolve(scope: Vec<Source>, c: minidb.sql.ColumnRef) -> u64 fails { minidb.store.Error } {
@@ -49,223 +35,67 @@ pub fn column_at(scope: Vec<Source>, column: u64) -> minidb.sql.Column {
     scope[s].columns[column - scope[s].offset].clone()
 }
 
-/// Two columns can be compared when both are numbers or have the same type.
-pub fn check_pair(scope: Vec<Source>, a: u64, b: u64) fails { minidb.store.Error } {
-    let x = column_at(scope, a)
-    let y = column_at(scope, b)
-    let numbers = x.kind is .Int | .Decimal { .. } && y.kind is .Int | .Decimal { .. }
-    if !numbers && x.kind != y.kind { fail .Sql("cannot compare ${x.name} with ${y.name}") }
+/// The conditions of a `WHERE`.
+pub fn bind(scope: Vec<Source>, conds: Option<minidb.sql.Expr>) -> Filter fails { minidb.store.Error } {
+    let .Some(e) = conds else { return Filter { parts: [] } }
+    let b = minidb.expr.binder(scope, "WHERE")
+    Filter { parts: minidb.expr.parts(b.condition(e)?) }
 }
 
-fn literal(scope: Vec<Source>, column: u64, v: minidb.row.Value) -> minidb.row.Value fails { minidb.store.Error } {
-    let c = column_at(scope, column)
-    minidb.row.for_compare(v, c.kind) ?? fail .Sql("wrong type for column ${c.name}")
-}
-
-/// Compares cells when the column could hold the value exactly, and values otherwise.
-fn against(scope: Vec<Source>, column: u64, op: minidb.sql.Op, value: minidb.row.Value) -> Test {
-    match minidb.row.for_store(value, column_at(scope, column).kind) {
-        .Some(.Int(n)) => .CompareCell { column, op, cell: n }
-        .Some(.Date(days)) => .CompareCell { column, op, cell: days }
-        .Some(.DateTime(seconds)) => .CompareCell { column, op, cell: seconds }
-        .Some(.Decimal { units, .. }) => .CompareCell { column, op, cell: units }
-        _ => .Compare { column, op, value: value.clone() }
-    }
-}
-
-/// `IN` over what the column would keep in its cell.
-fn among(scope: Vec<Source>, column: u64, values: Vec<minidb.row.Value>) -> Test {
-    let cells: Vec<i64> = []
-    let unknown = false
-    for v in values {
-        match minidb.row.for_store(v, column_at(scope, column).kind) {
-            .Some(.Int(n)) => cells.push(n)
-            .Some(.Date(days)) => cells.push(days)
-            .Some(.DateTime(seconds)) => cells.push(seconds)
-            .Some(.Decimal { units, .. }) => cells.push(units)
-            .Some(.Null) => unknown = true
-            // No row can have a value the column cannot hold.
-            _ => {}
+/// Whether a condition can be a gate: nothing in it reads a text or compares two columns.
+pub fn is_gate(e: minidb.sql.Expr) -> bool {
+    match e.what {
+        .And | .Or | .Not => {
+            for a in e.args { if !is_gate(a) { return false } }
+            true
         }
-    }
-    cells.sort()
-    .InCells { column, cells: move cells, unknown }
-}
-
-pub fn bind(scope: Vec<Source>, conds: Vec<minidb.sql.Cond>) -> Filter fails { minidb.store.Error } {
-    let tests: Vec<Test> = []
-    for c in conds {
-        let t: Test = match c {
-            .And { a, b } => .And { a, b }
-            .Or { a, b } => .Or { a, b }
-            .Not(a) => .Not(a)
-            .IsNull(column) => .IsNull(resolve(scope, column)?)
-            .In { column, values } => {
-                let at = resolve(scope, column)?
-                let list: Vec<minidb.row.Value> = []
-                for v in values { list.push(literal(scope, at, v)?) }
-                if column_at(scope, at).kind is .Text { .In { column: at, values: move list } } else { among(scope, at, list) }
-            }
-            .Compare { column, op, to } => {
-                let at = resolve(scope, column)?
-                match to {
-                    .Value(v) => against(scope, at, op, literal(scope, at, v)?)
-                    .Column(other) => {
-                        let b = resolve(scope, other)?
-                        check_pair(scope, at, b)?
-                        .CompareColumns { column: at, op, other: b }
-                    }
-                }
-            }
-        }
-        tests.push(move t)
-    }
-    let f = Filter { tests: move tests, roots: [] }
-    // The parts joined by AND at the top become separate roots, so each can run where it is cheapest.
-    let open: Vec<u64> = []
-    if f.tests.len() > 0 { open.push(f.tests.len() - 1) }
-    while (try open.pop()).ok() is .Some(i) {
-        match f.tests[i] {
-            .And { a, b } => { open.push(b); open.push(a) }
-            _ => f.roots.push(i)
-        }
-    }
-    f
-}
-
-/// Whether the test at `i` can be a gate: nothing under it reads a text or compares two columns.
-pub fn Filter.is_gate(f: Filter, i: u64) -> bool {
-    match f.tests[i] {
-        .And { a, b } | .Or { a, b } => f.is_gate(a) && f.is_gate(b)
-        .Not(a) => f.is_gate(a)
-        .CompareCell { .. } | .InCells { .. } | .IsNull(_) => true
+        .IsNull => e.args[0].what is .Column(_)
+        .Cell { .. } | .Among { .. } => true
         _ => false
     }
 }
 
-/// Takes out the roots that can be gates of a table, whose columns start at `offset`.
-pub fn Filter.take_gates(mut f: Filter, columns: Vec<minidb.sql.Column>, offset: u64) -> minidb.gates.Gates fails { minidb.store.Error } {
+/// Takes out the conditions that can be gates of a table with these columns.
+pub fn Filter.take_gates(mut f: Filter, columns: Vec<minidb.sql.Column>) -> minidb.gates.Gates fails { minidb.store.Error } {
     let gates = minidb.gates.new()
-    let others: Vec<u64> = []
-    for r in f.roots {
-        if f.is_gate(r) {
-            let check = f.check(mut gates, r, columns, offset, true)?
-            gates.require(check)
-        } else { others.push(r) }
+    let others: Vec<minidb.sql.Expr> = []
+    for e in f.parts {
+        if is_gate(e) {
+            let c = check(mut gates, e, columns, true)?
+            gates.require(c)
+        } else { others.push(e.clone()) }
     }
-    f.roots = move others
+    f.parts = move others
     gates
 }
 
-/// Adds to `gates` a check of whether the test at `i` is true, or, without `wanted`, false.
-fn Filter.check(f: Filter, mut gates: minidb.gates.Gates, i: u64, columns: Vec<minidb.sql.Column>, offset: u64, wanted: bool) -> u64 fails { minidb.store.Error } {
-    let c: minidb.gates.Check = match f.tests[i] {
-        .CompareCell { column, op, cell } => .Range(minidb.gates.Range {
-            spot: minidb.gates.spot(columns, column - offset), cell,
-            below: holds(op, .Less) == wanted, equal: holds(op, .Equal) == wanted, above: holds(op, .Greater) == wanted,
+/// Adds to `gates` a check of whether `e` is true, or, without `wanted`, false.
+fn check(mut gates: minidb.gates.Gates, e: minidb.sql.Expr, columns: Vec<minidb.sql.Column>, wanted: bool) -> u64 fails { minidb.store.Error } {
+    let spot = minidb.gates.spot(columns, if e.args[0].what is .Column(at) { at } else { 0 })
+    let c: minidb.gates.Check = match e.what {
+        .Cell { op, cell } => .Range(minidb.gates.Range {
+            spot: move spot, cell,
+            below: minidb.expr.holds(op, .Less) == wanted, equal: minidb.expr.holds(op, .Equal) == wanted, above: minidb.expr.holds(op, .Greater) == wanted,
         })
-        .InCells { column, cells, unknown } => {
-            let spot = minidb.gates.spot(columns, column - offset)
-            // Nothing is certainly out of a list that has a `NULL`.
-            if unknown && !wanted { .Range(minidb.gates.Range { spot, cell: 0, below: false, equal: false, above: false }) } else { .In { spot, cells: cells.clone(), wanted } }
-        }
-        .IsNull(column) => .Null { spot: minidb.gates.spot(columns, column - offset), wanted }
-        .Not(a) => return f.check(mut gates, a, columns, offset, !wanted)?
-        .And { a, b } => {
-            let x = f.check(mut gates, a, columns, offset, wanted)?
-            let y = f.check(mut gates, b, columns, offset, wanted)?
-            if wanted { .Both { a: x, b: y } } else { .Either { a: x, b: y } }
-        }
-        .Or { a, b } => {
-            let x = f.check(mut gates, a, columns, offset, wanted)?
-            let y = f.check(mut gates, b, columns, offset, wanted)?
-            if wanted { .Either { a: x, b: y } } else { .Both { a: x, b: y } }
+        // Nothing is certainly out of a list that has a `NULL`.
+        .Among { cells, unknown } => if unknown && !wanted { .Range(minidb.gates.Range { spot: move spot, cell: 0, below: false, equal: false, above: false }) } else { .In { spot: move spot, cells: cells.clone(), wanted } }
+        .IsNull => .Null { spot: move spot, wanted }
+        .Not => return check(mut gates, e.args[0], columns, !wanted)?
+        .And | .Or => {
+            let all = (e.what is .And) == wanted
+            let last = check(mut gates, e.args[0], columns, wanted)?
+            for i in 1..e.args.len() {
+                let next = check(mut gates, e.args[i], columns, wanted)?
+                last = gates.check(if all { .Both { a: last, b: next } } else { .Either { a: last, b: next } })
+            }
+            return last
         }
         _ => fail .Sql("this condition needs the whole row")
     }
     gates.check(move c)
 }
 
-/// Every column the test at `root` reads.
-pub fn Filter.columns(f: Filter, root: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let open: Vec<u64> = [root]
-    while (try open.pop()).ok() is .Some(i) {
-        match f.tests[i] {
-            .And { a, b } | .Or { a, b } => { open.push(a); open.push(b) }
-            .Not(a) => open.push(a)
-            .Compare { column, .. } => out.push(column)
-            .CompareCell { column, .. } => out.push(column)
-            .IsNull(column) => out.push(column)
-            .In { column, .. } => out.push(column)
-            .InCells { column, .. } => out.push(column)
-            .CompareColumns { column, other, .. } => { out.push(column); out.push(other) }
-        }
-    }
-    out
-}
-
-fn holds(op: minidb.sql.Op, order: Ordering) -> bool {
-    match op {
-        .Eq => order is .Equal
-        .Ne => !(order is .Equal)
-        .Lt => order is .Less
-        .Le => !(order is .Greater)
-        .Gt => order is .Greater
-        .Ge => !(order is .Less)
-    }
-}
-
-fn compared(op: minidb.sql.Op, order: Option<Ordering>) -> Option<bool> {
-    if order is .Some(o) { .Some(holds(op, o)) } else { .None }
-}
-
-/// SQL's three values: `.None` is unknown, which any comparison with `NULL` gives.
-/// `row` holds the columns from `offset` on.
-fn Filter.test(f: Filter, i: u64, row: minidb.cells.Row, offset: u64) -> Option<bool> fails { minidb.store.Error } {
-    match f.tests[i] {
-        .CompareCell { column, op, cell } => {
-            if row.is_null(column - offset) { return .None }
-            .Some(holds(op, row.cell(column - offset).cmp(cell)))
-        }
-        .Compare { column, op, value } => compared(op, row.compare(column - offset, value)?)
-        .CompareColumns { column, op, other } => compared(op, row.compare(column - offset, row.value(other - offset)?)?)
-        .IsNull(column) => .Some(row.is_null(column - offset))
-        .In { column, values } => {
-            let unknown = false
-            for v in values {
-                match row.compare(column - offset, v)? {
-                    .Some(o) => if o is .Equal { return .Some(true) }
-                    .None => unknown = true
-                }
-            }
-            if unknown { .None } else { .Some(false) }
-        }
-        .InCells { column, cells, unknown } => {
-            if row.is_null(column - offset) { return .None }
-            if minidb.gates.has(cells, row.cell(column - offset)) { return .Some(true) }
-            if unknown { .None } else { .Some(false) }
-        }
-        .Not(a) => if f.test(a, row, offset)? is .Some(x) { .Some(!x) } else { .None }
-        .And { a, b } => {
-            let x = f.test(a, row, offset)?
-            if x == .Some(false) { return x }
-            let y = f.test(b, row, offset)?
-            if y == .Some(false) || x is .Some(_) { y } else { .None }
-        }
-        .Or { a, b } => {
-            let x = f.test(a, row, offset)?
-            if x == .Some(true) { return x }
-            let y = f.test(b, row, offset)?
-            if y == .Some(true) || x is .Some(_) { y } else { .None }
-        }
-    }
-}
-
-pub fn Filter.passes(f: Filter, row: minidb.cells.Row, offset: u64) -> bool fails { minidb.store.Error } {
-    for r in f.roots { if f.test(r, row, offset)? != .Some(true) { return false } }
+pub fn Filter.passes(f: Filter, row: minidb.cells.Row) -> bool fails { minidb.store.Error } {
+    for e in f.parts { if minidb.expr.truth(e, row)? != .Some(true) { return false } }
     true
 }
-
-/// The same tests with only these roots.
-pub fn Filter.only(f: Filter, move roots: Vec<u64>) -> Filter { Filter { tests: f.tests.clone(), roots: move roots } }

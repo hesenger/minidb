@@ -60,3 +60,34 @@ func TestDatesWithTime(t *testing.T) {
 	expect(t, c, "2;1", "SELECT id FROM sale ORDER BY at")
 	expect(t, c, "1", "SELECT id FROM sale WHERE at BETWEEN $1 AND $2", "2026-01-31", "2026-02-01")
 }
+
+// shop is a database with some customers and their sales.
+func shop(t *testing.T) *pgx.Conn {
+	t.Helper()
+	c := fresh(t).on(t, "x")
+	for _, q := range []string{
+		"CREATE TABLE customer (id INT, name TEXT, since DATE)",
+		"INSERT INTO customer VALUES (1, 'Ann', '2020-02-29'), (2, 'Bob', '2021-12-31'), (3, 'Cid', NULL)",
+		"CREATE TABLE sale (id INT, customer INT, at DATETIME, amount DECIMAL(10,2), units INT)",
+		`INSERT INTO sale VALUES (1, 1, '2026-01-31 23:59:59', 10.00, 3), (2, 1, '2026-02-01', 20.55, NULL),
+			(3, 2, '2026-02-28 12:30:00', -5.00, 2), (4, 3, NULL, 0.01, 0)`,
+	} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
+func TestExpressions(t *testing.T) {
+	c := shop(t)
+	expect(t, c, "1|20.00|7;2|41.10|<nil>", "SELECT id, amount * 2, units + $1 FROM sale WHERE ($2 = 0 OR customer = $2) ORDER BY id", 4, 1)
+	expect(t, c, "1;2;3;4", "SELECT id FROM sale WHERE ($1 = 0 OR customer = $1)", 0)
+	day := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	expect(t, c, "1;2", "SELECT id FROM sale WHERE at BETWEEN $1 AND $2", day.AddDate(0, 0, -1), day)
+	// The server goes on after a failure while it answers.
+	if _, err := c.Exec(ctx, "SELECT 1 / units FROM sale"); code(err) != "42000" {
+		t.Errorf("division by zero: %v", err)
+	}
+	expect(t, c, "3", "SELECT COUNT(*) FROM customer")
+}

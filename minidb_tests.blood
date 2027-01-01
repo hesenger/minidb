@@ -117,7 +117,7 @@ test "dates and decimals are exact" {
         assert exec_error(mut db, "INSERT INTO f (price) VALUES (100000000)") == "100000000 does not fit column price"
         assert exec_error(mut db, "INSERT INTO f (due) VALUES ('2026-02-29')") == "2026-02-29 does not fit column due"
         assert exec_error(mut db, "INSERT INTO f (id) VALUES (1.5)") == "1.5 does not fit column id"
-        assert exec_error(mut db, "DELETE FROM f WHERE due > 5") == "wrong type for column due"
+        assert exec_error(mut db, "DELETE FROM f WHERE due > 5") == "cannot compare DATE with INT"
     }
 }
 
@@ -239,7 +239,7 @@ test "totals, groups, order and limit" {
         let failures = ["SELECT id, SUM(price) FROM f", "SELECT SUM(team) FROM f", "SELECT AVG(id) FROM f"]
         let messages: Vec<str> = []
         for q in failures { messages.push(try { all(db, q)? } catch { minidb.store.Error.Sql(m) => m.clone(), _ => "other" }) }
-        assert std.text.join(messages, ";") == "column id must be in GROUP BY;cannot SUM team;no function avg"
+        assert std.text.join(messages, ";") == "column id must be in GROUP BY;cannot SUM TEXT;no function avg"
         run(mut db, "CREATE TABLE big (n INT)")?
         run(mut db, "INSERT INTO big VALUES (9223372036854775807), (1)")?
         assert try { all(db, "SELECT SUM(n) FROM big")? } catch { minidb.store.Error.Sql(m) => m, _ => "other" } == "SUM is too large"
@@ -247,7 +247,7 @@ test "totals, groups, order and limit" {
 }
 
 test "the parser refuses what it does not know" {
-    assert sql_error("SELECT * FROM a WHERE") == "expected a name, found end of statement"
+    assert sql_error("SELECT * FROM a WHERE") == "expected a value, found end of statement"
     assert sql_error("SELECT * FROM a; DROP TABLE a") == "expected end of statement, found DROP"
     assert sql_error("INSERT INTO a VALUES ('x") == "unclosed text"
     assert sql_error("SELECT * FROM a WHERE id = 99999999999999999999") == "99999999999999999999 has too many digits"

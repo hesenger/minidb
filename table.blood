@@ -15,8 +15,6 @@ struct Scan {
     /// The conditions tested before reading a row, and the others.
     gates: minidb.gates.Gates
     filter: minidb.filter.Filter
-    /// Where the table's columns start in the joined row the filter was bound to.
-    offset: u64
     /// Whether the rows found stay in `row`, instead of only the ones of the last page.
     keep: bool
     row: minidb.cells.Row
@@ -42,6 +40,8 @@ struct Side {
     before: Vec<u64>
     own: Vec<u64>
     left: bool
+    /// What else `ON` asks of the tables so far.
+    also: minidb.filter.Filter
     /// The first row for each hash, and the next one after each row, or `NONE`.
     heads: Vec<u64>
     after: Vec<u64>
@@ -56,22 +56,22 @@ struct Joined {
     /// What could not be tested before joining.
     rest: minidb.filter.Filter
     started: bool
-    /// Columns answered.
-    picked: Vec<u64>
 }
 
-/// How far a `SELECT` with an `ORDER BY` or totals got.
+/// How far a `SELECT` with an `ORDER BY` got.
 @derive(Copy, Eq)
-enum Stage { Streaming, Totals, Unsorted, Sorted }
+enum Stage { Streaming, Unsorted, Sorted }
 
 /// The rows of a `SELECT`, read as `next` is called. `close` it at the end.
 pub linear struct Rows {
     priv source: Joined
+    /// With `grouped`, all the groups, already complete.
+    priv grouped: bool
+    priv groups: minidb.report.Groups
+    /// Over the joined row or over the one of a group: what is answered and then what it is sorted by.
+    priv shape: minidb.plan.Shape
     priv stage: Stage
-    /// The answer when it has totals, and the next row of it.
-    priv totals: Vec<Vec<minidb.row.Value>>
-    priv at: u64
-    /// Unused when `Streaming` or `Totals`.
+    /// Unused when `Streaming`.
     priv sorter: minidb.sort.Sorter
     /// Rows still allowed by `LIMIT`.
     priv left: u64
@@ -99,7 +99,7 @@ fn find_table(db: minidb.store.Db, name: str) -> Option<Table> needs { std.sys.F
     let cat = catalog()
     if name == cat.name { return .Some(move cat) }
     if minidb.status.columns(name) is .Some(columns) { return .Some(Table { name: name.clone(), columns: columns.clone(), first: STATUS }) }
-    let scan = start_scan(db, cat, everything(cat)?, all_columns(cat), 0)?
+    let scan = start_scan(db, cat, everything(), all_columns(cat))?
     while next_match(db, mut scan)? is .Some(_) {
         let values = scan.row.values()?
         match (values[0], values[1], values[2]) {
@@ -141,18 +141,18 @@ fn scope_of(t: Table) -> Vec<minidb.filter.Source> {
     [minidb.filter.Source { alias: t.name.clone(), columns: t.columns.clone(), offset: 0 }]
 }
 
-fn everything(t: Table) -> minidb.filter.Filter fails { minidb.store.Error } { minidb.filter.bind(scope_of(t), [])? }
+fn everything() -> minidb.filter.Filter { minidb.filter.Filter { parts: [] } }
 
 fn all_columns(t: Table) -> Vec<bool> { Vec.filled(t.columns.len(), true) }
 
-/// `needed` can leave out the columns that only gates use.
-fn start_scan(db: minidb.store.Db, t: Table, move conds: minidb.filter.Filter, move needed: Vec<bool>, offset: u64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+/// The conditions are over the columns of this table alone. `needed` can leave out the columns that only gates use.
+fn start_scan(db: minidb.store.Db, t: Table, move conds: minidb.filter.Filter, move needed: Vec<bool>) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let filter = move conds
-    let gates = filter.take_gates(t.columns, offset)?
+    let gates = filter.take_gates(t.columns)?
     let own = db.tx.find(t.first)
     let added = if own is .Some(i) { db.tx.tables[i].added.len() } else { 0 }
     Scan {
-        gates: move gates, filter: move filter, offset, keep: false, row: minidb.cells.new(t.columns, needed),
+        gates: move gates, filter: move filter, keep: false, row: minidb.cells.new(t.columns, needed),
         page_no: 0, found: [], at: 0, next: t.first, own, added,
         rows: if t.first == STATUS { db.status.rows(t.name)? } else { [] },
     }
@@ -215,7 +215,7 @@ fn Scan.read_rows(mut s: Scan) fails { minidb.store.Error } {
 fn Scan.read_row(mut s: Scan, bytes: [u8], slot: u64) fails { minidb.store.Error } {
     if !s.gates.pass(bytes) { return }
     s.row.read(bytes)
-    if s.filter.passes(s.row, s.offset)? { s.found.push(slot) } else { s.row.unread() }
+    if s.filter.passes(s.row)? { s.found.push(slot) } else { s.row.unread() }
 }
 
 /// How many rows pass the gates, without reading any. The transaction must not have changed the table.
@@ -258,39 +258,28 @@ fn open_tables(db: minidb.store.Db, q: minidb.sql.Query) -> (Vec<Table>, Vec<min
 pub fn answer_columns(db: minidb.store.Db, stmt: minidb.sql.Stmt) -> Vec<minidb.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let .Select(q) = stmt else { return [] }
     let (_, scope) = open_tables(db, q)?
+    let p = minidb.plan.of(scope, q)?
     let out: Vec<minidb.sql.Column> = []
-    for o in q.outputs {
-        let kind: minidb.sql.Type = match o.item {
-            .Column(c) => column_kind(scope, c)?
-            .Total { of, .. } if of is .None => .Int
-            .Total { total, of } => {
-                let .Some(c) = of else { fail minidb.store.Error.Sql("a total needs a column") }
-                let kind = column_kind(scope, c)?
-                match (total, kind) {
-                    (.Count, _) => .Int
-                    // A sum has more digits than each value.
-                    (.Sum, .Decimal { scale, .. }) => .Decimal { precision: minidb.row.MAX_DIGITS, scale }
-                    _ => kind
-                }
-            }
-        }
-        out.push(minidb.sql.Column { name: o.name.clone(), kind })
-    }
-    if q.outputs.is_empty() { for s in scope { for c in s.columns { out.push(c.clone()) } } }
+    for i in 0..p.names.len() { out.push(minidb.sql.Column { name: p.names[i].clone(), kind: p.outputs[i].kind }) }
     out
 }
 
-/// The type of each parameter: the one of the column it is compared with or stored in.
+/// The type of each parameter: the one of the column it is stored in or of what it is used with.
 pub fn param_kinds(db: minidb.store.Db, p: minidb.sql.Prepared) -> Vec<minidb.sql.Type> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let out: Vec<minidb.sql.Type> = Vec.filled(p.params, .Text)
     if p.params == 0 { return out }
-    let scope = match p.stmt {
-        .Select(q) => { let (_, s) = open_tables(db, q)?; s }
-        .Insert { table, .. } => scope_of(open_table(db, table)?)
-        .Update { table, .. } => scope_of(open_table(db, table)?)
-        .Delete { table, .. } => scope_of(open_table(db, table)?)
+    let (scope, found) = match p.stmt {
+        .Select(q) => {
+            let (_, s) = open_tables(db, q)?
+            let found = minidb.plan.of(s, q)?.params.clone()
+            (move s, move found)
+        }
+        .Insert { table, .. } => params_of(open_table(db, table)?, .None)?
+        .Update { table, conds, .. } => params_of(open_table(db, table)?, conds)?
+        .Delete { table, conds } => params_of(open_table(db, table)?, conds)?
         _ => return out
     }
+    for i in 0..found.len() { if found[i] is .Some(kind) { out[i] = kind } }
     for s in p.slots {
         out[s.param] = match s.place {
             .Column(c) => column_kind(scope, c)?
@@ -298,6 +287,13 @@ pub fn param_kinds(db: minidb.store.Db, p: minidb.sql.Prepared) -> Vec<minidb.sq
         }
     }
     out
+}
+
+/// The types that a `WHERE` gives to its parameters.
+fn params_of(t: Table, conds: Option<minidb.sql.Expr>) -> (Vec<minidb.filter.Source>, Vec<Option<minidb.sql.Type>>) fails { minidb.store.Error } {
+    let b = minidb.expr.binder(scope_of(t), "WHERE")
+    if conds is .Some(e) { let _ = b.condition(e)? }
+    (scope_of(t), b.params.clone())
 }
 
 fn column_kind(scope: Vec<minidb.filter.Source>, c: minidb.sql.ColumnRef) -> minidb.sql.Type fails { minidb.store.Error } {
@@ -310,134 +306,145 @@ pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = min
     minidb.store.check_usable(db)?
     let .Select(q) = stmt else { fail minidb.store.Error.Sql("not a SELECT") }
     let (tables, scope) = open_tables(db, q)?
-    let last = scope[scope.len() - 1]
-    let width = last.offset + last.columns.len()
-
-    let names: Vec<str> = []
-    let picked: Vec<u64> = []
+    let p = minidb.plan.of(scope, q)?
     let left = q.limit ?? std.u64.MAX
-    let totals = q.group.len() > 0
-    for o in q.outputs {
-        names.push(o.name.clone())
-        match o.item {
-            .Column(c) => picked.push(minidb.filter.resolve(scope, c)?)
-            .Total { .. } => totals = true
-        }
-    }
-    if totals {
-        if q.outputs.is_empty() { fail .Sql("GROUP BY needs the columns by name") }
-        let plan = minidb.report.plan(scope, q)?
-        let source = join_tables(db, tables, scope, q, plan.inputs.clone())?
-        let ready = minidb.report.Groups.new(plan)
-        if plan.only_counts_rows() && source.sides.is_empty() && source.scan.filter.roots.is_empty() && source.scan.own is .None && source.scan.next != STATUS {
-            ready.set_count(count_rows(db, mut source.scan)?)
+    let answer = p.outputs.clone()
+    for o in p.order { answer.push(o.0.clone()) }
+    let inputs: Vec<minidb.sql.Expr> = p.keys.clone()
+    for t in p.totals { if !t.args.is_empty() { inputs.push(t.args[0].clone()) } }
+
+    let source = join_tables(db, tables, scope, q, p, if p.grouped { inputs } else { answer })?
+    let groups = minidb.report.new(p.keys, p.totals)
+    if p.grouped {
+        if inputs.is_empty() && source.sides.is_empty() && source.scan.filter.parts.is_empty() && source.scan.own is .None && source.scan.next != STATUS {
+            groups.set_count(count_rows(db, mut source.scan)?)
         } else {
-            let row: Vec<minidb.row.Value> = []
-            while next_joined(db, mut source, mut row)? { ready.add(row)? }
+            let shape = minidb.plan.shape(mut source.scan.row, inputs)
+            while advance(db, mut source)? {
+                shape.fill(mut source.scan.row)?
+                groups.add(source.scan.row.pick(shape.columns.view_of())?)?
+            }
         }
-        let order = minidb.report.order_of_outputs(names, q)?
-        let rows = ready.finish()
-        minidb.report.sort(mut rows, order)
-        return Rows { source: move source, stage: .Totals, totals: move rows, at: 0, sorter: no_sorter(), left, names: move names }
     }
-    if q.outputs.is_empty() {
-        for i in 0..width { picked.push(i); names.push(minidb.filter.column_at(scope, i).name.clone()) }
-    }
-    if q.order.is_empty() {
-        let source = join_tables(db, tables, scope, q, move picked)?
-        return Rows { source: move source, stage: .Streaming, totals: [], at: 0, sorter: no_sorter(), left, names: move names }
-    }
+    let shape = if p.grouped { minidb.plan.shape(mut groups.row, answer) } else { minidb.plan.shape(mut source.scan.row, answer) }
     let order: Vec<(u64, bool)> = []
-    let used = picked.clone()
-    for o in q.order {
-        let named = if o.by.table.is_empty() { names.find_index { n => n == o.by.name } } else { Option<u64>.None }
-        let column = if named is .Some(i) { picked[i] } else { minidb.filter.resolve(scope, o.by)? }
-        order.push((column, o.descending))
-        used.push(column)
-    }
+    for i in 0..p.order.len() { order.push((shape.columns[p.outputs.len() + i], p.order[i].1)) }
+    shape.columns.truncate(p.outputs.len())
     let columns: Vec<minidb.sql.Column> = []
-    for c in picked { columns.push(minidb.filter.column_at(scope, c)) }
-    let source = join_tables(db, tables, scope, q, move used)?
-    let sorter = minidb.sort.new(db.path, columns, picked, order, left, sort_memory)
-    Rows { source: move source, stage: .Unsorted, totals: [], at: 0, sorter: move sorter, left, names: move names }
+    for i in 0..p.outputs.len() { columns.push(minidb.sql.Column { name: p.names[i].clone(), kind: p.outputs[i].kind }) }
+    let sorter = minidb.sort.new(db.path, columns, shape.columns, order, left, sort_memory)
+    let stage: Stage = if order.is_empty() { .Streaming } else { .Unsorted }
+    Rows { source: move source, grouped: p.grouped, groups: move groups, shape: move shape, stage, sorter: move sorter, left, names: p.names.clone() }
 }
 
-fn no_sorter() -> minidb.sort.Sorter { minidb.sort.new("", [], [], [], 0, 0) }
+/// Moves to the next joined row or group, with its computed columns.
+fn Rows.advance(mut r: Rows, db: minidb.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if r.grouped {
+        if !r.groups.next() { return false }
+        r.shape.fill(mut r.groups.row)?
+    } else {
+        if !advance(db, mut r.source)? { return false }
+        r.shape.fill(mut r.source.scan.row)?
+    }
+    true
+}
 
 pub fn Rows.next(mut r: Rows, db: minidb.store.Db) -> Option<Vec<minidb.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if r.left == 0 { return .None }
     r.left -= 1
     if r.stage == .Streaming {
-        let row: Vec<minidb.row.Value> = []
-        return if next_joined(db, mut r.source, mut row)? { .Some(move row) } else { .None }
-    }
-    if r.stage == .Totals {
-        r.at += 1
-        return r.totals.get_cloned(r.at - 1)
+        if !r.advance(db)? { return .None }
+        return .Some(if r.grouped { r.groups.row.pick(r.shape.columns.view_of())? } else { r.source.scan.row.pick(r.shape.columns.view_of())? })
     }
     if r.stage == .Unsorted {
-        while advance(db, mut r.source)? { r.sorter.add(r.source.scan.row)? }
+        while r.advance(db)? { if r.grouped { r.sorter.add(r.groups.row)? } else { r.sorter.add(r.source.scan.row)? } }
         r.sorter.finish()?
         r.stage = .Sorted
     }
     r.sorter.next()?
 }
 
-fn join_tables(db: minidb.store.Db, tables: Vec<Table>, scope: Vec<minidb.filter.Source>, q: minidb.sql.Query, move picked: Vec<u64>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let joins = q.joins.clone()
-    // A condition on one table runs while reading it. Not on a LEFT JOIN's table, where it must
-    // also see the NULLs of the rows without a match.
-    let filter = minidb.filter.bind(scope, q.conds)?
-    let early: Vec<Vec<u64>> = Vec.filled(tables.len(), [])
-    let late: Vec<u64> = []
-    let needed: Vec<bool> = Vec.filled(scope[tables.len() - 1].offset + tables[tables.len() - 1].columns.len(), false)
-    for i in picked { needed[i] = true }
-    for root in filter.roots {
-        let used = filter.columns(root)
-        let t = minidb.filter.table_of(scope, used[0])
-        let single = t == 0 || !joins[t - 1].left
-        for c in used { if minidb.filter.table_of(scope, c) != t { single = false } }
-        if !single || !filter.is_gate(root) { for c in used { needed[c] = true } }
-        if single { early[t].push(root) } else { late.push(root) }
+/// Starts reading the tables, with the columns that `picked` and the conditions need.
+fn join_tables(db: minidb.store.Db, tables: Vec<Table>, scope: Vec<minidb.filter.Source>, q: minidb.sql.Query, p: minidb.plan.Plan, picked: Vec<minidb.sql.Expr>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let last = scope.len() - 1
+    let needed: Vec<bool> = Vec.filled(scope[last].offset + scope[last].columns.len(), false)
+    for e in picked { need(mut needed, e) }
+    // A condition on one table runs while reading it. One of `WHERE` does not on the table of a
+    // LEFT JOIN, where it must also see the NULLs of the rows without a match.
+    let early: Vec<Vec<minidb.sql.Expr>> = Vec.filled(tables.len(), [])
+    let rest = everything()
+    for e in p.conds.parts {
+        let t = only_table(scope, e)
+        if !(t is .Some(0)) && !(t is .Some(i) && !q.joins[i - 1].left) { rest.parts.push(e.clone()); need(mut needed, e); continue }
+        set_early(mut early, mut needed, scope, t ?? 0, e)
     }
 
-    // For each join, the columns on the side already joined and on the new table.
-    let keys: Vec<(Vec<u64>, Vec<u64>)> = []
-    for j in 0..joins.len() {
-        let visible = scope.slice(0, j + 2)
-        let before: Vec<u64> = []
-        let own: Vec<u64> = []
-        for pair in joins[j].on {
-            let a = minidb.filter.resolve(visible, pair.0)?
-            let b = minidb.filter.resolve(visible, pair.1)?
-            minidb.filter.check_pair(scope, a, b)?
-            let start = scope[j + 1].offset
-            if (a >= start) == (b >= start) { fail .Sql("each ON must link ${scope[j + 1].alias} to a table before it") }
-            before.push(std.num.min(a, b))
-            own.push(std.num.max(a, b))
-            needed[a] = true
-            needed[b] = true
-        }
-        keys.push((move before, move own))
-    }
-
-    let scan = start_scan(db, tables[0], filter.only(early[0].clone()), needed.slice(0, tables[0].columns.len()), 0)?
+    // For each join, the columns on the side already joined and on the new table, and the other
+    // conditions of its ON. The ones on the new table alone only choose what there is to match.
     let sides: Vec<Side> = []
-    for j in 0..joins.len() {
-        let t = j + 1
+    for j in 0..q.joins.len() {
+        let side = Side { before: [], own: [], left: q.joins[j].left, also: everything(), heads: [], after: [] }
+        for e in p.on[j] {
+            if only_table(scope, e) == .Some(j + 1) { set_early(mut early, mut needed, scope, j + 1, e); continue }
+            need(mut needed, e)
+            let start = scope[j + 1].offset
+            match linked(e) {
+                .Some(pair) if pair.0 < start && pair.1 >= start => { side.before.push(pair.0); side.own.push(pair.1) }
+                .Some(pair) if pair.1 < start && pair.0 >= start => { side.before.push(pair.1); side.own.push(pair.0) }
+                _ => side.also.parts.push(e.clone())
+            }
+        }
+        sides.push(move side)
+    }
+
+    let scan = start_scan(db, tables[0], minidb.filter.Filter { parts: early[0].clone() }, needed.slice(0, tables[0].columns.len()))?
+    for t in 1..tables.len() {
         let start = scope[t].offset
-        let other = start_scan(db, tables[t], filter.only(early[t].clone()), needed.slice(start, start + tables[t].columns.len()), start)?
+        let other = start_scan(db, tables[t], minidb.filter.Filter { parts: early[t].clone() }, needed.slice(start, start + tables[t].columns.len()))?
         other.keep = true
         while next_match(db, mut other)? is .Some(_) {}
         let Scan { row, .. } = move other
         scan.row.join(move row)
-        sides.push(index(mut scan.row, t, keys[j].0, keys[j].1, joins[j].left))
+        sides[t - 1].index(mut scan.row, t)
     }
-    Joined { scan: move scan, sides: move sides, rest: filter.only(move late), started: false, picked: move picked }
+    Joined { scan: move scan, sides: move sides, rest: move rest, started: false }
+}
+
+fn need(mut needed: Vec<bool>, e: minidb.sql.Expr) {
+    let used: Vec<u64> = []
+    minidb.expr.columns(e, mut used)
+    for c in used { needed[c] = true }
+}
+
+/// The table that `e` reads, when it is only one.
+fn only_table(scope: Vec<minidb.filter.Source>, e: minidb.sql.Expr) -> Option<u64> {
+    let used: Vec<u64> = []
+    minidb.expr.columns(e, mut used)
+    if used.is_empty() { return .None }
+    let t = minidb.filter.table_of(scope, used[0])
+    for c in used { if minidb.filter.table_of(scope, c) != t { return .None } }
+    .Some(t)
+}
+
+/// Leaves a condition for the scan of its table. What only a gate reads is not needed in the row.
+fn set_early(mut early: Vec<Vec<minidb.sql.Expr>>, mut needed: Vec<bool>, scope: Vec<minidb.filter.Source>, t: u64, e: minidb.sql.Expr) {
+    if !minidb.filter.is_gate(e) { need(mut needed, e) }
+    let own = e.clone()
+    minidb.expr.shift(mut own, scope[t].offset)
+    early[t].push(move own)
+}
+
+/// The two columns that `e` says are equal, when a hash table can find them.
+fn linked(e: minidb.sql.Expr) -> Option<(u64, u64)> {
+    if e.what != .Compare(.Eq) { return .None }
+    let .Column(a) = e.args[0].what else { return .None }
+    let .Column(b) = e.args[1].what else { return .None }
+    let numbers = minidb.numbers.is_number(e.args[0].kind) && minidb.numbers.is_number(e.args[1].kind)
+    if numbers || e.args[0].kind == e.args[1].kind { .Some((a, b)) } else { .None }
 }
 
 /// Chains the rows of table `t` by the hash of their key.
-fn index(mut row: minidb.cells.Row, t: u64, before: Vec<u64>, own: Vec<u64>, left: bool) -> Side {
+fn Side.index(mut s: Side, mut row: minidb.cells.Row, t: u64) {
     let count = row.count(t)
     let size: u64 = 16
     while size < count * 2 { size *= 2 }
@@ -447,12 +454,13 @@ fn index(mut row: minidb.cells.Row, t: u64, before: Vec<u64>, own: Vec<u64>, lef
     for back in 0..count {
         let i = count - 1 - back
         row.at[t] = i
-        if row.hash(own) is .Some(h) {
+        if row.hash(s.own) is .Some(h) {
             after[i] = heads[h & (size - 1)]
             heads[h & (size - 1)] = i
         }
     }
-    Side { before: before.clone(), own: own.clone(), left, heads: move heads, after: move after }
+    s.heads = move heads
+    s.after = move after
 }
 
 /// Moves table `t` to the first row at `from` or after it, in its chain, that matches the tables before.
@@ -464,7 +472,7 @@ fn Joined.match_from(mut r: Joined, t: u64, from: u64) -> bool fails { minidb.st
         for k in 0..r.sides[t - 1].own.len() {
             if !r.scan.row.same(r.sides[t - 1].before[k], r.sides[t - 1].own[k])? { all = false; break }
         }
-        if all { return true }
+        if all && r.sides[t - 1].also.passes(r.scan.row)? { return true }
         i = r.sides[t - 1].after[i]
     }
     false
@@ -495,17 +503,9 @@ fn advance(db: minidb.store.Db, mut r: Joined) -> bool needs { std.sys.Fs } fail
             if !r.match_from(t, next)? { t -= 1; continue }
         }
         while t < last && r.enter(t + 1)? { t += 1 }
-        if t == last && r.rest.passes(r.scan.row, 0)? { return true }
+        if t == last && r.rest.passes(r.scan.row)? { return true }
     }
     false
-}
-
-/// Puts the answered columns of the next joined row in `out`, or answers `false` at the end.
-fn next_joined(db: minidb.store.Db, mut r: Joined, mut out: Vec<minidb.row.Value>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if !advance(db, mut r)? { return false }
-    out.clear()
-    for c in r.picked { out.push(r.scan.row.value(c)?) }
-    true
 }
 
 /// Runs a statement that writes, as one transaction, and answers how many rows it touched.
@@ -595,7 +595,7 @@ fn key_bytes(v: minidb.row.Value) -> Vec<u8> {
 fn read_keys(db: minidb.store.Db, t: Table, k: u64, each: |minidb.row.Value| -> bool) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let needed: Vec<bool> = Vec.filled(t.columns.len(), false)
     needed[k] = true
-    let scan = start_scan(db, t, everything(t)?, move needed, 0)?
+    let scan = start_scan(db, t, everything(), move needed)?
     scan.own = .None
     scan.added = 0
     while next_match(db, mut scan)? is .Some(_) { if !each(scan.row.value(k)?) { return } }
@@ -703,7 +703,7 @@ fn claim(mut db: minidb.store.Db, scan: Scan, mut again: Scan, f: Found) -> Opti
     .None
 }
 
-fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, conds: Vec<minidb.sql.Cond>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, conds: Option<minidb.sql.Expr>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let t = open_writable(db, name)?
     let targets: Vec<u64> = []
     let changes: Vec<minidb.row.Value> = []
@@ -713,8 +713,8 @@ fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, cond
         targets.push(i)
     }
     let filter = minidb.filter.bind(scope_of(t), conds)?
-    let scan = start_scan(db, t, filter.clone(), all_columns(t), 0)?
-    let again = start_scan(db, t, move filter, all_columns(t), 0)?
+    let scan = start_scan(db, t, filter.clone(), all_columns(t))?
+    let again = start_scan(db, t, move filter, all_columns(t))?
     let count: u64 = 0
     // Where the statement sets the primary key, if it does.
     let new_key: Option<(u64, minidb.row.Value)> = .None
@@ -740,11 +740,11 @@ fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, cond
     count
 }
 
-fn delete(mut db: minidb.store.Db, name: str, conds: Vec<minidb.sql.Cond>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn delete(mut db: minidb.store.Db, name: str, conds: Option<minidb.sql.Expr>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let t = open_writable(db, name)?
     let filter = minidb.filter.bind(scope_of(t), conds)?
-    let scan = start_scan(db, t, filter.clone(), all_columns(t), 0)?
-    let again = start_scan(db, t, move filter, all_columns(t), 0)?
+    let scan = start_scan(db, t, filter.clone(), all_columns(t))?
+    let again = start_scan(db, t, move filter, all_columns(t))?
     let count: u64 = 0
     let key = key_column(t)
     while next_match(db, mut scan)? is .Some(found) {

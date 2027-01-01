@@ -1,0 +1,126 @@
+/// Arithmetic on `INT` and `DECIMAL`, exact or an error. The digits of a result follow the rules of
+/// SQL Server with 18 digits in place of its 38:
+/// https://learn.microsoft.com/sql/t-sql/data-types/precision-scale-and-length-transact-sql
+namespace minidb.numbers
+
+const DIGITS: u64 = minidb.row.MAX_DIGITS
+/// Decimals that a product or a quotient keeps when the digits are not enough for all of them.
+const KEPT: u64 = 6
+/// The digits an `INT` counts for, as in SQL Server. A literal counts for the ones it has.
+const INT_DIGITS: u64 = 10
+
+fn too_large() -> minidb.store.Error { .Sql("the result has more than $DIGITS digits") }
+
+pub fn is_number(kind: minidb.sql.Type) -> bool { kind is .Int | .Decimal { .. } }
+
+/// The digits in all and after the point that an argument can have.
+fn size(e: minidb.sql.Expr) -> (u64, u64) {
+    if e.kind is .Decimal { precision, scale } { return (precision, scale) }
+    if e.what is .Value(v) { if v is .Int(n) { return ("${n.to_u64() & 0x7fff_ffff_ffff_ffff}".len(), 0) } }
+    (INT_DIGITS, 0)
+}
+
+/// The type of `a what b`, which are numbers.
+pub fn kind_of(what: minidb.sql.What, a: minidb.sql.Expr, b: minidb.sql.Expr) -> minidb.sql.Type {
+    if a.kind is .Int && b.kind is .Int { return .Int }
+    let (p, s) = size(a)
+    let (q, t) = size(b)
+    let most = std.num.max(s, t)
+    let (precision, scale): (u64, u64) = match what {
+        .Multiply => (p + q + 1, s + t)
+        .Divide => { let kept = std.num.max(KEPT, s + q + 1); (p - s + t + kept, kept) }
+        // Here no decimal is dropped: a result that does not fit is an error.
+        _ => return .Decimal { precision: std.num.min(DIGITS, std.num.max(p - s, q - t) + most + 1), scale: most }
+    }
+    if precision <= DIGITS { return .Decimal { precision, scale } }
+    let whole = precision - scale
+    let room = if whole + KEPT >= DIGITS { KEPT } else { DIGITS - whole }
+    .Decimal { precision: DIGITS, scale: std.num.min(scale, room) }
+}
+
+fn checked(n: i64) -> i64 fails { minidb.store.Error } {
+    let limit = minidb.row.power(DIGITS)
+    if n >= limit || n <= -limit { fail too_large() }
+    n
+}
+
+/// `units` with other decimals: rounded, halves away from zero, when they are fewer.
+pub fn rescale(units: i64, from: u64, to: u64) -> i64 fails { minidb.store.Error } {
+    if to >= from { return checked(std.i64.checked_mul(units, minidb.row.power(to - from)) catch { _ => fail too_large() })? }
+    let by = minidb.row.power(from - to)
+    let half = units % by
+    let away: i64 = if half >= by - half { 1 } else if -half >= by + half { -1 } else { 0 }
+    units / by + away
+}
+
+/// The units and the decimals of a number.
+fn parts(v: minidb.row.Value) -> (i64, u64) fails { minidb.store.Error } {
+    match v {
+        .Int(n) => (n, 0u64)
+        .Decimal { units, scale } => (units, scale)
+        _ => fail .Sql("${minidb.row.show(v)} is not a number")
+    }
+}
+
+/// `a what b`, for a result of type `kind`. Neither is null.
+pub fn calculate(what: minidb.sql.What, a: minidb.row.Value, b: minidb.row.Value, kind: minidb.sql.Type) -> minidb.row.Value fails { minidb.store.Error } {
+    let (x, s) = parts(a)?
+    let (y, t) = parts(b)?
+    if y == 0 && what is .Divide | .Modulo { fail .Sql("division by zero") }
+    let .Decimal { scale, .. } = kind else { return .Int(whole(what, x, y)?) }
+    let units: i64 = match what {
+        .Multiply => product(x, y, s + t - scale)?
+        .Divide => quotient(x, y, scale + t, s)?
+        _ => {
+            let m = rescale(x, s, scale)?
+            let n = rescale(y, t, scale)?
+            match what { .Add => m + n, .Subtract => m - n, _ => m % n }
+        }
+    }
+    .Decimal { units: checked(units)?, scale }
+}
+
+fn whole(what: minidb.sql.What, x: i64, y: i64) -> i64 fails { minidb.store.Error } {
+    // The only quotient that does not fit, and its remainder.
+    if y == -1 && what is .Divide { return whole(.Subtract, 0, x)? }
+    if y == -1 && what is .Modulo { return 0 }
+    match what {
+        .Add => std.i64.checked_add(x, y) catch { _ => fail .Sql("the result does not fit INT") }
+        .Subtract => std.i64.checked_sub(x, y) catch { _ => fail .Sql("the result does not fit INT") }
+        .Multiply => std.i64.checked_mul(x, y) catch { _ => fail .Sql("the result does not fit INT") }
+        .Divide => x / y
+        _ => x % y
+    }
+}
+
+fn size_of(n: i64) -> u64 { if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() } }
+
+/// `x * y` without its last `drop` decimals, rounded. The product itself can have 128 bits.
+fn product(x: i64, y: i64, drop: u64) -> i64 fails { minidb.store.Error } {
+    // At most 19 decimals are dropped.
+    let by = if drop > DIGITS { minidb.row.power(DIGITS).to_u64() * 10 } else { minidb.row.power(drop).to_u64() }
+    let (n, rest) = std.u64.div_rem_wide(std.u64.mul_wide(size_of(x), size_of(y)), by) catch { _ => fail too_large() }
+    let size = if rest >= by - rest { n + 1 } else { n }
+    if size > std.i64.MAX.to_u64() { fail too_large() }
+    if (x < 0) != (y < 0) { -size.to_i64() } else { size.to_i64() }
+}
+
+/// `x * 10^more / y / 10^less`, cut after the last decimal, as SQL Server does.
+fn quotient(x: i64, y: i64, more: u64, less: u64) -> i64 fails { minidb.store.Error } {
+    let by = size_of(y)
+    if by > minidb.row.power(DIGITS).to_u64() { fail too_large() }
+    if more < less {
+        let first = x / minidb.row.power(less - more)
+        return first / y
+    }
+    // By hand, one digit at a time, so that no step is too large.
+    let n = size_of(x) / by
+    let rest = size_of(x) % by
+    for _ in less..more {
+        rest *= 10
+        if n >= minidb.row.power(DIGITS - 1).to_u64() { fail too_large() }
+        n = n * 10 + rest / by
+        rest = rest % by
+    }
+    if (x < 0) != (y < 0) { -n.to_i64() } else { n.to_i64() }
+}

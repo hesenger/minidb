@@ -1,0 +1,41 @@
+/// From one type to another, as SQL Server converts when it can, and an error when it cannot.
+namespace minidb.convert
+
+fn wrong(v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.store.Error {
+    .Sql("cannot convert ${minidb.row.show(v)} to ${minidb.sql.show_type(kind)}")
+}
+
+/// `v` as a value of this type. Decimals are rounded, halves away from zero, except to `INT`, which
+/// cuts them. The time is cut off a date, and the empty text is 0 or 1900-01-01.
+pub fn to(v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.row.Value fails { minidb.store.Error } {
+    if v is .Text(s) {
+        if kind is .Text { return v.clone() }
+        let text = s.trim()
+        let plain: Option<minidb.row.Value> = match kind {
+            .Int => if text.is_empty() { .Some(.Int(0)) } else { minidb.row.parse_number(text) }
+            .Decimal { .. } => minidb.row.parse_number(text)
+            _ => if minidb.dates.parse(if text.is_empty() { "1900-01-01" } else { text }) is .Some(t) { .Some(.DateTime(t)) } else { .None }
+        }
+        // `1.5` is not an INT when it is a text.
+        if plain is .None || (kind is .Int && plain is .Some(.Decimal { .. })) { fail wrong(v, kind) }
+        if plain is .Some(p) { return to(p, kind)? }
+    }
+    match (v, kind) {
+        (.Null, _) => .Null
+        (_, .Text) => .Text(minidb.row.show(v))
+        (.Int(_), .Int) | (.Date(_), .Date) | (.DateTime(_), .DateTime) => v.clone()
+        (.Date(days), .DateTime) => .DateTime(days * minidb.dates.DAY)
+        (.DateTime(t), .Date) => .Date(minidb.dates.day_of(t))
+        (.Decimal { units, scale }, .Int) => .Int(units / minidb.row.power(scale))
+        (.Int(n), .Decimal { precision, scale }) => decimal(v, n, 0, precision, scale)?
+        (.Decimal { units, scale: from }, .Decimal { precision, scale }) => decimal(v, units, from, precision, scale)?
+        _ => fail wrong(v, kind)
+    }
+}
+
+fn decimal(v: minidb.row.Value, units: i64, from: u64, precision: u64, scale: u64) -> minidb.row.Value fails { minidb.store.Error } {
+    let n = minidb.numbers.rescale(units, from, scale)?
+    let limit = minidb.row.power(precision)
+    if n >= limit || n <= -limit { fail wrong(v, .Decimal { precision, scale }) }
+    .Decimal { units: n, scale }
+}

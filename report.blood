@@ -1,93 +1,68 @@
-/// `GROUP BY`, totals and `ORDER BY`. Groups and sorted rows are held in memory.
+/// `GROUP BY` and totals. Groups are held in memory.
 namespace minidb.report
 
-@derive(Copy)
-enum Piece {
-    /// The value of a grouped column, by its place in the key.
-    Key { at: u64 }
-    /// A total over input `at`; `.None` counts rows.
-    Total { total: minidb.sql.Total, at: Option<u64> }
+/// What each group has so far, in the order the groups appeared: what it is grouped by, and then the
+/// totals. At the end `row` stands on one group after another.
+pub struct Groups {
+    priv keys: u64
+    priv totals: Vec<minidb.sql.Total>
+    /// Where the value for each total is in an added row. `COUNT(*)` has none.
+    priv inputs: Vec<Option<u64>>
+    priv groups: Vec<Vec<minidb.row.Value>>
+    priv by_key: Map<Vec<u8>, u64>
+    priv key: std.bytes.Bytes
+    pub row: minidb.cells.Row
+    priv at: u64
 }
 
-/// How to build the answer from the joined rows, which hold the group's columns and then the
-/// columns being totalled.
-pub struct Plan { pub inputs: Vec<u64>, keys: u64, pieces: Vec<Piece> }
-
-pub fn plan(scope: Vec<minidb.filter.Source>, q: minidb.sql.Query) -> Plan fails { minidb.store.Error } {
-    let inputs: Vec<u64> = []
-    for c in q.group { inputs.push(minidb.filter.resolve(scope, c)?) }
-    let keys = inputs.len()
-    let pieces: Vec<Piece> = []
-    for o in q.outputs {
-        match o.item {
-            .Column(c) => {
-                let column = minidb.filter.resolve(scope, c)?
-                let at = inputs.slice(0, keys).find_index { i => i == column }
-                pieces.push(.Key(at ?? fail .Sql("column ${c.name} must be in GROUP BY")))
-            }
-            .Total { total, of } => {
-                if of is .Some(c) {
-                    let column = minidb.filter.resolve(scope, c)?
-                    let kind = minidb.filter.column_at(scope, column).kind
-                    if total is .Sum && !(kind is .Int | .Decimal { .. }) { fail .Sql("cannot SUM ${c.name}") }
-                    pieces.push(.Total { total, at: .Some(inputs.len()) })
-                    inputs.push(column)
-                } else { pieces.push(.Total { total, at: .None }) }
-            }
-        }
+/// For rows that have the values of `keys` and then the ones of `totals` that have an argument.
+pub fn new(keys: Vec<minidb.sql.Expr>, totals: Vec<minidb.sql.Expr>) -> Groups {
+    let g = Groups { keys: keys.len(), totals: [], inputs: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: minidb.cells.new([], []), at: 0 }
+    for k in keys { let _ = g.row.compute(k.kind) }
+    let next = keys.len()
+    for t in totals {
+        let _ = g.row.compute(t.kind)
+        if t.what is .Total(total) { g.totals.push(total) }
+        if t.args.is_empty() { g.inputs.push(.None) } else { g.inputs.push(.Some(next)); next += 1 }
     }
-    Plan { inputs: move inputs, keys, pieces: move pieces }
+    g
 }
 
-/// Whether the answer is only `COUNT(*)`, over everything.
-pub fn Plan.only_counts_rows(p: Plan) -> bool { p.keys == 0 && p.inputs.is_empty() }
-
-/// The answer so far for each group, in the order the groups appeared.
-pub struct Groups { priv plan: Plan, priv rows: Vec<Vec<minidb.row.Value>>, priv by_key: Map<Vec<u8>, u64>, priv key: std.bytes.Bytes }
-
-pub fn Groups.new(plan: Plan) -> Groups { Groups { plan: plan.clone(), rows: [], by_key: Map.new(), key: std.bytes.Bytes.new() } }
-
-fn Groups.start(mut g: Groups, row: Vec<minidb.row.Value>) {
-    let first: Vec<minidb.row.Value> = []
-    for p in g.plan.pieces {
-        match p {
-            .Key(at) => first.push(row[at].clone())
-            .Total { total, .. } => if total is .Count { first.push(.Int(0)) } else { first.push(.Null) }
-        }
-    }
-    g.rows.push(move first)
+fn Groups.start(mut g: Groups, keys: [minidb.row.Value]) {
+    let first = keys.to_vec()
+    for total in g.totals { first.push(if total == .Count { .Int(0) } else { .Null }) }
+    g.groups.push(move first)
 }
 
 pub fn Groups.add(mut g: Groups, row: Vec<minidb.row.Value>) fails { minidb.store.Error } {
     g.key.clear()
-    for i in 0..g.plan.keys { minidb.row.push_key(mut g.key, row[i]) }
+    for i in 0..g.keys { minidb.row.push_key(mut g.key, row[i]) }
     // Groups enter the map in order and never leave it, so the place there is the number.
-    let n = g.rows.len()
+    let n = g.groups.len()
     if g.by_key.index_of_slice_opt(g.key.view_of()) is .Some(found) { n = found } else {
         g.by_key.insert(g.key.view_of().to_vec(), n)
-        g.start(row)
+        g.start(row.view_of()[0..g.keys])
     }
-    for i in 0..g.plan.pieces.len() {
-        match g.plan.pieces[i] {
-            .Key(_) => {}
-            .Total { total, at } => {
-                let next = match at {
-                    .None => plus(g.rows[n][i], .Int(1))?
-                    .Some(input) => totalled(total, g.rows[n][i], row[input])?
-                }
-                g.rows[n][i] = move next
-            }
+    for i in 0..g.totals.len() {
+        let at = g.keys + i
+        let next = match g.inputs[i] {
+            .None => plus(g.groups[n][at], .Int(1))?
+            .Some(input) => totalled(g.totals[i], g.groups[n][at], row[input])?
         }
+        g.groups[n][at] = move next
     }
 }
 
-/// The whole answer of a plan that `only_counts_rows`.
-pub fn Groups.set_count(mut g: Groups, count: i64) { g.rows.push(Vec.filled(g.plan.pieces.len(), .Int(count))) }
+/// The only group when each total is `COUNT(*)`.
+pub fn Groups.set_count(mut g: Groups, count: i64) { g.groups.push(Vec.filled(g.totals.len(), .Int(count))) }
 
-/// Without `GROUP BY` there is always one row, even over nothing.
-pub fn Groups.finish(move g: Groups) -> Vec<Vec<minidb.row.Value>> {
-    if g.plan.keys == 0 && g.rows.is_empty() { g.start([]) }
-    g.rows.clone()
+/// Moves `row` to the next group. Without `GROUP BY` there is always one, even over nothing.
+pub fn Groups.next(mut g: Groups) -> bool {
+    if g.keys == 0 && g.groups.is_empty() { g.start([]) }
+    if g.at == g.groups.len() { return false }
+    for i in 0..g.groups[g.at].len() { g.row.set(i, std.mem.replace(mut g.groups[g.at][i], .Null)) }
+    g.at += 1
+    true
 }
 
 /// `NULL` counts for nothing in every total.
@@ -110,37 +85,5 @@ fn plus(a: minidb.row.Value, b: minidb.row.Value) -> minidb.row.Value fails { mi
 }
 
 fn checked_add(x: i64, y: i64) -> i64 fails { minidb.store.Error } {
-    if (y > 0 && x > std.i64.MAX - y) || (y < 0 && x < std.i64.MIN - y) { fail .Sql("SUM is too large") }
-    x + y
-}
-
-/// With totals, only answered columns can be sorted by.
-pub fn order_of_outputs(names: Vec<str>, q: minidb.sql.Query) -> Vec<(u64, bool)> fails { minidb.store.Error } {
-    let out: Vec<(u64, bool)> = []
-    for o in q.order {
-        let at = names.find_index { n => n == o.by.name }
-        out.push((at ?? fail .Sql("ORDER BY ${o.by.name} is not one of the answered columns"), o.descending))
-    }
-    out
-}
-
-/// `NULL` comes first, as in SQL Server.
-fn order_values(a: minidb.row.Value, b: minidb.row.Value) -> Ordering {
-    if a is .Null { return if b is .Null { .Equal } else { .Less } }
-    if b is .Null { return .Greater }
-    minidb.row.compare(a, b) ?? .Equal
-}
-
-/// Sorts by the columns of `order`, each ascending or descending.
-pub fn sort(mut rows: Vec<Vec<minidb.row.Value>>, order: Vec<(u64, bool)>) {
-    if order.is_empty() { return }
-    rows.sort_by { a, b => compare_rows(a, b, order) }
-}
-
-fn compare_rows(a: Vec<minidb.row.Value>, b: Vec<minidb.row.Value>, order: Vec<(u64, bool)>) -> Ordering {
-    for o in order {
-        let c = if o.1 { order_values(b[o.0], a[o.0]) } else { order_values(a[o.0], b[o.0]) }
-        if !(c is .Equal) { return c }
-    }
-    .Equal
+    std.i64.checked_add(x, y) catch { _ => fail .Sql("SUM is too large") }
 }
