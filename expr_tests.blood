@@ -366,6 +366,9 @@ test "names, comments, hints and parameters as SQL Server writes them" {
             ("SELECT id 'x' FROM city", "error: expected a name after AS, found 'x'"), ("SELECT 1e5 FROM city", "error: unexpected character at byte 8"), ("SELECT id FROM city WHERE id = @city", "error: no parameter @city; they are @P0, @P1.."), ("SELECT id FROM city; SELECT 1", "error: expected end of statement, found SELECT"), ("SELECT [] FROM city", "error: a name is empty at byte 7")
         ]
         for c in cases { assert "${c.0}: ${all(db, c.0)}" == "${c.0}: ${c.1}" }
+        // Not being in a list that has a NULL is unknown.
+        assert all(db, "SELECT id FROM sale WHERE customer NOT IN (1, NULL)") == ""
+        assert all(db, "SELECT id FROM sale WHERE customer IN (1, NULL)") == "1;2"
         assert all(db, "SELECT id FROM sale WHERE (@P1 = 0 OR customer = @P1) AND amount > @p0", [.Int(5), .Int(1)]) == "1;2"
         let names = [c.name.clone() for c in minidb.answer_columns(db, minidb.sql.parse("SELECT id Number, units AS 'How many', amount * 2 FROM sale")?)?]
         assert std.text.join(names, "|") == "number|how many|"
