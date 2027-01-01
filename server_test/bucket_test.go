@@ -37,6 +37,8 @@ type bucket struct {
 	harm float64
 	ways []string
 	down bool
+	// It can be read and not written.
+	full bool
 	// What was asked that no one should ask.
 	wrong []string
 	did   map[string]int
@@ -179,6 +181,8 @@ func (b *bucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	switch {
+	case r.Method == "PUT" && b.full:
+		refuse(w, 403, "AccessDenied")
 	case r.Method == "PUT":
 		sum := md5.Sum(body)
 		if r.Header.Get("content-md5") != base64.StdEncoding.EncodeToString(sum[:]) {
@@ -413,8 +417,13 @@ func TestBucketIsRefused(t *testing.T) {
 	s.says(t, "alert: backup to s3://tests/some/where: s3://tests/some/where answered 503 SlowDown")
 	b.set(func() { b.down = false })
 	backedUp(t, s)
+	b.set(func() { b.full = true })
+	exec1(t, s, "main", "INSERT INTO t VALUES (2)")
+	s.says(t, "where answered 403 AccessDenied; who asks may not do this")
+	b.set(func() { b.full = false })
+	backedUp(t, s)
 	got := b.folder(t, "some/where/")
-	if n := one(t, start(t, restore(t, k, got)).on(t, "main"), "SELECT COUNT(*) FROM t"); n != 1 {
+	if n := one(t, start(t, restore(t, k, got)).on(t, "main"), "SELECT COUNT(*) FROM t"); n != 2 {
 		t.Errorf("%d rows", n)
 	}
 }

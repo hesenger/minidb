@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -318,7 +319,7 @@ func TestRestoreAfterKills(t *testing.T) {
 				}
 				kills++
 				if _, err := os.Stat(filepath.Join(folder, "restore", "plan.txt")); err == nil {
-					if out, err := exec.Command("../minidb", folder, "0").CombinedOutput(); err == nil || !strings.Contains(string(out), "did not end") {
+					if out, err := command(folder, "0"); err == nil || !strings.Contains(out, "did not end") {
 						t.Fatalf("a server opened it: %v %s", err, out)
 					}
 				}
@@ -438,4 +439,42 @@ func version(t *testing.T) string {
 		t.Fatal(out)
 	}
 	return out
+}
+
+// A restore that stopped in the middle of the files brings the ones that it lacks, and does not trust
+// the ones that it has.
+func TestRestoreGoesOnWithTheFiles(t *testing.T) {
+	t.Parallel()
+	a := start(t, t.TempDir())
+	exec1(t, a, "main", "CREATE DATABASE x")
+	exec1(t, a, "x", "CREATE TABLE big (id INT PRIMARY KEY, x TEXT)")
+	fill(t, a, 0, 20)
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	a.kill()
+	h := histories(t, place)[0]
+	data := filepath.Join(place, h, "data")
+	data = filepath.Join(data, names(t, data)[0])
+	parts := slices.DeleteFunc(names(t, data), func(n string) bool { return !strings.HasPrefix(n, "x-") })
+	if len(parts) < 3 {
+		t.Fatal(parts)
+	}
+	gone := filepath.Join(data, parts[1])
+	os.Rename(gone, place+"-part")
+	folder := filepath.Join(t.TempDir(), "restored")
+	if out, err := restoring(k, folder, place).CombinedOutput(); err == nil || !strings.Contains(string(out), "is missing") {
+		t.Fatalf("%v %s", err, out)
+	}
+	// As when the power went before the disk had it.
+	file, err := os.OpenFile(filepath.Join(folder, "restore", "data", "x.db"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.WriteAt(make([]byte, 100_000), 1_000_000)
+	file.Close()
+	os.Rename(place+"-part", gone)
+	if out, err := restoring(k, folder, place).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	sameFiles(t, restore(t, k, place), folder)
 }

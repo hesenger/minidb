@@ -293,8 +293,10 @@ func TestBackupToAFolder(t *testing.T) {
 	a.said.Lock()
 	said := a.said.text.String()
 	a.said.Unlock()
-	if strings.Contains(events(t, a.folder)+said, k.text) {
-		t.Error("the key was written")
+	for _, secret := range []string{k.text, hex.EncodeToString([]byte(k.seal)), hex.EncodeToString([]byte(k.marks))} {
+		if strings.Contains(events(t, a.folder)+said, secret) {
+			t.Error("a key was written")
+		}
 	}
 	filepath.WalkDir(place, func(path string, d fs.DirEntry, err error) error {
 		if b, _ := os.ReadFile(path); bytes.Contains(b, []byte("aaaaaaaa")) || bytes.Contains(b, []byte(k.text)) || bytes.Contains(b, []byte("PRIMARY KEY")) {
@@ -423,6 +425,7 @@ func TestBackupAfterKills(t *testing.T) {
 	if fulls < 2 {
 		t.Fatal(events(t, s.folder))
 	}
+	k.writtenLast(t, place, all[0])
 	// Before the first full backup was done there is nothing to restore.
 	first, err := os.Stat(filepath.Join(place, all[0], "full", names(t, filepath.Join(place, all[0], "full"))[0]))
 	if err != nil {
@@ -458,6 +461,86 @@ func TestBackupAfterKills(t *testing.T) {
 		// What was done in that millisecond is part of it.
 		check(at.Add(time.Millisecond), "--until", at.UTC().Format("2006-01-02T15:04:05.000Z"))
 	}
+}
+
+// writtenLast fails unless each full backup came after all that it needs, and has nothing later than
+// it says.
+func (k keys) writtenLast(t *testing.T, place, history string) {
+	t.Helper()
+	at := func(parts ...string) time.Time {
+		info, err := os.Stat(filepath.Join(append([]string{place, history}, parts...)...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.ModTime()
+	}
+	for _, full := range names(t, filepath.Join(place, history, "full")) {
+		w, made := strings.Split(full, "-"), at("full", full)
+		for _, line := range strings.Split(string(k.open(t, place, history+"/full/"+full)), "\n") {
+			if d := strings.Split(line, " "); d[0] == "database" && strings.Repeat("0", 20-len(d[2]))+d[2] > w[1] {
+				t.Errorf("full backup %s has %s", full, line)
+			}
+		}
+		for _, log := range names(t, filepath.Join(place, history, "log")) {
+			if log[:20] <= w[1] && at("log", log).After(made) {
+				t.Errorf("full backup %s was there before %s", full, log)
+			}
+		}
+	}
+}
+
+// What is not confirmed by the other node may be lost, so it does not go to a backup.
+func TestBackupHasOnlyWhatIsConfirmed(t *testing.T) {
+	a, b := pair(t)
+	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY)")
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	h := histories(t, place)[0]
+	before := k.logOf(t, place, h, 0)
+	c := a.on(t, "main")
+	signal(b, syscall.SIGSTOP)
+	defer signal(b, syscall.SIGCONT)
+	began := time.Now()
+	done := later(t, c, "INSERT INTO t VALUES (1)")
+	for time.Since(began) < 1300*time.Millisecond {
+		has := k.logOf(t, place, h, 0)
+		if strings.Contains(planOf(t, a.folder), "behind") {
+			break
+		}
+		if len(has) != len(before) {
+			t.Fatal("the backup has an entry that only one node has")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	done("INSERT 0 1")
+	backedUp(t, a)
+	if has := k.logOf(t, place, h, 0); len(has) <= len(before) {
+		t.Error("the backup does not have it later")
+	}
+}
+
+// A server that stopped after it sent its first piece, and before it knew, goes on after it.
+func TestBackupStopsAfterItsFirstPiece(t *testing.T) {
+	t.Parallel()
+	a := start(t, t.TempDir())
+	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY)")
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	a.kill()
+	h := histories(t, place)[0]
+	var begins int
+	fmt.Sscan(strings.TrimLeft(names(t, filepath.Join(place, h, "log"))[0][:20], "0"), &begins)
+	state := fmt.Sprintf("to %s\nhistory %s\nbegins %d\npiece none\nat %d %s 0 0\nfilling %d\n", place, h, begins, begins-1, hex.EncodeToString([]byte(k.sum([]byte("history "+h)))), begins)
+	if err := os.WriteFile(filepath.Join(a.folder, "backup-state-0.txt"), []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a = start(t, a.folder)
+	exec1(t, a, "main", "INSERT INTO t VALUES (1)")
+	backedUp(t, a)
+	if got := histories(t, place); len(got) != 1 {
+		t.Errorf("histories: %v", got)
+	}
+	k.logOf(t, place, h, 0)
 }
 
 func copyFolder(t *testing.T, from string) string {
@@ -532,6 +615,25 @@ func TestBackupNeverMixesTwoPasts(t *testing.T) {
 	if got := histories(t, place); len(got) != 3 {
 		t.Errorf("histories: %v", got)
 	}
+
+	// A log that lost its last entry does not go on in the same history, neither before nor after it has
+	// another one with that number.
+	exec1(t, a, "main", "INSERT INTO t VALUES (153)")
+	backedUp(t, a)
+	a.kill()
+	lost := copyFolder(t, a.folder)
+	cutLog(t, lost, 1)
+	short := copyFolder(t, lost)
+	c := start(t, lost)
+	exec1(t, c, "main", "CREATE TABLE other (id INT PRIMARY KEY)")
+	backedUp(t, c)
+	happened(t, lost, "of this server is not the one in")
+	c = start(t, short)
+	backedUp(t, c)
+	happened(t, short, "and this server only up to")
+	if got := histories(t, place); len(got) != 5 {
+		t.Errorf("histories: %v", got)
+	}
 }
 
 // Without the place the server goes on and keeps the log, until it is too much.
@@ -584,4 +686,25 @@ func backupPlace(t *testing.T, folder string) string {
 		t.Fatal("no backups")
 	}
 	return string(m[1])
+}
+
+// cutLog leaves the log of a folder without its last entries.
+func cutLog(t *testing.T, folder string, entries int) {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(folder, "log", "0*.log"))
+	file := files[len(files)-1]
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range slices.Backward(records(t, b[16:])) {
+		if entries == 0 {
+			break
+		}
+		b = b[:len(b)-len(r.bytes)]
+		entries--
+	}
+	if err := os.WriteFile(file, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
