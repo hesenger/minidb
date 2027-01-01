@@ -129,11 +129,25 @@ pub fn Sorter.add(mut s: Sorter, row: minidb.cells.Row) needs { std.sys.Fs } fai
     let size = s.records.len() - from
     s.records.put_u32_le(at + 4, size.to_u32())
 
+    s.make_room()?
+}
+
+/// Sorts and writes what is in memory when there is enough of it.
+fn Sorter.make_room(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError } {
     let full = s.used() > s.memory
     if !full && (s.entries.len() < FEW || s.entries.len() / 2 < s.limit) { return }
     s.settle()
     // Leaves room for more, so sorting again is worth it.
     if s.used() > s.memory / 2 { s.spill()? }
+}
+
+/// Adds only a key, to be read with `next_key`.
+pub fn Sorter.add_key(mut s: Sorter, key: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.entries.push(Entry { a: word(key, 0), b: word(key, 8), at: s.records.len() })
+    s.records.push_u32_le(key.len.to_u32())
+    s.records.push_u32_le(0)
+    s.records.push_bytes(key)
+    s.make_room()?
 }
 
 fn Sorter.used(s: Sorter) -> u64 { s.records.len() + s.entries.len() * ENTRY }
@@ -229,6 +243,21 @@ pub fn Sorter.next(mut s: Sorter) -> Option<Vec<minidb.row.Value>> needs { std.s
     let row = row_at(s.cursors[first].buffer, s.cursors[first].used, s.columns)?
     s.pass()?
     .Some(move row)
+}
+
+/// Puts the next key in `out`, or answers `false` at the end.
+pub fn Sorter.next_key(mut s: Sorter, mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if s.runs.is_empty() {
+        if s.at == s.entries.len() { return false }
+        s.at += 1
+        out = key_at(s.records, s.entries[s.at - 1].at).to_vec()
+        return true
+    }
+    if s.heap.is_empty() { return false }
+    let first = s.heap[0]
+    out = key_at(s.cursors[first].buffer, s.cursors[first].used).to_vec()
+    s.pass()?
+    true
 }
 
 fn Sorter.start_merge(mut s: Sorter, runs: Vec<Run>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {

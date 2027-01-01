@@ -1,0 +1,107 @@
+/// The tables of a database and their indexes, as the catalog has them. It stays in memory.
+namespace minidb.indexes
+
+/// A commit that has no number yet.
+pub const NOW: u64 = std.u64.MAX - 1
+pub const ALWAYS: u64 = std.u64.MAX
+
+pub struct Index {
+    /// Empty for the primary key.
+    pub name: str
+    /// The place of each column in the table, and whether it descends.
+    pub columns: Vec<(u64, bool)>
+    pub unique: bool
+    /// The first page of its tree.
+    pub root: u64
+    /// The commit that made this tree, and the one that ended it.
+    pub since: u64
+    pub until: u64
+}
+
+pub struct Table {
+    pub name: str
+    pub columns: Vec<minidb.sql.Column>
+    /// Its first page, which identifies it.
+    pub first: u64
+    pub since: u64
+    pub indexes: Vec<Index>
+}
+
+pub struct Catalog {
+    pub tables: Vec<Table>
+    /// Where each table is in `tables`, by name and by first page.
+    priv names: Map<str, u64>
+    priv firsts: Map<u64, u64>
+}
+
+pub fn new() -> Catalog { Catalog { tables: [], names: Map.new(), firsts: Map.new() } }
+
+pub fn Catalog.add(mut c: Catalog, move t: Table) {
+    c.names.insert(t.name.clone(), c.tables.len())
+    c.firsts.insert(t.first, c.tables.len())
+    c.tables.push(move t)
+}
+
+pub fn Catalog.named(c: Catalog, name: str) -> Option<u64> { (try c.names.get(name)).ok() }
+
+pub fn Catalog.at(c: Catalog, first: u64) -> Option<u64> { (try c.firsts.get(first)).ok() }
+
+/// A table as the last commit left it.
+pub fn Catalog.newest(c: Catalog, first: u64) -> Option<Table> {
+    let i = c.at(first) ?? return .None
+    .Some(c.tables[i].as_of(minidb.pool.NEWEST))
+}
+
+/// Whether the tree with this root is of a unique index.
+pub fn Catalog.is_unique(c: Catalog, root: u64) -> bool {
+    for t in c.tables { for x in t.indexes { if x.root == root && x.until == ALWAYS { return x.unique } } }
+    false
+}
+
+/// Gives its number to the commit that made the last changes.
+pub fn Catalog.stamp(mut c: Catalog, lsn: u64) {
+    for i in 0..c.tables.len() {
+        if c.tables[i].since == NOW { c.tables[i].since = lsn }
+        for k in 0..c.tables[i].indexes.len() {
+            if c.tables[i].indexes[k].since == NOW { c.tables[i].indexes[k].since = lsn }
+            if c.tables[i].indexes[k].until == NOW { c.tables[i].indexes[k].until = lsn }
+        }
+    }
+}
+
+/// A table from its row in the catalog. Its primary key, if it has one, is an index without a tree.
+pub fn table(name: str, columns: str, first: u64, since: u64) -> Table fails { minidb.store.Error } {
+    let t = Table { name: name.clone(), columns: minidb.sql.parse_columns(columns)?, first, since, indexes: [] }
+    let key = minidb.sql.key_of(t.columns)
+    if !key.is_empty() { t.indexes.push(Index { name: "", columns: [(c, false) for c in key], unique: true, root: 0, since, until: ALWAYS }) }
+    t
+}
+
+/// Whether a statement that sees commit `at` can use it.
+pub fn Index.is_seen(x: Index, at: u64) -> bool { if at == minidb.pool.NEWEST { x.until == ALWAYS } else { x.since <= at && (x.until == ALWAYS || at < x.until) } }
+
+/// The table as it was in commit `at`.
+pub fn Table.as_of(t: Table, at: u64) -> Table {
+    let out = t.clone()
+    out.indexes.retain { x => x.is_seen(at) }
+    out
+}
+
+/// The same index of the same table, in any version of its tree.
+pub fn Index.is_same(a: Index, b: Index) -> bool { a.name == b.name }
+
+/// A number for the index, for the locks on its keys.
+pub fn Index.id(x: Index, table: u64) -> u64 { table ^ minidb.locks.hash(x.name) << 32 }
+
+/// How it is called in a message.
+pub fn Index.show(x: Index) -> str { if x.name.is_empty() { "the primary key" } else { "index ${x.name}" } }
+
+/// What the index file keeps to know that a tree is of this index.
+pub fn Index.describe(x: Index, table: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(table.to_u32())
+    out.push_str("${x.name}\0${if x.unique { "unique" } else { "" }}")
+    for c in x.columns { out.push_str("\0${c.0}${if c.1 { "-" } else { "" }}") }
+    out.push_str("\0")
+    out.into_vec()
+}

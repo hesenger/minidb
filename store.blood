@@ -49,8 +49,8 @@ struct Changed { n: u64, fresh: bool, bytes: std.bytes.Bytes }
 
 /// What the handles of a database share, besides the pages.
 struct Common {
-    /// The key filters in use, by the first page of the table. They hold the committed keys.
-    keys: Map<u64, minidb.keys.Filter>
+    /// The tables and their indexes, as the last commit left them.
+    catalog: minidb.indexes.Catalog
     /// Pages committed since the last checkpoint, which the data file does not have.
     unsaved: Map<u64, bool>
     /// The last commit of this database, and how much its commits since the last checkpoint take in
@@ -91,6 +91,14 @@ pub linear struct Db {
     priv changes: std.bytes.Bytes
     /// Rows that left their page, and where they went, by `minidb.locks.row`.
     priv moved: Vec<(u64, u64)>
+    /// What they do to the indexes, and the new catalog if they change it.
+    priv leaving: Vec<Entry>
+    priv entering: Vec<Entry>
+    priv planned: Vec<minidb.indexes.Catalog>
+    /// The table of the last change.
+    priv table: Option<minidb.indexes.Table>
+    /// The table of each page, only while repeating an old log.
+    priv tables_of: Map<u64, u64>
 }
 
 /// Opens or creates the database at `path`, and the log of its folder. Fails `WouldBlock` when
@@ -132,7 +140,7 @@ pub fn open_in(path: str, name: str, log: minidb.wal.Log, status: minidb.status.
     }
     let data = std.sys.Fs.open(path, .ReadWrite)?
     let index = index_fd(path, owner != COPYING) catch { e => { std.sys.Fs.close_quiet(move data); fail e } }
-    let common = Shared.new_mutex(Common { keys: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
+    let common = Shared.new_mutex(Common { catalog: minidb.indexes.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
     let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), minidb.snaps.new(0), move common, Shared.new(minidb.queue.new()), minidb.locks.new())
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
@@ -199,7 +207,7 @@ fn handle(
 ) -> Db {
     Db {
         path: path.clone(), name: name.clone(), data: move data, index: move index, rebuilt: "", log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
-        tx: minidb.tx.new(), at: minidb.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [],
+        tx: minidb.tx.new(), at: minidb.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None, tables_of: Map.new(),
     }
 }
 
@@ -309,6 +317,7 @@ fn redo_all(mut db: Db, lsn: u64, changes: [u8]) needs { std.sys.Fs } fails { st
         redo(mut db, changes[next..next + CHANGE_HEADER + size])?
         next += CHANGE_HEADER + size
     }
+    settle_entries(mut db, false)?
     show(mut db, lsn)?
     discard(mut db)
     reveal(db, lsn)
@@ -323,7 +332,8 @@ fn redo(mut db: Db, c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error
         NEW_TABLE => { let _ = new_table(mut db)? }
         INSERT => insert(mut db, table, row)?
         UPDATE => update(mut db, table, page, slot, row)?
-        DELETE => delete(mut db, page, slot)?
+        // The version before did not say the table.
+        DELETE => delete(mut db, if table == 0 { table_of_page(mut db, page)? } else { table }, page, slot)?
         _ => fail .Corrupt("unknown change in the log")
     }
 }
@@ -464,20 +474,32 @@ fn new_table(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Er
 /// Adds a row at the end of a table.
 fn insert(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, INSERT, table, 0, 0, row)
-    let _ = append(mut db, table, row)?
+    let to = append(mut db, table, row)?
+    note_entries(mut db, table, [], 0, row, to)?
 }
 
 fn update(mut db: Db, table: u64, page: u64, slot: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, UPDATE, table, page, slot, row)
+    let was = row_at(db, page, slot)?
+    let from = minidb.locks.row(page, slot)
+    let to = from
     let i = own(mut db, page)?
     if !minidb.page.update(mut db.changed[i].bytes, slot, row) {
-        let to = append(mut db, table, row)?
-        db.moved.push((minidb.locks.row(page, slot), to))
+        to = append(mut db, table, row)?
+        db.moved.push((from, to))
     }
+    note_entries(mut db, table, was.view_of(), from, row, to)?
 }
 
-fn delete(mut db: Db, page: u64, slot: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    note(mut db, DELETE, 0, page, slot, [])
+/// A row as the commit in progress has it, or nothing when it was deleted.
+fn row_at(db: Db, page: u64, slot: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    view(db, page) { p => if minidb.page.row(p.view_of(), slot) is .Some(row) { row.to_vec() } else { [] } }?
+}
+
+fn delete(mut db: Db, table: u64, page: u64, slot: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    note(mut db, DELETE, table, page, slot, [])
+    let was = row_at(db, page, slot)?
+    note_entries(mut db, table, was.view_of(), minidb.locks.row(page, slot), [], 0)?
     let i = own(mut db, page)?
     minidb.page.delete(mut db.changed[i].bytes, slot)
 }
@@ -510,6 +532,10 @@ fn discard(mut db: Db) {
     db.places = Map.new()
     db.changes.clear()
     db.moved = []
+    db.leaving = []
+    db.entering = []
+    db.planned = []
+    db.table = .None
 }
 
 /// Whether the row in this place may not be the one the statement sees. Take its lock before.
@@ -526,35 +552,6 @@ pub fn newest(db: Db, page: u64, slot: u64) -> (Option<Vec<u8>>, Option<u64>) ne
     (.None, db.snaps.moved_to(minidb.locks.row(page, slot)))
 }
 
-pub fn has_keys(db: Db, table: u64) -> bool { Shared.with_mutex(db.common) { mut c => c.keys.contains(table) } }
-
-/// Makes the commits wait, and shows the newest pages, until `let_commits` gets what this answers.
-pub fn hold_commits(mut db: Db) -> (u64, u64) {
-    let ticket = Shared.with(db.turn) { q => q.enter() }
-    (ticket, std.mem.replace(mut db.at, minidb.pool.NEWEST))
-}
-
-pub fn let_commits(mut db: Db, held: (u64, u64)) {
-    db.at = held.1
-    Shared.with(db.turn) { q => q.leave(held.0) }
-}
-
-/// Keeps the filter of a table, made from the hashes of its keys. Call it while holding the commits.
-pub fn put_keys(db: Db, table: u64, hashes: Vec<u64>) {
-    let f = minidb.keys.build(hashes)
-    Shared.with_mutex(db.common) { mut c => c.keys.insert(table, move f) }
-}
-
-/// The ones that a committed row may have. Call it with the filter in place.
-pub fn doubtful(db: Db, table: u64, hashes: Vec<u64>) -> Vec<bool> {
-    Shared.with_mutex(db.common) { mut c =>
-        let f = c.keys.get_view(table)
-        let out: Vec<bool> = Vec.with_capacity(hashes.len())
-        for h in hashes { out.push(if f is .Some(x) { x.may_have(h) } else { true }) }
-        out
-    }
-}
-
 /// Shows what is committed by now, instead of when the statement began, until `look_back` gets what
 /// this answers.
 pub fn look_now(mut db: Db) -> u64 {
@@ -566,21 +563,6 @@ pub fn look_now(mut db: Db) -> u64 {
 pub fn look_back(mut db: Db, before: u64) {
     end(mut db)
     db.at = before
-}
-
-/// Brings the filters up to date with a commit. One that is full or wrong is dropped, and built
-/// again when needed.
-fn settle_keys(db: Db, tx: minidb.tx.Tx) {
-    Shared.with_mutex(db.common) { mut c =>
-        for w in tx.tables {
-            let .Some(f) = c.keys.remove(w.table) else { continue }
-            let whole = true
-            for k in w.key_changes {
-                if !(if k.added { f.add(k.hash) } else { f.remove(k.hash) }) { whole = false; break }
-            }
-            if whole { c.keys.insert(w.table, move f) }
-        }
-    }
 }
 
 pub fn check_usable(db: Db) fails { Error } { if db.log.is_broken() || needs_reopening(db) { fail .Poisoned } }
@@ -619,7 +601,6 @@ pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.
     errdefer db.log.break_off()
     show(mut db, lsn)?
     discard(mut db)
-    settle_keys(db, tx)
     lsn
 }
 
@@ -631,10 +612,11 @@ fn make(mut db: Db, tx: minidb.tx.Tx) needs { std.sys.Fs } fails { std.sys.IoErr
     }
     for w in tx.tables {
         for c in w.changes {
-            if c.row is .Some(row) { update(mut db, w.table, c.page, c.slot, row.view_of())? } else { delete(mut db, c.page, c.slot)? }
+            if c.row is .Some(row) { update(mut db, w.table, c.page, c.slot, row.view_of())? } else { delete(mut db, w.table, c.page, c.slot)? }
         }
         for a in w.added { if a is .Some(row) { insert(mut db, w.table, row.view_of())? } }
     }
+    settle_entries(mut db, true)?
 }
 
 fn reveal(db: Db, last: u64) {
@@ -653,7 +635,9 @@ fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Erro
         replaced.push(minidb.snaps.old(n, since, lsn))
         numbers.push(n)
     }
+    let planned = std.mem.replace(mut db.planned, [])
     Shared.with_mutex(db.common) { mut c =>
+        for next in planned { c.catalog = next.clone(); c.catalog.stamp(lsn) }
         for n in numbers { c.unsaved.insert(n, true) }
         c.last = lsn
         c.logged += db.changes.len()

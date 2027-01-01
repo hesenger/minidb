@@ -1,0 +1,252 @@
+/// Keeps the indexes as the rows are. Whatever changes a row, in a commit or from the log, comes
+/// through here, and the entries change together at the end.
+namespace minidb.store
+
+/// The tree that says where the others are: what `minidb.indexes` describes, and then the root.
+const DIRECTORY: u64 = INDEX + 1
+/// Memory to sort the entries of a new index.
+const BUILDING: u64 = 33_554_432
+
+/// An entry to take out of a tree or to put in.
+struct Entry { root: u64, bytes: Vec<u8> }
+
+/// The rows of a table, page by page. `each` gets the place of each one.
+fn walk_rows(db: Db, first: u64, each: |u64, [u8]|) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let n = first
+    while n != 0 {
+        n = view(db, n) { p =>
+            let b = p.view_of()
+            for slot in 0..minidb.page.nslots(b) { if minidb.page.row(b, slot) is .Some(row) { each(minidb.locks.row(n, slot), row) } }
+            minidb.page.next(b)
+        }?
+    }
+}
+
+fn read_catalog(db: Db) -> minidb.indexes.Catalog needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let out = minidb.indexes.new()
+    let rows: Vec<Vec<u8>> = []
+    walk_rows(db, CATALOG) { _, row => rows.push(row.to_vec()) }?
+    for row in rows { out.add(listed_table(row.view_of(), 0)?) }
+    out
+}
+
+/// The first page of the table that a row of the catalog is about.
+fn listed_first(row: [u8]) -> Option<u64> { if (try { listed_table(row, 0)? }).ok() is .Some(t) { .Some(t.first) } else { .None } }
+
+/// The table that a row of the catalog is about.
+fn listed_table(row: [u8], since: u64) -> minidb.indexes.Table fails { Error } {
+    let columns: Vec<minidb.sql.Column> = [minidb.sql.Column { name: "", kind: .Text }, minidb.sql.Column { name: "", kind: .Text }, minidb.sql.Column { name: "", kind: .Int }]
+    let values = minidb.row.decode(row, columns, [true, true, true]) catch { _ => fail Error.Corrupt("bad catalog row") }
+    match (values[0], values[1], values[2]) {
+        (.Text(name), .Text(text), .Int(first)) => minidb.indexes.table(name, text, first.to_u64(), since)?
+        _ => fail .Corrupt("bad catalog row")
+    }
+}
+
+/// Finds in the index file the tree of every index, and answers what is wrong, or empty.
+fn find_roots(db: Db, mut c: minidb.indexes.Catalog) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let roots: Map<Vec<u8>, u64> = Map.new()
+    let walk = minidb.tree.seek(db, DIRECTORY, [], [], false)?
+    let more = true
+    while more { more = walk.read(db) { e => roots.insert(e[0..e.len - 4].to_vec(), std.bytes.load_u32_be(e, e.len - 4).to_u64()) }? }
+    let found: u64 = 0
+    for t in 0..c.tables.len() {
+        for x in 0..c.tables[t].indexes.len() {
+            let .Some(root) = (try roots.get(c.tables[t].indexes[x].describe(c.tables[t].first))).ok() else { return "it lacks ${c.tables[t].indexes[x].show()} of ${c.tables[t].name}" }
+            c.tables[t].indexes[x].root = root
+            found += 1
+        }
+    }
+    if found < roots.len() { "it has an index that the database does not" } else { "" }
+}
+
+/// Makes every index from its table, in an empty index file.
+fn build_all(mut db: Db, mut c: minidb.indexes.Catalog) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let _ = minidb.tree.create(mut db)?
+    for t in 0..c.tables.len() {
+        for x in 0..c.tables[t].indexes.len() { c.tables[t].indexes[x].root = build(mut db, c.tables[t], c.tables[t].indexes[x], false)? }
+    }
+}
+
+/// Makes the tree of an index from the rows there are, and answers its root. When `strict`, fails if
+/// a unique one would have a key twice.
+fn build(mut db: Db, t: minidb.indexes.Table, x: minidb.indexes.Index, strict: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let sorter = minidb.sort.new(db.path, [], [], [], std.u64.MAX, BUILDING)
+    defer sorter.close()
+    let n = t.first
+    while n != 0 {
+        let keys: Vec<Vec<u8>> = []
+        n = view(db, n) { p =>
+            let b = p.view_of()
+            for slot in 0..minidb.page.nslots(b) {
+                let .Some(row) = minidb.page.row(b, slot) else { continue }
+                let at = minidb.entries.starts(row, t.columns)
+                keys.push(minidb.entries.entry(minidb.entries.key(row, at, t.columns, x.columns).view_of(), minidb.locks.row(n, slot)))
+            }
+            minidb.page.next(b)
+        }?
+        for k in keys { sorter.add_key(k.view_of())? }
+    }
+    sorter.finish()?
+    let out = minidb.tree.build(mut db)?
+    let last: Vec<u8> = []
+    let entry: Vec<u8> = []
+    while sorter.next_key(mut entry)? {
+        if strict && x.unique && !last.is_empty() && std.bytes.eq(minidb.entries.key_of(last.view_of()), minidb.entries.key_of(entry.view_of())) { fail .Duplicate("${t.name} has rows that are equal for ${x.show()}") }
+        out.add(mut db, entry.view_of())?
+        last = entry.clone()
+    }
+    let root = out.finish(mut db)?
+    let line = std.bytes.Bytes.from_vec(x.describe(t.first))
+    line.push_u32_be(root.to_u32())
+    let _ = minidb.tree.insert(mut db, DIRECTORY, line.view_of())?
+    root
+}
+
+/// The table with this first page, as the commit in progress leaves it.
+fn table_now(mut db: Db, first: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if db.table is .Some(t) { if t.first == first { return } }
+    db.table = if !db.planned.is_empty() { db.planned[0].newest(first) } else { Shared.with_mutex(db.common) { mut c => c.catalog.newest(first) } }
+}
+
+/// The catalog with what the commit in progress does to it, which the others see at its end.
+fn plan_catalog(mut db: Db) {
+    if db.planned.is_empty() { db.planned = [Shared.with_mutex(db.common) { mut c => c.catalog.clone() }] }
+    db.table = .None
+}
+
+/// Takes in the table that a new row of the catalog is about.
+fn new_listed(mut db: Db, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    plan_catalog(mut db)
+    let t = listed_table(row, minidb.indexes.NOW)?
+    for x in 0..t.indexes.len() { t.indexes[x].root = build(mut db, t, t.indexes[x], false)? }
+    db.planned[0].add(move t)
+}
+
+fn is_unique(db: Db, root: u64) -> bool {
+    if !db.planned.is_empty() { return db.planned[0].is_unique(root) }
+    Shared.with_mutex(db.common) { mut c => c.catalog.is_unique(root) }
+}
+
+/// The table of a page, for the logs of the version before, whose deletions do not say it. Reads
+/// every table once.
+fn table_of_page(mut db: Db, page: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if !db.tables_of.contains(page) {
+        let firsts: Vec<u64> = [CATALOG]
+        walk_rows(db, CATALOG) { _, row => if listed_first(row) is .Some(n) { firsts.push(n) } }?
+        for first in firsts {
+            let n = first
+            while n != 0 { db.tables_of.insert(n, first); n = view(db, n) { p => minidb.page.next(p.view_of()) }? }
+        }
+    }
+    db.tables_of.get(page) ?? 0
+}
+
+/// A table by its name, as the current statement sees it.
+pub fn table_named(db: Db, name: str) -> Option<minidb.indexes.Table> {
+    Shared.with_mutex(db.common) { mut c =>
+        let at = c.catalog.named(name) ?? return .None
+        if db.at != minidb.pool.NEWEST && c.catalog.tables[at].since > db.at { return .None }
+        .Some(c.catalog.tables[at].as_of(db.at))
+    }
+}
+
+/// An index as the current statement sees it, from how another one saw it.
+pub fn index_named(db: Db, table: u64, name: str) -> Option<minidb.indexes.Index> {
+    Shared.with_mutex(db.common) { mut c =>
+        let at = c.catalog.at(table) ?? return .None
+        for x in c.catalog.tables[at].indexes { if x.name == name && x.is_seen(db.at) { return .Some(x.clone()) } }
+        .None
+    }
+}
+
+/// Notes what a change of a row does to the indexes of its table. `was` and `now` are the row before
+/// and after, empty when there is none, with their places.
+fn note_entries(mut db: Db, table: u64, was: [u8], from: u64, now: [u8], to: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if db.index is .None { return }
+    if table == CATALOG { if now.len > 0 { new_listed(mut db, now)? }; return }
+    table_now(mut db, table)?
+    let .Some(t) = db.table else { return }
+    if t.indexes.is_empty() { return }
+    let before = if was.len > 0 { minidb.entries.starts(was, t.columns) } else { [] }
+    let after = if now.len > 0 { minidb.entries.starts(now, t.columns) } else { [] }
+    for x in t.indexes {
+        let a = if was.len > 0 { minidb.entries.entry(minidb.entries.key(was, before, t.columns, x.columns).view_of(), from) } else { [] }
+        let b = if now.len > 0 { minidb.entries.entry(minidb.entries.key(now, after, t.columns, x.columns).view_of(), to) } else { [] }
+        if a == b { continue }
+        if !a.is_empty() { db.leaving.push(Entry { root: x.root, bytes: move a }) }
+        if !b.is_empty() { db.entering.push(Entry { root: x.root, bytes: move b }) }
+    }
+}
+
+/// Changes the trees as noted. When `strict`, fails if a unique index would have a key twice: that
+/// is how a transaction that began before the index finds out.
+fn settle_entries(mut db: Db, strict: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let leaving = std.mem.replace(mut db.leaving, [])
+    let entering = std.mem.replace(mut db.entering, [])
+    leaving.sort_unstable_by { a, b => in_order(a, b) }
+    entering.sort_unstable_by { a, b => in_order(a, b) }
+    for e in leaving { if !minidb.tree.remove(mut db, e.root, e.bytes.view_of())? { fail distrust(db) } }
+    for e in entering {
+        if strict && is_unique(db, e.root) && minidb.tree.has(db, e.root, minidb.entries.key_of(e.bytes.view_of()))? { fail .Duplicate("a unique index made meanwhile already has one of these values") }
+        if !minidb.tree.insert(mut db, e.root, e.bytes.view_of())? { fail distrust(db) }
+    }
+}
+
+fn in_order(a: Entry, b: Entry) -> Ordering { if a.root != b.root { a.root.cmp(b.root) } else { std.bytes.cmp(a.bytes.view_of(), b.bytes.view_of()) } }
+
+/// For an index that is not as its table: empties the file, so that opening the database again
+/// makes it from the rows.
+fn distrust(db: Db) -> Error needs { std.sys.Fs } {
+    if db.index is .Some(fd) { try { std.sys.Fs.truncate(fd, 0)? } catch { std.sys.IoError { .. } => {} } }
+    break_off(db)
+    .Corrupt("an index did not match its table; the indexes are made again when the database opens")
+}
+
+/// What `check_indexes` found in one. `problem` is empty when it is as its table.
+pub struct Checked { pub table: str, pub index: str, pub entries: u64, pub problem: str }
+
+/// Compares every index with its table, as the current statement sees them.
+pub fn check_indexes(db: Db) -> Vec<Checked> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let tables = Shared.with_mutex(db.common) { mut c => c.catalog.tables.clone() }
+    let out: Vec<Checked> = []
+    for t in tables { for x in t.as_of(db.at).indexes { out.push(check_index(db, t, x)?) } }
+    out
+}
+
+fn check_index(db: Db, t: minidb.indexes.Table, x: minidb.indexes.Index) -> Checked needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let c = Checked { table: t.name.clone(), index: x.name.clone(), entries: 0, problem: "" }
+    let last: Vec<u8> = []
+    let walk = minidb.tree.seek(db, x.root, [], [], false)?
+    let more = true
+    while more {
+        more = walk.read(db) { e =>
+            if c.entries > 0 {
+                if !(std.bytes.cmp(last.view_of(), e) is .Less) { c.problem = "its entries are out of order" }
+                if x.unique && std.bytes.eq(minidb.entries.key_of(last.view_of()), minidb.entries.key_of(e)) { c.problem = "a key is there twice" }
+            }
+            last = e.to_vec()
+            c.entries += 1
+        }?
+    }
+    // As many entries as rows, and the one of each row among them: none is left over.
+    let rows: u64 = 0
+    let n = t.first
+    while n != 0 {
+        let wanted: Vec<Vec<u8>> = []
+        n = view(db, n) { p =>
+            let b = p.view_of()
+            for slot in 0..minidb.page.nslots(b) {
+                let .Some(row) = minidb.page.row(b, slot) else { continue }
+                wanted.push(minidb.entries.entry(minidb.entries.key(row, minidb.entries.starts(row, t.columns), t.columns, x.columns).view_of(), minidb.locks.row(n, slot)))
+            }
+            minidb.page.next(b)
+        }?
+        for e in wanted {
+            rows += 1
+            if c.problem.is_empty() && !minidb.tree.has(db, x.root, e.view_of())? { c.problem = "it lacks a row" }
+        }
+    }
+    if c.problem.is_empty() && rows != c.entries { c.problem = "it has ${c.entries} entries for $rows rows" }
+    c
+}

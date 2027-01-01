@@ -64,7 +64,7 @@ This is not finished: when the first one fails, the second does not take its pla
 - Texts: `+`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LEN`, `REPLACE`, `TRIM`, `LTRIM`, `RTRIM`, `UPPER`, `LOWER`, `CHARINDEX`, `CHAR`, `REPLICATE`, `TRANSLATE`
 - Dates: `DATEADD`, `DATEDIFF` and `DATEPART` of years, months, days, hours, minutes and seconds, `YEAR`, `MONTH`, `DAY`, `DATEFROMPARTS`, and `GETDATE` and `GETUTCDATE`, which both give UTC
 - `FORMAT` with the cultures `en-US` and `pt-BR`, and only these patterns: `dd`, `MM`, `MMMM`, `yyyy`, `HH`, `mm` and `ss` in a date, and `000`, `N0`, `N2` and, in `pt-BR`, `C` for a number
-- Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `DATETIME` (whole seconds without a time zone: a fraction is cut, towards the past), `TEXT`, and `PRIMARY KEY` on one column
+- Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `DATETIME` (whole seconds without a time zone: a fraction is cut, towards the past), `TEXT`, and `PRIMARY KEY` on one or several columns
 - Parameters `?`, `$1` and `@P0`, which is the first
 - Names can be in `[brackets]`. A database has no schemas: in `shop.sale`, `shop` is ignored. The hints that only say how to read a table, such as `WITH (NOLOCK)` and `OPTION (RECOMPILE)`, are ignored too
 
@@ -75,7 +75,7 @@ What is not supported is an error that says its name, and is never ignored. Wher
 - Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
 - Capitals and accents count when texts are compared, searched and sorted
 
-Not there yet: subqueries, `UNION`, `WITH`, `APPLY`, windows, indexes, `ALTER TABLE`, users.
+Not there yet: subqueries, `UNION`, `WITH`, `APPLY`, windows, indexes besides the primary key, `ALTER TABLE`, users.
 
 ## How it works
 
@@ -91,7 +91,9 @@ Not there yet: subqueries, `UNION`, `WITH`, `APPLY`, windows, indexes, `ALTER TA
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
-- `keys.blood`: a cuckoo filter that tells most new primary keys without reading the table
+- `index_file.blood`, `index_upkeep.blood`: `NAME.idx`, the indexes of each database in a file that is made again when it is missing or in doubt, and how they follow the rows. The plan is in [INDEXES.md](INDEXES.md)
+- `tree.blood`, `node.blood`, `entries.blood`: the B+ tree, its pages, and the keys as bytes whose order is the order of the values
+- `paths.blood`: which index finds the rows of a statement, if one is better than reading the table
 - `databases.blood`, `server.blood`, `queue.blood`, `wire.blood`: the server
 - `phrase.blood`, `expr.blood`: expressions, as they are read and as they are worked out. What is known before the first row is worked out once
 - `calls.blood`, `texts.blood`: the functions

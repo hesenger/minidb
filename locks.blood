@@ -1,4 +1,4 @@
-/// Locks on rows and on primary keys, held until a transaction ends. Reads take none.
+/// Locks on rows and on the keys of unique indexes, held until a transaction ends. Reads take none.
 ///
 /// Whoever waits is served in order of arrival: the lock passes to the next one directly.
 namespace minidb.locks
@@ -40,7 +40,10 @@ pub fn row(page: u64, slot: u64) -> u64 { (page << 16 | slot) + 1 }
 /// The page and slot of a row.
 pub fn place(row: u64) -> (u64, u64) { ((row - 1) >> 16, (row - 1) & 0xffff) }
 
-/// A primary key of a table, or a table by its name, from its hash. Two that share a number only
+/// What identifies a key, or a name.
+pub fn hash(key: [u8]) -> u64 { std.hash.xxh64(key, 0) }
+
+/// A key of a unique index, or a table by its name, from its hash. Two that share a number only
 /// wait for each other more than they should.
 pub fn key(table: u64, hash: u64) -> u64 { std.hash.mix64(hash ^ std.hash.mix64(table)) | KEYS }
 

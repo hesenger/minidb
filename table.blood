@@ -1,13 +1,14 @@
-/// Runs statements over the pages. Every read is a scan: there are no indexes.
+/// Runs statements over the pages.
 namespace minidb
 
 /// The catalog under its public name. It is read like any table and written only by `CREATE TABLE`.
 pub const CATALOG_NAME: str = "sys_tables"
 
-struct Table { name: str, columns: Vec<minidb.sql.Column>, first: u64 }
-
 /// In place of the first page, for the tables that are not in pages: `minidb.status` has their rows.
 const STATUS: u64 = minidb.tx.OWN - 1
+/// The same for the rows that an index finds, and then the ones that the transaction changed.
+const FOUND: u64 = STATUS - 1
+const CHANGED: u64 = FOUND - 1
 
 /// A walk over one table, as the statement sees it: the pages of its commit with the changes of
 /// its transaction. What the statement itself changes on the way is not met again.
@@ -29,6 +30,11 @@ struct Scan {
     added: u64
     /// The rows when they are not in pages.
     rows: Vec<Vec<u8>>
+    /// The index that finds the rows, or none. What the transaction changed comes after them,
+    /// and here is where that is and its end.
+    path: Vec<minidb.paths.Path>
+    change: u64
+    changes: u64
 }
 
 @derive(Copy)
@@ -87,38 +93,26 @@ pub fn Rows.close(move r: Rows) needs { std.sys.Fs } {
     sorter.close()
 }
 
-fn catalog() -> Table {
-    Table {
+fn catalog() -> minidb.indexes.Table {
+    minidb.indexes.Table {
         name: CATALOG_NAME.clone()
         columns: [
             minidb.sql.Column { name: "name", kind: .Text },
             minidb.sql.Column { name: "columns", kind: .Text },
             minidb.sql.Column { name: "first_page", kind: .Int },
         ]
-        first: minidb.store.CATALOG
+        first: minidb.store.CATALOG, since: 0, indexes: []
     }
 }
 
-fn find_table(db: minidb.store.Db, name: str) -> Option<Table> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn find_table(db: minidb.store.Db, name: str) -> Option<minidb.indexes.Table> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let cat = catalog()
     if name == cat.name { return .Some(move cat) }
-    if minidb.status.columns(name) is .Some(columns) { return .Some(Table { name: name.clone(), columns: columns.clone(), first: STATUS }) }
-    let scan = start_scan(db, cat, everything(), all_columns(cat))?
-    while next_match(db, mut scan)? is .Some(_) {
-        let values = scan.row.values()?
-        match (values[0], values[1], values[2]) {
-            (.Text(n), .Text(columns), .Int(first)) => {
-                if n == name {
-                    return .Some(Table { name: n.clone(), columns: minidb.sql.parse_columns(columns)?, first: first.to_u64() })
-                }
-            }
-            _ => fail minidb.store.Error.Corrupt("bad catalog row")
-        }
-    }
-    .None
+    if minidb.status.columns(name) is .Some(columns) { return .Some(minidb.indexes.Table { name: name.clone(), columns: columns.clone(), first: STATUS, since: 0, indexes: [] }) }
+    minidb.store.table_named(db, name)
 }
 
-fn open_table(db: minidb.store.Db, name: str) -> Table needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn open_table(db: minidb.store.Db, name: str) -> minidb.indexes.Table needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     find_table(db, name)? ?? fail minidb.store.Error.Sql("no table $name")
 }
 
@@ -126,12 +120,12 @@ pub fn has_table(db: minidb.store.Db, name: str) -> bool needs { std.sys.Fs } fa
     find_table(db, name)? is .Some(_)
 }
 
-fn open_writable(db: minidb.store.Db, name: str) -> Table needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn open_writable(db: minidb.store.Db, name: str) -> minidb.indexes.Table needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if name == CATALOG_NAME || minidb.status.columns(name) is .Some(_) { fail .Sql("$name is read-only") }
     open_table(db, name)?
 }
 
-fn column_index(t: Table, name: str) -> u64 fails { minidb.store.Error } {
+fn column_index(t: minidb.indexes.Table, name: str) -> u64 fails { minidb.store.Error } {
     for i in 0..t.columns.len() { if t.columns[i].name == name { return i } }
     fail .Sql("no column $name in ${t.name}")
 }
@@ -141,23 +135,26 @@ fn stored(c: minidb.sql.Column, v: minidb.row.Value) -> minidb.row.Value fails {
     minidb.row.for_store(v, c.kind) ?? fail .Sql("${minidb.row.show(v)} does not fit column ${c.name}")
 }
 
-fn scope_of(t: Table) -> Vec<minidb.filter.Source> {
+fn scope_of(t: minidb.indexes.Table) -> Vec<minidb.filter.Source> {
     [minidb.filter.Source { alias: t.name.clone(), columns: t.columns.clone(), offset: 0 }]
 }
 
 fn everything() -> minidb.filter.Filter { minidb.filter.Filter { parts: [] } }
 
-fn all_columns(t: Table) -> Vec<bool> { Vec.filled(t.columns.len(), true) }
+fn all_columns(t: minidb.indexes.Table) -> Vec<bool> { Vec.filled(t.columns.len(), true) }
 
 /// The conditions are over the columns of this table alone. `needed` can leave out the columns that only gates use.
-fn start_scan(db: minidb.store.Db, t: Table, move conds: minidb.filter.Filter, move needed: Vec<bool>) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+/// With `wanted`, only the rows that have those values may come.
+fn start_scan(db: minidb.store.Db, t: minidb.indexes.Table, move conds: minidb.filter.Filter, move needed: Vec<bool>, wanted: minidb.paths.Wanted = minidb.paths.nothing()) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let filter = move conds
+    let path: Vec<minidb.paths.Path> = if minidb.paths.choose(db, t, filter.parts, wanted)? is .Some(p) { [p.clone()] } else { [] }
     let gates = filter.take_gates(t.columns)?
     let own = db.tx.find(t.first)
     let added = if own is .Some(i) { db.tx.tables[i].added.len() } else { 0 }
     Scan {
         gates: move gates, filter: move filter, keep: false, row: minidb.cells.new(t.columns, needed),
-        page_no: 0, found: [], at: 0, next: t.first, own, added,
+        page_no: 0, found: [], at: 0, next: if path.is_empty() { t.first } else { FOUND }, own, added,
+        path: move path, change: 0, changes: if own is .Some(i) { db.tx.tables[i].changes.len() } else { 0 },
         // Without a name it is the one row of a SELECT without FROM.
         rows: if t.name.is_empty() { [minidb.row.encode([])] } else if t.first == STATUS { db.status.rows(t.name)? } else { [] },
     }
@@ -171,13 +168,47 @@ fn next_match(db: minidb.store.Db, mut s: Scan) -> Option<Found> needs { std.sys
         s.page_no = s.next
         s.found.clear()
         s.at = 0
-        if s.page_no == STATUS { s.read_rows()? } else if s.page_no == minidb.tx.OWN { s.read_added(db.tx)? } else {
+        if s.page_no == FOUND { s.read_found(db)? } else if s.page_no == CHANGED { s.read_changed(db.tx)? } else if s.page_no == STATUS { s.read_rows()? } else if s.page_no == minidb.tx.OWN { s.read_added(db.tx)? } else {
             (minidb.store.view(db, s.page_no) { p => try s.read_page(p.view_of(), db.tx) }?)?
         }
     }
     s.row.at[0] = s.row.count(0) - s.found.len() + s.at
     s.at += 1
     .Some(Found { page_no: s.page_no, slot: s.found[s.at - 1] })
+}
+
+/// Reads the next rows that the index finds, all of one page, without what the transaction changed.
+fn Scan.read_found(mut s: Scan, db: minidb.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if s.path[0].at == s.path[0].places.len() {
+        if !s.path[0].fill(db)? { s.next = CHANGED; return }
+    }
+    let at = s.path[0].at
+    let (first, _) = minidb.locks.place(s.path[0].places[at])
+    let slots: Vec<u64> = []
+    while at < s.path[0].places.len() {
+        let (page, slot) = minidb.locks.place(s.path[0].places[at])
+        if page != first { break }
+        slots.push(slot)
+        at += 1
+    }
+    s.path[0].at = at
+    s.page_no = first
+    (minidb.store.view(db, s.page_no) { p => try {
+        for slot in slots {
+            if s.own is .Some(i) { if db.tx.tables[i].at(s.page_no, slot) is .Some(_) { continue } }
+            let .Some(bytes) = minidb.page.row(p.view_of(), slot) else { fail minidb.store.Error.Corrupt("an index has a row that is not there; remove the .idx file with the server stopped") }
+            s.read_row(bytes, slot)?
+        }
+    } }?)?
+}
+
+/// Reads the next row that the transaction had changed.
+fn Scan.read_changed(mut s: Scan, tx: minidb.tx.Tx) fails { minidb.store.Error } {
+    if s.change == s.changes { s.next = if s.added > 0 { minidb.tx.OWN } else { 0 }; return }
+    let .Some(i) = s.own else { return }
+    s.page_no = tx.tables[i].changes[s.change].page
+    if tx.tables[i].changes[s.change].row is .Some(mine) { s.read_row(mine.view_of(), tx.tables[i].changes[s.change].slot)? }
+    s.change += 1
 }
 
 /// The page after this one. The rows the transaction added go last.
@@ -244,9 +275,9 @@ fn Scan.count_page(mut s: Scan, page: [u8]) -> i64 {
 }
 
 /// The tables of a query, and their columns side by side as one row.
-fn open_tables(db: minidb.store.Db, q: minidb.sql.Query) -> (Vec<Table>, Vec<minidb.filter.Source>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let first = if q.from.table.is_empty() { Table { name: "", columns: [], first: STATUS } } else { open_table(db, q.from.table)? }
-    let tables: Vec<Table> = [move first]
+fn open_tables(db: minidb.store.Db, q: minidb.sql.Query) -> (Vec<minidb.indexes.Table>, Vec<minidb.filter.Source>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let first = if q.from.table.is_empty() { minidb.indexes.Table { name: "", columns: [], first: STATUS, since: 0, indexes: [] } } else { open_table(db, q.from.table)? }
+    let tables: Vec<minidb.indexes.Table> = [move first]
     let scope = scope_of(tables[0])
     scope[0].alias = q.from.alias.clone()
     let width = tables[0].columns.len()
@@ -296,7 +327,7 @@ pub fn param_kinds(db: minidb.store.Db, p: minidb.sql.Prepared) -> Vec<minidb.sq
 }
 
 /// The types that a `WHERE` gives to its parameters.
-fn params_of(t: Table, conds: Option<minidb.sql.Expr>) -> (Vec<minidb.filter.Source>, Vec<Option<minidb.sql.Type>>) fails { minidb.store.Error } {
+fn params_of(t: minidb.indexes.Table, conds: Option<minidb.sql.Expr>) -> (Vec<minidb.filter.Source>, Vec<Option<minidb.sql.Type>>) fails { minidb.store.Error } {
     let b = minidb.expr.binder(scope_of(t), "WHERE")
     if conds is .Some(e) { let _ = b.condition(e)? }
     (scope_of(t), b.params.clone())
@@ -322,7 +353,7 @@ pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = min
     let source = join_tables(db, tables, scope, q, p, if p.grouped { inputs } else { answer })?
     let groups = minidb.report.new(p.keys, p.totals)
     if p.grouped {
-        if inputs.is_empty() && source.sides.is_empty() && source.scan.filter.parts.is_empty() && source.scan.own is .None && source.scan.next != STATUS {
+        if inputs.is_empty() && source.sides.is_empty() && source.scan.filter.parts.is_empty() && source.scan.own is .None && source.scan.path.is_empty() && source.scan.next != STATUS {
             groups.set_count(count_rows(db, mut source.scan)?)
         } else {
             let shape = minidb.plan.shape(mut source.scan.row, inputs)
@@ -388,7 +419,7 @@ pub fn Rows.next(mut r: Rows, db: minidb.store.Db) -> Option<Vec<minidb.row.Valu
 }
 
 /// Starts reading the tables, with the columns that `picked` and the conditions need.
-fn join_tables(db: minidb.store.Db, tables: Vec<Table>, scope: Vec<minidb.filter.Source>, q: minidb.sql.Query, p: minidb.plan.Plan, picked: Vec<minidb.sql.Expr>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn join_tables(db: minidb.store.Db, tables: Vec<minidb.indexes.Table>, scope: Vec<minidb.filter.Source>, q: minidb.sql.Query, p: minidb.plan.Plan, picked: Vec<minidb.sql.Expr>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let last = scope.len() - 1
     let needed: Vec<bool> = Vec.filled(scope[last].offset + scope[last].columns.len(), false)
     for e in picked { need(mut needed, e) }
@@ -554,7 +585,7 @@ pub fn change(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = fal
     if !system && target.starts_with("sys_") { fail .Sql("$target is read-only") }
     if stmt is .Create { .. } {
         // Of two that create the same table, the second waits and then finds it.
-        let _ = db.locks.take(minidb.locks.key(minidb.store.CATALOG, minidb.keys.hash(target)))?
+        let _ = db.locks.take(minidb.locks.key(minidb.store.CATALOG, minidb.locks.hash(target)))?
     }
     minidb.store.begin(mut db)
     defer minidb.store.end(mut db)
@@ -583,18 +614,17 @@ fn insert(mut db: minidb.store.Db, name: str, columns: Vec<str>, rows: Vec<Vec<m
     }
     if columns.is_empty() { for i in 0..t.columns.len() { targets.push(i) } }
     let ready: Vec<Vec<u8>> = []
-    let keys: Vec<minidb.row.Value> = []
-    let key = key_column(t)
+    let keys = new_keys(t)
     for values in rows {
         if values.len() != targets.len() { fail .Sql("${targets.len()} columns but ${values.len()} values") }
         let full: Vec<minidb.row.Value> = Vec.filled(t.columns.len(), .Null)
         for i in 0..values.len() {
             full[targets[i]] = stored(t.columns[targets[i]], values[i])?
         }
-        if key is .Some(k) { keys.push(full[k].clone()) }
+        for k in 0..keys.len() { keys[k].add(t, full)? }
         ready.push(encode(full)?)
     }
-    if key is .Some(k) { add_keys(mut db, t, k, keys)? }
+    add_keys(mut db, t, keys)?
     let own = db.tx.on(t.first)
     for bytes in move ready { db.tx.tables[own].added.push(.Some(move bytes)) }
     rows.len()
@@ -606,96 +636,72 @@ fn encode(values: Vec<minidb.row.Value>) -> Vec<u8> fails { minidb.store.Error }
     bytes
 }
 
-fn key_column(t: Table) -> Option<u64> { t.columns.find_index { c => c.key } }
+/// The keys that a statement gives to a unique index, and the values they come from, for the errors.
+struct NewKeys { index: minidb.indexes.Index, keys: Vec<Vec<u8>>, shown: Vec<str> }
 
-fn key_bytes(v: minidb.row.Value) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    minidb.row.push_key(mut b, v)
-    b.into_vec()
+fn new_keys(t: minidb.indexes.Table) -> Vec<NewKeys> { [NewKeys { index: x.clone(), keys: [], shown: [] } for x in t.indexes if x.unique] }
+
+fn NewKeys.add(mut k: NewKeys, t: minidb.indexes.Table, values: Vec<minidb.row.Value>) fails { minidb.store.Error } {
+    if k.index.name.is_empty() { for c in k.index.columns { if values[c.0] is .Null { fail .Sql("the primary key ${t.columns[c.0].name} cannot be null") } } }
+    k.keys.push(minidb.entries.key_of_values(values, k.index.columns))
+    k.shown.push(shown(t, k.index, values))
 }
 
-/// Walks only the primary key of a table, without what this transaction changed.
-fn read_keys(db: minidb.store.Db, t: Table, k: u64, each: |minidb.row.Value| -> bool) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let needed: Vec<bool> = Vec.filled(t.columns.len(), false)
-    needed[k] = true
-    let scan = start_scan(db, t, everything(), move needed)?
-    scan.own = .None
-    scan.added = 0
-    while next_match(db, mut scan)? is .Some(_) { if !each(scan.row.value(k)?) { return } }
+/// `id 7`, or `a, b (1, 2)`.
+fn shown(t: minidb.indexes.Table, x: minidb.indexes.Index, values: Vec<minidb.row.Value>) -> str {
+    if x.columns.len() == 1 { return "${t.columns[x.columns[0].0].name} ${minidb.row.show(values[x.columns[0].0])}" }
+    "${std.text.join([t.columns[c.0].name.clone() for c in x.columns], ", ")} (${std.text.join([minidb.row.show(values[c.0]) for c in x.columns], ", ")})"
 }
 
-/// Makes sure these new keys are not null, repeated or already in the table, and records them.
+/// What the transaction calls a key of an index.
+fn own_key(x: minidb.indexes.Index, key: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(key.len + x.name.len() + 1)
+    out.push_str("${x.name}\0")
+    out.push_bytes(key)
+    out.into_vec()
+}
+
+/// Makes sure that these new keys are not repeated nor already in the table, and records them.
 /// Someone else who wants to add or remove one of them waits for this transaction to end.
-fn add_keys(mut db: minidb.store.Db, t: Table, k: u64, values: Vec<minidb.row.Value>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if !minidb.store.has_keys(db, t.first) {
-        let held = minidb.store.hold_commits(mut db)
-        defer minidb.store.let_commits(mut db, held)
-        build_keys(db, t, k)?
-    }
+fn add_keys(mut db: minidb.store.Db, t: minidb.indexes.Table, all: Vec<NewKeys>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if all.is_empty() { return }
     let own = db.tx.on(t.first)
-    let fresh: Vec<Vec<u8>> = []
-    let hashes: Vec<u64> = []
-    for v in values {
-        if v is .Null { fail .Sql("the primary key ${t.columns[k].name} cannot be null") }
-        let bytes = key_bytes(v)
-        let hash = minidb.keys.hash(bytes.view_of())
-        match (try db.tx.tables[own].keys.get(bytes)).ok() {
-            .Some(true) => fail repeated(t, k, v)
-            // Removed before by this transaction.
-            .Some(false) => {}
-            .None => {
-                let _ = db.locks.take(minidb.locks.key(t.first, hash))?
-                hashes.push(hash)
-                fresh.push(bytes.clone())
+    let fresh: Vec<Vec<u64>> = []
+    for k in all {
+        let some: Vec<u64> = []
+        for i in 0..k.keys.len() {
+            let name = own_key(k.index, k.keys[i].view_of())
+            match (try db.tx.tables[own].keys.get(name)).ok() {
+                .Some(true) => fail repeated(t, k.shown[i])
+                // Removed before by this transaction.
+                .Some(false) => {}
+                .None => {
+                    let _ = db.locks.take(minidb.locks.key(k.index.id(t.first), minidb.locks.hash(k.keys[i].view_of())))?
+                    some.push(i)
+                }
             }
+            db.tx.tables[own].keys.insert(move name, true)
         }
-        db.tx.tables[own].keys.insert(move bytes, true)
-        db.tx.tables[own].key_changes.push(minidb.tx.KeyChange { hash, added: true })
+        fresh.push(move some)
     }
-    let marks = minidb.store.doubtful(db, t.first, hashes)
-    let doubtful: Map<Vec<u8>, bool> = Map.new()
-    for i in 0..fresh.len() { if marks[i] { doubtful.insert(fresh[i].clone(), true) } }
-    if doubtful.len() == 0 { return }
-    // The filter can be wrong about these. One walk settles them all, over what is committed now:
-    // whoever had these locks may have added the keys after this statement began.
+    // Over what is committed now: whoever had these locks may have added the keys after this
+    // statement began.
     let before = minidb.store.look_now(mut db)
     defer minidb.store.look_back(mut db, before)
-    let found = find_key(db, t, k, doubtful)?
-    if found is .Some(v) { fail repeated(t, k, v) }
+    for k in 0..all.len() {
+        let .Some(x) = minidb.store.index_named(db, t.first, all[k].index.name) else { continue }
+        for i in fresh[k] { if minidb.tree.has(db, x.root, all[k].keys[i].view_of())? { fail repeated(t, all[k].shown[i]) } }
+    }
 }
 
-/// Makes the filter of a table, unless someone did it meanwhile.
-fn build_keys(db: minidb.store.Db, t: Table, k: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if minidb.store.has_keys(db, t.first) { return }
-    let hashes: Vec<u64> = []
-    read_keys(db, t, k) { v => hashes.push(minidb.keys.hash(key_bytes(v).view_of())); true }?
-    minidb.store.put_keys(db, t.first, hashes)
-}
-
-/// The first key of the table that is one of `wanted`.
-fn find_key(db: minidb.store.Db, t: Table, k: u64, wanted: Map<Vec<u8>, bool>) -> Option<minidb.row.Value> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let found: Option<minidb.row.Value> = .None
-    read_keys(db, t, k) { v =>
-        if !wanted.contains(key_bytes(v)) { return true }
-        found = .Some(v.clone())
-        false
-    }?
-    found
-}
-
-/// Records that a primary key left the table.
-fn remove_key(mut db: minidb.store.Db, t: Table, v: minidb.row.Value) fails { minidb.store.Error } {
-    let bytes = key_bytes(v)
-    let hash = minidb.keys.hash(bytes.view_of())
-    let _ = db.locks.take(minidb.locks.key(t.first, hash))?
+/// Records that a key left a unique index.
+fn remove_key(mut db: minidb.store.Db, t: minidb.indexes.Table, x: minidb.indexes.Index, key: [u8]) fails { minidb.store.Error } {
+    let _ = db.locks.take(minidb.locks.key(x.id(t.first), minidb.locks.hash(key)))?
     let own = db.tx.on(t.first)
-    db.tx.tables[own].keys.insert(move bytes, false)
-    db.tx.tables[own].key_changes.push(minidb.tx.KeyChange { hash, added: false })
+    db.tx.tables[own].keys.insert(own_key(x, key), false)
 }
 
-fn repeated(t: Table, k: u64, v: minidb.row.Value) -> minidb.store.Error {
-    .Duplicate("${t.columns[k].name} ${minidb.row.show(v)} already exists in ${t.name}")
-}
+fn repeated(t: minidb.indexes.Table, what: str) -> minidb.store.Error { .Duplicate("$what already exists in ${t.name}") }
 
 /// A row this transaction can change, and what it has now.
 struct Claimed { page: u64, slot: u64, values: Vec<minidb.row.Value> }
@@ -739,27 +745,26 @@ fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, cond
     let scan = start_scan(db, t, filter.clone(), all_columns(t))?
     let again = start_scan(db, t, move filter, all_columns(t))?
     let count: u64 = 0
-    // Where the statement sets the primary key, if it does.
-    let new_key: Option<(u64, minidb.row.Value)> = .None
-    if key_column(t) is .Some(k) {
-        for i in 0..targets.len() { if targets[i] == k { new_key = .Some((k, changes[i].clone())) } }
-    }
+    // The unique indexes that the statement may change.
+    let keys = new_keys(t)
+    keys.retain { k => k.index.columns.find_index { c => targets.contains(c.0) } is .Some(_) }
     while next_match(db, mut scan)? is .Some(found) {
         let .Some(c) = claim(mut db, scan, mut again, found)? else { continue }
         let Claimed { page, slot, values } = move c
-        if new_key is .Some(n) {
-            // Every row changed would get the same key.
-            if count > 0 { fail repeated(t, n.0, n.1) }
-            if values[n.0] != n.1 {
-                remove_key(mut db, t, values[n.0])?
-                add_keys(mut db, t, n.0, [n.1.clone()])?
-            }
-        }
+        let was = values.clone()
         for i in 0..sets.len() { values[targets[i]] = changes[i].clone() }
+        for k in 0..keys.len() {
+            let before = minidb.entries.key_of_values(was, keys[k].index.columns)
+            if before == minidb.entries.key_of_values(values, keys[k].index.columns) { continue }
+            remove_key(mut db, t, keys[k].index, before.view_of())?
+            keys[k].add(t, values)?
+        }
         let own = db.tx.on(t.first)
         db.tx.tables[own].set(page, slot, .Some(encode(values)?))
         count += 1
     }
+    // After all the old ones left.
+    add_keys(mut db, t, keys)?
     count
 }
 
@@ -769,10 +774,10 @@ fn delete(mut db: minidb.store.Db, name: str, conds: Option<minidb.sql.Expr>) ->
     let scan = start_scan(db, t, filter.clone(), all_columns(t))?
     let again = start_scan(db, t, move filter, all_columns(t))?
     let count: u64 = 0
-    let key = key_column(t)
+    let keys = new_keys(t)
     while next_match(db, mut scan)? is .Some(found) {
         let .Some(c) = claim(mut db, scan, mut again, found)? else { continue }
-        if key is .Some(k) { remove_key(mut db, t, c.values[k])? }
+        for k in keys { remove_key(mut db, t, k.index, minidb.entries.key_of_values(c.values, k.index.columns).view_of())? }
         let own = db.tx.on(t.first)
         db.tx.tables[own].set(c.page, c.slot, .None)
         count += 1

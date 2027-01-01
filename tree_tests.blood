@@ -83,7 +83,8 @@ test "a tree is as a sorted list through any changes" (seed: u64) {
         minidb.tree.drop(mut db, root)?
         minidb.tree.drop(mut db, other)?
         let end = minidb.store.index_end(mut db)?
-        for _ in 0..end - minidb.store.INDEX - 1 { let _ = minidb.store.take_page(mut db, minidb.node.new(0))? }
+        // All but the first page and the directory.
+        for _ in 0..end - minidb.store.INDEX - 2 { let _ = minidb.store.take_page(mut db, minidb.node.new(0))? }
         assert minidb.store.index_end(mut db)? == end
     }
 }

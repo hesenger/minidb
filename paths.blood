@@ -1,0 +1,221 @@
+/// How to find the rows of a table without reading all of it: which index, and which part of it.
+namespace minidb.paths
+
+/// More values than this between the lists of a condition are not looked for one by one.
+const MANY: u64 = 4096
+/// Ranges measured to guess how many rows there are in all of them.
+const TRIED: u64 = 8
+/// Finding a row by the index costs about as much as scanning this many.
+const DEAR: f64 = 12.0
+
+/// Entries from `low` on and before `high`, which is empty to go to the end.
+pub struct Range { pub low: Vec<u8>, pub high: Vec<u8> }
+
+pub struct Path {
+    pub index: minidb.indexes.Index
+    /// In order, without anything in common.
+    ranges: Vec<Range>
+    /// How many of its columns have a known value, and whether the next one has limits.
+    pub equal: u64
+    pub limited: bool
+    /// More or less how many rows it gives.
+    pub rows: f64
+    pub backwards: bool
+    /// The range to read next, and the walk over the one before it, if it did not end.
+    next: u64
+    cursor: Vec<minidb.tree.Cursor>
+    /// The places of the next rows.
+    pub places: Vec<u64>
+    pub at: u64
+}
+
+/// What a condition says of a column: the values it can have, or a limit.
+struct Fact { op: minidb.sql.Op, parts: Vec<minidb.entries.Part> }
+
+fn is_column(e: minidb.sql.Expr, column: u64) -> bool { if e.what is .Column(c) { c == column } else { false } }
+
+fn fact(e: minidb.sql.Expr, column: u64) -> Option<Fact> {
+    if e.args.is_empty() || !is_column(e.args[0], column) { return .None }
+    match e.what {
+        .Cell { op, cell } => if op == .Ne { .None } else { .Some(Fact { op, parts: [.Number(cell)] }) }
+        .Among { cells, .. } => .Some(Fact { op: .Eq, parts: [minidb.entries.Part.Number(c) for c in cells] })
+        .IsNull => .Some(Fact { op: .Eq, parts: [.Null] })
+        .Compare(op) => {
+            if op == .Ne || !(e.args[0].kind is .Text) { return .None }
+            if e.args[1].what is .Value(.Text(s)) { .Some(Fact { op, parts: [.Text(s.clone())] }) } else { .None }
+        }
+        .In => {
+            if !(e.args[0].kind is .Text) { return .None }
+            let parts: Vec<minidb.entries.Part> = []
+            for i in 1..e.args.len() {
+                match e.args[i].what {
+                    .Value(.Text(s)) => parts.push(.Text(s.clone()))
+                    .Value(.Null) => {}
+                    _ => return .None
+                }
+            }
+            .Some(Fact { op: .Eq, parts: move parts })
+        }
+        _ => .None
+    }
+}
+
+/// The bytes that begin the keys with this value after `prefix`.
+fn with(prefix: [u8], part: minidb.entries.Part, descending: bool) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    key.push_bytes(prefix)
+    minidb.entries.push(part, descending, mut key)
+    key.into_vec()
+}
+
+/// Every key that begins with these bytes. A long key is cut, so this can have others too: the
+/// condition is tested again on each row.
+fn under(prefix: [u8]) -> Range { Range { low: minidb.entries.begins(prefix).to_vec(), high: minidb.tree.after(minidb.entries.begins(prefix)) } }
+
+fn least(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> { if a.is_empty() || (!b.is_empty() && std.bytes.cmp(b.view_of(), a.view_of()) is .Less) { b.clone() } else { a.clone() } }
+
+/// Makes `r` narrower by what a condition says of the column after `prefix`.
+fn Range.limit(mut r: Range, prefix: [u8], f: Fact, descending: bool) {
+    let key = with(prefix, f.parts[0], descending)
+    let all = under(key.view_of())
+    let cut = minidb.entries.is_cut(key.view_of())
+    // Going down, what is greater comes first.
+    let from = (f.op is .Gt | .Ge) != descending
+    let inclusive = f.op is .Ge | .Le || cut
+    if from {
+        let low = if inclusive { all.low.clone() } else { all.high.clone() }
+        if std.bytes.cmp(low.view_of(), r.low.view_of()) is .Greater { r.low = move low }
+    } else { r.high = least(r.high, if inclusive { all.high } else { all.low }) }
+}
+
+/// Values of some columns of the table, one row of them for each thing looked for.
+pub struct Wanted { pub columns: Vec<u64>, pub rows: Vec<Vec<minidb.entries.Part>> }
+
+pub fn nothing() -> Wanted { Wanted { columns: [], rows: [] } }
+
+/// The part of an index that has the rows where `conds` are true and the columns of `wanted`, if
+/// any, have one of its rows. `.None` when it says nothing of the first column.
+fn part(x: minidb.indexes.Index, conds: Vec<minidb.sql.Expr>, wanted: Wanted) -> Option<Path> {
+    let prefixes: Vec<Vec<u8>> = [[]]
+    // Which row of `wanted` each prefix is for, once one of its columns was used.
+    let of: Vec<u64> = []
+    let equal: u64 = 0
+    while equal < x.columns.len() {
+        let (column, descending) = x.columns[equal]
+        let next: Vec<Vec<u8>> = []
+        let given = wanted.columns.find_index { c => c == column }
+        if given is .Some(k) {
+            if of.is_empty() {
+                if prefixes.len() * wanted.rows.len() > MANY * 16 { break }
+                let owners: Vec<u64> = []
+                for p in prefixes { for i in 0..wanted.rows.len() { next.push(with(p.view_of(), wanted.rows[i][k], descending)); owners.push(i) } }
+                of = move owners
+            } else { for i in 0..prefixes.len() { next.push(with(prefixes[i].view_of(), wanted.rows[of[i]][k], descending)) } }
+        } else {
+            let best: Option<Fact> = .None
+            for e in conds {
+                if fact(e, column) is .Some(f) {
+                    if f.op != .Eq { continue }
+                    if best is .Some(b) { if b.parts.len() <= f.parts.len() { continue } }
+                    best = .Some(f.clone())
+                }
+            }
+            let .Some(f) = best else { break }
+            if f.parts.len() > 1 && prefixes.len() * f.parts.len() > MANY { break }
+            let owners: Vec<u64> = []
+            for i in 0..prefixes.len() {
+                for p in f.parts { next.push(with(prefixes[i].view_of(), p, descending)); if !of.is_empty() { owners.push(of[i]) } }
+            }
+            of = move owners
+        }
+        prefixes = move next
+        equal += 1
+        if prefixes.is_empty() { break }
+    }
+    if !wanted.columns.is_empty() && of.is_empty() && !prefixes.is_empty() { return .None }
+    let limits: Vec<Fact> = []
+    if equal < x.columns.len() {
+        for e in conds { if fact(e, x.columns[equal].0) is .Some(f) { if f.op != .Eq { limits.push(f.clone()) } } }
+    }
+    if equal == 0 && limits.is_empty() { return .None }
+    prefixes.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+    let ranges: Vec<Range> = []
+    for p in prefixes {
+        let r = under(p.view_of())
+        if !limits.is_empty() {
+            let descending = x.columns[equal].1
+            // A limit leaves the nulls out.
+            let nulls = under(with(p.view_of(), .Null, descending).view_of())
+            if descending { r.high = move nulls.low } else { r.low = move nulls.high }
+            for f in limits { r.limit(p.view_of(), f, descending) }
+        }
+        if !r.high.is_empty() && !(std.bytes.cmp(r.low.view_of(), r.high.view_of()) is .Less) { continue }
+        // The same value twice, or long keys that were cut to the same.
+        if !ranges.is_empty() {
+            let before = ranges[ranges.len() - 1].high.clone()
+            if before.is_empty() { break }
+            if std.bytes.cmp(r.low.view_of(), before.view_of()) is .Less {
+                if r.high.is_empty() || std.bytes.cmp(r.high.view_of(), before.view_of()) is .Greater { let last = ranges.len() - 1; ranges[last].high = r.high.clone() }
+                continue
+            }
+        }
+        ranges.push(move r)
+    }
+    .Some(Path { index: x.clone(), ranges: move ranges, equal, limited: !limits.is_empty(), rows: 0.0, backwards: false, next: 0, cursor: [], places: [], at: 0 })
+}
+
+/// The index that gives the fewest rows, when that is better than reading all of the table.
+pub fn choose(db: minidb.store.Db, t: minidb.indexes.Table, conds: Vec<minidb.sql.Expr>, wanted: Wanted) -> Option<Path> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let best: Option<Path> = .None
+    if conds.is_empty() && wanted.columns.is_empty() { return .None }
+    for x in t.indexes {
+        let found = part(x, conds, wanted)
+        let .Some(p) = found else { continue }
+        // One row at most, and no index does better.
+        if p.ranges.is_empty() || (x.unique && p.equal == x.columns.len() && p.ranges.len() == 1) {
+            p.rows = p.ranges.len().to_f64()
+            return .Some(p.clone())
+        }
+        let all = p.measure(db)?
+        if p.rows * DEAR > all { continue }
+        if best is .Some(b) { if b.rows <= p.rows { continue } }
+        best = .Some(p.clone())
+    }
+    best
+}
+
+/// Guesses `rows`, and answers how many the table has.
+fn Path.measure(mut p: Path, db: minidb.store.Db) -> f64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let sum: f64 = 0.0
+    let all: f64 = 0.0
+    let tried = std.num.min(p.ranges.len(), TRIED)
+    for i in 0..tried {
+        let r = i * p.ranges.len() / tried
+        let g = minidb.tree.guess(db, p.index.root, p.ranges[r].low.view_of(), p.ranges[r].high.view_of())?
+        // It may say none where there is one.
+        sum += if g.inside < 1.0 { 1.0 } else { g.inside }
+        if g.entries > all { all = g.entries }
+    }
+    p.rows = sum * p.ranges.len().to_f64() / tried.to_f64()
+    if p.index.unique && p.equal == p.index.columns.len() { p.rows = p.ranges.len().to_f64() }
+    all
+}
+
+/// Puts in `places` the next rows, or answers `false` at the end.
+pub fn Path.fill(mut p: Path, db: minidb.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    p.places.clear()
+    p.at = 0
+    while p.places.is_empty() {
+        if p.cursor.is_empty() {
+            if p.next == p.ranges.len() { return false }
+            let i = if p.backwards { p.ranges.len() - 1 - p.next } else { p.next }
+            p.cursor = [minidb.tree.seek(db, p.index.root, p.ranges[i].low.view_of(), p.ranges[i].high.view_of(), p.backwards)?]
+            p.next += 1
+        }
+        let places = std.mem.take(mut p.places)
+        let more = p.cursor[0].read(db) { e => places.push(minidb.entries.row_of(e)) }?
+        p.places = move places
+        if !more { p.cursor = [] }
+    }
+    true
+}

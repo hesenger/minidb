@@ -11,8 +11,9 @@ pub enum Type { Int, Text, Date, DateTime, Decimal { precision: u64, scale: u64 
 pub struct Column {
     pub name: str
     pub kind: Type
-    /// `PRIMARY KEY`: never null and never repeated. One column per table.
-    pub key: bool = false
+    /// The place in the `PRIMARY KEY`, from 1, or 0 when it is not in it. Its columns are never null
+    /// and never repeat together.
+    pub key: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -344,16 +345,43 @@ fn Parser.digits(mut p: Parser) -> Type fails { minidb.store.Error } {
 fn Parser.columns(mut p: Parser) -> Vec<Column> fails { minidb.store.Error } {
     let out: Vec<Column> = []
     while true {
+        if p.key_list(mut out)? { if p.take(",") { continue } else { break } }
         let name = p.name()?
         let kind = p.column_type()?
         for c in out { if c.name == name { fail bad("column $name appears twice") } }
         let key = p.take("primary")
         if key {
             p.expect("key")?
-            for c in out { if c.key { fail bad("the primary key has one column") } }
+            if !key_of(out).is_empty() { fail bad("there are two primary keys; one of several columns is PRIMARY KEY (a, b)") }
         }
-        out.push(Column { name: move name, kind, key })
+        out.push(Column { name: move name, kind, key: if key { 1 } else { 0 } })
         if !p.take(",") { break }
+    }
+    out
+}
+
+/// `[CONSTRAINT name] PRIMARY KEY (a, b)`, after the columns.
+fn Parser.key_list(mut p: Parser, mut columns: Vec<Column>) -> bool fails { minidb.store.Error } {
+    if p.take("constraint") { let _ = p.name()?; p.expect("primary")? } else if !p.take("primary") { return false }
+    p.expect("key")?
+    p.expect("(")?
+    if !key_of(columns).is_empty() { fail bad("there are two primary keys") }
+    let names = p.names()?
+    p.expect(")")?
+    for i in 0..names.len() {
+        let at = columns.find_index { c => c.name == names[i] } ?? fail bad("no column ${names[i]} before the primary key")
+        if columns[at].key > 0 { fail bad("column ${names[i]} appears twice") }
+        columns[at].key = i + 1
+    }
+    true
+}
+
+/// The columns of the primary key, in its order.
+pub fn key_of(columns: Vec<Column>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while true {
+        let next = columns.find_index { c => c.key == out.len() + 1 }
+        if next is .Some(i) { out.push(i) } else { return out }
     }
     out
 }
@@ -652,10 +680,12 @@ pub fn show_type(kind: Type) -> str {
 /// The columns as the catalog stores them: `id INT, name TEXT`.
 pub fn show_columns(columns: Vec<Column>) -> str {
     let parts: Vec<str> = []
+    let key = key_of(columns)
     for c in columns {
         let kind = show_type(c.kind)
-        parts.push(if c.key { "${c.name} $kind PRIMARY KEY" } else { "${c.name} $kind" })
+        parts.push(if c.key == 1 && key.len() == 1 { "${c.name} $kind PRIMARY KEY" } else { "${c.name} $kind" })
     }
+    if key.len() > 1 { parts.push("PRIMARY KEY (${std.text.join([columns[i].name.clone() for i in key], ", ")})") }
     std.text.join(parts, ", ")
 }
 

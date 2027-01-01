@@ -27,8 +27,11 @@ fn index_fd(path: str, wanted: bool) -> Option<std.os.Fd> needs { std.sys.Fs } f
 /// Opens the index file, and makes it again when it cannot be trusted. `saved` is the last commit in
 /// the data file.
 fn open_index(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if db.index is .None { return }
+    let catalog = read_catalog(db)?
     let why = index_fault(db, saved)?
-    if why.is_empty() { return }
+    if why.is_empty() { why = find_roots(db, mut catalog)? }
+    if why.is_empty() { Shared.with_mutex(db.common) { mut c => c.catalog = catalog.clone() }; return }
     if db.index is .Some(fd) { std.sys.Fs.truncate(fd, 0)? }
     db.pool.forget_from(INDEX)
     let head = minidb.page.blank()
@@ -36,10 +39,12 @@ fn open_index(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoErr
     head.put_u32_le(8, INDEX_VERSION.to_u32())
     head.put_u32_le(12, 1)
     let _ = put(mut db, INDEX, move head, true)
+    build_all(mut db, mut catalog)?
+    db.planned = [catalog.clone()]
     show(mut db, saved)?
     discard(mut db)
     write_pages(mut db)?
-    db.rebuilt = move why
+    for t in catalog.tables { if !t.indexes.is_empty() { db.rebuilt = why.clone() } }
 }
 
 /// What is wrong with the index file, or empty. Reads all of it.

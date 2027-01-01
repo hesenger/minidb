@@ -11,7 +11,7 @@
 // Without a command it measures clients that change the same rows, rows of one page and rows of
 // different pages, and how much the writes hold back the reads. It does the same in minidb and in
 // SQLite. Both have to reach the disk before a commit returns. SQLite runs in this process, in WAL
-// mode, and finds a row by its index. minidb has no indexes, so it reads the whole table to find one.
+// mode. Both find a row by the index of the primary key.
 package main
 
 import (

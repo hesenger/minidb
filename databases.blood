@@ -276,6 +276,8 @@ fn Databases.start(d: Databases, mut r: Registry, slot: u64, name: str) needs { 
         e => { d.status.alert(what, .Some("it could not be opened")); fail e }
     }
     d.status.alert(what, .None)
+    let why = d.slots[slot].with { mut held => if held is .Some(db) { db.rebuilt.clone() } else { "" } }
+    if !why.is_empty() { d.status.note("indexes made again", "$name: $why") }
 }
 
 fn Databases.start_it(d: Databases, mut r: Registry, slot: u64, name: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {

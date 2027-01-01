@@ -1,0 +1,127 @@
+/// What an index keeps of a row: its key and then its place, as bytes whose order is the order of
+/// the values. This is the only place that says how two keys compare; a change here needs another
+/// version of the index file.
+namespace minidb.entries
+
+/// What is kept of a longer key, before a hash of all of it.
+const KEPT: u64 = 944
+/// Page and slot.
+const PLACE: u64 = 6
+
+/// What a column has, as far as its order goes.
+pub enum Part {
+    Null
+    /// The number, the days or seconds of a date, or the units of a decimal.
+    Number(i64)
+    Text(str)
+}
+
+/// `NULL` goes first. Descending is every bit the other way.
+pub fn push_null(descending: bool, mut key: std.bytes.Bytes) { key.push_byte(if descending { 0xff } else { 0 }) }
+
+pub fn push_number(n: i64, descending: bool, mut key: std.bytes.Bytes) {
+    key.push_byte(if descending { 0xfe } else { 1 })
+    // The sign bit is turned so that negative numbers come first.
+    let u = n.to_u64() ^ 0x8000_0000_0000_0000
+    key.push_u64_be(if descending { u ^ 0xffff_ffff_ffff_ffff } else { u })
+}
+
+pub fn push_text(s: [u8], descending: bool, mut key: std.bytes.Bytes) {
+    let flip: u8 = if descending { 0xff } else { 0 }
+    key.push_byte(1u8 ^ flip)
+    // A zero inside a text is followed by 255, and two zeros end it.
+    for b in minidb.row.unpadded(s) {
+        key.push_byte(b ^ flip)
+        if b == 0 { key.push_byte(255u8 ^ flip) }
+    }
+    key.push_byte(flip)
+    key.push_byte(flip)
+}
+
+pub fn push(part: Part, descending: bool, mut key: std.bytes.Bytes) {
+    match part {
+        .Null => push_null(descending, mut key)
+        .Number(n) => push_number(n, descending, mut key)
+        .Text(s) => push_text(s, descending, mut key)
+    }
+}
+
+/// A value of a stored row.
+pub fn part_of(v: minidb.row.Value) -> Part {
+    match v {
+        .Null => .Null
+        .Int(n) => .Number(n)
+        .Date(days) => .Number(days)
+        .DateTime(seconds) => .Number(seconds)
+        .Decimal { units, .. } => .Number(units)
+        .Text(s) => .Text(s.clone())
+    }
+}
+
+/// The key as the index has it. Two different ones stay different.
+pub fn closed(key: std.bytes.Bytes) -> Vec<u8> {
+    if key.len() <= KEPT { return key.view_of().to_vec() }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(key.view_range(0, KEPT))
+    out.push_u64_be(std.hash.xxh64(key.view_of(), 1))
+    out.push_u64_be(std.hash.xxh64(key.view_of(), 2))
+    out.into_vec()
+}
+
+/// Bytes that are not after any key that begins with `key`, and begin all of them.
+pub fn begins(key: [u8]) -> [u8] { key[0..std.num.min(key.len, KEPT)] }
+
+pub fn is_cut(key: [u8]) -> bool { key.len > KEPT }
+
+/// The entry of the row in `row`, a place as `minidb.locks.row` says it.
+pub fn entry(key: [u8], row: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(key.len + PLACE)
+    out.push_bytes(key)
+    let (page, slot) = minidb.locks.place(row)
+    out.push_u32_be(page.to_u32())
+    out.push_u16_be(slot.to_u16())
+    out.into_vec()
+}
+
+pub fn key_of(entry: [u8]) -> [u8] { entry[0..entry.len - PLACE] }
+
+/// Where the row of an entry is.
+pub fn row_of(entry: [u8]) -> u64 {
+    let at = entry.len - PLACE
+    minidb.locks.row(std.bytes.load_u32_be(entry, at).to_u64(), std.bytes.load_u16_be(entry, at + 4).to_u64())
+}
+
+/// Where each column of a stored row begins, or 0 when it is null.
+pub fn starts(row: [u8], columns: Vec<minidb.sql.Column>) -> Vec<u64> {
+    let stored = std.bytes.load_u16_le(row, 0).to_u64()
+    let at = 2 + (stored + 7) / 8
+    let out: Vec<u64> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        if i >= stored || (row[2 + i / 8] >> (i % 8).to_u8()) & 1 == 1 { out.push(0); continue }
+        out.push(at)
+        at += match columns[i].kind { .Date => 4, .Text => 4 + std.bytes.load_u32_le(row, at).to_u64(), _ => 8 }
+    }
+    out
+}
+
+/// The key of a stored row, from `starts`. Each column comes with whether it descends.
+pub fn key(row: [u8], at: Vec<u64>, columns: Vec<minidb.sql.Column>, by: Vec<(u64, bool)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for c in by {
+        let start = at[c.0]
+        if start == 0 { push_null(c.1, mut out); continue }
+        match columns[c.0].kind {
+            .Text => push_text(row[start + 4..start + 4 + std.bytes.load_u32_le(row, start).to_u64()], c.1, mut out)
+            .Date => push_number(std.bytes.load_i32_le(row, start).to_i64(), c.1, mut out)
+            _ => push_number(std.bytes.load_i64_le(row, start), c.1, mut out)
+        }
+    }
+    closed(out)
+}
+
+/// The same from the values of a row.
+pub fn key_of_values(values: Vec<minidb.row.Value>, by: Vec<(u64, bool)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for c in by { push(part_of(values[c.0]), c.1, mut out) }
+    closed(out)
+}

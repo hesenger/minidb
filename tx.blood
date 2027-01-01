@@ -8,8 +8,6 @@ pub const OWN: u64 = 1u64 << 40
 /// The new contents of a row, or `.None` when it was deleted.
 pub struct Change { pub page: u64, pub slot: u64, pub row: Option<Vec<u8>> }
 
-pub struct KeyChange { pub hash: u64, pub added: bool }
-
 pub struct Writes {
     /// The first page of the table.
     pub table: u64
@@ -18,10 +16,8 @@ pub struct Writes {
     priv places: Map<u64, u64>
     /// `.None` when it was deleted later.
     pub added: Vec<Option<Vec<u8>>>
-    /// Primary keys this transaction added, or removed.
+    /// Keys of the unique indexes that this transaction added, or removed.
     pub keys: Map<Vec<u8>, bool>
-    /// The same, in order.
-    pub key_changes: Vec<KeyChange>
 }
 
 pub struct NewTable { pub name: str, pub columns: str }
@@ -38,7 +34,7 @@ pub fn Tx.find(t: Tx, table: u64) -> Option<u64> { t.tables.find_index { w => w.
 /// Where the changes to a table are.
 pub fn Tx.on(mut t: Tx, table: u64) -> u64 {
     if t.find(table) is .Some(i) { return i }
-    t.tables.push(Writes { table, changes: [], places: Map.new(), added: [], keys: Map.new(), key_changes: [] })
+    t.tables.push(Writes { table, changes: [], places: Map.new(), added: [], keys: Map.new() })
     t.tables.len() - 1
 }
 

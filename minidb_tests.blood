@@ -383,11 +383,11 @@ test "a primary key is never null nor repeated" {
         run(mut db, "INSERT INTO a VALUES (1, 'g'), (2, 'h')")?
         assert exec_error(mut db, "INSERT INTO a VALUES (7, 'x')") == "id 7 already exists in a"
         assert all(db, "SELECT id FROM a ORDER BY id")? == "1;2;3;7;8;9"
-        assert sql_error("CREATE TABLE b (x INT PRIMARY KEY, y INT PRIMARY KEY)") == "the primary key has one column"
+        assert sql_error("CREATE TABLE b (x INT PRIMARY KEY, y INT PRIMARY KEY)") == "there are two primary keys; one of several columns is PRIMARY KEY (a, b)"
     }
 }
 
-test "the primary key holds after reopening and while the filter grows" {
+test "the primary key holds after reopening and while it grows" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         for turn in 0..3u64 {
             let db = minidb.store.open("/t.db")?
@@ -407,22 +407,6 @@ test "the primary key holds after reopening and while the filter grows" {
         defer minidb.store.close(move db)
         assert all(db, "SELECT COUNT(*) FROM a")? == "30000"
     }
-}
-
-test "the filter never misses a key and seldom sees one that is not there" {
-    let hashes: Vec<u64> = []
-    for i in 0..50_000u64 { hashes.push(minidb.keys.hash(std.bytes.of_str("$i").view_of())) }
-    let f = minidb.keys.build(hashes)
-    for h in hashes { assert f.may_have(h) }
-    let wrong: u64 = 0
-    for i in 50_000..150_000u64 { if f.may_have(minidb.keys.hash(std.bytes.of_str("$i").view_of())) { wrong += 1 } }
-    assert wrong < 40
-    // Forgetting half does not touch the other half.
-    for i in 0..25_000u64 { assert f.remove(hashes[i]) }
-    for i in 25_000..50_000u64 { assert f.may_have(hashes[i]) }
-    let left: u64 = 0
-    for i in 0..25_000u64 { if f.may_have(hashes[i]) { left += 1 } }
-    assert left < 20
 }
 
 test "a file with another page size is refused" {
