@@ -62,6 +62,45 @@ func (r random) values(n int, column func(i int) string) string {
 	return strings.Join(out, ", ")
 }
 
+// whole is an expression of whole numbers that means the same in SQLite. So there are no
+// decimals, which are floats there, and it divides by what is not zero.
+func (r random) whole(tables []string, depth int) string {
+	if depth > 1 || r.chance(0.3) {
+		return r.choice(tables...) + "." + r.choice("id", "k")
+	}
+	a, b := r.whole(tables, depth+1), r.whole(tables, depth+1)
+	switch r.IntN(8) {
+	case 0:
+		return "(" + a + r.choice(" + ", " - ", " * ") + b + ")"
+	case 1:
+		return "(" + a + r.choice(" / ", " % ") + r.choice("2", "3", "-2") + ")"
+	case 2:
+		return "CASE WHEN " + r.condition(tables, 2) + " THEN " + a + r.choice("", " ELSE "+b) + " END"
+	case 3:
+		return "CASE " + a + " WHEN " + r.literal("k") + " THEN " + b + " WHEN 2 THEN 9 ELSE -1 END"
+	case 4:
+		return "COALESCE(" + a + ", " + b + ", 0)"
+	case 5:
+		return "NULLIF(" + a + ", " + b + ")"
+	case 6:
+		return "IIF(" + r.condition(tables, 2) + ", " + a + ", " + b + ")"
+	}
+	return "-ABS(" + a + ")"
+}
+
+// text is the same, of texts.
+func (r random) text(tables []string) string {
+	s := r.choice(tables...) + ".s"
+	return r.choice(s, "SUBSTRING("+s+", 2, 2)", "REPLACE("+s+", 'x', 'yy')", "CONCAT("+s+", '-', "+r.whole(tables, 1)+")", "COALESCE("+s+", 'none')")
+}
+
+func (r random) expression(tables []string) string {
+	if r.chance(0.3) {
+		return r.text(tables)
+	}
+	return r.whole(tables, 0)
+}
+
 func (r random) condition(tables []string, depth int) string {
 	if depth < 2 && r.chance(0.45) {
 		parts := make([]string, r.between(2, 3))
@@ -79,7 +118,11 @@ func (r random) condition(tables []string, depth int) string {
 	switch {
 	case kind < 0.15:
 		return ref + " IS " + r.choice("", "NOT ") + "NULL"
-	case kind < 0.3:
+	case kind < 0.2:
+		return r.whole(tables, 1) + " " + r.choice("=", "<>", "<", ">=") + " " + r.whole(tables, 1)
+	case kind < 0.23:
+		return r.choice(tables...) + ".s " + r.choice("", "NOT ") + "LIKE " + r.choice("'x%'", "'_'", "'%''%'", "'%'")
+	case kind < 0.35:
 		return ref + " " + r.choice("", "NOT ") + "IN (" + r.values(r.between(1, 6), func(int) string { return c }) + ")"
 	case kind < 0.45:
 		return ref + " " + r.choice("", "NOT ") + "BETWEEN " + r.literal(c) + " AND " + r.literal(c)
@@ -98,6 +141,9 @@ func (r random) query() (sql string, ordered bool) {
 		c := r.choice(columns...)
 		sql += fmt.Sprintf(" %s %s ON %s.%s = %s.%s", r.choice("JOIN", "LEFT JOIN"), t, r.choice(used...), c, t, c)
 		used = append(used, t)
+		if r.chance(0.3) {
+			sql += " AND " + r.condition(used, 1)
+		}
 	}
 	if r.chance(0.8) {
 		sql += " WHERE " + r.condition(used, 0)
@@ -106,21 +152,38 @@ func (r random) query() (sql string, ordered bool) {
 		group := ""
 		if r.chance(0.8) {
 			group = r.choice(used...) + "." + r.choice("k", "s", "d")
+			if r.chance(0.4) {
+				group = r.expression(used)
+			}
 		} else if r.chance(0.5) {
 			return "SELECT COUNT(*)" + sql, false
 		}
 		t := r.choice(used...)
-		totals := fmt.Sprintf("COUNT(*), SUM(%s.v), MIN(%s.d), MAX(%s.s), COUNT(%s.k)", t, t, t, t)
+		totals := fmt.Sprintf("COUNT(*), SUM(%s.v), MIN(%s.d), MAX(%s.s), COUNT(%s.k), SUM(%s)", t, t, t, t, r.whole(used, 0))
 		if group == "" {
 			return "SELECT " + totals + sql, false
 		}
-		return "SELECT " + group + ", " + totals + sql + " GROUP BY " + group, false
+		sql = "SELECT " + group + " AS o, " + totals + sql + " GROUP BY " + group
+		if r.chance(0.3) {
+			sql += fmt.Sprintf(" HAVING %s(%s) %s %d", r.choice("COUNT", "SUM", "MAX"), r.whole(used, 1), r.choice(">", "<="), r.between(0, 4))
+		}
+		// NULL is a group too, and comes first.
+		if r.chance(0.5) {
+			return sql + " ORDER BY " + r.choice("o", "1", group) + r.choice("", " DESC"), true
+		}
+		return sql, false
+	}
+	if r.chance(0.15) {
+		return "SELECT DISTINCT " + r.expression(used) + " AS o" + sql + " ORDER BY o" + r.choice("", " DESC") + r.choice("", " LIMIT 3"), true
 	}
 	var refs []string
 	for _, t := range used {
 		for _, c := range r.sample(columns, 2) {
 			refs = append(refs, t+"."+c)
 		}
+	}
+	if r.chance(0.5) {
+		refs[0] = r.expression(used)
 	}
 	if r.chance(0.4) {
 		refs[0] += " AS o"
