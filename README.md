@@ -156,7 +156,7 @@ Joined tables, except the first, and groups are held in memory without a limit.
 
 ```sh
 blood test                                      # includes a crash at every disk operation
-(cd bench && go run . compare_sqlite)           # random queries, compared with SQLite
+(cd bench && go run . compare_sqlite)           # random queries, compared with SQLite, also with limits that few rows cross
 (cd bench && go run . shop)                     # reports on a small shop with made-up data
 (cd bench && go run . compare_pages /tmp/pages) # speed, next to SQLite
 (cd bench && go run . indexes)                  # speed with indexes, next to SQLite

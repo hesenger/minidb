@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -192,24 +194,36 @@ func (r random) single(tables []string, c string) string {
 	return r.inner(tables, func([]string) string { return "q." + c }) + " ORDER BY q." + c + r.choice("", " DESC") + " LIMIT 1)"
 }
 
-// source is a table, or a subquery that has all of its columns.
+// source is a table, or a subquery or a view that has all of its columns.
 func (r random) source(t string) string {
-	if r.chance(0.8) {
+	switch kind := r.Float64(); {
+	case kind < 0.7:
 		return t
+	case kind < 0.8:
+		return r.choice(views...) + " " + t
 	}
-	where := ""
+	return "(" + r.body(t) + ") " + t
+}
+
+var views = []string{"x", "y", "z"}
+
+// body is a query that answers the columns of a table.
+func (r random) body(t string) string {
+	where, other := "", r.choice("a", "b", "c")
 	if r.chance(0.5) {
 		where = " WHERE " + r.condition([]string{"q"}, 1)
 	}
-	switch r.IntN(4) {
+	switch r.IntN(5) {
 	case 0:
-		return "(SELECT k AS id, k, MAX(v) AS v, MIN(d) AS d, MAX(s) AS s FROM " + t + " q" + where + " GROUP BY k) " + t
+		return "SELECT k AS id, k, MAX(v) AS v, MIN(d) AS d, MAX(s) AS s FROM " + t + " q" + where + " GROUP BY k"
 	case 1:
-		return "(SELECT id, k, v, d, s FROM " + t + " q" + where + " UNION " + r.choice("", "ALL ") + "SELECT id, k, v, d, s FROM " + r.choice("a", "b", "c") + ") " + t
+		return "SELECT id, k, v, d, s FROM " + t + " q" + where + " UNION " + r.choice("", "ALL ") + "SELECT id, k, v, d, s FROM " + other
 	case 2:
-		return "(SELECT DISTINCT k + 1 AS id, k, v, d, s FROM " + t + " q" + where + ") " + t
+		return "SELECT DISTINCT k + 1 AS id, k, v, d, s FROM " + t + " q" + where
+	case 3:
+		return fmt.Sprintf("SELECT q.id, p.k, q.v, p.d, q.s FROM %s q LEFT JOIN %s p ON p.%s = q.%[3]s%s", t, other, r.choice(columns...), where)
 	}
-	return "(SELECT id, k, v, d, s FROM " + t + " q" + where + ") " + t
+	return "SELECT id, k, v, d, s FROM " + t + " q" + where
 }
 
 func (r random) condition(tables []string, depth int) string {
@@ -363,16 +377,40 @@ func only(a, b [][]string) [][]string {
 	return out
 }
 
-// compareSQLite runs random queries in minidb and in SQLite and compares the answers.
+// low is where a query changes the way it works, so near zero that tables of some rows are on
+// both sides: rows looked for in an index, values before a hash, a sort that goes to disk.
+var low = []limit{
+	{"table.blood", "HELD", 12},
+	{"subquery.blood", "TRIES", 3},
+	{"subquery.blood", "WORTH", 100},
+	{"paths.blood", "MANY", 8},
+	{"sort.blood", "MEMORY", 3000},
+	{"sort.blood", "CHUNK", 256},
+	{"sort.blood", "FEW", 4},
+	{"tree.blood", "LOT", 3},
+}
+
+// compareSQLite runs random queries in minidb, twice, and in SQLite and compares the answers.
 func compareSQLite(program string, seconds float64, seed int64) {
 	r := random{rand.New(rand.NewPCG(uint64(seed), 0))}
-	db, lite := start(program, "").create("t"), openLite(":memory:")
+	folder, err := os.MkdirTemp("", "low")
+	check(err)
+	atQuit = append(atQuit, func() { os.RemoveAll(folder) })
+	buildWith(filepath.Join(folder, "src"), low...)
+	// As it is, and with low limits.
+	dbs := []database{start(program, "").create("t"), start(filepath.Join(folder, "src", "minidb"), "").create("t")}
+	lite := openLite(":memory:")
 	ask := func(db database, sql string) [][]string {
 		_, rows, err := db.query(sql)
 		if err != nil {
 			check(fmt.Errorf("seed %d\n%s\n%w", seed, sql, err))
 		}
 		return plainRows(rows)
+	}
+	both := func(sql string) {
+		for _, db := range dbs {
+			ask(db, sql)
+		}
 	}
 
 	kinds := map[string]string{"id": "INT", "k": "INT", "v": "DECIMAL(10,2)", "d": "DATE", "s": "TEXT"}
@@ -392,7 +430,7 @@ func compareSQLite(program string, seconds float64, seed int64) {
 			defs[i] = c.name + " " + kinds[c.like]
 		}
 		create := "CREATE TABLE " + t + " (" + strings.Join(defs, ", ") + ")"
-		ask(db, create)
+		both(create)
 		ask(lite, forLite(create))
 		rows := make([]string, 25)
 		for i := range rows {
@@ -410,45 +448,58 @@ func compareSQLite(program string, seconds float64, seed int64) {
 			rows = append(rows, "("+strings.Join(row, ", ")+")")
 		}
 		insert := "INSERT INTO " + t + " VALUES " + strings.Join(rows, ", ")
-		ask(db, insert)
+		both(insert)
 		ask(lite, insert)
+	}
+
+	for _, v := range views {
+		create := "CREATE VIEW " + v + " AS " + r.body(r.choice("a", "b", "c"))
+		both(create)
+		ask(lite, create)
 	}
 
 	n, filled := 0, 0
 	has := map[string]bool{}
 	for _, t := range []string{"a", "b", "c"} {
 		for range r.between(0, 3) {
-			ask(db, r.index(t, has))
+			both(r.index(t, has))
 		}
 	}
 	for end := time.Now().Add(time.Duration(seconds * float64(time.Second))); time.Now().Before(end); n++ {
 		if r.chance(0.01) {
-			ask(db, r.index(r.choice("a", "b", "c"), has))
+			both(r.index(r.choice("a", "b", "c"), has))
 		}
 		if r.chance(0.02) {
 			sql := r.change(r.choice("a", "b", "c"))
-			ask(db, sql)
+			both(sql)
 			ask(lite, sql)
 		}
 		sql, ordered := r.query()
-		got, want := ask(db, sql), ask(lite, sql)
-		first := func(a, b []string) bool { return a[0] == b[0] }
-		inOrder := !ordered || slices.EqualFunc(got, want, first)
-		slices.SortFunc(got, slices.Compare)
+		expected := ask(lite, sql)
+		want := slices.Clone(expected)
 		slices.SortFunc(want, slices.Compare)
-		if !slices.EqualFunc(got, want, slices.Equal) {
-			check(fmt.Errorf("seed %d\n%s\nonly minidb %q\nonly sqlite %q", seed, sql, only(got, want), only(want, got)))
-		}
-		if !inOrder {
-			check(fmt.Errorf("order, seed %d\n%s", seed, sql))
+		for i, db := range dbs {
+			which := []string{"usual", "low"}[i]
+			got := ask(db, sql)
+			first := func(a, b []string) bool { return a[0] == b[0] }
+			inOrder := !ordered || slices.EqualFunc(got, expected, first)
+			slices.SortFunc(got, slices.Compare)
+			if !slices.EqualFunc(got, want, slices.Equal) {
+				check(fmt.Errorf("seed %d, %s limits\n%s\nonly minidb %q\nonly sqlite %q", seed, which, sql, only(got, want), only(want, got)))
+			}
+			if !inOrder {
+				check(fmt.Errorf("order, seed %d, %s limits\n%s", seed, which, sql))
+			}
 		}
 		if len(want) > 0 {
 			filled++
 		}
 	}
-	for _, row := range ask(db, "CHECK INDEXES") {
-		if row[3] != plain(nil) {
-			check(fmt.Errorf("seed %d, index %q", seed, row))
+	for _, db := range dbs {
+		for _, row := range ask(db, "CHECK INDEXES") {
+			if row[3] != plain(nil) {
+				check(fmt.Errorf("seed %d, index %q", seed, row))
+			}
 		}
 	}
 	fmt.Printf("%d queries equal to SQLite, %d with rows, seed %d\n", n, filled, seed)

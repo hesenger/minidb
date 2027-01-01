@@ -16,7 +16,11 @@ import (
 // The sizes of a page, and the last column is SQLite.
 var sizes = []int{4096, 8192, 16384}
 
-var pageSize = regexp.MustCompile(`pub const SIZE: u64 = \d+`)
+// limit is a constant of the source with another value.
+type limit struct {
+	file, name string
+	value      int
+}
 
 // each does the same for the three sizes at once.
 func each(f func(i int)) {
@@ -27,19 +31,24 @@ func each(f func(i int)) {
 	done.Wait()
 }
 
-// buildWith compiles a copy of the source with another size of page.
-func buildWith(size int, folder string) {
+// buildWith compiles a copy of the source with other limits.
+func buildWith(folder string, limits ...limit) {
 	check(os.Mkdir(folder, 0o777))
 	files, err := filepath.Glob("../*.blood")
 	check(err)
+	files = append(files, "../package.lock")
 	for _, f := range files {
 		text, err := os.ReadFile(f)
 		check(err)
-		if filepath.Base(f) == "page.blood" {
-			if n := len(pageSize.FindAll(text, -1)); n != 1 {
-				check(fmt.Errorf("page.blood has %d sizes", n))
+		for _, l := range limits {
+			if filepath.Base(f) != l.file {
+				continue
 			}
-			text = pageSize.ReplaceAll(text, fmt.Appendf(nil, "pub const SIZE: u64 = %d", size))
+			is := regexp.MustCompile(`(?m)^((?:pub )?const ` + l.name + `: u64 = )[\d_]+$`)
+			if n := len(is.FindAll(text, -1)); n != 1 {
+				check(fmt.Errorf("%s has %d of %s", l.file, n, l.name))
+			}
+			text = is.ReplaceAll(text, fmt.Appendf(nil, "${1}%d", l.value))
 		}
 		check(os.WriteFile(filepath.Join(folder, filepath.Base(f)), text, 0o666))
 	}
@@ -114,7 +123,7 @@ func comparePages(folder string) {
 	check(os.Mkdir(folder, 0o777))
 	source := func(i int) string { return filepath.Join(folder, fmt.Sprintf("src%d", sizes[i])) }
 	tests := make([]string, len(sizes))
-	each(func(i int) { buildWith(sizes[i], source(i)) })
+	each(func(i int) { buildWith(source(i), limit{"page.blood", "SIZE", sizes[i]}) })
 	each(func(i int) { tests[i] = testIn(source(i)) })
 	passed := true
 	for i, t := range tests {
