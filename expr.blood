@@ -156,6 +156,8 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
 pub fn Binder.param(mut b: Binder, e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
     let .Param { n, v } = e.what else { return b.value(e)? }
     b.seen(n, kind)
+    // A date is not a text, nor one with time only a day, so the others change and not this one.
+    if !(v is .Null | .Text(_)) && rank(type_of(v)) > rank(kind) && !minidb.numbers.is_number(kind) { return constant(v.clone(), type_of(v)) }
     // Rounding it here would go unnoticed.
     if minidb.row.for_store(v, kind) is .Some(exact) { return constant(exact.clone(), kind) }
     constant(if v is .Text(_) | .Decimal { .. } && kind is .Decimal { .. } | .Int { fail .Sql("parameter $n does not fit ${minidb.sql.show_type(kind)}; use CAST") } else { minidb.convert.to(v, kind)? }, kind)
@@ -179,12 +181,13 @@ fn Binder.alike(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr>
     }
     let out: Vec<minidb.sql.Expr> = []
     for i in 0..es.len() {
-        let a = if ready[i] is .Some(a) { a.clone() } else { b.param(es[i], kind ?? .Text)? }
-        if kind is .Some(k) {
-            // A text among numbers or dates is one of them.
-            if is_plain_null(es[i]) { a.kind = k } else if a.kind is .Text && !(k is .Text) { a = converted(move a, k) }
-        }
-        out.push(move a)
+        out.push(if ready[i] is .Some(a) { a.clone() } else { b.param(es[i], kind ?? .Text)? })
+    }
+    for i in 0..es.len() { if es[i].what is .Param { .. } && !is_null(out[i]) { kind = .Some(if kind is .Some(k) { stronger(k, out[i].kind) } else { out[i].kind }) } }
+    let .Some(k) = kind else { return out }
+    for i in 0..es.len() {
+        // A text among numbers or dates is one of them.
+        if is_plain_null(es[i]) { out[i].kind = k } else if out[i].kind is .Text && !(k is .Text) { out[i] = converted(out[i].clone(), k) }
     }
     out
 }
@@ -281,33 +284,39 @@ fn Binder.total(mut b: Binder, e: minidb.sql.Expr, total: minidb.sql.Total) -> m
     make(.Total(total), [move of], kind)
 }
 
-/// Two values to compare. Here a parameter keeps all its decimals and its time, and only the
-/// statement's own types say how it is announced.
-fn Binder.pair(mut b: Binder, x: minidb.sql.Expr, y: minidb.sql.Expr) -> (minidb.sql.Expr, minidb.sql.Expr) fails { minidb.store.Error } {
-    if x.what is .Param { .. } && !(y.what is .Param { .. }) {
-        let (c, a) = b.pair(y, x)?
-        return (move a, move c)
+/// Values to compare with each other. As in SQL Server, a text among dates or numbers becomes one of
+/// them, and it is an error when it cannot. Here a parameter keeps all its decimals and its time,
+/// and only the statement's own types say how it is announced.
+/// https://learn.microsoft.com/sql/t-sql/data-types/data-type-precedence-transact-sql
+fn Binder.matched(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr> fails { minidb.store.Error } {
+    let out: Vec<minidb.sql.Expr> = []
+    let kind: Option<minidb.sql.Type> = .None
+    for e in es {
+        out.push(if e.what is .Param { v, .. } { constant(v.clone(), type_of(v)) } else { b.value(e)? })
+        let last = out.len() - 1
+        if !(e.what is .Param { .. }) && !is_null(out[last]) { kind = .Some(if kind is .Some(k) { stronger(k, out[last].kind) } else { out[last].kind }) }
     }
-    let a = b.value(x)?
-    let c = if y.what is .Param { n, v } {
-        b.seen(n, a.kind)
-        constant(v.clone(), type_of(v))
-    } else { b.value(y)? }
-    if is_null(a) || is_null(c) { return (move a, move c) }
-    let numbers = minidb.numbers.is_number(a.kind) && minidb.numbers.is_number(c.kind)
-    let days = a.kind is .Date | .DateTime && c.kind is .Date | .DateTime
-    if !numbers && !days && a.kind != c.kind {
-        if a.kind is .Text { a = b.as_other(move a, c.kind)? } else if c.kind is .Text { c = b.as_other(move c, a.kind)? } else {
-            fail .Sql("cannot compare ${minidb.sql.show_type(a.kind)} with ${minidb.sql.show_type(c.kind)}")
-        }
+    for e in es { if e.what is .Param { n, .. } { b.seen(n, kind ?? .Text) } }
+    for a in out { if !is_null(a) { kind = .Some(if kind is .Some(k) { stronger(k, a.kind) } else { a.kind }) } }
+    let .Some(k) = kind else { return out }
+    if k is .Text { return out }
+    let first: Option<minidb.sql.Type> = .None
+    for i in 0..out.len() {
+        if is_null(out[i]) { continue }
+        if out[i].kind is .Text { out[i] = as_other(out[i].clone(), k, es[i].what is .Param { .. })?; continue }
+        let f = first ?? out[i].kind
+        if minidb.numbers.is_number(f) != minidb.numbers.is_number(out[i].kind) { fail .Sql("cannot compare ${minidb.sql.show_type(f)} with ${minidb.sql.show_type(out[i].kind)}") }
+        first = .Some(f)
     }
-    (move a, move c)
+    out
 }
 
-/// A text compared with something else. One written in the statement keeps all its decimals.
-fn Binder.as_other(b: Binder, move e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
+/// A text compared with something else. A client may send any parameter as a text, and then a
+/// decimal is not rounded.
+fn as_other(move e: minidb.sql.Expr, kind: minidb.sql.Type, sent: bool) -> minidb.sql.Expr fails { minidb.store.Error } {
     if e.what is .Value(v) {
-        let plain = minidb.row.for_compare(v, kind) ?? minidb.convert.to(v, kind)?
+        let exact: Option<minidb.row.Value> = if sent && kind is .Decimal { .. } { minidb.row.for_compare(v, kind) } else { .None }
+        let plain = exact ?? minidb.convert.to(v, kind)?
         return constant(plain.clone(), type_of(plain))
     }
     converted(move e, kind)
@@ -316,7 +325,8 @@ fn Binder.as_other(b: Binder, move e: minidb.sql.Expr, kind: minidb.sql.Type) ->
 fn mirrored(op: minidb.sql.Op) -> minidb.sql.Op { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op } }
 
 fn Binder.compared(mut b: Binder, op: minidb.sql.Op, x: minidb.sql.Expr, y: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
-    let (a, c) = b.pair(x, y)?
+    let both = b.matched([x.clone(), y.clone()])?
+    let (a, c) = (both[0].clone(), both[1].clone())
     if is_null(a) || is_null(c) { return make(.Known(.None), []) }
     // A column goes first.
     if a.what is .Value(_) && !(c.what is .Value(_)) { return against(mirrored(op), move c, move a) }
@@ -341,20 +351,15 @@ fn cell_of(v: minidb.row.Value, kind: minidb.sql.Type) -> Option<i64> {
 }
 
 fn Binder.among(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
-    let args: Vec<minidb.sql.Expr> = []
+    let args = b.matched(e.args)?
+    if is_null(args[0]) { return make(.Known(.None), []) }
     let cells: Vec<i64> = []
     let unknown = false
-    let plain = true
-    for i in 1..e.args.len() {
-        let (a, c) = b.pair(e.args[0], e.args[i])?
-        if is_null(a) { return make(.Known(.None), []) }
-        if i == 1 { plain = a.what is .Column(_) && !(a.kind is .Text); args.push(move a) } else if a != args[0] {
-            fail .Sql("the values of IN must have one type")
-        }
-        if is_null(c) { unknown = true }
+    let plain = args[0].what is .Column(_) && !(args[0].kind is .Text)
+    for i in 1..args.len() {
+        if is_null(args[i]) { unknown = true }
         // No row can have a value the column cannot hold.
-        else if c.what is .Value(v) { if cell_of(v, args[0].kind) is .Some(cell) { cells.push(cell) } } else { plain = false }
-        args.push(move c)
+        else if args[i].what is .Value(v) { if cell_of(v, args[0].kind) is .Some(cell) { cells.push(cell) } } else { plain = false }
     }
     if !plain { return make(.In, move args) }
     cells.sort()
@@ -594,5 +599,12 @@ fn compare(a: minidb.sql.Expr, b: minidb.sql.Expr, row: minidb.cells.Row) -> Opt
         if b.what is .Value(v) { return row.compare(at, v)? }
         return row.compare(at, value(b, row)?)?
     }
-    minidb.row.compare(value(a, row)?, value(b, row)?)
+    comparable(value(a, row)?, value(b, row)?)?
+}
+
+/// Values of different types would pass for a `NULL`.
+fn comparable(a: minidb.row.Value, b: minidb.row.Value) -> Option<Ordering> fails { minidb.store.Error } {
+    let out = minidb.row.compare(a, b)
+    if out is .None && !(a is .Null) && !(b is .Null) { fail .Sql("cannot compare ${minidb.sql.show_type(type_of(a))} with ${minidb.sql.show_type(type_of(b))}") }
+    out
 }

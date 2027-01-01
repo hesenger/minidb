@@ -95,7 +95,8 @@ This is not finished: two real machines, Linux and an arbiter published at Cloud
 - Dates: `DATEADD`, `DATEDIFF` and `DATEPART` of years, months, days, hours, minutes and seconds, `YEAR`, `MONTH`, `DAY`, `DATEFROMPARTS`, and `GETDATE` and `GETUTCDATE`, which both give UTC
 - `FORMAT` with the cultures `en-US` and `pt-BR`, and only these patterns: `dd`, `MM`, `MMMM`, `yyyy`, `HH`, `mm` and `ss` in a date, and `000`, `N0`, `N2` and, in `pt-BR`, `C` for a number
 - Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `DATETIME` (whole seconds without a time zone: a fraction is cut, towards the past), `TEXT`, and `PRIMARY KEY` on one or several columns
-- Parameters `?`, `$1` and `@P0`, which is the first
+- Parameters `?`, `$1` and `@P0`, which is the first. One that the client sends without a type is of the type it is used with, so with a text it is a text: to compare a date there, the client says that it is one, or the statement does, with `CAST(@P0 AS DATE)`
+- Values of different types are compared as in SQL Server: a text with a date or a number becomes one, and it is an error when it cannot. An index serves when its column is the one that stays as it is. Dates with numbers are always an error
 - Names can be in `[brackets]`. A database has no schemas: in `shop.sale`, `shop` is ignored. The hints that only say how to read a table, such as `WITH (NOLOCK)` and `OPTION (RECOMPILE)`, are ignored too
 
 What is not supported is an error that says its name, and is never ignored. Where the meaning follows SQL Server, these differ:

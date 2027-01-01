@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
@@ -161,5 +162,50 @@ func TestQueryViews(t *testing.T) {
 	}
 	if _, err := c.Exec(ctx, "SELECT total FROM sold"); err == nil || !strings.Contains(err.Error(), "no table sold") {
 		t.Errorf("a view that is gone: %v", err)
+	}
+}
+
+// The client says the type of a parameter, in text or in binary, and that is what it is compared as.
+func TestQueryParameterTypes(t *testing.T) {
+	c := shop(t)
+	answer(t, c, "CREATE TABLE note (id INT, day DATE, code TEXT)")
+	answer(t, c, "INSERT INTO note VALUES (1, '2026-03-10', '20260310'), (2, '2026-03-11', '5')")
+	const day = "FORMAT(day, 'yyyyMMdd') = $1"
+	binary := string(binary.BigEndian.AppendUint32(nil, 9565)) // days since 2000
+	for _, x := range []struct {
+		where, value string
+		oid          uint32
+		format       int16
+		want         string
+	}{
+		{day, "2026-03-10", 1082, 0, "1"},
+		{day, binary, 1082, 1, "1"},
+		{day, "2026-03-10 00:00:00", 1114, 0, "1"},
+		{day, "2026-03-10 00:00:00Z", 1184, 0, "1"},
+		{day, "2026-03-10 00:00:00-03", 1184, 0, "the time zone of 2026-03-10 00:00:00-03"},
+		{day, "2026-03-10", 25, 0, ""},
+		{day, "tomorrow", 1082, 0, "the parameter tomorrow"},
+		{"id = 2 AND code = $1", "5.0", 1700, 0, "2"},
+		{"code = $1", "5", 1700, 0, "2"},
+		{"id = 2 AND code = $1", "5", 20, 0, "2"},
+		{"id = 2 AND code = $1", "5.0", 25, 0, ""},
+		{"CASE WHEN id = 2 THEN $1 ELSE FORMAT(day, 'yyyyMMdd') END = '20260310'", "2026-03-10", 1082, 0, "1;2"},
+	} {
+		r := c.PgConn().ExecParams(ctx, "SELECT id FROM note WHERE "+x.where+" ORDER BY id", [][]byte{[]byte(x.value)}, []uint32{x.oid}, []int16{x.format}, nil).Read()
+		var ids []string
+		for _, row := range r.Rows {
+			ids = append(ids, string(row[0]))
+		}
+		got := strings.Join(ids, ";")
+		if r.Err != nil {
+			got = r.Err.Error()
+		}
+		if got != x.want && (r.Err == nil || !strings.Contains(got, x.want) || x.want == "") {
+			t.Errorf("%s with %q of type %d: %s, and not %q", x.where, x.value, x.oid, got, x.want)
+		}
+	}
+	r := c.PgConn().ExecParams(ctx, "SELECT COALESCE(code, $1) FROM note WHERE id = 1", [][]byte{[]byte("2026-03-10")}, []uint32{1082}, nil, nil).Read()
+	if r.Err != nil || r.FieldDescriptions[0].DataTypeOID != 1082 || string(r.Rows[0][0]) != "2026-03-10" {
+		t.Errorf("%v %v", r, r.Err)
 	}
 }

@@ -200,7 +200,7 @@ fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
         if !std.text.eq_ignore_ascii_case(s, "null") { return p.named(s)? }
     }
     if p.parameter()? is .Some(n) {
-        return expr(.Param { n, v: if p.preparing { .Null } else { p.given(n)? } }, [])
+        return expr(.Param { n, v: if p.preparing { p.params.get_cloned(n - 1) ?? .Null } else { p.given(n)? } }, [])
     }
     expr(.Value(p.literal()?), [])
 }

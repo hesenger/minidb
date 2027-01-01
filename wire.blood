@@ -9,6 +9,9 @@ const TEXT: u32 = 25
 const VARCHAR: u32 = 1043
 const DATE: u32 = 1082
 const TIMESTAMP: u32 = 1114
+const TIMESTAMPTZ: u32 = 1184
+const FLOAT4: u32 = 700
+const FLOAT8: u32 = 701
 const NUMERIC: u32 = 1700
 const UNKNOWN: u32 = 705
 /// 2000-01-01, where Postgres counts days from, in days since 1970.
@@ -213,20 +216,51 @@ fn numeric_text(mut f: Fields) -> str fails { Fault } {
     if scale == 0 { "$minus$int" } else { "$minus$int.${part[0..scale]}" }
 }
 
-/// A parameter as the client sent it. In text it stays text, and the column gives it a type.
-pub fn read_param(move bytes: std.bytes.Bytes, binary: bool, kind: u32) -> minidb.row.Value fails { Fault } {
+/// Some value of the type of a parameter, or `NULL` when it is a text or not known.
+pub fn sample(kind: u32) -> minidb.row.Value {
+    match kind {
+        INT2 | INT4 | INT8 => .Int(0)
+        NUMERIC | FLOAT4 | FLOAT8 => .Decimal { units: 0, scale: 0 }
+        DATE => .Date(0)
+        TIMESTAMP | TIMESTAMPTZ => .DateTime(0)
+        _ => .Null
+    }
+}
+
+/// A parameter that came as text, of the type that the client said.
+fn typed_text(s: str, kind: u32) -> minidb.row.Value fails { Fault } {
+    let found: Option<minidb.row.Value> = match kind {
+        INT2 | INT4 | INT8 | NUMERIC | FLOAT4 | FLOAT8 => minidb.row.parse_number(s)
+        DATE | TIMESTAMP | TIMESTAMPTZ => {
+            // There are no time zones here, so only UTC is as it says.
+            let end = s.len()
+            if kind == TIMESTAMPTZ { end = s.len() - (if s.ends_with("Z") { 1 } else if s.ends_with("+00") { 3 } else if s.ends_with("+00:00") { 6 } else { fail Fault.Unsupported("the time zone of $s; send it in UTC or as a TIMESTAMP") }) }
+            match minidb.dates.parse(s[0..end]) {
+                .Some(t) => .Some(if kind == DATE { .Date(minidb.dates.day_of(t)) } else { .DateTime(t) })
+                .None => .None
+            }
+        }
+        _ => return .Text(s.clone())
+    }
+    found ?? fail Fault.Unsupported("the parameter $s, for its type")
+}
+
+/// A parameter as the client sent it. In text, without a type of its own, it stays text, and what
+/// it is used with gives it one.
+pub fn read_param(move bytes: std.bytes.Bytes, binary: bool, kind: u32, typed: bool = false) -> minidb.row.Value fails { Fault } {
     let f = Fields { bytes: move bytes, at: 0 }
     let is_text = !binary || kind == TEXT || kind == VARCHAR || kind == UNKNOWN
     if is_text {
-        return .Text(f.bytes.to_str() catch { _ => fail Fault.Protocol("a parameter is not UTF-8") })
+        let s = f.bytes.to_str() catch { _ => fail Fault.Protocol("a parameter is not UTF-8") }
+        return if typed { typed_text(s, kind)? } else { .Text(s.clone()) }
     }
     let v: minidb.row.Value = match kind {
         INT2 => { let n = f.int16()?.to_i64(); .Int(if n >= 32_768 { n - 65_536 } else { n }) }
         INT4 => .Int(f.int32()?.to_i32().to_i64())
         INT8 => .Int(f.int64()?)
-        TIMESTAMP => .DateTime(minidb.dates.floor(f.int64()?, MICROS) + EPOCH * minidb.dates.DAY)
+        TIMESTAMP | TIMESTAMPTZ => .DateTime(minidb.dates.floor(f.int64()?, MICROS) + EPOCH * minidb.dates.DAY)
         DATE => .Date(f.int32()?.to_i32().to_i64() + EPOCH)
-        NUMERIC => .Text(numeric_text(mut f)?)
+        NUMERIC => typed_text(numeric_text(mut f)?, NUMERIC)?
         _ => fail Fault.Unsupported("binary parameters of type $kind")
     }
     let days = match v { .Date(d) => d, .DateTime(t) => minidb.dates.day_of(t), _ => 0 }

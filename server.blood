@@ -29,7 +29,8 @@ const PROTOCOL_3: u32 = 196_608
 struct Gone {}
 
 /// `Parse`: a statement and the types its parameters were announced with.
-struct Statement { text: str, oids: Vec<u32>, columns: Vec<minidb.sql.Column> }
+/// The ones of `typed` were announced by the client.
+struct Statement { text: str, oids: Vec<u32>, typed: Vec<bool>, columns: Vec<minidb.sql.Column> }
 
 /// `Bind`: a statement with its parameters.
 struct Portal { text: str, params: Vec<minidb.row.Value>, columns: Vec<minidb.sql.Column>, formats: Vec<u64> }
@@ -207,20 +208,21 @@ fn parse(mut c: Client, mut db: minidb.store.Db, mut f: minidb.wire.Fields) need
     let text = f.text()?
     let oids: Vec<u32> = []
     for _ in 0..f.int16()? { oids.push(f.int32()?) }
+    let typed = [o != 0 for o in oids]
     let columns: Vec<minidb.sql.Column> = []
     if !minidb.sql.is_blank(text)? {
-        let prepared = minidb.sql.prepare(text)?
+        let prepared = minidb.sql.prepare(text, [minidb.wire.sample(o) for o in oids])?
         minidb.store.begin(mut db)
         defer minidb.store.end(mut db)
         let kinds = minidb.param_kinds(db, prepared)?
         for i in 0..kinds.len() {
-            if i >= oids.len() { oids.push(0) }
+            if i >= oids.len() { oids.push(0); typed.push(false) }
             if oids[i] == 0 { oids[i] = minidb.wire.oid(kinds[i]) }
         }
         columns = minidb.answer_columns(db, prepared.stmt)?
     }
     if !name.is_empty() && c.statements.contains(name) { fail minidb.store.Error.Sql("statement $name already exists") }
-    c.statements.insert(move name, Statement { text: move text, oids: move oids, columns: move columns })
+    c.statements.insert(move name, Statement { text: move text, oids: move oids, typed: move typed, columns: move columns })
     minidb.wire.push_empty(mut c.output, '1')
 }
 
@@ -247,7 +249,7 @@ fn bind(mut c: Client, mut f: minidb.wire.Fields) fails { minidb.store.Error, mi
         let size = f.int32()?
         if size == std.u32.MAX { params.push(.Null); continue }
         let binary = if sent.is_empty() { false } else if sent.len() == 1 { sent[0] == 1 } else { sent[i] == 1 }
-        params.push(minidb.wire.read_param(f.take(size.to_u64())?, binary, s.oids[i])?)
+        params.push(minidb.wire.read_param(f.take(size.to_u64())?, binary, s.oids[i], s.typed[i])?)
     }
     let wanted = formats(mut f)?
     check_formats(wanted, s.columns.len())?

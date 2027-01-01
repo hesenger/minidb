@@ -836,9 +836,10 @@ pub fn parse(text: str, params: Vec<minidb.row.Value> = [], now: i64 = 0) -> Stm
     stmt
 }
 
-/// Reads a statement whose parameters come later.
-pub fn prepare(text: str) -> Prepared fails { minidb.store.Error } {
-    let p = Parser.new(text, [], true)?
+/// Reads a statement whose parameters come later. `samples` has one of the type of each that is
+/// known already, and `NULL` for the others.
+pub fn prepare(text: str, samples: Vec<minidb.row.Value> = []) -> Prepared fails { minidb.store.Error } {
+    let p = Parser.new(text, samples, true)?
     let stmt = p.whole()?
     Prepared { stmt: move stmt, params: p.highest, slots: p.slots.clone() }
 }
