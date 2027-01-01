@@ -19,11 +19,15 @@
 /// already running. The first time it makes their key and shows it, unless there is one in
 /// `MINIDB_BACKUP_KEY` or in a file, with `--key-file`. It can be given twice, for two places, and
 /// `--backup off` ends them. `--key-stored` says that the key is in a safe place.
+///
+/// `minidb FOLDER --restore PLACE` brings everything back into an empty folder, and with `--until
+/// '2027-01-31 14:30:00'` only what was there at that moment, in UTC. It needs the key, given the same
+/// way. Stopped, it goes on when it is given again. `--history NAME` chooses one of the histories.
 namespace minidb
 
-const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE\n       minidb FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       minidb --version"
+const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE\n       minidb FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       minidb FOLDER --restore PLACE [--until '2027-01-31 14:30:00'] [--history NAME] [--key-file FILE]\n       minidb --version"
 
-fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error } {
+fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error, minidb.vault.Error } {
     if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("${minidb.status.VERSION}\n")?; return }
     let plain: Vec<str> = []
     let token = std.sys.Env.var("MINIDB_JOIN") ?? ""
@@ -34,6 +38,9 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     let is_sure = false
     let backups: Vec<str> = []
     let is_stored = false
+    let restores = ""
+    let until = ""
+    let history = ""
     let key = std.sys.Env.var("MINIDB_BACKUP_KEY") ?? ""
     let i: u64 = 0
     while i < args.len() {
@@ -45,10 +52,10 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
             "--sure" => is_sure = true
             "--key-stored" => is_stored = true
             "--token" => { wants_token = true; address = move next; i += 1 }
-            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" | "--backup" | "--key-file" => {
+            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" | "--backup" | "--key-file" | "--restore" | "--until" | "--history" => {
                 if next.is_empty() { fail .Sql(USAGE) }
                 let value = if args[i].ends_with("-file") { std.bytes.Bytes.from_vec(std.sys.Fs.read(next)?).to_str() ?? "" } else { move next }
-                match args[i] { "--address" => address = move value, "--join" | "--join-file" => token = move value, "--backup" => backups.push(move value), "--key-file" => key = move value, _ => arbiter = if value.is_empty() { "?" } else { move value } }
+                match args[i] { "--address" => address = move value, "--join" | "--join-file" => token = move value, "--backup" => backups.push(move value), "--key-file" => key = move value, "--restore" => restores = move value, "--until" => until = move value, "--history" => history = move value, _ => arbiter = if value.is_empty() { "?" } else { move value } }
                 i += 1
             }
             a => { if a.starts_with("-") { fail .Sql(USAGE) }; plain.push(a.clone()) }
@@ -66,6 +73,13 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
         std.sys.Stdio.write_out("${minidb.cluster.ask_server(plain[0], order, is_sure)?}\n")?
         return
     }
+    if !restores.is_empty() {
+        if plain.len() > 1 || !backups.is_empty() { fail .Sql(USAGE) }
+        let source = minidb.restore.source_of(restores, key, until)?
+        std.sys.Stdio.write_out("${minidb.restore.restore(plain[0], source, history)?}\n")?
+        return
+    }
+    if !until.is_empty() || !history.is_empty() { fail .Sql(USAGE) }
     if !backups.is_empty() || is_stored {
         if plain.len() > 1 { fail .Sql(USAGE) }
         std.sys.Stdio.write_out("${if is_stored { minidb.backup.key_stored(plain[0])? } else { minidb.backup.turn_on(plain[0], backups, key)? }}\n")?
@@ -100,6 +114,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Rando
         minidb.store.Error.Sql(msg) => { std.sys.Stdio.eprintln(msg); 1 }
         minidb.store.Error.Duplicate(msg) => { std.sys.Stdio.eprintln(msg); 1 }
         minidb.store.Error.Corrupt(msg) => { std.sys.Stdio.eprintln("corrupt: $msg"); 1 }
+        minidb.vault.Error.Away(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+        minidb.vault.Error.Damaged(msg) => { std.sys.Stdio.eprintln("damaged: $msg"); 1 }
         minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Poisoned | minidb.store.Error.Unanswered { .. } => { std.sys.Stdio.eprintln("a write failed; reopen to recover"); 1 }
     }
 }

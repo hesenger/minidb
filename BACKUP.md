@@ -69,12 +69,17 @@ The credential of the servers should not be able to delete or replace, or the bu
 - **An entry** of the log is never cut, so a commit of more than 16 MB makes a piece as large as it is.
 - **A folder** has to have `minidb-backups.txt`, which `--backup` leaves there. So when its disk is not there the server does not write in the folder below it. There is an alert when it is on the same disk as the databases.
 - **`CREATE DATABASE ... FROM`** sends the file through the log while there are backups, as in a cluster.
+- **A restore** works in `restore/`, in a folder that was empty. It brings the data files of the newest full backup that is whole at the moment asked, and goes after it through the log as a node that follows a leader does, so there is no second way of doing what the log says. Every piece has to open, have the entries that its name says, and follow from the one before. Stopped at any point, the same command goes on. Parts that are there are checked and not brought again. A server refuses the folder until the restore ends.
+- **The moment** of `--until` is in UTC and is part of what comes back. The entries are taken in their order until the first one that is later, so also when the clock of the server went back, nothing comes without what was before it.
+- **What is missing or damaged** in the log stops the restore, unless it is after the moment asked, and the message says until when it can go. It never goes around a hole by itself. For a damaged full backup it does, with the one before it and more of the log, and says so.
+- **Which history**: of those made with the key, the one that gets closest to the moment, and of two that get there, the newest. It names the others, and `--history` chooses.
+- **What comes back is a new server**, alone and without backups, with a log that begins after the last entry restored. Since it has no entry of the past, it can neither join the old cluster nor go on with the old history, and its first backup begins another.
 - **Commits** go first: while clients write, a full backup rests three times as long as it works.
 
 ## Steps
 
 - [x] B1. **Full and log to a folder**, and `sys_backups`.
-- [ ] B2. **`--restore`** from a folder, also `--until`, and going on after a `kill -9`.
+- [x] B2. **`--restore`** from a folder, also `--until`, and going on after a `kill -9`.
 - [ ] B3. **S3 and R2**: the same over HTTPS, tested against a server of the lab that fails and answers late.
 - [ ] B4. **`--verify`** and removing old ones.
 - [ ] B5. **In the cluster**: the follower does it, and goes on after a takeover. In the lab, a button that loses every machine and starts again from the backup.

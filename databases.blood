@@ -248,6 +248,29 @@ pub fn Databases.let_load(d: Databases, on: bool) { d.all_load.store(on, .Releas
 /// Says whether there are backups.
 pub fn Databases.back_up(d: Databases, on: bool) { d.backed.store(on, .Release) }
 
+/// In a node that follows: the databases that could not, because they are damaged.
+pub fn Databases.left_out(d: Databases) -> Vec<str> { d.registry.with { mut r => r.skipped.clone() } }
+
+/// Ends following the log of others. Everything is in the files of the databases after this, and only
+/// of those that are in `sys_databases`: one may have been on its way when the log ends.
+pub fn Databases.end_alone(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    d.follows.store(false, .Release)
+    d.log.passed(std.u64.MAX - 1)
+    d.log.lead()
+    let known = d.listed()?
+    d.registry.with { mut r => r.known = known.clone() }
+    for name in known { if !std.sys.Fs.exists(d.path(name))? { fail .Corrupt("the file of database $name is missing") } }
+    d.save()
+    for name in d.log.unsaved() { if name == MAIN || known.contains(name) { fail .Corrupt("database $name could not be saved") } }
+    for e in std.sys.Fs.list(d.folder)? {
+        if !e.name.ends_with(".db") && !e.name.ends_with(".db.new") { continue }
+        let name = e.name.split(".")[0].clone()
+        if name == MAIN || known.contains(name) && e.name.ends_with(".db") { continue }
+        d.registry.with { mut r => d.stop_named(mut r, name) }
+        remove_files("${d.folder}/${e.name}")?
+    }
+}
+
 /// Every database there is now, when none is being created or dropped.
 pub fn Databases.names(d: Databases) -> Vec<str> {
     let ticket = d.admin.enter()

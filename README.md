@@ -57,7 +57,16 @@ Without a backup, there is always one alert that says so.
 
 It shows the key of the backups, once. **Without the key they cannot be restored**, so store it outside this machine, and then end the alert with `./minidb data --key-stored`. From then on the server sends its log every minute, encrypted, and a full copy of everything each week, by itself. `sys_backups` says until when the backup goes, and `sys_alerts` when it fails or when there is none.
 
-Restoring does not work yet. The plan, and how far it is, are in [BACKUP.md](BACKUP.md).
+```sh
+export MINIDB_BACKUP_KEY=...                                    # or --key-file FILE
+./minidb new-data --restore /mnt/disk/minidb                    # everything there is
+./minidb new-data --restore /mnt/disk/minidb --until '2027-01-31 14:30:00'   # as it was then, in UTC
+./minidb new-data
+```
+
+The new folder has to be empty. If the restore stops, give the same command again and it goes on; no server opens the folder before it ends. When part of a backup is damaged or missing it says so, and until when it can go. What comes back is a server alone, without backups until you turn them on.
+
+What the files are, the choices made, and how far it is, are in [BACKUP.md](BACKUP.md).
 
 ## Two machines
 
@@ -148,6 +157,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `pass.blood`, `copy.blood`, `shelf.blood`: the clients of a node that follows, the copy of everything for one that joins, and how a data file is read as it was while the database goes on
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `backup.blood`, `seal.blood`, `vault.blood`: what goes to the backups and when, how it is encrypted, and the places that keep it
+- `restore.blood`: brings a backup back into an empty folder
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other

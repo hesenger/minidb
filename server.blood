@@ -464,6 +464,8 @@ fn listen(port: u16) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } fails {
 /// safe: opening a database replays its log. `memory` is for the pages of all of them.
 /// `environment` is to start again with.
 pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error } {
+    let why = minidb.restore.in_the_way(folder)?
+    if !why.is_empty() { fail .Sql(why) }
     use_copy(folder)?
     let cluster = minidb.cluster.open(folder)?
     defer cluster.close()

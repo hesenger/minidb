@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -175,6 +176,15 @@ func (k keys) restored(t *testing.T, place, history string, i int) string {
 	return folder
 }
 
+// follows is a folder where a server did all the log after full backup i.
+func (k keys) follows(t *testing.T, place, history string, i int) string {
+	t.Helper()
+	s := start(t, k.restored(t, place, history, i))
+	s.cmd.Process.Signal(syscall.SIGTERM)
+	s.cmd.Wait()
+	return s.folder
+}
+
 var keyLine = regexp.MustCompile(`(?m)^    ([0-9a-f]{64})$`)
 
 // backUp turns the backups of a folder on, to a new place, with the log every second.
@@ -328,56 +338,104 @@ func TestBackupIsRefused(t *testing.T) {
 	alerts(t, s.on(t, "main"), "backup")
 }
 
-// transfers inserts numbers until the server stops, and answers how many were confirmed.
-func transfers(t *testing.T, s *server, clients int) func() []int {
+// sent is a row that was confirmed, and when it was sent and confirmed.
+type sent struct {
+	n        int
+	from, to time.Time
+}
+
+// transfers inserts numbers until the server stops, and answers the ones that were confirmed.
+func transfers(t *testing.T, s *server, clients int) func() [][]sent {
 	t.Helper()
-	confirmed := make([]int, clients)
+	confirmed := make([][]sent, clients)
 	var all sync.WaitGroup
 	for w := range clients {
 		c := s.on(t, "x")
-		for _, q := range []string{fmt.Sprintf("SELECT MAX(n) FROM w%d", w)} {
-			c.QueryRow(ctx, q).Scan(&confirmed[w])
-		}
+		n := 0
+		c.QueryRow(ctx, fmt.Sprintf("SELECT MAX(n) FROM w%d", w)).Scan(&n)
 		all.Go(func() {
 			for {
-				if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO w%d VALUES (%d, '%s')", w, confirmed[w]+1, strings.Repeat("y", 200+confirmed[w]%2000))); err != nil {
+				n++
+				from := time.Now()
+				if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO w%d VALUES (%d, '%s')", w, n, strings.Repeat("y", 200+n%2000))); err != nil {
 					return
 				}
-				confirmed[w]++
+				confirmed[w] = append(confirmed[w], sent{n, from, time.Now()})
 			}
 		})
 	}
-	return func() []int { all.Wait(); return confirmed }
+	return func() [][]sent { all.Wait(); return confirmed }
 }
 
-// Killed again and again, it goes on in the same history, which has all that was confirmed.
+// Killed again and again, also in the middle of a full backup, it goes on in the same history, which
+// has all that was confirmed, at any moment.
 func TestBackupAfterKills(t *testing.T) {
 	t.Parallel()
 	s := start(t, t.TempDir())
 	exec1(t, s, "main", "CREATE DATABASE x")
+	exec1(t, s, "x", "CREATE TABLE big (id INT PRIMARY KEY, x TEXT)")
+	fill(t, s, 0, 12)
 	for w := range 4 {
 		exec1(t, s, "x", fmt.Sprintf("CREATE TABLE w%d (n INT PRIMARY KEY, x TEXT)", w))
 	}
 	place, k := backUp(t, s.folder)
-	var sure []int
-	for range 12 {
+	setting(t, s.folder, "full", "1")
+	sure := make([][]sent, 4)
+	for range 15 {
 		done := transfers(t, s, 4)
 		time.Sleep(time.Duration(rand.IntN(1500)) * time.Millisecond)
 		s.cmd.Process.Kill()
 		s.cmd.Wait()
-		sure = done()
+		for w, more := range done() {
+			sure[w] = append(sure[w], more...)
+		}
 		s = start(t, s.folder)
 	}
+	setting(t, s.folder, "full", "1000000")
 	backedUp(t, s)
 	all := histories(t, place)
 	if len(all) != 1 {
-		t.Errorf("histories: %v\n%s", all, events(t, s.folder))
+		t.Fatalf("histories: %v\n%s", all, events(t, s.folder))
 	}
-	b := start(t, k.restored(t, place, all[0], -1))
-	for w, n := range sure {
-		if got := one(t, b.on(t, "x"), fmt.Sprintf("SELECT COUNT(*) FROM w%d", w)); got < n || got > n+1 {
-			t.Errorf("%d rows of client %d, and %d were confirmed", got, w, n)
+	fulls := len(names(t, filepath.Join(place, all[0], "full")))
+	t.Logf("%d full backups, %d rows of the first client", fulls, len(sure[0]))
+	if fulls < 2 {
+		t.Fatal(events(t, s.folder))
+	}
+	// Before the first full backup was done there is nothing to restore.
+	first, err := os.Stat(filepath.Join(place, all[0], "full", names(t, filepath.Join(place, all[0], "full"))[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.kill()
+	sameFiles(t, restore(t, k, place), k.follows(t, place, all[0], 0))
+	check := func(until time.Time, args ...string) {
+		b := start(t, restore(t, k, place, args...))
+		defer b.kill()
+		m := b.on(t, "x")
+		for w := range sure {
+			least, most := 0, 0
+			for _, r := range sure[w] {
+				if r.to.Before(until) {
+					least = r.n
+				}
+				if r.from.Before(until) {
+					most = r.n
+				}
+			}
+			// One more may have been done when the server was killed, and not confirmed.
+			if got := one(t, m, fmt.Sprintf("SELECT COUNT(*) FROM w%d", w)); got < least || got > most+1 {
+				t.Errorf("until %v: %d rows of client %d, and not %d to %d", until, got, w, least, most+1)
+			}
 		}
+	}
+	check(time.Now())
+	for range 6 {
+		rows := slices.Clone(sure[rand.IntN(4)])
+		rows = slices.DeleteFunc(rows, func(r sent) bool { return r.to.Before(first.ModTime()) })
+		at := rows[rand.IntN(len(rows))].to.Truncate(time.Millisecond)
+		// What was done in that millisecond is part of it.
+		check(at.Add(time.Millisecond), "--until", at.UTC().Format("2006-01-02T15:04:05.000Z"))
 	}
 }
 

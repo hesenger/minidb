@@ -1,0 +1,322 @@
+package server
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func restoring(k keys, folder, place string, args ...string) *exec.Cmd {
+	c := exec.Command("../minidb", append([]string{folder, "--restore", place}, args...)...)
+	c.Env = append(os.Environ(), "MINIDB_BACKUP_KEY="+k.text)
+	return c
+}
+
+// restore brings a backup back into a new folder.
+func restore(t *testing.T, k keys, place string, args ...string) string {
+	t.Helper()
+	folder := filepath.Join(t.TempDir(), "restored")
+	if out, err := restoring(k, folder, place, args...).CombinedOutput(); err != nil {
+		t.Fatalf("no restore: %v %s", err, out)
+	}
+	if got := names(t, folder); strings.Contains(strings.Join(got, " "), "restore") {
+		t.Errorf("it left %v", got)
+	}
+	return folder
+}
+
+// refused is a restore that must fail for this reason, and leave nothing that a server opens.
+func refused(t *testing.T, why string, k keys, place string, args ...string) string {
+	t.Helper()
+	folder := filepath.Join(t.TempDir(), "restored")
+	out, err := restoring(k, folder, place, args...).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), why) {
+		t.Errorf("not refused because of %q: %v %s", why, err, out)
+	}
+	if got := names(t, folder); len(got) > 1 || len(got) == 1 && got[0] != "restore" {
+		t.Errorf("it left %v", got)
+	}
+	return string(out)
+}
+
+// sameFiles fails unless the databases of two folders are the same byte by byte.
+func sameFiles(t *testing.T, a, b string) {
+	t.Helper()
+	count := 0
+	for _, n := range names(t, a) {
+		if strings.HasSuffix(n, ".db") {
+			count++
+			x, _ := os.ReadFile(filepath.Join(a, n))
+			y, err := os.ReadFile(filepath.Join(b, n))
+			if err != nil || !bytes.Equal(x, y) {
+				t.Errorf("%s is not the same: %d and %d bytes, %v", n, len(x), len(y), err)
+			}
+		}
+	}
+	for _, n := range names(t, b) {
+		if strings.HasSuffix(n, ".db") {
+			count--
+		}
+	}
+	if count != 0 {
+		t.Errorf("they do not have the same databases: %v and %v", names(t, a), names(t, b))
+	}
+}
+
+// A full backup and the log until the next one give the next one, byte by byte.
+func TestRestoreGivesTheNextFull(t *testing.T) {
+	t.Parallel()
+	a := worn(t)
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	other := start(t, t.TempDir())
+	exec1(t, other, "main", "CREATE TABLE o (id INT PRIMARY KEY)", "INSERT INTO o VALUES (77)")
+	other.kill()
+	exec1(t, a, "main", "CREATE DATABASE gone", "DROP DATABASE gone", "CREATE DATABASE later", "CREATE DATABASE copied FROM '"+filepath.Join(other.folder, "main.db")+"'")
+	exec1(t, a, "later", "CREATE TABLE l (id INT PRIMARY KEY, x TEXT)", "CREATE INDEX lx ON l (x)")
+	for i := range 300 {
+		exec1(t, a, "later", fmt.Sprintf("INSERT INTO l VALUES (%d, '%s')", i, strings.Repeat("z", rand.IntN(3000))))
+		exec1(t, a, "x", fmt.Sprintf("UPDATE t SET v = %d WHERE id = %d", i, i%50))
+		if i%3 == 0 {
+			exec1(t, a, "later", fmt.Sprintf("DELETE FROM l WHERE id = %d", i/2))
+		}
+	}
+	exec1(t, a, "copied", "INSERT INTO o VALUES (78)")
+	backedUp(t, a)
+	want := sums(t, a)
+
+	// Another place begins with a full backup of now.
+	second := place + "2"
+	if out, err := command(a.folder, "--backup", place, "--backup", second); err != nil {
+		t.Fatal(out)
+	}
+	for end := time.Now().Add(30 * time.Second); len(names(t, second)) < 2 || len(names(t, filepath.Join(second, histories(t, second)[0], "full"))) == 0; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal(events(t, a.folder))
+		}
+	}
+	a.kill()
+	from := restore(t, k, place)
+	next := k.restored(t, second, histories(t, second)[0], -1)
+	sameFiles(t, next, from)
+	sameFiles(t, next, restore(t, k, second))
+
+	// It is a server alone, which makes its own history.
+	s := start(t, from)
+	if got := sums(t, s); got != want {
+		t.Errorf("%s and not %s", got, want)
+	}
+	if got := values(t, s.on(t, "copied"), "SELECT id FROM o ORDER BY id"); got != "77;78" {
+		t.Error(got)
+	}
+	alerts(t, s.on(t, "main"), "backup")
+	happened(t, from, "\trestored\t")
+	before := histories(t, place)
+	if out, err := exec.Command("../minidb", from, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	setting(t, from, "every", "1")
+	exec1(t, s, "copied", "INSERT INTO o VALUES (79)")
+	backedUp(t, s)
+	if got := histories(t, place); len(before) != 1 || len(got) != 2 {
+		t.Errorf("histories: %v and %v", before, got)
+	}
+}
+
+func keyFile(t *testing.T, k keys) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(file, []byte(k.text+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+// At a moment there is every commit until then, and none after it.
+func TestRestoreUntil(t *testing.T) {
+	t.Parallel()
+	a := start(t, t.TempDir())
+	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY)")
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	first := 0
+	fmt.Sscan(values(t, a.on(t, "main"), "SELECT entry FROM sys_backups"), &first)
+	for i := range 40 {
+		exec1(t, a, "main", fmt.Sprintf("INSERT INTO t VALUES (%d)", i+1))
+		if i%4 == 0 {
+			time.Sleep(3 * time.Millisecond)
+		}
+	}
+	backedUp(t, a)
+	a.kill()
+	h := histories(t, place)[0]
+	log := k.logOf(t, place, h, uint64(first+1))
+	if len(log) != 40 {
+		t.Fatalf("%d entries", len(log))
+	}
+	at := func(ms uint64) string { return time.UnixMilli(int64(ms)).UTC().Format("2006-01-02 15:04:05.000") }
+	for _, i := range []int{0, 7, 8, 20, 21, 39} {
+		for _, less := range []uint64{0, 1} {
+			until := log[i].time - less
+			want := 0
+			for _, r := range log {
+				if r.time <= until {
+					want++
+				}
+			}
+			s := start(t, restore(t, k, place, "--until", at(until)))
+			if got := one(t, s.on(t, "main"), "SELECT COUNT(*) FROM t"); got != want {
+				t.Errorf("until %s there are %d rows, and not %d", at(until), got, want)
+			}
+			s.kill()
+		}
+	}
+	refused(t, "no full backup before", k, place, "--until", "2001-01-01 00:00:00")
+	refused(t, "is not a moment", k, place, "--until", "yesterday")
+}
+
+// What is damaged or missing stops a restore, which says until when it can go.
+func TestRestoreOfADamagedBackup(t *testing.T) {
+	t.Parallel()
+	a := start(t, t.TempDir())
+	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY, x TEXT)")
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	for i := range 4 {
+		exec1(t, a, "main", fmt.Sprintf("INSERT INTO t VALUES (%d, '')", i))
+		backedUp(t, a)
+	}
+	a.kill()
+	h := histories(t, place)[0]
+	log := names(t, filepath.Join(place, h, "log"))
+	if len(log) < 5 {
+		t.Fatal(log)
+	}
+	n := len(log)
+	harm := func(what, file, why string, do func(path string)) string {
+		t.Helper()
+		bad := copyFolder(t, place)
+		do(filepath.Join(bad, h, file))
+		t.Run(what, func(t *testing.T) { why = refused(t, why, k, bad) })
+		return why
+	}
+	change := func(path string) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b[len(b)/2] ^= 1
+		os.WriteFile(path, b, 0o644)
+	}
+	cut := func(path string) {
+		b, _ := os.ReadFile(path)
+		os.WriteFile(path, b[:len(b)-1], 0o644)
+	}
+	gone := func(path string) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	piece := "log/" + log[n-2]
+	harm("changed log", piece, "is damaged", change)
+	harm("cut log", piece, "is damaged", cut)
+	said := harm("missing log", piece, "are missing", gone)
+	harm("swapped log", piece, "is damaged", func(path string) {
+		other := filepath.Join(filepath.Dir(path), log[n-1])
+		os.Rename(path, path+"x")
+		os.Rename(other, path)
+		os.Rename(path+"x", other)
+	})
+	part := func() string {
+		from := names(t, filepath.Join(place, h, "data"))[0]
+		return "data/" + from + "/" + names(t, filepath.Join(place, h, "data", from))[0]
+	}()
+	harm("changed data", part, "is damaged", change)
+	harm("cut data", part, "is damaged", cut)
+	harm("missing data", part, "is missing", gone)
+	harm("changed full", "full/"+names(t, filepath.Join(place, h, "full"))[0], "no full backup", change)
+
+	// As far as it says that it can go, it goes.
+	_, until, ok := strings.Cut(said, "--until '")
+	if !ok {
+		t.Fatal(said)
+	}
+	bad := copyFolder(t, place)
+	gone(filepath.Join(bad, h, piece))
+	s := start(t, restore(t, k, bad, "--until", until[:strings.Index(until, "'")]))
+	if got := one(t, s.on(t, "main"), "SELECT COUNT(*) FROM t"); got != 2 {
+		t.Errorf("%d rows", got)
+	}
+
+	wrong := keysOf(t, strings.Repeat("ab", 32))
+	refused(t, "this is not the key", wrong, place)
+	refused(t, "is the disk there", k, place+"x")
+	full := t.TempDir()
+	os.WriteFile(filepath.Join(full, "mine"), nil, 0o644)
+	if out, err := restoring(k, full, place).CombinedOutput(); err == nil || !strings.Contains(string(out), "not empty") {
+		t.Errorf("%v %s", err, out)
+	}
+	c := exec.Command("../minidb", filepath.Join(full, "new"), "--restore", place)
+	if out, err := c.CombinedOutput(); err == nil || !strings.Contains(string(out), "give the key") {
+		t.Errorf("%v %s", err, out)
+	}
+}
+
+// Killed at any moment, a restore goes on when it is given again, and no server takes it for done.
+func TestRestoreAfterKills(t *testing.T) {
+	t.Parallel()
+	a := worn(t)
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	fill(t, a, 1000, 48)
+	backedUp(t, a)
+	want := sums(t, a)
+	a.kill()
+	began := time.Now()
+	whole := restore(t, k, place)
+	takes := time.Since(began)
+	kills := 0
+	for range 8 {
+		folder := filepath.Join(t.TempDir(), "restored")
+		for done := false; !done; {
+			c := restoring(k, folder, place)
+			var said bytes.Buffer
+			c.Stdout, c.Stderr = &said, &said
+			if err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan error, 1)
+			go func() { ended <- c.Wait() }()
+			select {
+			case err := <-ended:
+				if err != nil {
+					t.Fatalf("%v %s", err, said.String())
+				}
+				done = true
+			case <-time.After(time.Duration(rand.Int64N(int64(takes)))):
+				c.Process.Kill()
+				if <-ended == nil {
+					done = true
+					break
+				}
+				kills++
+				if _, err := os.Stat(filepath.Join(folder, "restore", "plan.txt")); err == nil {
+					if out, err := exec.Command("../minidb", folder, "0").CombinedOutput(); err == nil || !strings.Contains(string(out), "did not end") {
+						t.Fatalf("a server opened it: %v %s", err, out)
+					}
+				}
+			}
+		}
+		sameFiles(t, whole, folder)
+	}
+	t.Logf("%d kills, a whole one takes %v", kills, takes)
+	if got := sums(t, start(t, whole)); got != want {
+		t.Errorf("%s and not %s", got, want)
+	}
+}
