@@ -86,7 +86,7 @@ const HELD: u64 = 4096
 enum Stage { Streaming, Unsorted, Sorted }
 
 /// The rows of a `SELECT`, read as `next` is called. `close` it at the end.
-pub linear struct Rows { priv reading: Reading, priv subs: Vec<minidb.plan.Sub>, priv memo: Memo, pub names: Vec<str> }
+pub linear struct Rows { priv reading: Reading, priv subs: Vec<minidb.plan.Sub>, priv memo: Memo, pub names: Vec<str>, pub kinds: Vec<minidb.sql.Type> }
 
 pub fn Rows.close(move r: Rows) needs { std.sys.Fs } {
     let Rows { reading, .. } = move r
@@ -146,7 +146,7 @@ fn find_table(db: minidb.store.Db, name: str) -> Option<minidb.indexes.Table> ne
 }
 
 fn open_table(db: minidb.store.Db, name: str) -> minidb.indexes.Table needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    find_table(db, name)? ?? fail minidb.store.Error.Sql("no table $name")
+    find_table(db, name)? ?? fail minidb.store.Error.Missing { msg: "no table $name", column: false }
 }
 
 pub fn has_table(db: minidb.store.Db, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
@@ -216,7 +216,7 @@ fn drop_view(mut db: minidb.store.Db, name: str) -> u64 needs { std.sys.Fs, std.
 
 fn column_index(t: minidb.indexes.Table, name: str) -> u64 fails { minidb.store.Error } {
     for i in 0..t.columns.len() { if t.columns[i].name == name { return i } }
-    fail .Sql("no column $name in ${t.name}")
+    fail .Missing { msg: "no column $name in ${t.name}", column: true }
 }
 
 /// `v` as this column stores it.
@@ -348,6 +348,7 @@ fn Scan.read_row(mut s: Scan, bytes: [u8], slot: u64) fails { minidb.store.Error
 fn count_rows(db: minidb.store.Db, mut s: Scan) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let count: i64 = 0
     while s.next != 0 {
+        minidb.store.go_on(db)?
         s.page_no = s.next
         count += minidb.store.view(db, s.page_no) { p => s.count_page(p.view_of()) }?
     }
@@ -373,7 +374,7 @@ fn prepared(db: minidb.store.Db, q: minidb.sql.Query) -> (minidb.plan.Plan, mini
         let name = names[at].clone()
         at += 1
         if find_table(db, name)? is .Some(t) { tables.push(minidb.plan.Known { name: move name, table: [t.clone()], view: [] }); continue }
-        let view = view_named(db, name, q.now)? ?? fail minidb.store.Error.Sql("no table $name")
+        let view = view_named(db, name, q.now)? ?? fail minidb.store.Error.Missing { msg: "no table $name", column: false }
         for r in view.parts[0].q.reads { if !names.contains(r) { names.push(r.clone()) } }
         tables.push(minidb.plan.Known { name: move name, table: [], view: [move view] })
     }
@@ -391,6 +392,8 @@ pub fn answer_columns(db: minidb.store.Db, stmt: minidb.sql.Stmt) -> Vec<minidb.
     let .Select(q) = stmt else { return [] }
     columns_of(prepared(db, q)?.0)
 }
+
+fn kinds_of(p: minidb.plan.Plan) -> Vec<minidb.sql.Type> { [p.outputs[i].kind for i in 0..p.names.len()] }
 
 fn columns_of(p: minidb.plan.Plan) -> Vec<minidb.sql.Column> { [minidb.sql.Column { name: p.names[i].clone(), kind: p.outputs[i].kind } for i in 0..p.names.len()] }
 
@@ -438,7 +441,7 @@ pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = min
             let (p, b) = prepared(db, q)?
             let memo = memo_for(b.subs)
             let reading = begin_query(db, b.subs, mut memo, p, [], sort_memory)?
-            Rows { reading: move reading, subs: b.subs.clone(), memo: move memo, names: p.names.clone() }
+            Rows { reading: move reading, subs: b.subs.clone(), memo: move memo, names: p.names.clone(), kinds: kinds_of(p) }
         }
         .CheckIndexes => {
             let rows = [minidb.row.encode([.Text(c.table.clone()), .Text(c.index.clone()), .Int(c.entries.to_i64()), if c.problem.is_empty() { .Null } else { .Text(c.problem.clone()) }]) for c in minidb.store.check_indexes(db)?]
@@ -492,7 +495,7 @@ fn listing(db: minidb.store.Db, columns: Vec<minidb.sql.Column>, rows: Vec<Vec<u
     let memo = memo_for([])
     let reading = begin_query(db, [], mut memo, p, [], sort_memory)?
     reading.source.scan.rows = rows.clone()
-    Rows { reading: move reading, subs: [], memo: move memo, names: p.names.clone() }
+    Rows { reading: move reading, subs: [], memo: move memo, names: p.names.clone(), kinds: kinds_of(p) }
 }
 
 /// Starts a query. `outer` is what it reads of the row outside, when it is a subquery.
@@ -1026,7 +1029,7 @@ fn add_keys(mut db: minidb.store.Db, t: minidb.indexes.Table, all: Vec<NewKeys>)
         for i in 0..k.keys.len() {
             let name = own_key(k.index, k.keys[i].view_of())
             match (try db.tx.tables[own].keys.get(name)).ok() {
-                .Some(true) => fail repeated(t, k.shown[i])
+                .Some(true) => fail repeated(t, k.index, k.shown[i])
                 // Removed before by this transaction.
                 .Some(false) => {}
                 .None => {
@@ -1044,7 +1047,7 @@ fn add_keys(mut db: minidb.store.Db, t: minidb.indexes.Table, all: Vec<NewKeys>)
     defer minidb.store.look_back(mut db, before)
     for k in 0..all.len() {
         let .Some(x) = minidb.store.index_named(db, t.first, all[k].index.name) else { continue }
-        for i in fresh[k] { if minidb.tree.has(db, x.root, all[k].keys[i].view_of())? { fail repeated(t, all[k].shown[i]) } }
+        for i in fresh[k] { if minidb.tree.has(db, x.root, all[k].keys[i].view_of())? { fail repeated(t, all[k].index, all[k].shown[i]) } }
     }
 }
 
@@ -1055,7 +1058,7 @@ fn remove_key(mut db: minidb.store.Db, t: minidb.indexes.Table, x: minidb.indexe
     db.tx.tables[own].keys.insert(own_key(x, key), false)
 }
 
-fn repeated(t: minidb.indexes.Table, what: str) -> minidb.store.Error { .Duplicate("$what already exists in ${t.name}") }
+fn repeated(t: minidb.indexes.Table, x: minidb.indexes.Index, what: str) -> minidb.store.Error { .Duplicate { msg: "$what already exists in ${t.name}", primary: x.name.is_empty() } }
 
 /// A row this transaction can change, and what it has now.
 struct Claimed { page: u64, slot: u64, values: Vec<minidb.row.Value> }

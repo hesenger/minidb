@@ -200,6 +200,7 @@ fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
         if !std.text.eq_ignore_ascii_case(s, "null") { return p.named(s)? }
     }
     if p.parameter()? is .Some(n) {
+        if p.batch is .Some(b) { return b.typed(n)? }
         return expr(.Param { n, v: if p.preparing { p.params.get_cloned(n - 1) ?? .Null } else { p.given(n)? } }, [])
     }
     expr(.Value(p.literal()?), [])
@@ -217,7 +218,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
     p.expect("(")?
     match name {
         "cast" => {
-            let of = p.expr()?
+            let of = p.before_conversion()?
             p.expect("as")?
             let out = p.conversion(move of)?
             p.expect(")")?
@@ -227,7 +228,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
         "convert" => {
             let to = p.conversion(expr(.Value(.Null), []))?
             p.expect(",")?
-            let of = p.expr()?
+            let of = p.before_conversion()?
             if p.take(",") {
                 let style = p.size()?
                 let pattern = match style { 103 => "dd/MM/yyyy", 108 => "HH:mm:ss", 112 => "yyyyMMdd", _ => fail bad("CONVERT does not support the style $style") }

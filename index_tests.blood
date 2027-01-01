@@ -17,7 +17,7 @@ fn problems(db: minidb.store.Db) -> str needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 fn outcome(mut db: minidb.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    try { "${run(mut db, text)?}" } catch { minidb.store.Error.Sql(m) => m, minidb.store.Error.Duplicate(m) => m, minidb.store.Error.Corrupt(m) => "corrupt: $m", _ => "other" }
+    try { "${run(mut db, text)?}" } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, minidb.store.Error.Duplicate { msg: m, .. } => m, minidb.store.Error.Corrupt(m) => "corrupt: $m", _ => "other" }
 }
 
 @overflow(wrap)
@@ -93,7 +93,7 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
             let sql = change(mut s, "x")
             let same = change(mut before, "y")
             // A failure undoes the whole transaction, so these are tried first on a handle of their own.
-            let count = if open { try { "${minidb.change(mut db, minidb.sql.parse(sql)?)?}" } catch { minidb.store.Error.Duplicate(_) => "undone", e => fail e } } else { outcome(mut db, sql) }
+            let count = if open { try { "${minidb.change(mut db, minidb.sql.parse(sql)?)?}" } catch { minidb.store.Error.Duplicate { .. } => "undone", e => fail e } } else { outcome(mut db, sql) }
             if count == "undone" { open = false } else if (try { std.num.parse_u64(count)? }).ok() is .Some(n) {
                 let other = if open { minidb.change(mut db, minidb.sql.parse(same)?)? } else { run(mut db, same)? }
                 assert n == other
@@ -238,7 +238,7 @@ test "who began before an index keeps its key and its answers" {
         defer minidb.store.close(move other)
         let _ = minidb.change(mut other, minidb.sql.parse("INSERT INTO a VALUES (7, 1)")?)?
         run(mut db, "CREATE UNIQUE INDEX one ON a (id)")?
-        let failed = try { minidb.store.commit(mut other)?; "" } catch { minidb.store.Error.Duplicate(m) => m, _ => "other" }
+        let failed = try { minidb.store.commit(mut other)?; "" } catch { minidb.store.Error.Duplicate { msg: m, .. } => m, _ => "other" }
         assert failed == "a unique index made meanwhile already has one of these values"
         assert problems(db)? == ""
         // A statement that has read one page of several goes on with the tree it began with, also when its rows and its pages are gone.

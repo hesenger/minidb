@@ -15,7 +15,7 @@ const LONG: u64 = 16 * minidb.wal.SEGMENT
 /// How long a statement waits until this node can answer, in milliseconds.
 const PATIENCE: u64 = 5000
 /// Room for every client, for a copy and for the backups.
-const SLOTS: u64 = minidb.server.THREADS + 2 + minidb.vault.MOST
+const SLOTS: u64 = minidb.server.THREADS + minidb.tds.THREADS + 2 + minidb.vault.MOST
 /// Before the pages in an entry of the log that has some, and how many go in each.
 const LOADING: u64 = 17
 const SOME: u64 = 1_048_576 / minidb.page.SIZE

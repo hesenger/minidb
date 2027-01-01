@@ -45,7 +45,8 @@ pub struct Join { pub source: Source, pub left: bool, pub on: Expr }
 
 /// One answered column and its title.
 @derive(Eq)
-pub struct Output { pub item: Expr, pub name: str }
+/// `title` is the name as it was written, or empty for what is only an expression.
+pub struct Output { pub item: Expr, pub name: str, pub title: str = "" }
 
 @derive(Eq)
 pub struct Order { pub by: Expr, pub descending: bool }
@@ -153,10 +154,15 @@ struct Parser {
     /// What `WITH` defined, and the name it is defining now.
     named: Vec<Named>
     naming: str
+    /// In a batch of a client of SQL Server: the names of the parameters without their `@`, in lower
+    /// case. Empty in any other statement, where they have numbers.
+    batch: Option<Batch>
+    /// The last name as it was written.
+    written: str
 }
 
-fn Parser.new(text: str, params: Vec<minidb.row.Value>, preparing: bool, now: i64 = 0) -> Parser fails { minidb.store.Error } {
-    Parser { tokens: tokenize(text)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "" }
+fn Parser.new(text: str, params: Vec<minidb.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None) -> Parser fails { minidb.store.Error } {
+    Parser { tokens: tokenize(text, batch)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: batch.clone(), written: "" }
 }
 
 fn bad(msg: str) -> minidb.store.Error { .Sql(msg.clone()) }
@@ -168,7 +174,7 @@ fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 /// The space that does not break a line, which comes with text copied from a page.
 fn is_wide_space(s: str, i: u64) -> bool { s.byte(i) == 0xC2 && i + 1 < s.len() && s.byte(i + 1) == 0xA0 }
 
-fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
+fn tokenize(s: str, batch: Option<Batch> = .None) -> Vec<Token> fails { minidb.store.Error } {
     let out: Vec<Token> = []
     let i: u64 = 0
     while i < s.len() {
@@ -194,6 +200,10 @@ fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
             if end == i + 1 { fail bad("a name is empty at byte $i") }
             out.push(.Name(s[i + 1..end].clone()))
             i = end + 1
+        } else if c == '@' && batch is .Some(_) {
+            i += 1
+            while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) == '@' || s.byte(i) == '$' || s.byte(i) == '#') { i += 1 }
+            if batch is .Some(b) { out.push(.Param(b.number(s[start + 1..i])?)) }
         } else if c == '@' {
             // @P0 is the first parameter.
             i += 1
@@ -285,6 +295,7 @@ fn Parser.expect(mut p: Parser, word: str) fails { minidb.store.Error } {
 fn Parser.name(mut p: Parser) -> str fails { minidb.store.Error } {
     if p.peek() is .Word(s) | .Name(s) {
         p.at += 1
+        p.written = s.clone()
         return std.text.ascii_lower_str(s)
     }
     fail p.fail_at("a name")
@@ -328,6 +339,7 @@ fn Parser.literal(mut p: Parser) -> minidb.row.Value fails { minidb.store.Error 
 /// A value of an `INSERT` or a `SET`.
 fn Parser.value(mut p: Parser) -> minidb.row.Value fails { minidb.store.Error } {
     let .Some(n) = p.parameter()? else { return p.literal()? }
+    if p.batch is .Some(b) { return b.stored(n)? }
     if !p.preparing { return p.given(n)? }
     p.slots.push(Slot { param: n - 1, place: p.place.clone() })
     .Null
@@ -496,16 +508,18 @@ fn Parser.output(mut p: Parser) -> Output fails { minidb.store.Error } {
         // 'x' as a title, but not where an operator is missing.
         if !named { fail p.fail_at("a name after AS") }
         p.at += 1
-        return Output { item: move item, name: std.text.ascii_lower_str(s) }
+        return Output { item: move item, name: std.text.ascii_lower_str(s), title: s.clone() }
     }
-    let name = if named || p.at_name() { p.name()? } else {
+    let has_alias = named || p.at_name()
+    let name = if has_alias { p.name()? } else {
         match item.what {
             .Name(c) => c.name.clone()
             .Total(total) => match total { .Count => "count", .Sum => "sum", .Min => "min", .Max => "max" }
             _ => ""
         }
     }
-    Output { item: move item, name: move name }
+    let title = if has_alias || item.what is .Name(_) { p.written.clone() } else { "" }
+    Output { item: move item, name: move name, title: move title }
 }
 
 /// Whether what comes next can follow the columns of a `SELECT` without `FROM`.
@@ -513,7 +527,7 @@ fn Parser.ends_select(p: Parser) -> bool {
     match p.peek() {
         .End => true
         .Symbol(s) => s == ";" || s == ")"
-        .Word(s) => match std.text.ascii_lower_str(s) { "where" | "group" | "having" | "order" | "option" | "union" | "except" | "intersect" | "for" => true, _ => false }
+        .Word(s) => match std.text.ascii_lower_str(s) { "where" | "group" | "having" | "order" | "option" | "union" | "except" | "intersect" | "for" => true, w => p.batch is .Some(_) && begins_statement(w) }
         _ => false
     }
 }
@@ -639,7 +653,7 @@ fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { minidb.store.Error
 }
 
 /// Whether a name comes next, and not a word of SQL.
-fn Parser.at_name(p: Parser) -> bool { match p.peek() { .Word(s) => !is_reserved(s), .Name(_) => true, _ => false } }
+fn Parser.at_name(p: Parser) -> bool { match p.peek() { .Word(s) => !is_reserved(s) && !(p.batch is .Some(_) && begins_statement(std.text.ascii_lower_str(s))), .Name(_) => true, _ => false } }
 
 /// The name of a table. A database has no schemas: in `x.table`, the `x` is read and ignored.
 fn Parser.table(mut p: Parser) -> str fails { minidb.store.Error } {

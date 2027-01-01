@@ -24,7 +24,7 @@ pub fn find(scope: Vec<Source>, c: minidb.sql.ColumnRef) -> Option<u64> fails { 
 
 pub fn resolve(scope: Vec<Source>, c: minidb.sql.ColumnRef) -> u64 fails { minidb.store.Error } { find(scope, c)? ?? fail no_column(c) }
 
-pub fn no_column(c: minidb.sql.ColumnRef) -> minidb.store.Error { .Sql("no column ${if c.table.is_empty() { c.name.clone() } else { "${c.table}.${c.name}" }}") }
+pub fn no_column(c: minidb.sql.ColumnRef) -> minidb.store.Error { .Missing { msg: "no column ${if c.table.is_empty() { c.name.clone() } else { "${c.table}.${c.name}" }}", column: true } }
 
 /// Which table of `scope` the joined column belongs to.
 pub fn table_of(scope: Vec<Source>, column: u64) -> u64 {

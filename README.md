@@ -2,7 +2,7 @@
 
 A small SQL database written in [Blood](https://github.com/anomalyco/blood), to learn how databases work inside: pages, a redo log, joins, sorting on disk and the Postgres protocol. It is an experiment. Do not keep data in it that you cannot lose.
 
-- One program and a folder: several databases, any Postgres client
+- One program and a folder: several databases, any Postgres client, and the drivers of SQL Server
 - Transactions with locks on rows, and reads that wait for no one
 - B+ tree indexes, and a planner that chooses between them and the scan
 - Two nodes with the same data, where one takes over when the other fails
@@ -39,6 +39,40 @@ DROP DATABASE copy;                     -- for good, when no client is connected
 ```
 
 Each database has a data file in the folder and its own locks. They share one log, in `log/`. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./minidb data 5433 512`.
+
+## Clients of SQL Server
+
+With `--tds PORT` the server also speaks TDS, the protocol of SQL Server, on a second port. A program written for SQL Server connects with its own driver, and only its connection string changes. It is for reading: there are no procedures yet.
+
+```sh
+./minidb data --tds 1433
+```
+
+| Driver | Connection string |
+| --- | --- |
+| Microsoft.Data.SqlClient, also under NHibernate | `Server=127.0.0.1,1433;Database=shop;User Id=any;Password=any;Encrypt=false` |
+| go-mssqldb | `sqlserver://any:any@127.0.0.1:1433?database=shop&encrypt=disable` |
+
+There is no encryption. In SqlClient `Encrypt=false` and `Encrypt=Optional` work; `Encrypt=true`, which is what it does when nothing is said, and `Encrypt=Strict` fail, also with `TrustServerCertificate=true`. In go-mssqldb `encrypt=disable`, `encrypt=false` and nothing work, and `encrypt=true` fails. There are no users: any name and password are accepted, and they are neither looked at nor written anywhere. Windows authentication is refused. Without `Database` it is `main`.
+
+These have 100 clients of their own, as many as a pool of SqlClient, apart from the 60 of Postgres. A node that follows passes them to the one that leads, which also needs `--tds`.
+
+**What works**: batches with several statements, parameters with names and declared types, prepared statements, cancel and `CommandTimeout`, transactions from the driver or in the text, `@@TRANCOUNT`, `@@ROWCOUNT`, `@@SPID` and a few more, and the reset of the connections of a pool. `INT` arrives as `bigint`, `TEXT` as `nvarchar(max)`, and `DECIMAL`, `DATE` and `DATETIME` as what they are.
+
+**What is different**:
+
+- All of a batch is read before any of it runs, and an error ends the batch. SQL Server goes on after some
+- With `XACT_ABORT ON` an error undoes the transaction, as in SQL Server. With `OFF`, SQL Server undoes only the statement; here, when a statement that changes rows fails, all of the transaction is undone, and only `ROLLBACK` is accepted after that, with error 3930. One that only reads can fail and the transaction goes on
+- The isolation is `READ COMMITTED`, where reads wait for no one. `READ UNCOMMITTED` is accepted and is the same. The others are refused, and so are savepoints
+- `LOCK_TIMEOUT` is -1 until it is set: who waits for a lock waits until the command times out
+- A `DATETIME` has whole seconds: the fraction of a parameter is cut. One before 1753 cannot be answered
+- Numbers have up to 18 digits
+
+**What is refused**, with an error that says so: procedures, `EXEC`, `DECLARE`, `IF` and the rest of T-SQL that is not a query, `OUTPUT`, tables, `VARBINARY`, `TIME`, `XML` and `UNIQUEIDENTIFIER` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+
+**`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how minidb always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
+
+**Errors** have the numbers of SQL Server when a program looks for them: 102 for what cannot be read or is not supported, 207 and 208 for a column and a table that do not exist, 1205 for a deadlock, 1222 for a lock that took too long, 2627 and 2601 for a repeated key, 2812 for a procedure, 3902, 3903 and 3930 for transactions, 4060 for a database, 8178 for a parameter that lacks, 17809 for too many clients and 40613 when no node leads. Any other is 50000.
 
 ## What the server says
 
@@ -183,7 +217,8 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever
-- `stops.blood`: ending a statement that runs, when its client asks for it from another connection, as Postgres clients do for a timeout. Who reads or waits for a lock ends at once; a commit that began, or the making of an index, does not
+- `tds.blood`, `session.blood`, `batch.blood`: the protocol of SQL Server, its connections, and the batches that they send
+- `stops.blood`: ending a statement that runs, when its client asks for it, as drivers do for a timeout: from another connection with Postgres, and in the same one with SQL Server. Who reads or waits for a lock ends at once; a commit that began, or the making of an index, does not
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins, also when `ON` is an `OR` of equalities
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
 - `index_file.blood`, `index_upkeep.blood`: `NAME.idx`, the indexes of each database in a file that is made again when it is missing or in doubt, and how they follow the rows. The plan is in [INDEXES.md](INDEXES.md)

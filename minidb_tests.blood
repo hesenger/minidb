@@ -18,11 +18,11 @@ fn all(db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = [], sort_
 }
 
 fn sql_error(text: str) -> str {
-    try { let _ = minidb.sql.parse(text)?; "" } catch { minidb.store.Error.Sql(msg) => msg, _ => "other" }
+    try { let _ = minidb.sql.parse(text)?; "" } catch { minidb.store.Error.Sql(msg) | minidb.store.Error.Missing { msg: msg, .. } => msg, _ => "other" }
 }
 
 fn exec_error(mut db: minidb.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    try { let _ = run(mut db, text)?; "" } catch { minidb.store.Error.Sql(msg) => msg, minidb.store.Error.Duplicate(msg) => msg, _ => "other" }
+    try { let _ = run(mut db, text)?; "" } catch { minidb.store.Error.Sql(msg) | minidb.store.Error.Missing { msg: msg, .. } => msg, minidb.store.Error.Duplicate { msg: msg, .. } => msg, _ => "other" }
 }
 
 test "insert, select, update and delete" {
@@ -219,7 +219,7 @@ test "inner and left joins" {
         assert all(db, "SELECT a.name, b.name FROM customer a JOIN customer b ON a.id = b.id WHERE a.id > 2")? == "Carl|Carl"
         assert all(db, "SELECT c.id FROM customer c JOIN bill f ON f.price = c.id")? == "1"
         let bad = { "SELECT id FROM customer JOIN bill ON customer.id = bill.customer_id" }
-        assert try { all(db, bad)? } catch { minidb.store.Error.Sql(m) => m, _ => "other" } == "column id is ambiguous"
+        assert try { all(db, bad)? } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" } == "column id is ambiguous"
     }
 }
 
@@ -238,11 +238,11 @@ test "totals, groups, order and limit" {
         assert all(db, "SELECT id FROM f LIMIT 0")? == ""
         let failures = ["SELECT id, SUM(price) FROM f", "SELECT SUM(team) FROM f", "SELECT STDEV(id) FROM f"]
         let messages: Vec<str> = []
-        for q in failures { messages.push(try { all(db, q)? } catch { minidb.store.Error.Sql(m) => m.clone(), _ => "other" }) }
+        for q in failures { messages.push(try { all(db, q)? } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m.clone(), _ => "other" }) }
         assert std.text.join(messages, ";") == "column id must be in GROUP BY;cannot SUM TEXT;no function stdev"
         run(mut db, "CREATE TABLE big (n INT)")?
         run(mut db, "INSERT INTO big VALUES (9223372036854775807), (1)")?
-        assert try { all(db, "SELECT SUM(n) FROM big")? } catch { minidb.store.Error.Sql(m) => m, _ => "other" } == "SUM is too large"
+        assert try { all(db, "SELECT SUM(n) FROM big")? } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" } == "SUM is too large"
     }
 }
 
@@ -427,7 +427,7 @@ test "a file with another page size is refused" {
         let other = std.bytes.Bytes.new()
         other.push_u32_le(if minidb.page.SIZE == 8192 { 16_384 } else { 8192 })
         let _ = std.sys.Fs.write_at(f, 20, other.view_of())?
-        let msg = try { minidb.store.close(minidb.store.open("/t.db")?); "" } catch { minidb.store.Error.Sql(m) => m, _ => "other" }
+        let msg = try { minidb.store.close(minidb.store.open("/t.db")?); "" } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" }
         assert msg.starts_with("the file has pages of ")
     }
 }
@@ -547,7 +547,7 @@ fn summary() -> str needs { std.sys.Fs } {
         let a = all(db, "SELECT COUNT(*), MAX(id) FROM a WHERE t = '${"y".repeat(900)}'")?
         let b = all(db, "SELECT COUNT(*), MIN(id) FROM b")?
         "$a $b ${all(db, "SELECT COUNT(*), MAX(id) FROM c")?} ${minidb.store.lsn(db)}"
-    } catch { minidb.store.Error.Corrupt(m) => m, minidb.store.Error.Sql(m) => m, _ => "other" }
+    } catch { minidb.store.Error.Corrupt(m) => m, minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" }
 }
 
 const LEFT: str = "30|1000 40|1020 50|49 176"
@@ -672,7 +672,7 @@ fn reopened() -> str needs { std.sys.Fs } {
         let log = minidb.wal.open("/log")?
         defer log.close()
         "a ${log.pending("a") ?? 0} b ${log.pending("b") ?? 0} last ${log.last()}"
-    } catch { minidb.store.Error.Corrupt(m) => m, minidb.store.Error.Sql(m) => m, _ => "other" }
+    } catch { minidb.store.Error.Corrupt(m) => m, minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" }
 }
 
 test "segments stay while a database lacks something in them, and closed ones must be whole" {

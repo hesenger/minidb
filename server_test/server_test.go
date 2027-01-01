@@ -31,8 +31,10 @@ var ctx = context.Background()
 
 type server struct {
 	addr, folder string
-	cmd          *exec.Cmd
-	said         *said
+	// tds is the address for clients of SQL Server, when it was started with --tds.
+	tds  string
+	cmd  *exec.Cmd
+	said *said
 }
 
 func start(t *testing.T, folder string, args ...string) *server {
@@ -66,7 +68,13 @@ func startCommand(t *testing.T, folder string, cmd *exec.Cmd) *server {
 	if err != nil || !ok {
 		t.Fatalf("server did not start: %q %v", line, err)
 	}
-	s := &server{addr, folder, cmd, &said{}}
+	s := &server{addr: addr, folder: folder, cmd: cmd, said: &said{}}
+	if slices.Contains(cmd.Args, "--tds") {
+		line, err := r.ReadString('\n')
+		if s.tds, ok = strings.CutPrefix(strings.TrimSpace(line), "listening for clients of SQL Server on "); err != nil || !ok {
+			t.Fatalf("no port for SQL Server: %q %v", line, err)
+		}
+	}
 	go io.Copy(io.MultiWriter(os.Stderr, s.said), r)
 	return s
 }

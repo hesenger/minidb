@@ -1,0 +1,590 @@
+/// The clients of SQL Server: a connection from its first packet to its last one. `tds.blood` has how the
+/// messages are laid out, and `batch.blood` what a batch says.
+///
+/// A connection is for one request at a time, and one that sends something while its request runs,
+/// which is how a client cancels it, ends that request.
+namespace minidb.tds
+
+/// Apart from the clients of Postgres. It is how many a pool of SqlClient has.
+pub const MAX_CLIENTS: u64 = 100
+/// The ones over `MAX_CLIENTS` turn clients away.
+pub const THREADS: u64 = 104
+const MAX_MESSAGE: u64 = 67_108_864
+const MAX_LOGIN: u64 = 131_071
+/// Answered bytes gathered before sending, and how many come at once.
+const GATHER: u64 = 65_536
+/// As `minidb.server`: who stops reading keeps old pages in memory, so it is dropped after this long.
+const SEND_TIMEOUT_S: i64 = 30
+/// What the statements that a connection prepared can take.
+const MAX_PREPARED: u64 = 1000
+
+// The errors of SQL Server that clients look for.
+/// Not an error for the client, which asked for it.
+const CANCELLED: u32 = 0
+const SYNTAX: u32 = 102
+const NO_COLUMN: u32 = 207
+const NO_TABLE: u32 = 208
+const DEADLOCK: u32 = 1205
+const LOCK_TIMEOUT: u32 = 1222
+const DUPLICATE: u32 = 2601
+const DUPLICATE_KEY: u32 = 2627
+const NO_PROCEDURE: u32 = 2812
+const NOTHING_TO_COMMIT: u32 = 3902
+const NOTHING_TO_ROLL_BACK: u32 = 3903
+const UNDONE: u32 = 3930
+const TRANSACTION_ENDED: u32 = 3971
+const NO_DATABASE: u32 = 4060
+const NO_PARAMETER: u32 = 8145
+const MISSING_PARAMETER: u32 = 8178
+const NO_HANDLE: u32 = 8179
+/// The clients that try again by themselves do it after this one.
+const NOT_AVAILABLE: u32 = 40_613
+
+// What ends, as the clients know it.
+const SELECT: u64 = 0xC1
+const INSERT: u64 = 0xC3
+const DELETE: u64 = 0xC4
+const UPDATE: u64 = 0xC5
+
+/// The client left or its socket failed.
+@derive(Copy)
+struct Left {}
+
+struct Prepared { text: str, declared: str }
+
+struct Session {
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    /// The size of the packets that it gets, and the number of the last one.
+    packet: u64
+    count: u8
+    database: str
+    /// Its number among the clients.
+    number: u64
+    /// `@@TRANCOUNT`, what the client calls the transaction, and how many it had.
+    open: u64
+    transaction: u64
+    transactions: u64
+    /// An error undid the transaction, and the client does not know yet: it can only end it.
+    failed: bool
+    /// Whether what runs now may have changed something, and whether it ends the transaction.
+    writes: bool
+    ends: bool
+    nocount: bool
+    xact_abort: bool
+    /// `@@ROWCOUNT`
+    rows: u64
+    prepared: Map<u64, Prepared>
+    handles: u64
+}
+
+struct Message { kind: u8, status: u8, body: std.bytes.Bytes }
+
+/// What to tell the client.
+struct Told { number: u32, severity: u8, msg: str }
+
+/// Waits for `n` bytes of input.
+fn wait_for(sock: std.os.Fd, mut s: Session, n: u64) needs { std.sys.Net } fails { Left } {
+    while s.input.len() < n {
+        let got = std.sys.Net.recv_upto(sock, mut s.input, GATHER) catch { std.sys.IoError { .. } => fail Left {} }
+        if got == 0 { fail Left {} }
+    }
+}
+
+/// Reads the packets of one message. A cancel can come in place of the rest of it.
+fn read_message(sock: std.os.Fd, mut s: Session, most: u64) -> Message needs { std.sys.Net } fails { Left, Fault } {
+    let m = Message { kind: 0, status: 0, body: std.bytes.Bytes.new() }
+    let first = true
+    while true {
+        wait_for(sock, mut s, HEADER)?
+        let (kind, status) = (s.input.view_of()[0], s.input.view_of()[1])
+        let size = std.bytes.load_u16_be(s.input.view_of(), 2).to_u64()
+        if size < HEADER { fail .Broken("a packet of $size bytes") }
+        if !(kind is SQL_BATCH | RPC | ATTENTION | TRANSACTION | LOGIN7 | PRELOGIN | 7) { fail .Broken("there is no message $kind") }
+        if first || kind == ATTENTION { m = Message { kind, status, body: std.bytes.Bytes.new() } } else if kind != m.kind { fail .Broken("the packets of two messages are mixed") }
+        first = false
+        if m.body.len() + size > most { fail .Broken("a message is longer than $most bytes") }
+        wait_for(sock, mut s, size)?
+        m.body.push_bytes(s.input.view_range(HEADER, size))
+        s.input.consume(size)
+        if status & IGNORE != 0 { m.status |= IGNORE }
+        if status & LAST != 0 || kind == ATTENTION { return m }
+    }
+    m
+}
+
+/// Sends what there is to answer in packets. Unless it is the `last` of a message, what does not fill
+/// one waits.
+fn send(sock: std.os.Fd, mut s: Session, last: bool) needs { std.sys.Net, std.tasks.Tasks } fails { Left } {
+    let room = s.packet - HEADER
+    let out = std.bytes.Bytes.with_capacity(s.output.len() + (s.output.len() / room + 1) * HEADER)
+    let at: u64 = 0
+    while s.output.len() - at > room || last && at < s.output.len() {
+        let size = std.num.min(room, s.output.len() - at)
+        s.count = if s.count == 255 { 0 } else { s.count + 1 }
+        out.push_byte(RESPONSE)
+        out.push_byte(if last && at + size == s.output.len() { LAST } else { 0 })
+        out.push_u16_be((size + HEADER).to_u16())
+        out.push_u16_be((s.number & 0x7FFF).to_u16())
+        out.push_byte(s.count)
+        out.push_byte(0)
+        out.push_bytes(s.output.view_range(at, at + size))
+        at += size
+    }
+    s.output.consume(at)
+    if last { s.count = 0 }
+    if out.is_empty() { return }
+    try {
+        with_timeout(std.time.seconds(SEND_TIMEOUT_S)) { std.sys.Net.send(sock, out.view_of())? }
+    } catch {
+        std.sys.IoError { .. } | std.tasks.Timeout { .. } => fail Left {}
+    }
+}
+
+/// Until the login of the client, which says the database.
+fn greet(sock: std.os.Fd, mut s: Session) -> Login needs { std.sys.Net, std.tasks.Tasks } fails { Left, Fault } {
+    let hello = read_message(sock, mut s, MAX_LOGIN)?
+    if hello.kind != PRELOGIN { fail .Broken("not a client of SQL Server") }
+    let wanted = read_prelogin(mut Input.of(move hello.body))?
+    push_prelogin(mut s.output)
+    send(sock, mut s, true)?
+    // It knows by now that there is no encryption, and says so itself.
+    if !wanted.accepts_clear() { fail Left {} }
+    let m = read_message(sock, mut s, MAX_LOGIN)?
+    if m.kind != LOGIN7 { fail .Broken("a login should come here") }
+    read_login(mut Input.of(move m.body))?
+}
+
+fn told_of_refused(code: str, msg: str) -> Told {
+    Told { number: match code { "3D000" => NO_DATABASE, "57P03" => NOT_AVAILABLE, _ => OTHER }, severity: 16, msg: msg.clone() }
+}
+
+fn told_of(e: minidb.store.Error) -> Told {
+    let (number, severity, msg): (u32, u8, str) = match e {
+        .Sql(msg) => (OTHER, 16u8, msg.clone())
+        .Missing { msg, column } => (if column { NO_COLUMN } else { NO_TABLE }, 16, msg.clone())
+        .Duplicate { msg, primary } => (if primary { DUPLICATE_KEY } else { DUPLICATE }, 14, msg.clone())
+        .Deadlock => (DEADLOCK, 13, "two transactions wait for each other, and this one was undone; run it again")
+        .LockTimeout => (LOCK_TIMEOUT, 16, "another transaction kept the row or key locked for longer than LOCK_TIMEOUT")
+        .Cancelled => (CANCELLED, 16, "the statement was cancelled")
+        .Corrupt(msg) => (OTHER, 16, "the database is damaged: $msg")
+        .Poisoned => (OTHER, 16, "a write failed; to recover, restart the server")
+        .Unanswered { .. } => (OTHER, 16, "a subquery was not worked out")
+    }
+    Told { number, severity, msg: move msg }
+}
+
+/// Leaves everything as it was when the client connected.
+fn Session.reset(mut s: Session, mut db: minidb.store.Db, keep: bool) {
+    // The client has to know that its transaction ended.
+    if !keep && s.open > 0 { s.undo(mut db) }
+    s.nocount = false
+    s.xact_abort = false
+    s.rows = 0
+    s.prepared = Map.new()
+    // As SQL Server, which waits for as long as the client does.
+    db.locks.timeout = 0
+}
+
+/// The bits that go with every end of a statement.
+fn Session.status(s: Session, bits: u64) -> u64 { if s.open > 0 { bits | IN_TRANSACTION } else { bits } }
+
+fn Session.begin(mut s: Session) {
+    s.open += 1
+    // Only the first one is a transaction for the client.
+    if s.open > 1 { return }
+    s.transactions += 1
+    s.transaction = s.number << 32 | s.transactions
+    push_transaction(mut s.output, 8, s.transaction)
+}
+
+fn Session.commit(mut s: Session, dbs: minidb.databases.Databases, mut db: minidb.store.Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, Fault } {
+    if s.open == 0 { fail Fault.Refused { number: NOTHING_TO_COMMIT, msg: "COMMIT without a transaction" } }
+    if s.failed { fail undone() }
+    if s.open == 1 {
+        s.ends = true
+        minidb.store.commit(mut db)?
+        push_transaction(mut s.output, 9, s.transaction)
+        s.open = 0
+        s.ends = false
+        dbs.tidy()?
+        return
+    }
+    s.open -= 1
+}
+
+fn Session.rollback(mut s: Session, mut db: minidb.store.Db) fails { Fault } {
+    if s.open == 0 { fail .Refused { number: NOTHING_TO_ROLL_BACK, msg: "ROLLBACK without a transaction" } }
+    s.undo(mut db)
+}
+
+/// Undoes the transaction and tells the client that it ended.
+fn Session.undo(mut s: Session, mut db: minidb.store.Db) {
+    minidb.store.rollback(mut db)
+    push_transaction(mut s.output, 10, s.transaction)
+    s.open = 0
+    s.failed = false
+}
+
+fn undone() -> Fault { .Refused { number: UNDONE, msg: "an error before this undid all of the transaction; it can only be ended with ROLLBACK" } }
+
+/// After an error. SQL Server undoes only the statement unless `XACT_ABORT` is on. Here what changed
+/// something is undone with all of the transaction, so that one goes no further.
+fn Session.fell(mut s: Session, mut db: minidb.store.Db, deadlock: bool) {
+    if s.open == 0 { minidb.store.rollback(mut db); return }
+    if deadlock || s.ends || s.xact_abort { s.undo(mut db) } else if s.writes { minidb.store.rollback(mut db); s.failed = true }
+    s.ends = false
+}
+
+/// `@@NAME`, with what it is now.
+fn Session.variables(s: Session, db: minidb.store.Db, mut given: Vec<minidb.sql.Given>) {
+    let numbers: Vec<(str, i64)> = [
+        ("trancount", s.open.to_i64()), ("rowcount", s.rows.to_i64()), ("error", 0), ("spid", (s.number & 0x7FFF).to_i64()),
+        ("lock_timeout", if db.locks.timeout == 0 { -1 } else { db.locks.timeout.to_i64() }), ("max_precision", 18),
+    ]
+    for n in numbers { let v = minidb.row.Value.Int(n.1); given.push(minidb.sql.Given { name: "@${n.0}", value: v.clone(), kind: .Some(.Int), local: v.clone() }) }
+    for t in [("version", "minidb ${minidb.status.VERSION}"), ("servername", "minidb")] { let v = minidb.row.Value.Text(t.1.clone()); given.push(minidb.sql.Given { name: "@${t.0}", value: v.clone(), kind: .Some(.Text), local: v.clone() }) }
+}
+
+fn read_batch(text: str, given: Vec<minidb.sql.Given>, now: i64) -> Vec<minidb.sql.Step> fails { minidb.store.Error, Fault } {
+    minidb.sql.parse_batch(text, minidb.sql.Batch { given: given.clone() }, now) catch {
+        // All that it cannot read, which is also what it does not support.
+        minidb.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
+        e => fail e
+    }
+}
+
+/// Runs the statements of a text. Each ends with `token`, and the last one says that nothing follows
+/// unless it is inside a call.
+fn run_text(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, text: str, given: Vec<minidb.sql.Given>, token: u8)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Fault, Left } {
+    let now = minidb.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
+    let asks = text.contains("@@")
+    let all = given.clone()
+    if asks { s.variables(db, mut all) }
+    let steps = read_batch(text, all, now)?
+    let inside = token != 0xFD
+    if steps.is_empty() && !inside { push_done(mut s.output, token, s.status(0), 0, 0) }
+    for i in 0..steps.len() {
+        // What a statement left in a variable is for the ones after it.
+        if asks && i > 0 {
+            all = given.clone()
+            s.variables(db, mut all)
+            steps = read_batch(text, all, now)?
+        }
+        minidb.store.go_on(db)?
+        let more = if inside || i + 1 < steps.len() { MORE } else { 0 }
+        run_step(sock, mut s, mut db, dbs, place, steps[i], token, more)?
+    }
+}
+
+fn run_step(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, step: minidb.sql.Step, token: u8, more: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Fault, Left } {
+    s.writes = false
+    let (stmt, titles) = match step {
+        .Run { stmt, titles } => (stmt.clone(), titles.clone())
+        other => {
+            match other {
+                .Begin => { if s.failed { fail undone() }; s.begin() }
+                .Commit => s.commit(dbs, mut db)?
+                .Rollback => s.rollback(mut db)?
+                .Nocount(on) => s.nocount = on
+                .XactAbort(on) => s.xact_abort = on
+                .LockTimeout(ms) => db.locks.timeout = ms
+                .Use(name) => {
+                    if name != s.database { fail Fault.Refused { number: OTHER, msg: "USE of another database is not supported; connect to $name" } }
+                    push_change(mut s.output, 1, name, name)
+                }
+                _ => {}
+            }
+            s.rows = 0
+            push_done(mut s.output, token, s.status(more), 0, 0)
+            return
+        }
+    }
+    if s.failed { fail undone() }
+    // These take effect at once, so they cannot be undone with the rest.
+    if s.open > 0 && minidb.server.is_lasting(stmt) { fail Fault.Refused { number: OTHER, msg: "tables, views, indexes and databases are created and dropped outside a transaction" } }
+    let needs_lease = dbs.is_shared() && !minidb.server.is_status(stmt)
+    if needs_lease { dbs.wait_to_answer()? }
+    let command: u64 = 0
+    let count: Option<u64> = .None
+    match stmt {
+        .Select { .. } | .CheckIndexes | .Explain { .. } => {
+            minidb.store.begin(mut db)
+            defer minidb.store.end(mut db)
+            // What was true when it began stays a good answer, however long it takes.
+            if needs_lease && !dbs.answers() { fail minidb.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
+            let rows = minidb.select(db, stmt)?
+            defer rows.close()
+            push_columns(mut s.output, rows.names, titles, rows.kinds)
+            let n: u64 = 0
+            while rows.next(db)? is .Some(values) {
+                let at = s.output.len()
+                push_row(mut s.output, values, rows.kinds) catch { e => { s.output.truncate(at); fail e } }
+                n += 1
+                if s.output.len() >= GATHER { send(sock, mut s, false)? }
+            }
+            count = .Some(n)
+            command = SELECT
+        }
+        .CreateDatabase { name, from } => dbs.create(place, mut db, name, from)?
+        .DropDatabase(name) => dbs.drop(place, mut db, name)?
+        _ => {
+            s.writes = true
+            let n = if s.open > 0 { minidb.change(mut db, stmt)? } else { let n = minidb.exec(mut db, stmt)?; dbs.tidy()?; n }
+            command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, _ => 0 }
+            if command != 0 { count = .Some(n) }
+        }
+    }
+    s.rows = count ?? 0
+    push_done(mut s.output, token, s.status(more | (if count is .Some(_) && !s.nocount { COUNT } else { 0 })), command, if s.nocount { 0 } else { s.rows })
+}
+
+/// What a call gives to a statement, as its declarations say.
+fn bind(declarations: str, sent: [Sent]) -> Vec<minidb.sql.Given> fails { minidb.store.Error, Fault } {
+    let declared = minidb.sql.declared(declarations) catch {
+        minidb.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
+        e => fail e
+    }
+    let places: Vec<Option<u64>> = Vec.filled(declared.len(), .None)
+    for i in 0..sent.len {
+        if sent[i].output { fail unsupported("the OUTPUT parameter @${sent[i].name}") }
+        // Without a name it is the one in the same place.
+        let at: Option<u64> = if sent[i].name.is_empty() { if i < declared.len() { .Some(i) } else { .None } } else { declared.find_index { d => d.0 == sent[i].name } }
+        let .Some(n) = at else { fail Fault.Refused { number: NO_PARAMETER, msg: "@${if sent[i].name.is_empty() { "${i + 1}" } else { sent[i].name.clone() }} is not a parameter of this statement" } }
+        places[n] = .Some(i)
+    }
+    let out: Vec<minidb.sql.Given> = []
+    for n in 0..declared.len() {
+        let .Some(i) = places[n] else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "the statement expects the parameter @${declared[n].0}, which was not supplied" } }
+        let given = minidb.sql.Given { name: declared[n].0.clone(), value: sent[i].value.clone(), kind: sent[i].kind, local: sent[i].local.clone() }
+        if declared[n].1 is .Some(e) {
+            given.kind = .Some(e.kind)
+            given.value = as_declared(given.value, e)?
+            given.local = as_declared(given.local, e)?
+        }
+        out.push(move given)
+    }
+    out
+}
+
+fn as_declared(v: minidb.row.Value, e: minidb.sql.Expr) -> minidb.row.Value fails { minidb.store.Error } {
+    let .Convert { size, fixed } = e.what else { return v.clone() }
+    // The scale of a number that already is one stays as it came.
+    let same = match (v, e.kind) { (.Null, _) | (.Date(_), .Date) | (.DateTime(_), .DateTime) | (.Decimal { .. }, .Decimal { .. }) | (.Int(_), .Int) | (.Text(_), .Text) => true, _ => false }
+    let out = if same { v.clone() } else { minidb.convert.to(v, e.kind)? }
+    if size == 0 { out } else { minidb.convert.within(v, move out, size, fixed)? }
+}
+
+fn text_at(c: Call, i: u64) -> str fails { Fault } {
+    if i >= c.given.len() { fail .Refused { number: MISSING_PARAMETER, msg: "the call lacks a parameter" } }
+    match c.given[i].value { .Text(s) => s.clone(), .Null => "", _ => fail .Refused { number: OTHER, msg: "a parameter that should be a text is not" } }
+}
+
+fn handle_at(c: Call, i: u64) -> Option<u64> { if i < c.given.len() { if c.given[i].value is .Int(n) { if n > 0 { return .Some(n.to_u64()) } } }; .None }
+
+fn Session.prepare(mut s: Session, text: str, declared: str) -> u64 fails { Fault } {
+    if s.prepared.len() >= MAX_PREPARED { fail unsupported("more than $MAX_PREPARED prepared statements in a connection") }
+    s.handles += 1
+    s.prepared.insert(s.handles, Prepared { text: text.clone(), declared: declared.clone() })
+    s.handles
+}
+
+/// Runs one call, and answers the handle that it gives back in its first parameter, if it does.
+fn run_call(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, c: Call) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Fault, Left } {
+    let name = std.text.ascii_lower_str(c.name)
+    let what = if c.number > 0 { c.number } else {
+        match if name.starts_with("sys.") { name[4..name.len()].clone() } else { name.clone() } { "sp_executesql" => 10u64, "sp_prepare" => 11, "sp_execute" => 12, "sp_prepexec" => 13, "sp_unprepare" => 15, _ => 0 }
+    }
+    let sent = c.given.view_of()
+    match what {
+        10 => {
+            let text = text_at(c, 0)?
+            let declarations = if sent.len > 1 { text_at(c, 1)? } else { "" }
+            run_text(sock, mut s, mut db, dbs, place, text, bind(declarations, sent[std.num.min(2, sent.len)..sent.len])?, 0xFF)?
+            .None
+        }
+        11 => {
+            // Its text is read now, to say what is wrong with it.
+            let declarations = text_at(c, 1)?
+            let text = text_at(c, 2)?
+            let given = [minidb.sql.Given { name: d.0.clone(), value: .Null, kind: if d.1 is .Some(e) { .Some(e.kind) } else { .None }, local: .Null } for d in minidb.sql.declared(declarations)?]
+            s.variables(db, mut given)
+            let _ = read_batch(text, given, 0)?
+            .Some(s.prepare(text, declarations)?)
+        }
+        12 => {
+            let n = handle_at(c, 0) ?? 0
+            let p = s.prepared.get_cloned(n) ?? fail Fault.Refused { number: NO_HANDLE, msg: "there is no prepared statement with handle $n" }
+            run_text(sock, mut s, mut db, dbs, place, p.text, bind(p.declared, sent[1..sent.len])?, 0xFF)?
+            .None
+        }
+        13 => {
+            if handle_at(c, 0) is .Some(old) { let _ = s.prepared.remove(old) }
+            let declarations = text_at(c, 1)?
+            let text = text_at(c, 2)?
+            let n = s.prepare(text, declarations)?
+            run_text(sock, mut s, mut db, dbs, place, text, bind(declarations, sent[3..sent.len])?, 0xFF)?
+            .Some(n)
+        }
+        15 => { if handle_at(c, 0) is .Some(n) { let _ = s.prepared.remove(n) }; .None }
+        _ => fail Fault.Refused { number: NO_PROCEDURE, msg: "there is no procedure ${if c.number > 0 { "number ${c.number}" } else { c.name.clone() }}; procedures are not supported" }
+    }
+}
+
+/// What a batch or a request for transactions says. Answers the calls of an RPC, which are run apart.
+fn read(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, kind: u8, mut f: Input, ended: bool) -> Vec<Call>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Fault, Left } {
+    let transaction = f.headers()?
+    // One that ended by an error, which the client did not see yet: what comes is not for the next one.
+    if !ended && transaction != 0 && (s.open == 0 || transaction != s.transaction) { fail Fault.Refused { number: TRANSACTION_ENDED, msg: "the transaction of this request has ended" } }
+    if kind == RPC { return read_calls(mut f)? }
+    if kind == SQL_BATCH { run_text(sock, mut s, mut db, dbs, place, f.batch()?, [], 0xFD)?; return [] }
+    if dbs.is_shared() { dbs.wait_to_answer()? }
+    let again = match read_request(mut f)? {
+        .Begin => { if s.failed { fail undone() }; true }
+        .Commit { again } => { s.commit(dbs, mut db)?; again }
+        .Rollback { again } => { s.rollback(mut db)?; again }
+    }
+    if again { s.begin() }
+    push_done(mut s.output, 0xFD, s.status(0), 0, 0)
+    []
+}
+
+@derive(Copy, Eq)
+enum Ended { Well, Failed, Cancelled }
+
+/// Tells the client what went wrong. Who cancelled only waits to hear that it ended.
+fn tell(mut s: Session, mut db: minidb.store.Db, t: Told) -> Ended {
+    let how = if t.number == CANCELLED { Ended.Cancelled } else { .Failed }
+    if how == .Failed { push_error(mut s.output, t.number, t.severity, t.msg) }
+    s.fell(mut db, t.number == DEADLOCK)
+    how
+}
+
+fn told_of_fault(f: Fault) -> Told fails { Fault } {
+    match f {
+        .Refused { number, msg } => Told { number, severity: if number == SYNTAX { 15 } else { 16 }, msg: msg.clone() }
+        .Broken { msg } => fail Fault.Broken { msg: msg.clone() }
+    }
+}
+
+/// Answers one request.
+fn answer(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, move m: Message)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Fault, Left } {
+    let ended = false
+    if m.status & (RESET | RESET_KEEPING) != 0 {
+        s.reset(mut db, m.status & RESET == 0)
+        // What the client says of its transaction is from before.
+        ended = m.status & RESET != 0
+        push_was_reset(mut s.output)
+    }
+    db.locks.stop(db.locks.me, false)
+    dbs.stops.runs(s.number, true)
+    defer dbs.stops.runs(s.number, false)
+    // Its cancel can be here already.
+    if !s.input.is_empty() { db.locks.stop(db.locks.me, true) }
+    s.writes = false
+    s.ends = false
+    let Message { kind, body, .. } = move m
+    let f = Input.of(move body)
+    let calls: Vec<Call> = []
+    let told: Option<Told> = try { calls = read(sock, mut s, mut db, dbs, place, kind, mut f, ended)?; .None } catch {
+        Left {} => fail Left {}
+        minidb.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+        std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
+        Fault.Refused { number, msg } => .Some(told_of_fault(.Refused { number, msg: move msg })?)
+        Fault.Broken(msg) => fail Fault.Broken { msg: move msg }
+        e => .Some(told_of(e))
+    }
+    if told is .Some(t) {
+        let _ = tell(mut s, mut db, t)
+        push_done(mut s.output, if kind == RPC { 0xFE } else { 0xFD }, s.status(ERROR), 0, 0)
+        return
+    }
+    for i in 0..calls.len() {
+        let more = if i + 1 < calls.len() { MORE } else { 0 }
+        let handle: Option<u64> = .None
+        let told: Option<Told> = try { handle = run_call(sock, mut s, mut db, dbs, place, calls[i])?; .None } catch {
+            Left {} => fail Left {}
+            minidb.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+            std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
+            Fault.Refused { number, msg } => .Some(told_of_fault(.Refused { number, msg: move msg })?)
+            Fault.Broken(msg) => fail Fault.Broken { msg: move msg }
+            e => .Some(told_of(e))
+        }
+        let how = if told is .Some(t) { tell(mut s, mut db, t) } else { Ended.Well }
+        // The others go on, as in SQL Server, except when the client does not want them any more.
+        if how == .Cancelled { push_done(mut s.output, 0xFE, s.status(ERROR), 0, 0); return }
+        if how == .Failed { push_done(mut s.output, 0xFF, s.status(MORE | ERROR), 0, 0) }
+        push_returned(mut s.output, if how == .Well { 0 } else { 1 })
+        if handle is .Some(n) { push_output(mut s.output, 0, calls[i].given[0].name, n.to_u32()) }
+        push_done(mut s.output, 0xFE, s.status(more), 0, 0)
+    }
+}
+
+/// Talks to one client until it leaves.
+fn talk(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Left, Fault } {
+    while true {
+        let m = read_message(sock, mut s, MAX_MESSAGE)?
+        if m.status & IGNORE != 0 { push_done(mut s.output, 0xFD, s.status(ERROR), 0, 0) } else {
+            match m.kind {
+                // Nothing runs any more, and the client waits to hear it.
+                ATTENTION => push_done(mut s.output, 0xFD, s.status(STOPPED), 0, 0)
+                SQL_BATCH | RPC | TRANSACTION => answer(sock, mut s, mut db, dbs, place, move m)?
+                7 => fail .Broken("bulk load is not supported")
+                _ => fail .Broken("the message ${m.kind} goes before the login")
+            }
+        }
+        send(sock, mut s, true)?
+    }
+}
+
+/// Attends a client of SQL Server, from its first byte.
+pub fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let n = clients.fetch_add(1, .AcqRel)
+    defer { let _ = clients.fetch_sub(1, .AcqRel) }
+    let passed = if n < MAX_CLIENTS { minidb.server.pass(sock, cluster, dbs, true) } else { minidb.server.Passed.Here }
+    if passed is .Done { return }
+    let s = Session {
+        input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), packet: 4096, count: 0, database: "", number: 0, open: 0, transaction: 0, transactions: 0,
+        failed: false, writes: false, ends: false, nocount: false, xact_abort: false, rows: 0, prepared: Map.new(), handles: 0,
+    }
+    let last: Option<Told> = try {
+        let login = greet(sock, mut s)?
+        if n >= MAX_CLIENTS { fail Fault.Refused { number: 17_809, msg: "too many clients; the limit is $MAX_CLIENTS" } }
+        if passed is .Refused(why) { fail Fault.Refused { number: NOT_AVAILABLE, msg: why.clone() } }
+        s.database = if login.database.is_empty() { minidb.databases.MAIN.clone() } else { std.text.ascii_lower_str(login.database) }
+        let place = dbs.enter(s.database)?
+        defer dbs.leave(place)
+        let db = dbs.handle(place)?
+        defer minidb.store.close(move db)
+        s.number = dbs.stops.enter(place, db.locks.me, 0, sock.borrow().raw_fd())
+        defer dbs.stops.leave(s.number)
+        s.reset(mut db, false)
+        let packet = if login.packet == 0 { 4096u64 } else { std.num.clamp(login.packet, 512, 32_767) }
+        push_welcome(mut s.output, s.database, packet, login.packet)
+        send(sock, mut s, true)?
+        s.packet = packet
+        talk(sock, mut s, mut db, dbs, place)?
+        .None
+    } catch {
+        Left {} => .None
+        // It may not even speak this protocol, so there is nothing to tell it.
+        Fault.Broken(_) => .None
+        Fault.Refused { number, msg } => .Some(Told { number, severity: 16, msg: move msg })
+        minidb.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+        std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
+        minidb.store.Error.Sql(msg) | minidb.store.Error.Corrupt(msg) => .Some(Told { number: OTHER, severity: 16, msg: move msg })
+        minidb.store.Error.Duplicate { .. } | minidb.store.Error.Missing { .. } | minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Cancelled | minidb.store.Error.Poisoned | minidb.store.Error.Unanswered { .. } => .Some(Told { number: OTHER, severity: 16, msg: "a write failed" })
+    }
+    if last is .Some(t) {
+        push_error(mut s.output, t.number, t.severity, t.msg)
+        push_done(mut s.output, 0xFD, ERROR, 0, 0)
+        send(sock, mut s, true) catch { Left {} => {} }
+    }
+}

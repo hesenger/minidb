@@ -57,7 +57,7 @@ fn found() -> str needs { std.sys.Fs, std.sys.Clock } {
         d.follow(mut reader)?
         d.ready()?
         "${ids(d, "main", "m")?} ${ids(d, "x", "u")?} ${ids(d, "main", "sys_databases")?} ${std.sys.Fs.exists("/b/gone.db")?}"
-    } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
+    } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
 }
 
 fn ids(d: minidb.databases.Databases, name: str, table: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
@@ -146,7 +146,7 @@ fn read_frozen() -> str needs { std.sys.Fs, std.sys.Clock } {
         if d.log.shelf.read(0, gone)?.view_of() != other.view_of() { return "it reads the other" }
         d.log.shelf.end(0)
         "${first < before.len()} ${got.view_of() == before.view_of()} ${std.sys.Fs.exists("/c/shelf.pages")?}"
-    } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
+    } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
 }
 
 fn checkpoint(d: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {

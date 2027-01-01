@@ -35,7 +35,10 @@ pub enum Error {
     Sql { msg: str }
     Corrupt { msg: str }
     /// A primary key that already exists.
-    Duplicate { msg: str }
+    /// `primary` is whether it is the one of the primary key.
+    Duplicate { msg: str, primary: bool }
+    /// There is no such table, or `column`.
+    Missing { msg: str, column: bool }
     /// Two transactions wait for each other, and this one gives up.
     Deadlock
     /// Another transaction kept a lock for longer than this one waits.

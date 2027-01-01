@@ -12,6 +12,8 @@ namespace minidb.link
 pub const PASS: u64 = 25
 /// The version of the messages that has it.
 pub const PASSES: u64 = 4
+/// And with clients of SQL Server.
+pub const PASSES_TDS: u64 = 6
 /// Bytes of the client or for it. With none it only says that this side is there.
 const BYTES: u64 = 26
 /// There is no more.

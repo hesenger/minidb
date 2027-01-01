@@ -1,0 +1,709 @@
+/// TDS, the protocol of SQL Server, versions 7.3 and 7.4: how values and messages are laid out. The
+/// names of the parts are the ones of [MS-TDS],
+/// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
+///
+/// Nothing that arrives is trusted: each length is checked against what there is before it is used.
+namespace minidb.tds
+
+// Packets.
+pub const SQL_BATCH: u8 = 1
+pub const RPC: u8 = 3
+pub const RESPONSE: u8 = 4
+pub const ATTENTION: u8 = 6
+pub const TRANSACTION: u8 = 14
+pub const LOGIN7: u8 = 16
+pub const PRELOGIN: u8 = 18
+pub const HEADER: u64 = 8
+/// Bits of their status.
+pub const LAST: u8 = 1
+pub const IGNORE: u8 = 2
+pub const RESET: u8 = 8
+pub const RESET_KEEPING: u8 = 16
+
+/// Versions, as they come in `LOGIN7`.
+const TDS73B: u32 = 0x730B0003
+const TDS74: u32 = 0x74000004
+
+/// From 0001-01-01 and from 1900-01-01 to 1970-01-01, in days.
+const YEAR_1: i64 = 719_162
+const YEAR_1900: i64 = 25_567
+/// 1753-01-01, the first day of a `DATETIME`, in days since 1970.
+const FIRST_DATETIME: i64 = -79_258
+
+/// As SQL Server.
+const MAX_PARAMS: u64 = 2100
+/// `Latin1_General_CP1_CI_AS`, which says how to read a `VARCHAR`. Comparisons do not follow it.
+const COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34]
+
+/// The client sent something that makes no sense, and the connection ends, or that is not supported,
+/// and that is the answer.
+pub enum Fault { Broken { msg: str }, Refused { number: u32, msg: str } }
+
+/// What is refused and has no number of its own in SQL Server.
+pub const OTHER: u32 = 50_000
+
+fn unsupported(what: str) -> Fault { .Refused { number: OTHER, msg: "not supported: $what" } }
+
+/// The bytes of one message, read in order.
+pub struct Input { priv bytes: std.bytes.Bytes, priv at: u64 }
+
+pub fn Input.of(move bytes: std.bytes.Bytes) -> Input { Input { bytes: move bytes, at: 0 } }
+
+pub fn Input.left(f: Input) -> u64 { f.bytes.len() - f.at }
+
+fn Input.need(f: Input, n: u64) fails { Fault } { if n > f.left() { fail .Broken("a message is cut short") } }
+
+fn Input.u8(mut f: Input) -> u8 fails { Fault } { f.need(1)?; f.at += 1; f.bytes.view_of()[f.at - 1] }
+fn Input.u16(mut f: Input) -> u64 fails { Fault } { f.need(2)?; f.at += 2; std.bytes.load_u16_le(f.bytes.view_of(), f.at - 2).to_u64() }
+fn Input.u32(mut f: Input) -> u32 fails { Fault } { f.need(4)?; f.at += 4; std.bytes.load_u32_le(f.bytes.view_of(), f.at - 4) }
+fn Input.u64(mut f: Input) -> u64 fails { Fault } { f.need(8)?; f.at += 8; std.bytes.load_u64_le(f.bytes.view_of(), f.at - 8) }
+
+fn Input.skip(mut f: Input, n: u64) fails { Fault } { f.need(n)?; f.at += n }
+
+/// An unsigned number of up to 8 bytes.
+fn Input.number(mut f: Input, size: u64) -> u64 fails { Fault } {
+    f.need(size)?
+    let out: u64 = 0
+    for i in 0..size { out |= f.bytes.view_of()[f.at + i].to_u64() << (8 * i) }
+    f.at += size
+    out
+}
+
+fn Input.take(mut f: Input, n: u64) -> std.bytes.Bytes fails { Fault } {
+    f.need(n)?
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(f.bytes.view_range(f.at, f.at + n))
+    f.at += n
+    out
+}
+
+/// UTF-16 as the text it is.
+fn from_utf16(b: [u8]) -> str fails { Fault } {
+    if b.len % 2 != 0 { fail .Broken("a text has half a character") }
+    let out = std.bytes.Bytes.with_capacity(b.len / 2)
+    let i: u64 = 0
+    while i < b.len {
+        let c = std.bytes.load_u16_le(b, i).to_u32()
+        i += 2
+        if c < 128 { out.push_byte(c.to_u8()); continue }
+        if c >= 0xD800 && c < 0xE000 {
+            let low = if c < 0xDC00 && i < b.len { std.bytes.load_u16_le(b, i).to_u32() } else { 0 }
+            if low < 0xDC00 || low >= 0xE000 { fail .Refused { number: OTHER, msg: "a text is not valid UTF-16" } }
+            i += 2
+            c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+        }
+        let _ = out.push_scalar(c)
+    }
+    out.to_str() catch { _ => fail Fault.Refused { number: OTHER, msg: "a text is not valid UTF-16" } }
+}
+
+fn Input.utf16(mut f: Input, chars: u64) -> str fails { Fault } {
+    f.need(chars * 2)?
+    f.at += chars * 2
+    from_utf16(f.bytes.view_range(f.at - chars * 2, f.at))?
+}
+
+/// The bytes 0x80 to 0x9F of Windows-1252. The others are the same character in Unicode.
+const WINDOWS: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+]
+
+/// A `VARCHAR`, which is UTF-8 or of the Latin code page.
+fn from_varchar(b: [u8], collation: u32) -> str fails { Fault } {
+    if collation & 0x04000000 != 0 { return std.text.from_utf8_slice(b) catch { _ => fail Fault.Refused { number: OTHER, msg: "a text is not valid UTF-8" } } }
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for c in b {
+        if c < 128 { out.push_byte(c); continue }
+        // English and Portuguese, or none said.
+        if !(collation & 0xFFFF is 0 | 0x0409 | 0x0416 | 0x0816) { fail unsupported("VARCHAR with the collation of another language; send NVARCHAR") }
+        let _ = out.push_scalar(if c < 0xA0 { WINDOWS[(c - 128).to_u64()] } else { c.to_u32() })
+    }
+    out.to_str() ?? ""
+}
+
+pub struct Prelogin { pub encryption: u8, pub mars: bool }
+
+pub fn read_prelogin(mut f: Input) -> Prelogin fails { Fault } {
+    let out = Prelogin { encryption: 0, mars: false }
+    let first = true
+    while true {
+        let option = f.u8()?
+        if option == 0xFF { break }
+        // The first one is the version, and a TLS that begins by itself is not.
+        if first && option != 0 { fail .Broken("not a client of SQL Server") }
+        first = false
+        // These are big-endian, unlike the rest.
+        f.need(4)?
+        let at = std.bytes.load_u16_be(f.bytes.view_of(), f.at).to_u64()
+        let size = std.bytes.load_u16_be(f.bytes.view_of(), f.at + 2).to_u64()
+        f.at += 4
+        if at + size > f.bytes.len() { fail .Broken("a message is cut short") }
+        if size == 0 { continue }
+        if option == 1 { out.encryption = f.bytes.view_of()[at] }
+        if option == 4 { out.mars = f.bytes.view_of()[at] == 1 }
+    }
+    if first { fail .Broken("not a client of SQL Server") }
+    out
+}
+
+/// Whether the client goes on without encryption, when told that there is none.
+pub fn Prelogin.accepts_clear(p: Prelogin) -> bool { p.encryption == 0 || p.encryption == 2 }
+
+/// The version, no encryption, no instance and no MARS.
+pub fn push_prelogin(mut out: std.bytes.Bytes) {
+    let options: Vec<(u8, Vec<u8>)> = [(0, [16, 0, 0x03, 0xE8, 0, 0]), (1, [2]), (2, [0]), (3, []), (4, [0])]
+    let at = options.len() * 5 + 1
+    for o in options {
+        out.push_byte(o.0)
+        out.push_u16_be(at.to_u16())
+        out.push_u16_be(o.1.len().to_u16())
+        at += o.1.len()
+    }
+    out.push_byte(0xFF)
+    for o in options { out.push_bytes(o.1.view_of()) }
+}
+
+/// What matters of `LOGIN7`. The password stays where it is.
+pub struct Login { pub version: u32, pub packet: u64, pub database: str }
+
+/// The fixed part of `LOGIN7`.
+const LOGIN_SIZE: u64 = 94
+
+pub fn read_login(mut f: Input) -> Login fails { Fault } {
+    if f.left() < LOGIN_SIZE { fail .Broken("a login is cut short") }
+    let size = f.u32()?.to_u64()
+    if size > f.bytes.len() || size < LOGIN_SIZE { fail .Broken("a login has the wrong size") }
+    let version = f.u32()?
+    let packet = f.u32()?.to_u64()
+    f.at = 24
+    let _ = f.u8()?
+    let options = f.u8()?
+    let _ = f.u8()?
+    let more = f.u8()?
+    if version < TDS73B { fail .Refused { number: OTHER, msg: "a client older than SQL Server 2008 R2 is not supported" } }
+    if options & 0x80 != 0 { fail .Refused { number: 18_452, msg: "login failed: integrated security is not supported; give any user and password" } }
+    if more & 1 != 0 { fail unsupported("changing a password, because there are none") }
+    if f.field(82)?.0 > 0 { fail unsupported("attaching a file") }
+    let (chars, at) = f.field(68)?
+    if chars > 128 { fail .Broken("a login has the wrong size") }
+    f.at = at
+    Login { version, packet, database: f.utf16(chars)? }
+}
+
+/// The length of a field of `LOGIN7`, in characters, and where it is.
+fn Input.field(f: Input, at: u64) -> (u64, u64) fails { Fault } {
+    let start = std.bytes.load_u16_le(f.bytes.view_of(), at).to_u64()
+    let chars = std.bytes.load_u16_le(f.bytes.view_of(), at + 2).to_u64()
+    // One without anything can point anywhere.
+    if chars == 0 { return (0, 0) }
+    if start + 2 * chars > f.bytes.len() { fail .Broken("a login is cut short") }
+    (chars, start)
+}
+
+/// `ALL_HEADERS`, which begins a batch, a call and a request about a transaction. Answers the
+/// transaction that the client means, 0 when none.
+pub fn Input.headers(mut f: Input) -> u64 fails { Fault } {
+    let total = f.u32()?.to_u64()
+    if total < 4 || total - 4 > f.left() { fail .Broken("the headers of a message have the wrong size") }
+    let end = f.at + total - 4
+    let transaction: u64 = 0
+    while f.at < end {
+        let start = f.at
+        let size = f.u32()?.to_u64()
+        if size < 6 || start + size > end { fail .Broken("the headers of a message have the wrong size") }
+        if f.u16()? == 2 {
+            if size != 18 { fail .Broken("the headers of a message have the wrong size") }
+            transaction = f.u64()?
+        }
+        f.at = start + size
+    }
+    transaction
+}
+
+/// The text of a batch, which is the rest of the message.
+pub fn Input.batch(mut f: Input) -> str fails { Fault } {
+    let size = f.left()
+    if size % 2 != 0 { fail .Broken("a text has half a character") }
+    f.utf16(size / 2)?
+}
+
+/// A type, as `TYPE_INFO` says it. `max` is for the texts without a limit, which come in pieces.
+@derive(Copy)
+pub struct Kind { id: u8, size: u64, scale: u64, collation: u32, max: bool }
+
+fn plain(id: u8, size: u64) -> Kind { Kind { id, size, scale: 0, collation: 0, max: false } }
+
+fn read_kind(mut f: Input) -> Kind fails { Fault } {
+    let id = f.u8()?
+    match id {
+        0x1F => plain(id, 0)
+        0x30 | 0x32 => plain(id, 1)
+        0x34 => plain(id, 2)
+        0x38 | 0x3A | 0x3B | 0x7A => plain(id, 4)
+        0x3C | 0x3D | 0x3E | 0x7F => plain(id, 8)
+        0x24 | 0x26 | 0x68 | 0x6D | 0x6E | 0x6F => plain(id, f.u8()?.to_u64())
+        0x6A | 0x6C => {
+            let size = f.u8()?.to_u64()
+            let precision = f.u8()?.to_u64()
+            let scale = f.u8()?.to_u64()
+            if precision == 0 || precision > 38 || scale > precision { fail .Broken("a DECIMAL has the wrong size") }
+            Kind { id, size, scale, collation: 0, max: false }
+        }
+        0x28 => plain(id, 3)
+        0x29 | 0x2A | 0x2B => {
+            let scale = f.u8()?.to_u64()
+            if scale > 7 { fail .Broken("a time has too many digits") }
+            Kind { id, size: 0, scale, collation: 0, max: false }
+        }
+        0xA5 | 0xAD => { let size = f.u16()?; Kind { id, size, scale: 0, collation: 0, max: size == 0xFFFF } }
+        0xA7 | 0xAF | 0xE7 | 0xEF => {
+            let size = f.u16()?
+            let collation = f.u32()?
+            let _ = f.u8()?
+            Kind { id, size, scale: 0, collation, max: size == 0xFFFF }
+        }
+        0x23 | 0x63 => {
+            let size = f.u32()?.to_u64()
+            let collation = f.u32()?
+            let _ = f.u8()?
+            Kind { id, size, scale: 0, collation, max: false }
+        }
+        0xF3 => fail unsupported("a table as a parameter")
+        0x22 => fail unsupported("parameters of type IMAGE")
+        0x62 => fail unsupported("parameters of type SQL_VARIANT")
+        0xF0 | 0xF1 | 0xF4 | 0xF5 => fail unsupported("parameters of type XML, JSON, VECTOR or of a CLR type")
+        _ => fail .Broken("there is no type $id")
+    }
+}
+
+/// The type here that a declared one is, which a `NULL` of it also has.
+fn Kind.of(k: Kind) -> Option<minidb.sql.Type> {
+    match k.id {
+        0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x26 | 0x68 => .Some(.Int)
+        0x3A | 0x3D | 0x6F | 0x2A | 0x2B => .Some(.DateTime)
+        0x28 => .Some(.Date)
+        0xA7 | 0xAF | 0xE7 | 0xEF | 0x23 | 0x63 => .Some(.Text)
+        0x6A | 0x6C | 0x3C | 0x7A | 0x6E => .Some(.Decimal { precision: 18, scale: std.num.min(if k.id == 0x6A || k.id == 0x6C { k.scale } else { 4 }, 18) })
+        _ => .None
+    }
+}
+
+/// The bytes of a value that comes in pieces, or nothing for `NULL`.
+fn Input.pieces(mut f: Input) -> Option<std.bytes.Bytes> fails { Fault } {
+    let total = f.u64()?
+    if total == std.u64.MAX { return .None }
+    let out = std.bytes.Bytes.new()
+    while true {
+        let size = f.u32()?.to_u64()
+        if size == 0 { break }
+        f.need(size)?
+        out.push_bytes(f.bytes.view_range(f.at, f.at + size))
+        f.at += size
+    }
+    if total != std.u64.MAX - 1 && total != out.len() { fail .Broken("a value has the wrong size") }
+    .Some(move out)
+}
+
+/// A value, and how many minutes its zone is from UTC.
+fn read_value(mut f: Input, k: Kind) -> (minidb.row.Value, i64) fails { Fault } {
+    match k.id {
+        0xA7 | 0xAF | 0xE7 | 0xEF | 0x23 | 0x63 => {
+            let wide = k.id == 0xE7 || k.id == 0xEF || k.id == 0x63
+            let bytes: std.bytes.Bytes = if k.max { f.pieces()? ?? return (.Null, 0) } else {
+                let long = k.id == 0x23 || k.id == 0x63
+                let size = if long { f.u32()?.to_u64() } else { f.u16()? }
+                if size == (if long { 0xFFFFFFFF } else { 0xFFFF }) { return (.Null, 0) }
+                if size > k.size { fail .Broken("a text is longer than its type") }
+                f.take(size)?
+            }
+            return (.Text(if wide { from_utf16(bytes.view_of())? } else { from_varchar(bytes.view_of(), k.collation)? }), 0)
+        }
+        0xA5 | 0xAD => {
+            let empty = if k.max { f.pieces()? is .None } else { let size = f.u16()?; if size != 0xFFFF { f.skip(size)? }; size == 0xFFFF }
+            if !empty { fail unsupported("parameters of type VARBINARY") }
+            return (.Null, 0)
+        }
+        0x1F => return (.Null, 0)
+        _ => {}
+    }
+    // The others say their size, except the fixed ones, which are never null.
+    let fixed = k.id & 0x30 == 0x30 && k.id != 0x3F
+    let size = if fixed { k.size } else { f.u8()?.to_u64() }
+    if size == 0 { return (.Null, 0) }
+    let wrong = Fault.Broken("a value has the wrong size")
+    match k.id {
+        0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x26 | 0x68 => match size {
+            1 => (.Int(f.number(1)?.to_i64()), 0)
+            2 => (.Int(f.number(2)?.to_i16().to_i64()), 0)
+            4 => (.Int(f.number(4)?.to_i32().to_i64()), 0)
+            8 => (.Int(f.number(8)?.to_i64()), 0)
+            _ => fail wrong
+        }
+        0x6A | 0x6C => (f.decimal(size, k.scale)?, 0)
+        0x3C | 0x7A | 0x6E => {
+            if size == 4 { return (.Decimal { units: f.number(4)?.to_i32().to_i64(), scale: 4 }, 0) }
+            if size != 8 { fail wrong }
+            // The half worth more goes first.
+            let high = f.number(4)?
+            let units = (high << 32 | f.number(4)?).to_i64()
+            if units <= -minidb.row.power(18) || units >= minidb.row.power(18) { fail unsupported("a number with more than 18 digits") }
+            (.Decimal { units, scale: 4 }, 0)
+        }
+        0x3B | 0x3E | 0x6D => {
+            if size != 4 && size != 8 { fail wrong }
+            let bits = f.number(size)?
+            (from_float(if size == 4 { "${std.f32.from_bits(bits.to_u32())}" } else { "${std.f64.from_bits(bits)}" })?, 0)
+        }
+        0x3A | 0x3D | 0x6F => {
+            if size == 4 {
+                let days = f.number(2)?.to_i64()
+                let minutes = f.number(2)?.to_i64()
+                if minutes >= 1440 { fail wrong }
+                return (.DateTime((days - YEAR_1900) * minidb.dates.DAY + minutes * 60), 0)
+            }
+            if size != 8 { fail wrong }
+            let days = f.number(4)?.to_i32().to_i64() - YEAR_1900
+            let ticks = f.number(4)?.to_i64()
+            if ticks >= 86_400 * 300 || !minidb.dates.is_day(days) { fail wrong }
+            (.DateTime(days * minidb.dates.DAY + ticks / 300), 0)
+        }
+        0x28 => { if size != 3 { fail wrong }; (.Date(f.day()?), 0) }
+        0x29 => fail unsupported("parameters of type TIME")
+        0x2A | 0x2B => {
+            let zone = k.id == 0x2B
+            let digits: u64 = if k.scale <= 2 { 3 } else if k.scale <= 4 { 4 } else { 5 }
+            if size != digits + 3 + (if zone { 2 } else { 0 }) { fail wrong }
+            let time = f.number(digits)?.to_i64() / minidb.row.power(k.scale)
+            if time >= 86_400 { fail wrong }
+            let seconds = f.day()? * minidb.dates.DAY + time
+            let offset = if zone { f.number(2)?.to_i16().to_i64() } else { 0 }
+            if offset < -840 || offset > 840 || !minidb.dates.is_day(minidb.dates.day_of(seconds + offset * 60)) { fail wrong }
+            (.DateTime(seconds), offset)
+        }
+        0x24 => fail unsupported("parameters of type UNIQUEIDENTIFIER")
+        _ => fail .Broken("there is no type ${k.id}")
+    }
+}
+
+/// Days since 0001-01-01 as days since 1970.
+fn Input.day(mut f: Input) -> i64 fails { Fault } {
+    let days = f.number(3)?.to_i64() - YEAR_1
+    if !minidb.dates.is_day(days) { fail .Broken("there is no such day") }
+    days
+}
+
+/// `[sign][number]`, of 4 to 16 bytes. Zeros that the scale brings are cut when it does not fit.
+fn Input.decimal(mut f: Input, size: u64, scale: u64) -> minidb.row.Value fails { Fault } {
+    if !(size is 5 | 9 | 13 | 17) { fail .Broken("a DECIMAL has the wrong size") }
+    let positive = f.u8()? != 0
+    // In parts of 32 bits, the one worth less first.
+    let parts: Vec<u64> = []
+    for _ in 0..(size - 1) / 4 { parts.push(f.number(4)?) }
+    let limit = minidb.row.power(18).to_u64()
+    let decimals = scale
+    while true {
+        let high: u64 = 0
+        for i in 2..parts.len() { high |= parts[i] }
+        let low = parts[0] | (if parts.len() > 1 { parts[1] << 32 } else { 0 })
+        if high == 0 && low < limit && decimals <= 18 { return .Decimal { units: if positive { low.to_i64() } else { -low.to_i64() }, scale: decimals } }
+        let rest: u64 = 0
+        for i in 0..parts.len() {
+            let at = parts.len() - 1 - i
+            let n = rest << 32 | parts[at]
+            parts[at] = n / 10
+            rest = n % 10
+        }
+        if rest != 0 || decimals == 0 { fail unsupported("a number with more than 18 digits") }
+        decimals -= 1
+    }
+    .Null
+}
+
+/// The decimal number that a float shows as, which is the shortest one that is nearest to it.
+fn from_float(text: str) -> minidb.row.Value fails { Fault } {
+    let cut = text.find("e") ?? (text.find("E") ?? text.len())
+    let digits = text[0..cut].clone()
+    let exponent = if cut < text.len() { std.num.parse_i64(text[cut + 1..text.len()].clone().replace("+", "")) ?? 99 } else { 0 }
+    let v = minidb.row.parse_number(digits) ?? fail unsupported("the FLOAT $text, which has more than 18 digits")
+    if exponent == 0 { return v }
+    let (units, scale): (i64, i64) = match v { .Int(n) => (n, 0), .Decimal { units, scale } => (units, scale.to_i64()), _ => (0, 0) }
+    scale -= exponent
+    while scale < 0 && units < minidb.row.power(17) && units > -minidb.row.power(17) { units *= 10; scale += 1 }
+    while scale > 18 && units % 10 == 0 && units != 0 { units /= 10; scale -= 1 }
+    if scale < 0 || scale > 18 { fail unsupported("the FLOAT $text, which has more than 18 digits") }
+    .Decimal { units, scale: scale.to_u64() }
+}
+
+/// A call of a procedure: its name, or its number when it has one, and what it is given.
+pub struct Call { pub name: str, pub number: u64, pub given: Vec<Sent> }
+
+/// A parameter as it came. `output` is whether the client wants it back.
+pub struct Sent { pub name: str, pub output: bool, pub value: minidb.row.Value, pub local: minidb.row.Value, pub kind: Option<minidb.sql.Type> }
+
+pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
+    let out: Vec<Call> = []
+    while f.left() > 0 {
+        let size = f.u16()?
+        let call = Call { name: "", number: 0, given: [] }
+        if size == 0xFFFF { call.number = f.u16()? } else {
+            if size > 523 { fail .Broken("the name of a procedure is too long") }
+            call.name = f.utf16(size)?
+        }
+        let _ = f.u16()?
+        while f.left() > 0 {
+            let chars = f.u8()?
+            // Another call comes, or this one is not to run.
+            if chars == 0xFF { break }
+            if chars == 0xFE { fail unsupported("calls that are not to run") }
+            if chars > 128 { fail .Broken("the name of a parameter is too long") }
+            let name = std.text.ascii_lower_str(f.utf16(chars.to_u64())?)
+            let flags = f.u8()?
+            if flags & 8 != 0 { fail unsupported("encrypted parameters") }
+            let kind = read_kind(mut f)?
+            let (value, offset) = read_value(mut f, kind)?
+            if call.given.len() == MAX_PARAMS { fail .Refused { number: 8003, msg: "there are more than $MAX_PARAMS parameters" } }
+            let local: minidb.row.Value = match value { .DateTime(t) => .DateTime(t + offset * 60), v => v.clone() }
+            call.given.push(Sent { name: if name.starts_with("@") { name[1..name.len()].clone() } else { name }, output: flags & 1 != 0, value: move value, local: move local, kind: kind.of() })
+        }
+        out.push(move call)
+    }
+    if out.is_empty() { fail .Broken("a call without a procedure") }
+    out
+}
+
+/// What is asked of a transaction.
+@derive(Eq)
+pub enum Request { Begin, Commit { again: bool }, Rollback { again: bool } }
+
+pub fn read_request(mut f: Input) -> Request fails { Fault } {
+    let what = f.u16()?
+    match what {
+        5 => { f.isolation()?; .Begin }
+        7 | 8 => {
+            let name = f.u8()?.to_u64()
+            f.skip(name)?
+            if what == 8 && name > 0 { fail unsupported("going back to a savepoint") }
+            let again = f.u8()? & 1 != 0
+            if again { f.isolation()? }
+            if what == 7 { .Commit { again } } else { .Rollback { again } }
+        }
+        9 => fail unsupported("savepoints")
+        0 | 1 | 6 => fail unsupported("distributed transactions")
+        _ => fail .Broken("there is no request $what about a transaction")
+    }
+}
+
+/// `[isolation level][name]` of a transaction that begins. The name means nothing.
+fn Input.isolation(mut f: Input) fails { Fault } {
+    let level = f.u8()?
+    let size = f.u8()?.to_u64()
+    f.skip(size)?
+    if level > 2 { fail .Refused { number: OTHER, msg: "the isolation level ${match level { 3 => "REPEATABLE READ", 4 => "SERIALIZABLE", 5 => "SNAPSHOT", _ => "$level" }} is not supported; there is READ COMMITTED" } }
+}
+
+// What goes to the client.
+
+pub fn push_utf16(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i).to_u32()
+        if c < 128 { out.push_u16_le(c.to_u16()); i += 1; continue }
+        let size: u64 = if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        c &= if size == 2 { 0x1F } else if size == 3 { 0x0F } else { 0x07 }
+        for k in 1..size { c = c << 6 | (s.byte(i + k).to_u32() & 0x3F) }
+        i += size
+        if c >= 0x10000 {
+            out.push_u16_le((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push_u16_le((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+        } else { out.push_u16_le(c.to_u16()) }
+    }
+}
+
+/// `B_VARCHAR`: the length in one byte, in units of UTF-16. What does not fit is cut.
+fn push_short(mut out: std.bytes.Bytes, s: str) {
+    let at = out.len()
+    out.push_byte(0)
+    push_utf16(mut out, s)
+    let units = (out.len() - at - 1) / 2
+    if units > 255 { units = 255; out.truncate(at + 511) }
+    let size = out.slice_mut(at, at + 1)
+    size[0] = units.to_u8()
+}
+
+/// Begins a token that says its size, and `end` writes it.
+fn begin(mut out: std.bytes.Bytes, token: u8) -> u64 { out.push_byte(token); out.push_u16_le(0); out.len() }
+
+fn end(mut out: std.bytes.Bytes, start: u64) { out.put_u16_le(start - 2, (out.len() - start).to_u16()) }
+
+/// The longest text of an error, in characters. SQL Server has 2047.
+const MAX_ERROR: u64 = 2000
+
+/// An error, or a message when its severity is 10 or less.
+pub fn push_error(mut out: std.bytes.Bytes, number: u32, severity: u8, msg: str) {
+    let at = begin(mut out, if severity > 10 { 0xAA } else { 0xAB })
+    out.push_u32_le(number)
+    out.push_byte(1)
+    out.push_byte(severity)
+    let text = if msg.len() > MAX_ERROR { msg[0..msg.floor_char_boundary(MAX_ERROR)].clone() } else { msg.clone() }
+    let size_at = out.len()
+    out.push_u16_le(0)
+    push_utf16(mut out, text)
+    out.put_u16_le(size_at, ((out.len() - size_at - 2) / 2).to_u16())
+    push_short(mut out, "minidb")
+    push_short(mut out, "")
+    out.push_u32_le(1)
+    end(mut out, at)
+}
+
+/// A change that the client keeps track of, of something with a name.
+pub fn push_change(mut out: std.bytes.Bytes, what: u8, new: str, old: str) {
+    let at = begin(mut out, 0xE3)
+    out.push_byte(what)
+    push_short(mut out, new)
+    push_short(mut out, old)
+    end(mut out, at)
+}
+
+/// A transaction that began, with 8, or ended, with 9 when it was committed and 10 when it was undone.
+pub fn push_transaction(mut out: std.bytes.Bytes, what: u8, transaction: u64) {
+    let at = begin(mut out, 0xE3)
+    out.push_byte(what)
+    if what != 8 { out.push_byte(0) }
+    out.push_byte(8)
+    out.push_u64_le(transaction)
+    if what == 8 { out.push_byte(0) }
+    end(mut out, at)
+}
+
+/// The connection is as new.
+pub fn push_was_reset(mut out: std.bytes.Bytes) {
+    let at = begin(mut out, 0xE3)
+    out.push_bytes([18, 0, 0])
+    end(mut out, at)
+}
+
+/// The answer to a login.
+pub fn push_welcome(mut out: std.bytes.Bytes, database: str, packet: u64, asked: u64) {
+    push_change(mut out, 1, database, "master")
+    push_error(mut out, 5701, 10, "Changed database context to '$database'.")
+    let at = begin(mut out, 0xE3)
+    out.push_bytes([7, 5])
+    out.push_bytes(COLLATION)
+    out.push_byte(0)
+    end(mut out, at)
+    push_change(mut out, 2, "us_english", "")
+    let ack = begin(mut out, 0xAD)
+    out.push_byte(1)
+    // Big-endian here, and little-endian in the login.
+    out.push_u32_be(TDS74)
+    push_short(mut out, "Microsoft SQL Server")
+    out.push_bytes([16, 0, 0x03, 0xE8])
+    end(mut out, ack)
+    push_change(mut out, 4, "$packet", "$asked")
+    push_done(mut out, 0xFD, 0, 0, 0)
+}
+
+// Bits of how a statement ended.
+pub const MORE: u64 = 1
+pub const ERROR: u64 = 2
+pub const IN_TRANSACTION: u64 = 4
+pub const COUNT: u64 = 16
+pub const STOPPED: u64 = 32
+
+/// The end of a statement, with the token of a batch, 0xFD, of a statement inside a call, 0xFF, or of the
+/// call, 0xFE.
+pub fn push_done(mut out: std.bytes.Bytes, token: u8, status: u64, command: u64, count: u64) {
+    out.push_byte(token)
+    out.push_u16_le(status.to_u16())
+    out.push_u16_le(command.to_u16())
+    out.push_u64_le(count)
+}
+
+/// What a procedure returns, which is 0 when nothing failed.
+pub fn push_returned(mut out: std.bytes.Bytes, n: u32) { out.push_byte(0x79); out.push_u32_le(n) }
+
+/// An `INT` that a call gives back in its parameter `i`.
+pub fn push_output(mut out: std.bytes.Bytes, i: u64, name: str, n: u32) {
+    out.push_byte(0xAC)
+    out.push_u16_le(i.to_u16())
+    push_short(mut out, if name.is_empty() { "" } else { "@$name" })
+    out.push_byte(1)
+    out.push_u32_le(0)
+    out.push_u16_le(1)
+    out.push_bytes([0x26, 4, 4])
+    out.push_u32_le(n)
+}
+
+/// The columns of an answer. `titles` has their names as they were written, or nothing.
+pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>, kinds: Vec<minidb.sql.Type>) {
+    out.push_byte(0x81)
+    out.push_u16_le(kinds.len().to_u16())
+    for i in 0..kinds.len() {
+        out.push_u32_le(0)
+        // It can be null, and it is not known whether it can be changed.
+        out.push_u16_le(9)
+        match kinds[i] {
+            .Int => out.push_bytes([0x26, 8])
+            .Decimal { precision, scale } => out.push_bytes([0x6A, if precision <= 9 { 5 } else { 9 }, precision.to_u8(), scale.to_u8()])
+            .Date => out.push_byte(0x28)
+            .DateTime => out.push_bytes([0x6F, 8])
+            .Text => { out.push_bytes([0xE7, 0xFF, 0xFF]); out.push_bytes(COLLATION) }
+        }
+        push_short(mut out, if titles.len() == kinds.len() { titles[i] } else { names[i] })
+    }
+}
+
+pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, kinds: Vec<minidb.sql.Type>) fails { minidb.store.Error } {
+    let nulls: u64 = 0
+    for v in values { if v is .Null { nulls += 1 } }
+    if nulls == 0 { out.push_byte(0xD1) } else {
+        // The nulls are only bits.
+        out.push_byte(0xD2)
+        for start in 0..(values.len() + 7) / 8 {
+            let bits: u8 = 0
+            for i in 0..8u64 {
+                let at = start * 8 + i
+                if at < values.len() && values[at] is .Null { bits |= 1u8 << i.to_u8() }
+            }
+            out.push_byte(bits)
+        }
+    }
+    for i in 0..values.len() { push_value(mut out, values[i], kinds[i])? }
+}
+
+fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Type) fails { minidb.store.Error } {
+    match (v, kind) {
+        (.Null, _) => {}
+        (.Int(n), .Int) => { out.push_byte(8); out.push_u64_le(n.to_u64()) }
+        (.Text(s), .Text) => {
+            // All of it in one piece, or none when it is empty.
+            let at = out.len()
+            out.push_u64_le(0)
+            out.push_u32_le(0)
+            push_utf16(mut out, s)
+            let size = out.len() - at - 12
+            if size == 0 { return }
+            out.put_u64_le(at, size)
+            out.put_u32_le(at + 8, size.to_u32())
+            out.push_u32_le(0)
+        }
+        (.Date(days), .Date) => { out.push_byte(3); out.push_u24_le((days + YEAR_1).to_u32()) }
+        (.DateTime(t), .DateTime) => {
+            let days = minidb.dates.day_of(t)
+            if days < FIRST_DATETIME { fail .Sql("${minidb.row.show(v)} is before 1753, where the DATETIME of SQL Server begins") }
+            out.push_byte(8)
+            out.push_u32_le((days + YEAR_1900).to_u32())
+            out.push_u32_le(((t - days * minidb.dates.DAY) * 300).to_u32())
+        }
+        (.Decimal { units, scale: from }, .Decimal { precision, scale }) => {
+            let n = if from == scale { units } else { minidb.numbers.rescale(units, from, scale)? }
+            let size = if n < 0 { (-n).to_u64() } else { n.to_u64() }
+            let short = precision <= 9 && size <= 0xFFFFFFFF
+            out.push_byte(if short { 5 } else { 9 })
+            out.push_byte(if n < 0 { 0 } else { 1 })
+            if short { out.push_u32_le(size.to_u32()) } else { out.push_u64_le(size) }
+        }
+        _ => push_value(mut out, minidb.convert.to(v, kind)?, kind)?
+    }
+}

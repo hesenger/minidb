@@ -3,7 +3,7 @@
 namespace minidb.queue
 
 /// The most threads that can be waiting.
-pub const THREADS: u64 = 96
+pub const THREADS: u64 = 256
 
 pub struct Queue {
     /// One place per thread; the turn goes round them.

@@ -148,7 +148,13 @@ fn finish(mut c: Client, dbs: minidb.databases.Databases, mut db: minidb.store.D
     }
 }
 
-fn is_status(stmt: minidb.sql.Stmt) -> bool {
+/// What takes effect at once.
+pub fn is_lasting(stmt: minidb.sql.Stmt) -> bool {
+    stmt is .Create { .. } | .CreateView { .. } | .DropView(_) | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_)
+}
+
+/// Whether it only asks how this node is.
+pub fn is_status(stmt: minidb.sql.Stmt) -> bool {
     let .Select(q) = stmt else { return false }
     for name in q.reads { if minidb.status.columns(name) is .None { return false } }
     !q.reads.is_empty()
@@ -167,7 +173,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
         fail minidb.databases.Refused { code: "25P02", msg: "the transaction failed; it only accepts ROLLBACK" }
     }
     // These take effect at once, so they cannot be undone with the rest.
-    if c.state == 'T' && stmt is .Create { .. } | .CreateView { .. } | .DropView(_) | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) {
+    if c.state == 'T' && is_lasting(stmt) {
         fail minidb.databases.Refused { code: "25001", msg: "tables, views, indexes and databases are created and dropped outside a transaction" }
     }
     // What is of this node alone is needed most when something is wrong.
@@ -332,7 +338,8 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
             .None
         } catch {
             minidb.store.Error.Sql(msg) => .Some(("42000", move msg))
-            minidb.store.Error.Duplicate(msg) => .Some(("23505", move msg))
+            minidb.store.Error.Duplicate { msg, .. } => .Some(("23505", move msg))
+            minidb.store.Error.Missing { msg, .. } => .Some(("42000", move msg))
             minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
             minidb.store.Error.Deadlock => .Some(("40P01", "two transactions wait for each other, and this one was undone"))
             minidb.store.Error.LockTimeout => .Some(("55P03", "another transaction kept the row or key locked for longer than lock_timeout"))
@@ -359,13 +366,14 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
     }
 }
 
-enum Passed { Done, Here, Refused(str) }
+pub enum Passed { Done, Here, Refused(str) }
 
 /// Passes a client to the node that leads, when this one does not. Nobody may lead for a moment.
-fn pass(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases) -> Passed needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+/// `tds` is for a client of SQL Server.
+pub fn pass(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, tds: bool) -> Passed needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     let until = minidb.databases.clock() + PATIENCE
     while !dbs.are_ready() {
-        let .Some(why) = cluster.pass(sock) else { return .Done }
+        let .Some(why) = cluster.pass(sock, tds) else { return .Done }
         if minidb.databases.clock() > until { return .Refused(why) }
         std.tasks.sleep(std.time.millis(50)) catch { _ => return .Refused(why) }
     }
@@ -377,7 +385,7 @@ fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.database
     let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new(), state: 'I', number: 0 }
     let n = clients.fetch_add(1, .AcqRel)
     defer { let _ = clients.fetch_sub(1, .AcqRel) }
-    let passed = if n < MAX_CLIENTS { pass(sock, cluster, dbs) } else { Passed.Here }
+    let passed = if n < MAX_CLIENTS { pass(sock, cluster, dbs, false) } else { Passed.Here }
     if passed is .Done { return }
     let last: Option<(str, str)> = try {
         if greet(sock, mut c, dbs)? is .Some(name) {
@@ -402,7 +410,8 @@ fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.database
         minidb.databases.Refused { code, msg } => .Some((move code, move msg))
         minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
         minidb.store.Error.Sql(msg) => .Some(("58030", move msg))
-        minidb.store.Error.Duplicate(msg) => .Some(("58030", move msg))
+        minidb.store.Error.Duplicate { msg, .. } => .Some(("58030", move msg))
+        minidb.store.Error.Missing { msg, .. } => .Some(("58030", move msg))
         minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Cancelled | minidb.store.Error.Poisoned | minidb.store.Error.Unanswered { .. } => .Some(("58030", "a write failed"))
         minidb.wire.Fault.Protocol(msg) => .Some(("08P01", move msg))
         minidb.wire.Fault.Unsupported(msg) => .Some(("0A000", move msg))
@@ -478,12 +487,26 @@ fn listen(port: u16) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } fails {
     }
 }
 
+/// The listener for clients of SQL Server, if there is one.
+fn listen_too(port: Option<u16>) -> Vec<std.os.Fd> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let .Some(p) = port else { return [] }
+    let l = listen(p)?
+    let out: Vec<std.os.Fd> = []
+    out.push_linear(move l)
+    out
+}
+
+fn close_all(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } { for l in move listeners { std.sys.Net.close_quiet(move l) } }
+
 /// Serves the databases in `folder` on `127.0.0.1:port` until the process ends. Killing it is
 /// safe: opening a database replays its log. `memory` is for the pages of all of them.
-/// `environment` is to start again with.
-pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error } {
+/// Clients of SQL Server are served on the port `tds`, if it is given. `environment` is to start again
+/// with.
+pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error } {
     let why = minidb.restore.in_the_way(folder)?
     if !why.is_empty() { fail .Sql(why) }
+    // Each of these is there until the end, and one that does not fit would never begin.
+    if tds is .Some(_) && std.tasks.Tasks.carrier_limit() < PARTS + minidb.cluster.THREADS + THREADS + minidb.tds.THREADS { fail .Sql("this machine does not let a program have the threads that --tds needs") }
     use_copy(folder)?
     let cluster = minidb.cluster.open(folder)?
     defer cluster.close()
@@ -492,22 +515,32 @@ pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) n
     defer dbs.close()
     minidb.backup.prepare(folder, dbs)
     if role == .Alone { dbs.ready()? } else { cluster.start(dbs)? }
-    let listener = listen(port)?
+    let others = listen_too(tds)?
+    let listener = listen(port) catch { e => { close_all(move others); fail e } }
     let clients = std.sync.Atomic.new(0u64)
+    let others_clients = std.sync.Atomic.new(0u64)
     // When it loses the lead it starts again, in the same place.
-    cluster.starts_again_with([folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "${memory / 1_048_576}"], environment)
+    let args: Vec<str> = [folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "${memory / 1_048_576}"]
+    let tds_port = if others.is_empty() { 0 } else { std.sys.Net.local_port(others[0]) ?? 0 }
+    if tds_port > 0 { args.push("--tds"); args.push("$tds_port") }
+    cluster.starts_again_with(args, environment)
     // On a terminal only errors are shown.
     if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
-    // Two groups, because one cannot have this many threads.
-    std.tasks.for_n_unordered(2, 2) { group =>
-        if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, folder, cluster, dbs) } } else {
-            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else if i == 1 { dbs.stops.watch(dbs) } else { receive_clients(listener, cluster, dbs, clients) } }
+    if tds_port > 0 && !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening for clients of SQL Server on 127.0.0.1:$tds_port") }
+    // In groups, because one cannot have this many threads.
+    let groups: u64 = if tds_port > 0 { 4 } else { 2 }
+    std.tasks.for_n_unordered(groups, groups) { group =>
+        if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, folder, cluster, dbs) } } else if group > 1 {
+            std.tasks.for_n_unordered(minidb.tds.THREADS / 2, minidb.tds.THREADS / 2) { _ => receive_clients(others[0], cluster, dbs, others_clients, true) }
+        } else {
+            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else if i == 1 { dbs.stops.watch(dbs) } else { receive_clients(listener, cluster, dbs, clients, false) } }
         }
     }
     std.sys.Net.close_quiet(move listener)
+    close_all(move others)
 }
 
-fn receive_clients(listener: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn receive_clients(listener: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>, tds: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while true {
         let sock = std.sys.Net.accept(listener) catch {
             // Out of descriptors, for example: wait for a client to leave.
@@ -517,7 +550,7 @@ fn receive_clients(listener: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: mi
                 continue
             }
         }
-        attend(sock, cluster, dbs, clients)
+        if tds { minidb.tds.attend(sock, cluster, dbs, clients) } else { attend(sock, cluster, dbs, clients) }
         std.sys.Net.close_quiet(move sock)
     }
 }

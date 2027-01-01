@@ -1,0 +1,208 @@
+/// Batches: several statements in one text, as the clients of SQL Server send them, with parameters
+/// that have names and what a connection can set. Only `minidb.tds` uses them.
+namespace minidb.sql
+
+/// A parameter of a batch.
+pub struct Given {
+    /// Without the first `@` and in lower case. `@@TRANCOUNT` is the one named `@trancount`.
+    pub name: str
+    pub value: minidb.row.Value
+    /// The type that the client declared, which a `NULL` also has.
+    pub kind: Option<Type>
+    /// What it is when it is stored or converted, for a time that came with its zone: there it is the
+    /// time of that place, and when it is compared it is the moment, in UTC.
+    pub local: minidb.row.Value
+}
+
+pub struct Batch { pub given: Vec<Given> }
+
+/// The number of the parameter, from 1.
+fn Batch.number(b: Batch, written: str) -> u64 fails { minidb.store.Error } {
+    let name = std.text.ascii_lower_str(written)
+    for i in 0..b.given.len() { if b.given[i].name == name { return i + 1 } }
+    fail bad("there is no parameter or variable @$written here; DECLARE is not supported")
+}
+
+fn Batch.stored(b: Batch, n: u64) -> minidb.row.Value fails { minidb.store.Error } { b.given[n - 1].local.clone() }
+
+fn Batch.typed(b: Batch, n: u64) -> Expr fails { minidb.store.Error } {
+    let v = b.given[n - 1].value.clone()
+    if v is .Null { if b.given[n - 1].kind is .Some(kind) { return Expr { what: .Convert { size: 0, fixed: false }, args: [expr(.Value(.Null), [])], kind } } }
+    expr(.Param { n, v: move v }, [])
+}
+
+/// What `CAST` and `CONVERT` take.
+fn Parser.before_conversion(mut p: Parser) -> Expr fails { minidb.store.Error } {
+    let of = p.expr()?
+    if p.batch is .Some(b) { if of.what is .Param { n, .. } { return expr(.Param { n, v: b.given[n - 1].local.clone() }, []) } }
+    of
+}
+
+/// A statement of a batch, or what only concerns the connection.
+pub enum Step {
+    Run { stmt: Stmt, titles: Vec<str> }
+    /// `BEGIN TRANSACTION`, which can be inside another.
+    Begin, Commit, Rollback
+    /// `SET NOCOUNT`, and `SET XACT_ABORT`.
+    Nocount { on: bool }
+    XactAbort { on: bool }
+    LockTimeout { ms: u64 }
+    Use { database: str }
+    /// A `SET` that changes no answer.
+    Nothing
+}
+
+/// The words that begin a statement, which SQL Server does not let be names without brackets. Here
+/// they end the statement before.
+fn begins_statement(word: str) -> bool {
+    match word {
+        "select" | "with" | "insert" | "update" | "delete" | "create" | "alter" | "drop" | "truncate" | "merge" => true
+        "set" | "use" | "begin" | "commit" | "rollback" | "save" | "declare" | "exec" | "execute" | "if" | "while" | "print" | "return" | "waitfor" | "raiserror" => true
+        _ => false
+    }
+}
+
+/// Reads all of a batch before any of it runs, as SQL Server does.
+pub fn parse_batch(text: str, batch: Batch, now: i64) -> Vec<Step> fails { minidb.store.Error } {
+    let p = Parser.new(text, [], false, now, .Some(batch.clone()))?
+    let out: Vec<Step> = []
+    while true {
+        while p.take(";") {}
+        if p.peek() == .End { return out }
+        p.reads = []
+        p.named = []
+        let first = p.at
+        let step = p.step()?
+        if step is .Run { stmt, .. } {
+            if stmt is .CreateView { name, view, .. } {
+                if first > 0 || p.peek() != .End { fail bad("CREATE VIEW goes alone") }
+                out.push(.Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: text.clone() }, titles: [] })
+                continue
+            }
+        }
+        out.push(move step)
+        if p.peek() is .End | .Symbol(";") { continue }
+        let .Word(s) = p.peek() else { fail p.fail_at("the end of the statement") }
+        if !begins_statement(std.text.ascii_lower_str(s)) { fail p.fail_at("the end of the statement") }
+    }
+    out
+}
+
+fn Parser.step(mut p: Parser) -> Step fails { minidb.store.Error } {
+    if p.take("begin") {
+        if !p.take("tran") && !p.take("transaction") { fail bad("BEGIN is only supported to begin a TRANSACTION") }
+        // Its name means nothing, as in SQL Server.
+        if p.at_name() { let _ = p.name()? }
+        if p.take("with") { fail bad("BEGIN TRANSACTION .. WITH is not supported") }
+        return .Begin
+    }
+    if p.take("commit") {
+        if p.take("tran") || p.take("transaction") { if p.at_name() { let _ = p.name()? } } else { let _ = p.take("work") }
+        return .Commit
+    }
+    if p.take("rollback") {
+        if p.take("tran") || p.take("transaction") { if p.at_name() { fail bad("ROLLBACK to a name is not supported, because there are no savepoints") } } else { let _ = p.take("work") }
+        return .Rollback
+    }
+    if p.take("use") { return .Use(p.name()?) }
+    if p.take("set") { return p.setting()? }
+    for word in ["save", "alter", "truncate", "merge", "while", "print", "return", "waitfor", "raiserror"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    let stmt = p.statement()?
+    let titles = if stmt is .Select(q) { titles_of(q) } else { [] }
+    .Run { stmt: move stmt, titles: move titles }
+}
+
+/// The names of what a query answers, as they were written. Empty when it is `*` of a table.
+fn titles_of(q: Query) -> Vec<str> {
+    if !q.outputs.is_empty() { return [o.title.clone() for o in q.outputs] }
+    if q.from.parts.is_empty() || !q.joins.is_empty() || !q.from.titles.is_empty() { return [] }
+    titles_of(q.from.parts[0].q)
+}
+
+fn Parser.on(mut p: Parser) -> bool fails { minidb.store.Error } {
+    if p.take("on") { return true }
+    if p.take("off") { return false }
+    fail p.fail_at("ON or OFF")
+}
+
+/// A number that can be negative.
+fn Parser.number(mut p: Parser) -> i64 fails { minidb.store.Error } {
+    if p.literal()? is .Int(n) { return n }
+    fail p.fail_at("a number")
+}
+
+/// What follows `SET`. An option that would change answers, and is not as it always is here, is an error.
+fn Parser.setting(mut p: Parser) -> Step fails { minidb.store.Error } {
+    if p.peek() is .Param(_) { fail bad("variables are not supported: SET @..") }
+    if p.take("transaction") {
+        p.expect("isolation")?
+        p.expect("level")?
+        if p.take("read") { if p.take("committed") || p.take("uncommitted") { return .Nothing }; fail p.fail_at("COMMITTED or UNCOMMITTED") }
+        let asked = std.text.ascii_upper_str(p.name()?)
+        if asked == "REPEATABLE" { let _ = p.take("read"); asked = "REPEATABLE READ" }
+        fail bad("the isolation level $asked is not supported; there is READ COMMITTED")
+    }
+    let name = p.name()?
+    match name {
+        "nocount" => return .Nocount(p.on()?)
+        "xact_abort" => return .XactAbort(p.on()?)
+        "lock_timeout" => {
+            // -1 waits forever, which here is 0, and 0 does not wait.
+            let ms = p.number()?
+            if ms < -1 || ms > MAX_TIMEOUT.to_i64() { fail bad("LOCK_TIMEOUT goes up to $MAX_TIMEOUT milliseconds, or -1") }
+            return .LockTimeout(if ms < 0 { 0 } else if ms == 0 { 1 } else { ms.to_u64() })
+        }
+        "textsize" => { let n = p.number()?; if n != -1 && n < 2_147_483_647 { fail bad("SET TEXTSIZE is not supported: texts are never cut") }; return .Nothing }
+        "rowcount" => { if p.number()? != 0 { fail bad("SET ROWCOUNT is not supported; use TOP") }; return .Nothing }
+        "datefirst" => { let _ = p.number()?; return .Nothing }
+        "deadlock_priority" | "language" | "dateformat" => { if (p.literal() ?? .Null) is .Null { let _ = p.name()? }; return .Nothing }
+        "statistics" => { let _ = p.name()?; if p.on()? { fail bad("SET STATISTICS is not supported") }; return .Nothing }
+        _ => {}
+    }
+    let names: Vec<str> = [move name]
+    while p.take(",") { names.push(p.name()?) }
+    let on = p.on()?
+    for n in names {
+        let wanted: Option<bool> = match n {
+            "quoted_identifier" | "arithabort" | "arithignore" | "cursor_close_on_commit" | "ansi_null_dflt_on" | "ansi_null_dflt_off" | "forceplan" => .None
+            "ansi_nulls" | "ansi_padding" | "ansi_warnings" | "ansi_defaults" | "concat_null_yields_null" => .Some(true)
+            "numeric_roundabort" | "implicit_transactions" | "fmtonly" | "noexec" | "parseonly" | "showplan_all" | "showplan_text" | "showplan_xml" => .Some(false)
+            _ => fail bad("SET ${std.text.ascii_upper_str(n)} is not supported")
+        }
+        if wanted is .Some(w) { if w != on { fail bad("SET ${std.text.ascii_upper_str(n)} ${if on { "ON" } else { "OFF" }} is not supported") } }
+    }
+    .Nothing
+}
+
+/// The declarations of `sp_executesql`, `@a INT, @b NVARCHAR(40)`: each name, without the `@` and in
+/// lower case, and its type when it is one of the ones here.
+pub fn declared(text: str) -> Vec<(str, Option<Expr>)> fails { minidb.store.Error } {
+    let out: Vec<(str, Option<Expr>)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        // To the next comma that is not between parentheses.
+        let end = at
+        let open: i64 = 0
+        while end < text.len() && !(text.byte(end) == ',' && open == 0) {
+            if text.byte(end) == '(' { open += 1 } else if text.byte(end) == ')' { open -= 1 }
+            end += 1
+        }
+        let one = text[at..end].trim()
+        at = end + 1
+        if one.is_empty() && at >= text.len() && out.is_empty() { return out }
+        if !one.starts_with("@") { fail bad("expected a parameter, found $one") }
+        let cut: u64 = 1
+        while cut < one.len() && (is_letter(one.byte(cut)) || is_digit(one.byte(cut)) || one.byte(cut) == '$' || one.byte(cut) == '#' || one.byte(cut) == '@') { cut += 1 }
+        let name = std.text.ascii_lower_str(one[1..cut].clone())
+        let p = Parser.new(one[cut..one.len()], [], false)?
+        let _ = p.take("as")
+        if p.peek() is .End { fail p.fail_at("a type for @$name") }
+        let start = p.at
+        let kind: Option<Expr> = try { .Some(p.conversion(expr(.Value(.Null), []))?) } catch { _ => .None }
+        if kind is .None { p.at = start; let _ = p.name()?; if p.take("(") { while p.peek() != .End && !p.take(")") { p.at += 1 } } }
+        if p.take("output") || p.take("out") { fail bad("the parameter @$name is OUTPUT, which is not supported") }
+        if p.peek() != .End { fail p.fail_at("the end of the declaration of @$name") }
+        out.push((move name, move kind))
+    }
+    out
+}

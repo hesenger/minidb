@@ -133,7 +133,7 @@ fn table_of(mut b: minidb.expr.Binder, s: minidb.sql.Source, left: bool) -> From
             return derived(mut b, view, left)?
         }
     }
-    fail .Sql("no table ${s.table}")
+    fail .Missing { msg: "no table ${s.table}", column: false }
 }
 
 /// A table that is not in pages.

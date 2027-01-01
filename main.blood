@@ -1,6 +1,8 @@
 /// `minidb FOLDER [PORT] [MEMORY]`: serves the databases of a folder to Postgres clients on this machine, on
 /// port 5433 unless given. MEMORY is how many megabytes of pages to keep, 128 unless given.
 ///
+/// `--tds PORT` also serves the clients of SQL Server, on that port.
+///
 /// `minidb FOLDER --token [ADDRESS]` shows what a second node needs to join this one, and
 /// `minidb FOLDER --join TOKEN` makes that second node. The token is a secret, so it can also come
 /// from a file, with `--join-file`, or in `MINIDB_JOIN`. ADDRESS is where the other nodes reach
@@ -26,7 +28,13 @@
 /// way. Stopped, it goes on when it is given again. `--history NAME` chooses one of the histories.
 namespace minidb
 
-const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE\n       minidb FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       minidb FOLDER --restore PLACE [--until '2027-01-31 14:30:00'] [--history NAME] [--key-file FILE]\n       minidb --version"
+const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--tds PORT] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE\n       minidb FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       minidb FOLDER --restore PLACE [--until '2027-01-31 14:30:00'] [--history NAME] [--key-file FILE]\n       minidb --version"
+
+fn port_of(text: str) -> u16 fails { minidb.store.Error } {
+    let port = std.num.parse_u64(text) catch { _ => fail minidb.store.Error.Sql("bad port") }
+    if port > 65_535 { fail .Sql("bad port") }
+    port.to_u16()
+}
 
 fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error, minidb.vault.Error } {
     if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("${minidb.status.VERSION}\n")?; return }
@@ -42,6 +50,7 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     let restores = ""
     let until = ""
     let history = ""
+    let tds = ""
     let key = std.sys.Env.var("MINIDB_BACKUP_KEY") ?? ""
     let i: u64 = 0
     while i < args.len() {
@@ -53,10 +62,10 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
             "--sure" => is_sure = true
             "--key-stored" => is_stored = true
             "--token" => { wants_token = true; address = move next; i += 1 }
-            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" | "--backup" | "--key-file" | "--restore" | "--until" | "--history" => {
+            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" | "--backup" | "--key-file" | "--restore" | "--until" | "--history" | "--tds" => {
                 if next.is_empty() { fail .Sql(USAGE) }
                 let value = if args[i].ends_with("-file") { std.bytes.Bytes.from_vec(std.sys.Fs.read(next)?).to_str() ?? "" } else { move next }
-                match args[i] { "--address" => address = move value, "--join" | "--join-file" => token = move value, "--backup" => backups.push(move value), "--key-file" => key = move value, "--restore" => restores = move value, "--until" => until = move value, "--history" => history = move value, _ => arbiter = if value.is_empty() { "?" } else { move value } }
+                match args[i] { "--address" => address = move value, "--join" | "--join-file" => token = move value, "--backup" => backups.push(move value), "--key-file" => key = move value, "--restore" => restores = move value, "--until" => until = move value, "--history" => history = move value, "--tds" => tds = move value, _ => arbiter = if value.is_empty() { "?" } else { move value } }
                 i += 1
             }
             a => { if a.starts_with("-") { fail .Sql(USAGE) }; plain.push(a.clone()) }
@@ -96,12 +105,11 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
         minidb.cluster.give_arbiter(plain[0], arbiter)?
         return
     }
-    let port = if plain.len() > 1 { std.num.parse_u64(plain[1]) catch { _ => fail minidb.store.Error.Sql("bad port") } } else { 5433 }
-    if port > 65_535 { fail .Sql("bad port") }
+    let port = if plain.len() > 1 { port_of(plain[1])? } else { 5433 }
     let memory = if plain.len() > 2 { std.num.parse_u64(plain[2]) catch { _ => 0 } } else { minidb.pool.MEMORY / 1_048_576 }
     if memory == 0 || memory > 1_048_576 { fail .Sql("bad memory") }
     if !token.trim().is_empty() { minidb.cluster.join(plain[0], token, address)? } else if !address.is_empty() { fail .Sql(USAGE) }
-    minidb.server.serve(plain[0], port.to_u16(), memory * 1_048_576, std.sys.Env.snapshot())?
+    minidb.server.serve(plain[0], port, if tds.is_empty() { .None } else { .Some(port_of(tds)?) }, memory * 1_048_576, std.sys.Env.snapshot())?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Dns, std.sys.Process, std.sys.ProcSys } {
@@ -118,7 +126,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Rando
             1
         }
         minidb.store.Error.Sql(msg) => { std.sys.Stdio.eprintln(msg); 1 }
-        minidb.store.Error.Duplicate(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+        minidb.store.Error.Duplicate { msg, .. } => { std.sys.Stdio.eprintln(msg); 1 }
+        minidb.store.Error.Missing { msg, .. } => { std.sys.Stdio.eprintln(msg); 1 }
         minidb.store.Error.Corrupt(msg) => { std.sys.Stdio.eprintln("corrupt: $msg"); 1 }
         minidb.vault.Error.Away(msg) | minidb.vault.Error.Other(msg) => { std.sys.Stdio.eprintln(msg); 1 }
         minidb.vault.Error.Damaged(msg) => { std.sys.Stdio.eprintln("damaged: $msg"); 1 }

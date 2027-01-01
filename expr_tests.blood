@@ -18,7 +18,7 @@ fn shop() -> minidb.store.Db needs { std.sys.Fs, std.sys.Clock } fails { std.sys
 }
 
 fn all(db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = []) -> str needs { std.sys.Fs } {
-    try { minidb.tests.all(db, text, params)? } catch { minidb.store.Error.Sql(msg) => "error: $msg", _ => "another error" }
+    try { minidb.tests.all(db, text, params)? } catch { minidb.store.Error.Sql(msg) | minidb.store.Error.Missing { msg: msg, .. } => "error: $msg", _ => "another error" }
 }
 
 /// The value of an expression without columns.

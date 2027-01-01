@@ -26,6 +26,8 @@ const KEEP: u64 = 10_240
 const LINKS: u64 = 8
 const PASSED: u64 = 64
 const GROUPS: u64 = 2
+/// All of them.
+pub const THREADS: u64 = LINKS + PASSED
 /// A follower takes the lead on purpose only when its databases lack fewer entries than this.
 const READY: u64 = 1000
 /// For how long the arbiter does not answer before it is said, in milliseconds.
@@ -768,7 +770,7 @@ fn Cluster.attend(c: Cluster, dbs: minidb.databases.Databases, move sock: std.os
     if l.peer.node != 0 && l.version >= STATES {
         if p.address_of(l.peer.node).is_empty() { l.refuse("node ${l.peer.node} is not in the cluster any more"); c.note_refused(dbs, "node ${l.peer.node} is not in the cluster any more"); return }
         let first = l.receive(ANSWER) catch { _ => return }
-        if first.kind == minidb.link.PASS { c.take_client(dbs, mut l); return }
+        if first.kind == minidb.link.PASS { c.take_client(dbs, mut l, first.body.len() > 0); return }
         if first.kind == STATE && c.is_another(p, l.peer.node, first) {
             l.refuse("node ${l.peer.node} was removed, and another has its number now")
             c.note_refused(dbs, "one that was node ${l.peer.node} before it was removed")
@@ -802,15 +804,17 @@ fn Cluster.attend(c: Cluster, dbs: minidb.databases.Databases, move sock: std.os
 }
 
 /// In the one that leads: gives a client that another node passes to the server of this one.
-fn Cluster.take_client(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link) needs { std.sys.Net, std.sys.Poll } {
+fn Cluster.take_client(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, tds: bool) needs { std.sys.Net, std.sys.Poll } {
     // It must not be passed on again.
     if c.role() != .Leads || c.is_deposed() || !dbs.are_ready() { l.refuse("it does not take clients now"); return }
     let port = c.state.with { mut s =>
-        if s.passed >= PASSED || s.args.len() < 2 { return 0 }
+        // The one for clients of SQL Server is after `--tds`.
+        let at: u64 = if tds { 4 } else { 1 }
+        if s.passed >= PASSED || s.args.len() <= at { return 0 }
         s.passed += 1
-        std.num.parse_u64(s.args[1]) catch { _ => 0 }
+        std.num.parse_u64(s.args[at]) catch { _ => 0 }
     }
-    if port == 0 { l.refuse("it has too many clients"); return }
+    if port == 0 { l.refuse(if tds { "it has too many clients, or was started without --tds" } else { "it has too many clients" }); return }
     defer c.state.with { mut s => s.passed -= 1 }
     let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => { l.refuse("its server does not answer"); return } }
     defer std.sys.Net.close_quiet(move sock)
@@ -820,7 +824,7 @@ fn Cluster.take_client(c: Cluster, dbs: minidb.databases.Databases, mut l: minid
 
 /// In a node that follows: passes a client to the one that leads, until one of them leaves. Without
 /// a leader that takes it, the client was not touched, and the answer says why.
-pub fn Cluster.pass(c: Cluster, client: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn Cluster.pass(c: Cluster, client: std.os.Fd, tds: bool) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(p) = c.plan() else { return .Some("this node is in no cluster") }
     if p.node == 0 { return .Some("this node is joining the cluster") }
     if p.leads() { return .Some("this node leads and does not take clients yet") }
@@ -830,8 +834,11 @@ pub fn Cluster.pass(c: Cluster, client: std.os.Fd) -> Option<str> needs { std.sy
         let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
         let l = minidb.link.call(move sock, key_of(p).view_of(), hello(p), 2)?
         defer l.close()
-        if l.version < minidb.link.PASSES { return .Some("$who its program is too old to take clients from here") }
-        l.send(minidb.link.PASS, [], ANSWER)?
+        if l.version < (if tds { minidb.link.PASSES_TDS } else { minidb.link.PASSES }) { return .Some("$who its program is too old to take clients from here") }
+        // With something in it, for a client of SQL Server.
+        let what = std.bytes.Bytes.new()
+        if tds { what.push_byte(1) }
+        l.send(minidb.link.PASS, what.view_of(), ANSWER)?
         if l.receive(ANSWER)?.kind != minidb.link.PASS { return .Some("$who did not take the client") }
         l.pass(client)
         .None

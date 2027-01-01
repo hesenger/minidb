@@ -96,7 +96,7 @@ fn build(mut db: Db, t: minidb.indexes.Table, x: minidb.indexes.Index, strict: b
     let last: Vec<u8> = []
     let entry: Vec<u8> = []
     while sorter.next_key(mut entry)? {
-        if strict && x.unique && !last.is_empty() && std.bytes.eq(minidb.entries.key_of(last.view_of()), minidb.entries.key_of(entry.view_of())) { fail .Duplicate("${t.name} has rows that are equal for ${x.show()}") }
+        if strict && x.unique && !last.is_empty() && std.bytes.eq(minidb.entries.key_of(last.view_of()), minidb.entries.key_of(entry.view_of())) { fail .Duplicate { msg: "${t.name} has rows that are equal for ${x.show()}", primary: false } }
         out.add(mut db, entry.view_of())?
         last = entry.clone()
     }
@@ -249,7 +249,7 @@ fn settle_entries(mut db: Db, strict: bool) needs { std.sys.Fs } fails { std.sys
     entering.sort_unstable_by { a, b => in_order(a, b) }
     for e in leaving { if !minidb.tree.remove(mut db, e.root, e.bytes.view_of())? { fail distrust(db) } }
     for e in entering {
-        if strict && is_unique(db, e.root) && minidb.tree.has(db, e.root, minidb.entries.key_of(e.bytes.view_of()))? { fail .Duplicate("a unique index made meanwhile already has one of these values") }
+        if strict && is_unique(db, e.root) && minidb.tree.has(db, e.root, minidb.entries.key_of(e.bytes.view_of()))? { fail .Duplicate { msg: "a unique index made meanwhile already has one of these values", primary: false } }
         if !minidb.tree.insert(mut db, e.root, e.bytes.view_of())? { fail distrust(db) }
     }
 }

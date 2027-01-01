@@ -1,0 +1,81 @@
+namespace minidb.tds
+
+fn utf16(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); push_utf16(mut b, s); b }
+
+fn hex(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() / 2 { b.push_byte((std.num.parse_u64_radix(s[2 * i..2 * i + 2], 16) ?? 0).to_u8()) }
+    b
+}
+
+const HEADERS: str = "16000000120000000200000000000000000001000000"
+
+/// Good messages, without the header of their packets.
+fn messages() -> Vec<std.bytes.Bytes> {
+    let hello = std.bytes.Bytes.new()
+    push_prelogin(mut hello)
+    let login = std.bytes.Bytes.with_capacity(96)
+    for _ in 0..94u64 { login.push_byte(0) }
+    login.put_u32_le(4, TDS74)
+    login.put_u32_le(8, 4096)
+    login.put_u16_le(68, 94)
+    login.put_u16_le(70, 4)
+    login.push_bytes(utf16("main").view_of())
+    login.put_u32_le(0, login.len().to_u32())
+    let batch = hex(HEADERS)
+    push_utf16(mut batch, "SELECT 'é漢😀'")
+    // sp_executesql with a text, an INT, a DECIMAL, a DATE, a DATETIMEOFFSET, a text in pieces and a FLOAT.
+    let call = hex("${HEADERS}ffff0a0000000000e714000904d000340800530045004c004500")
+    for one in ["02400061000026040407000000", "00002608080000000000000080", "00006a050902050196000000", "0000280385470b", "00002b070a000000000085470b4cff", "0000e7ffff0904d00034feffffffffffffff040000006100620000000000", "00006d0808000000000000f83f"] { call.push_bytes(hex(one).view_of()) }
+    [move hello, move login, move batch, move call, hex("${HEADERS}05000200"), hex("${HEADERS}070000010200")]
+}
+
+/// What `n` reads, and whether it was understood.
+fn understood(n: u64, move b: std.bytes.Bytes) -> bool {
+    let f = Input.of(move b)
+    try {
+        match n {
+            0 => { let _ = read_prelogin(mut f)? }
+            1 => { let _ = read_login(mut f)? }
+            2 => { let _ = f.headers()?; let _ = f.batch()? }
+            3 => { let _ = f.headers()?; let _ = read_calls(mut f)? }
+            _ => { let _ = f.headers()?; let _ = read_request(mut f)? }
+        }
+        true
+    } catch { _ => false }
+}
+
+test "what arrives damaged is refused and nothing more" {
+    let good = messages()
+    for n in 0..good.len() {
+        assert understood(n, good[n].clone())
+        for size in 0..good[n].len() {
+            let b = good[n].clone()
+            b.truncate(size)
+            let _ = understood(n, move b)
+        }
+    }
+    let seed: u64 = 20_270_101
+    for _ in 0..60_000u64 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        let dice = seed >> 20
+        let n = dice % good.len()
+        let b = good[n].clone()
+        for k in 0..1 + dice / 7 % 3 {
+            let at = (dice / 31 >> (k * 9)) % b.len()
+            let one = b.slice_mut(at, at + 1)
+            one[0] = match dice / (11 + k) % 6 { 0 => 0u8, 1 => 1, 2 => 0x7F, 3 => 0x80, 4 => 0xFF, _ => (dice >> 8 & 0xFF).to_u8() }
+        }
+        let _ = understood(n, move b)
+    }
+}
+
+test "a batch can end anywhere" {
+    let given: Vec<minidb.sql.Given> = [minidb.sql.Given { name: "a", value: .Int(1), kind: .Some(.Int), local: .Int(1) }]
+    let long = "SET NOCOUNT ON; BEGIN TRAN x INSERT INTO t VALUES (@a, 'x') UPDATE t SET a = @a WHERE b = @a; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCK_TIMEOUT -1 SELECT CAST(@a AS TEXT), @a AS [b c] FROM dbo.t x; SET QUOTED_IDENTIFIER, ANSI_NULLS ON; USE x ROLLBACK TRANSACTION; COMMIT WORK"
+    assert minidb.sql.parse_batch(long, minidb.sql.Batch { given: given.clone() }, 0)?.len() == 11
+    for n in 0..long.len() { try { let _ = minidb.sql.parse_batch(long[0..n].clone(), minidb.sql.Batch { given: given.clone() }, 0)? } catch { _ => {} } }
+    let types = "@a INT, @b NVARCHAR(40), @c DECIMAL(18, 2), @d VARCHAR(MAX), @e UNIQUEIDENTIFIER, @f DATETIMEOFFSET(7)"
+    assert minidb.sql.declared(types)?.len() == 6
+    for n in 0..types.len() { try { let _ = minidb.sql.declared(types[0..n].clone())? } catch { _ => {} } }
+}
