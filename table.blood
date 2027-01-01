@@ -658,12 +658,10 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
     if never { held = false }
     if held {
         scan.keep = true
-        while held && next_match(db, mut scan)? is .Some(_) { held = scan.row.count(0) <= HELD }
-        if !held {
-            let again = std.mem.take(mut scan.rows)
-            scan = start_scan(db, tables[0].table, first.clone(), of_first.clone())?
-            if !tables[0].derived.is_empty() { scan.rows = move again }
-        }
+        // The rows of a subquery are read only once, so all of them stay.
+        let inside = !tables[0].derived.is_empty()
+        while held && next_match(db, mut scan)? is .Some(_) { held = inside || scan.row.count(0) <= HELD }
+        if !held { scan = start_scan(db, tables[0].table, first.clone(), of_first.clone())? }
     }
     for t in 1..tables.len() {
         let start = scope[t].offset

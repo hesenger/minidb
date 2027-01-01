@@ -191,3 +191,27 @@ test "views" {
         assert all(again, "SELECT COUNT(*) FROM sold") == "0"
     }
 }
+
+test "more rows than what is looked for in the next table" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.expr_tests.shop()?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)")?
+        run(mut db, "CREATE TABLE a (id INT, g INT)")?
+        for from in [0u64, 3000, 6000] {
+            run(mut db, "INSERT INTO t VALUES ${std.text.join(["($i, ${i % 7})" for i in from..from + 3000], ", ")}")?
+            run(mut db, "INSERT INTO a VALUES ${std.text.join(["($i, $i)" for i in from..from + 3000], ", ")}")?
+        }
+        run(mut db, "CREATE VIEW x AS SELECT id, g FROM a")?
+        // On both sides of the limit, and nothing is lost whatever goes first.
+        for n in [4095u64, 4096, 4097, 8999] {
+            let few = "(SELECT id, g FROM a WHERE id < $n)"
+            for from in [
+                "$few x JOIN t ON t.id = x.g", "t JOIN $few x ON t.id = x.g", "$few x LEFT JOIN t ON t.id = x.g", "$few x JOIN $few y ON y.id = x.g", "$few x JOIN x y ON y.id = x.g"
+                "x JOIN t ON t.id = x.g AND x.id < $n", "(SELECT id, g FROM a WHERE id < 10 UNION ALL SELECT id, g FROM a WHERE id >= 10 AND id < $n) x JOIN t ON t.id = x.g", "$few x JOIN t ON t.id = x.g JOIN t u ON u.id = t.id", "$few x LEFT JOIN $few y ON y.id = x.g LEFT JOIN t ON t.id = y.g", "a x JOIN t ON t.id = x.g AND x.id < $n"
+            ] { assert "$from: ${all(db, "SELECT COUNT(*), COUNT(t.id) FROM ${if from.contains(" y ON") && !from.contains(" t ON") { "$from JOIN t ON t.id = x.g" } else { from }}")}" == "$from: $n|$n" }
+            assert all(db, "WITH x AS (SELECT id, g FROM a WHERE id < $n) SELECT COUNT(*), MAX(t.id) FROM x JOIN t ON t.id = x.g") == "$n|${n - 1}"
+            assert all(db, "SELECT COUNT(*) FROM a WHERE id < $n AND EXISTS (SELECT 1 FROM x JOIN t ON t.id = x.g WHERE x.id = a.id)") == "$n"
+        }
+    }
+}
