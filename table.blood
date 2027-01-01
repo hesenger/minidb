@@ -253,6 +253,7 @@ fn start_scan(db: minidb.store.Db, t: minidb.indexes.Table, move conds: minidb.f
 fn next_match(db: minidb.store.Db, mut s: Scan) -> Option<Found> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     while s.at == s.found.len() {
         if s.next == 0 { return .None }
+        minidb.store.go_on(db)?
         if !s.keep { s.row.clear() }
         s.page_no = s.next
         s.found.clear()
@@ -559,6 +560,7 @@ fn Reading.move_on(mut r: Reading, db: minidb.store.Db, subs: Vec<minidb.plan.Su
 
 fn Reading.next(mut r: Reading, db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo) -> Option<Vec<minidb.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if r.left == 0 { return .None }
+    minidb.store.go_on(db)?
     r.left -= 1
     if r.stage == .Streaming {
         if !r.advance(db, subs, mut memo)? { return .None }
@@ -819,6 +821,7 @@ fn Side.index(mut s: Side, mut row: minidb.cells.Row, t: u64) {
 fn match_from(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, from: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let i = from
     while i != minidb.cells.NONE {
+        minidb.store.go_on(db)?
         r.scan.row.at[t] = i
         let all = true
         for k in 0..r.sides[t - 1].own.len() {

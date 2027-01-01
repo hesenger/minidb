@@ -183,6 +183,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever
+- `stops.blood`: ending a statement that runs, when its client asks for it from another connection, as Postgres clients do for a timeout. Who reads or waits for a lock ends at once; a commit that began, or the making of an index, does not
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins, also when `ON` is an `OR` of equalities
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
 - `index_file.blood`, `index_upkeep.blood`: `NAME.idx`, the indexes of each database in a file that is made again when it is missing or in doubt, and how they follow the rows. The plan is in [INDEXES.md](INDEXES.md)

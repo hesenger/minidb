@@ -43,6 +43,8 @@ struct Client {
     /// As `ReadyForQuery` says it: `I` outside a transaction, `T` in one, and `E` in one that
     /// failed, which only ends.
     state: u8
+    /// Its number among the clients, for who wants to stop what it runs.
+    number: u64
 }
 
 fn receive(sock: std.os.Fd, mut c: Client) needs { std.sys.Net } fails { Gone } {
@@ -70,7 +72,7 @@ fn take(sock: std.os.Fd, mut c: Client, n: u64) -> minidb.wire.Fields needs { st
 
 /// Reads up to the end of the startup message and answers the database asked for, `main` unless
 /// given, or `.None` when the client only came to cancel.
-fn greet(sock: std.os.Fd, mut c: Client) -> Option<str> needs { std.sys.Net, std.tasks.Tasks } fails { Gone, minidb.wire.Fault } {
+fn greet(sock: std.os.Fd, mut c: Client, dbs: minidb.databases.Databases) -> Option<str> needs { std.sys.Net, std.tasks.Tasks } fails { Gone, minidb.wire.Fault } {
     while true {
         let head = take(sock, mut c, 4)?
         let size = head.int32()?.to_u64()
@@ -82,6 +84,8 @@ fn greet(sock: std.os.Fd, mut c: Client) -> Option<str> needs { std.sys.Net, std
             c.output.push_byte('N')
             flush(sock, mut c)?
         } else if code == CANCEL_REQUEST {
+            let number = f.int32()?
+            dbs.stops.stop(number.to_u64(), f.int32()?.to_u64(), dbs)
             return .None
         } else if code == PROTOCOL_3 {
             let database = minidb.databases.MAIN.clone()
@@ -97,7 +101,7 @@ fn greet(sock: std.os.Fd, mut c: Client) -> Option<str> needs { std.sys.Net, std
     .None
 }
 
-fn welcome(mut out: std.bytes.Bytes) {
+fn welcome(mut out: std.bytes.Bytes, number: u64, secret: u64) {
     let auth = minidb.wire.begin(mut out, 'R')
     out.push_u32_be(0)
     minidb.wire.end(mut out, auth)
@@ -112,7 +116,8 @@ fn welcome(mut out: std.bytes.Bytes) {
         minidb.wire.end(mut out, at)
     }
     let key = minidb.wire.begin(mut out, 'K')
-    out.push_u64_be(0)
+    out.push_u32_be(number.to_u32())
+    out.push_u32_be(secret.to_u32())
     minidb.wire.end(mut out, key)
 }
 
@@ -153,6 +158,9 @@ fn is_status(stmt: minidb.sql.Stmt) -> bool {
 fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, p: Portal, described: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Gone } {
     if minidb.sql.is_blank(p.text)? { minidb.wire.push_empty(mut c.output, 'I'); return }
+    db.locks.stop(db.locks.me, false)
+    dbs.stops.runs(c.number, true)
+    defer dbs.stops.runs(c.number, false)
     let now = minidb.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
     let stmt = minidb.sql.parse(p.text, p.params, now)?
     if c.state == 'E' && !(stmt is .Commit | .Rollback) {
@@ -328,6 +336,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
             minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
             minidb.store.Error.Deadlock => .Some(("40P01", "two transactions wait for each other, and this one was undone"))
             minidb.store.Error.LockTimeout => .Some(("55P03", "another transaction kept the row or key locked for longer than lock_timeout"))
+            minidb.store.Error.Cancelled => .Some(("57014", "the statement was cancelled"))
             minidb.store.Error.Unanswered { .. } => .Some(("XX000", "a subquery was not worked out"))
             minidb.store.Error.Poisoned => .Some(("58030", "a write failed; to recover, restart the server"))
             minidb.databases.Refused { code, msg } => .Some((move code, move msg))
@@ -365,19 +374,22 @@ fn pass(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.
 
 fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new(), state: 'I' }
+    let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new(), state: 'I', number: 0 }
     let n = clients.fetch_add(1, .AcqRel)
     defer { let _ = clients.fetch_sub(1, .AcqRel) }
     let passed = if n < MAX_CLIENTS { pass(sock, cluster, dbs) } else { Passed.Here }
     if passed is .Done { return }
     let last: Option<(str, str)> = try {
-        if greet(sock, mut c)? is .Some(name) {
+        if greet(sock, mut c, dbs)? is .Some(name) {
             if n >= MAX_CLIENTS { .Some(("53300", "too many clients; the limit is $MAX_CLIENTS")) } else if passed is .Refused(why) { .Some(("57P03", why.clone())) } else {
                 let place = dbs.enter(name)?
                 defer dbs.leave(place)
                 let db = dbs.handle(place)?
                 defer minidb.store.close(move db)
-                welcome(mut c.output)
+                let secret = secret()?
+                c.number = dbs.stops.enter(place, db.locks.me, secret, -1)
+                defer dbs.stops.leave(c.number)
+                welcome(mut c.output, c.number, secret)
                 push_ready(mut c)
                 flush(sock, mut c)?
                 talk(sock, mut c, mut db, dbs, place)?
@@ -391,7 +403,7 @@ fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.database
         minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
         minidb.store.Error.Sql(msg) => .Some(("58030", move msg))
         minidb.store.Error.Duplicate(msg) => .Some(("58030", move msg))
-        minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Poisoned | minidb.store.Error.Unanswered { .. } => .Some(("58030", "a write failed"))
+        minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Cancelled | minidb.store.Error.Poisoned | minidb.store.Error.Unanswered { .. } => .Some(("58030", "a write failed"))
         minidb.wire.Fault.Protocol(msg) => .Some(("08P01", move msg))
         minidb.wire.Fault.Unsupported(msg) => .Some(("0A000", move msg))
     }
@@ -399,6 +411,12 @@ fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.database
         minidb.wire.push_error(mut c.output, "FATAL", e.0, e.1)
         try { flush(sock, mut c)? } catch { Gone {} => {} }
     }
+}
+
+/// What a client needs to stop a statement from another connection.
+pub fn secret() -> u64 needs { std.sys.Random } fails { minidb.store.Error } {
+    let b = std.sys.Random.bytes(4) catch { _ => fail .Sql("this machine gives no random numbers") }
+    std.bytes.load_u32_be(b.view_of(), 0).to_u64()
 }
 
 /// Says what is wrong, until the process ends.
@@ -483,7 +501,7 @@ pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) n
     // Two groups, because one cannot have this many threads.
     std.tasks.for_n_unordered(2, 2) { group =>
         if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, folder, cluster, dbs) } } else {
-            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else { receive_clients(listener, cluster, dbs, clients) } }
+            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else if i == 1 { dbs.stops.watch(dbs) } else { receive_clients(listener, cluster, dbs, clients) } }
         }
     }
     std.sys.Net.close_quiet(move listener)

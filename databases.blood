@@ -44,6 +44,7 @@ pub linear struct Databases {
     priv folder: str
     priv log: minidb.wal.Log
     pub status: minidb.status.Status
+    pub stops: minidb.stops.Stops
     priv pages: minidb.pool.Pool
     /// The databases that are open, and room for more. Each client has its own handle.
     priv slots: Vec<Mutex<Option<minidb.store.Db>>>
@@ -88,7 +89,7 @@ pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.F
     let slots = Vec.new_linear<Mutex<Option<minidb.store.Db>>>()
     for _ in 0..SLOTS { slots.push_linear(Mutex.new(Option<minidb.store.Db>.None)) }
     let d = Databases {
-        folder: folder.clone(), log: move log, status: minidb.status.new(folder), pages: minidb.pool.new(memory), slots: move slots, admin: minidb.queue.new(), saving: minidb.queue.new(), closed: Mutex.new("the server is starting"), 
+        folder: folder.clone(), log: move log, status: minidb.status.new(folder), stops: minidb.stops.new(), pages: minidb.pool.new(memory), slots: move slots, admin: minidb.queue.new(), saving: minidb.queue.new(), closed: Mutex.new("the server is starting"), 
         shared: std.sync.Atomic.new(role != .Alone), follows: std.sync.Atomic.new(role != .Alone),
         until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64), lack: Mutex.new(""), all_load: std.sync.Atomic.new(false), backed: std.sync.Atomic.new(false),
         registry: Mutex.new(Registry { known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
@@ -404,13 +405,14 @@ fn Databases.recover(d: Databases) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 pub fn Databases.close(move d: Databases) needs { std.sys.Fs } {
-    let Databases { log, status, pages, slots, registry, closed, lack, .. } = move d
+    let Databases { log, status, stops, pages, slots, registry, closed, lack, .. } = move d
     let _ = Mutex.into_inner(move closed)
     let _ = Mutex.into_inner(move lack)
     let _ = Mutex.into_inner(move registry)
     Vec.drain_with(move slots) { move s => close_db(Mutex.into_inner(move s)) }
     pages.close()
     status.close()
+    stops.close()
     log.close()
 }
 
@@ -564,6 +566,9 @@ pub fn Databases.handle(d: Databases, p: Place) -> minidb.store.Db needs { std.s
         if held is .Some(db) { minidb.store.share(db)? } else { fail minidb.store.Error.Corrupt("the database is not open") }
     }
 }
+
+/// Ends the statement that the handle with this number runs there.
+pub fn Databases.stop_statement(d: Databases, p: Place, handle: u64) { d.slots[p.slot].with { mut held => if held is .Some(db) { db.locks.stop(handle, true) } } }
 
 /// Letters without accents, digits and `_`, so a name never leads out of the folder.
 pub fn is_name(name: str) -> bool {

@@ -7,6 +7,8 @@ namespace minidb.locks
 pub const HANDLES: u64 = 2 * minidb.queue.THREADS
 /// How long a client waits for a lock, in milliseconds, until it says otherwise.
 const TIMEOUT: u64 = 10_000
+/// How often who waits looks whether it has to end, in milliseconds.
+const SLICE: u64 = 25
 const NOTHING: u64 = 0
 /// Apart from the rows, whose numbers have 48 bits.
 const KEYS: u64 = 1u64 << 63
@@ -25,7 +27,9 @@ pub linear struct Locks {
     priv table: Shared<Mutex<Table>>
     /// Where each handle sleeps while it waits.
     priv beds: Shared<Vec<std.sync.Semaphore>>
-    priv me: u64
+    /// For each handle, 1 when the statement that it runs has to end.
+    priv stops: Shared<Vec<std.sync.Atomic<u64>>>
+    pub me: u64
     priv mine: Vec<u64>
     /// The longest wait for one lock, in milliseconds, or 0 for no limit.
     pub timeout: u64
@@ -50,9 +54,11 @@ pub fn key(table: u64, hash: u64) -> u64 { std.hash.mix64(hash ^ std.hash.mix64(
 pub fn new() -> Locks {
     let beds: Vec<std.sync.Semaphore> = []
     for _ in 0..HANDLES { beds.push(std.sync.Semaphore.new(0)) }
+    let stops: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..HANDLES { stops.push(std.sync.Atomic.new(0u64)) }
     let taken: Vec<bool> = Vec.filled(HANDLES, false)
     taken[0] = true
-    Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), me: 0, mine: [], timeout: TIMEOUT }
+    Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), stops: Shared.new(move stops), me: 0, mine: [], timeout: TIMEOUT }
 }
 
 pub fn Locks.share(l: Locks) -> Locks fails { minidb.store.Error } {
@@ -61,16 +67,24 @@ pub fn Locks.share(l: Locks) -> Locks fails { minidb.store.Error } {
         if free is .Some(i) { t.taken[i] = true }
         free
     }
-    Locks { table: l.table.share(), beds: l.beds.share(), me: me ?? fail .Sql("too many handles"), mine: [], timeout: TIMEOUT }
+    Locks { table: l.table.share(), beds: l.beds.share(), stops: l.stops.share(), me: me ?? fail .Sql("too many handles"), mine: [], timeout: TIMEOUT }
 }
 
 pub fn Locks.close(move l: Locks) {
     l.release()
-    let Locks { table, beds, me, .. } = move l
+    let Locks { table, beds, stops, me, .. } = move l
     Shared.with_mutex(table) { mut t => t.taken[me] = false }
     Shared.release_mutex(move table)
     Shared.release(move beds)
+    Shared.release(move stops)
 }
+
+/// Whether the statement of this handle has to end.
+@inline
+pub fn Locks.is_stopped(l: Locks) -> bool { Shared.with(l.stops) { s => s[l.me].load(.Relaxed) == 1 } }
+
+/// Says whether the statement of the handle `who` has to end.
+pub fn Locks.stop(l: Locks, who: u64, on: bool) { Shared.with(l.stops) { s => s[who].store(if on { 1 } else { 0 }, .Release) } }
 
 /// Takes a lock, waiting while another transaction has it, and answers whether it is new here.
 /// Fails when waiting would never end, because someone ahead waits for this one, or when it takes
@@ -79,7 +93,7 @@ pub fn Locks.take(mut l: Locks, what: u64) -> bool fails { minidb.store.Error } 
     let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me) }
     if answer == .Had { return false }
     if answer == .Deadlock { fail .Deadlock }
-    if answer == .Wait && !l.sleep(what) { fail .LockTimeout }
+    if answer == .Wait && !l.sleep(what) { if l.is_stopped() { fail .Cancelled } else { fail .LockTimeout } }
     l.mine.push(what)
     true
 }
@@ -87,12 +101,16 @@ pub fn Locks.take(mut l: Locks, what: u64) -> bool fails { minidb.store.Error } 
 /// Waits for the lock and answers whether it came in time.
 fn Locks.sleep(l: Locks, what: u64) -> bool {
     Shared.with(l.beds) { b =>
-        if l.timeout > 0 && !b[l.me].acquire_timeout(1, std.time.millis(l.timeout.to_i64())) {
+        let waited: u64 = 0
+        while !b[l.me].acquire_timeout(1, std.time.millis(SLICE.to_i64())) {
+            waited += SLICE
+            if !l.is_stopped() && (l.timeout == 0 || waited < l.timeout) { continue }
             let gave_up = Shared.with_mutex(l.table) { mut t => t.leave(what, l.me) }
             if gave_up { return false }
             // It came at the last moment, and the signal with it.
             b[l.me].acquire(1)
-        } else if l.timeout == 0 { b[l.me].acquire(1) }
+            break
+        }
         true
     }
 }

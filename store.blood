@@ -40,6 +40,8 @@ pub enum Error {
     Deadlock
     /// Another transaction kept a lock for longer than this one waits.
     LockTimeout
+    /// Someone asked for the statement to end.
+    Cancelled
     /// A write failed midway. Reopen the database to recover.
     Poisoned
     /// An expression needs what subquery `n` gives for these values. Who evaluates it works that out
@@ -577,6 +579,10 @@ pub fn look_back(mut db: Db, before: u64) {
     end(mut db)
     db.at = before
 }
+
+/// Fails when the running statement has to end. Only for who reads, and not in a commit.
+@inline
+pub fn go_on(db: Db) fails { Error } { if db.locks.is_stopped() { fail .Cancelled } }
 
 pub fn check_usable(db: Db) fails { Error } { if db.log.is_broken() || needs_reopening(db) { fail .Poisoned } }
 

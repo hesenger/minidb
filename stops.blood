@@ -1,0 +1,81 @@
+/// The statements that are running, and how someone else stops one: with the number and the secret
+/// that its client got when it connected, or because the client itself sent something meanwhile.
+///
+/// Who reads looks for it between pages and rows, and who waits for a lock while it waits. A commit
+/// that began always ends.
+namespace minidb.stops
+
+/// How often the connections are looked at, in milliseconds. A statement that takes less than this
+/// is never looked at, so the quick ones pay nothing.
+pub const TICK: u64 = 50
+
+/// A client, and since when its statement runs, or 0 when none does.
+@derive(Copy)
+struct Seat { place: minidb.databases.Place, handle: u64, secret: u64, fd: i32, since: u64 }
+
+/// By the number of the client, which is not given again.
+struct Table { seats: Map<u64, Seat>, last: u64 }
+
+pub linear struct Stops { priv table: Mutex<Table> }
+
+pub fn new() -> Stops { Stops { table: Mutex.new(Table { seats: Map.new(), last: 0 }) } }
+
+pub fn Stops.close(move s: Stops) {
+    let Stops { table } = move s
+    let _ = Mutex.into_inner(move table)
+}
+
+/// A new client, who works in `place` with the handle that has this number there. Anything that comes
+/// from `fd` while a statement runs ends it, unless that is -1.
+pub fn Stops.enter(s: Stops, place: minidb.databases.Place, handle: u64, secret: u64, fd: i32) -> u64 {
+    s.table.with { mut t =>
+        t.last += 1
+        t.seats.insert(t.last, Seat { place, handle, secret, fd, since: 0 })
+        t.last
+    }
+}
+
+/// Before the client gives its handle back.
+pub fn Stops.leave(s: Stops, n: u64) { s.table.with { mut t => let _ = t.seats.remove(n) } }
+
+/// A statement of the client begins now, or ends when it is not `on`.
+pub fn Stops.runs(s: Stops, n: u64, on: bool) {
+    let now = if on { minidb.databases.clock() } else { 0 }
+    s.table.with { mut t => if (try t.seats.get(n)).ok() is .Some(old) { let seat = old; seat.since = now; t.seats.insert(n, seat) } }
+}
+
+/// Stops what the client `n` runs, for who knows its secret.
+pub fn Stops.stop(s: Stops, n: u64, secret: u64, dbs: minidb.databases.Databases) {
+    s.table.with { mut t => if (try t.seats.get(n)).ok() is .Some(seat) { if seat.secret == secret && seat.since > 0 { dbs.stop_statement(seat.place, seat.handle) } } }
+}
+
+/// Stops the statements whose clients said something or left, until the process ends.
+pub fn Stops.watch(s: Stops, dbs: minidb.databases.Databases) needs { std.sys.Poll, std.tasks.Tasks } {
+    while true {
+        try {
+            let p = std.sys.Poll.open()?
+            defer { std.sys.Poll.close(mut p) catch { _ => {} } }
+            while true {
+                std.tasks.sleep(std.time.millis(TICK.to_i64())) catch { _ => return }
+                s.look(mut p, dbs)?
+            }
+        } catch { std.sys.IoError { .. } => {} }
+        std.tasks.sleep(std.time.millis(TICK.to_i64())) catch { _ => return }
+    }
+}
+
+/// Looks once at the connections of the statements that run for some time. While it does none of them
+/// can end, so each connection is still the one of its client.
+fn Stops.look(s: Stops, mut p: std.sys.Poller, dbs: minidb.databases.Databases) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let now = minidb.databases.clock()
+    s.table.with { mut t =>
+        let slow: Vec<Seat> = []
+        t.seats.for_each { _, seat => if seat.fd >= 0 && seat.since > 0 && now >= seat.since + TICK { slow.push(seat) } }
+        if slow.is_empty() { return }
+        for i in 0..slow.len() { std.sys.Poll.register(mut p, slow[i].fd, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))? }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(0u64))?
+        for e in events { dbs.stop_statement(slow[e.token.raw].place, slow[e.token.raw].handle) }
+        for seat in slow { std.sys.Poll.deregister(mut p, seat.fd)? }
+    }
+}
