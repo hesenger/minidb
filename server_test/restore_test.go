@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -345,9 +346,11 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	h := histories(t, place)[0]
 	full := names(t, filepath.Join(place, h, "full"))[0]
 	w := strings.Split(full, "-")
-	if len(w) != 6 || w[4] != "3" {
+	format, err := strconv.Atoi(w[len(w)-2])
+	if len(w) != 6 || err != nil {
 		t.Fatal(full)
 	}
+	next := strconv.Itoa(format + 1)
 	as := func(at, format, program string) string {
 		bad := copyFolder(t, place)
 		name := strings.Join([]string{w[0], w[1], w[2], at, format, program}, "-")
@@ -356,7 +359,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 		}
 		return bad
 	}
-	for format, program := range map[string]string{"0": "0.1.0", "4": "9.8.7"} {
+	for format, program := range map[string]string{strconv.Itoa(format - 2): "0.1.0", next: "9.8.7"} {
 		folder := filepath.Join(t.TempDir(), "restored")
 		out, err := restoring(k, folder, as(w[3], format, program)).CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "was made by minidb "+program+", with format "+format+" of the backups") {
@@ -367,7 +370,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 		}
 	}
 	// One that a later version made after the moment asked does not matter.
-	later := as("99999999999999", "4", "9.8.7")
+	later := as("99999999999999", next, "9.8.7")
 	b, _ := os.ReadFile(filepath.Join(place, h, "full", full))
 	os.WriteFile(filepath.Join(later, h, "full", full), b, 0o644)
 	refused(t, "was made by minidb 9.8.7", k, later)
@@ -378,9 +381,9 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	bad := copyFolder(t, place)
 	file := filepath.Join(bad, h, "log", log[len(log)-1])
 	b, _ = os.ReadFile(file)
-	b[14] = '4'
+	b[14] = next[0]
 	os.WriteFile(file, b, 0o644)
-	refused(t, "with format 4 of the backups", k, bad)
+	refused(t, "with format "+next+" of the backups", k, bad)
 }
 
 // The program restores what the version before backed up. Updated, a server goes on in the same
