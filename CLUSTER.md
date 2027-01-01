@@ -41,7 +41,7 @@ MINIDB_JOIN=TOKEN minidb data2         # on the second machine: makes the cluste
 - **The node that joins** learns the members, the arbiter, the versions and the databases from the other. From then on `minidb data2` is enough, because the folder remembers its cluster.
 - **Its folder** has to be empty or already belong to that cluster. Any other is refused and left as it was. Two different sets of data are never merged.
 - The first node leads at the beginning.
-- **The arbiter** is given once, to one node, with its address and credential. The others get it through the cluster.
+- **The arbiter** is given once, to one node, with its address and credential. The others get it through the cluster. `minidb data --arbiter https://ADDRESS#KEY`, or `--arbiter-file FILE`, in the folder of the node that leads.
 
 ## Without an arbiter
 
@@ -81,7 +81,11 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 - **Epochs** count the changes. A promotion by hand jumps ahead of all that the old leader may have done alone, and includes the number of the node, so that two promotions are never equal.
 - **The simulator** runs the same `decide.blood` as the nodes: `blood build minidb.sim.main -o sim --release && ./sim 1 3000` tries 12,000 runs of 100 seconds in some 90 seconds of this machine. `blood test` tries 240.
 - **Clients of a follower** are refused with `57P03` and told who leads, until step 8.
-- **The arbiter speaks HTTPS**, and there is a client in Blood: the package `http`, with TLS 1.3. Its authors say that it was not audited. So nothing will depend on it alone: requests and answers of the arbiter are also signed with HMAC-SHA256, with a key that both know and a number that is used once. Whoever could break the TLS would read who leads, and could delay or drop messages, but not invent an answer.
+- **Giving the arbiter** leaves `arbiter.txt` in the folder, also with the server stopped. The server removes it when the arbiter has the state and the cluster has the arbiter. Another arbiter in place of a lost one comes with promoting by hand.
+- **Questions to the arbiter** go one at a time and wait 2 seconds. With nothing to change each node asks every 30 seconds, only to know that it could. After 5 seconds without an answer there is an alert. There is another when the arbiter knows less than the node, as if it had been put back from a copy: then it accepts nothing, which is safe, and a node that fails stops the commits.
+- **Trust.** The certificate has to be good for the system, or for the authority in the file that `SSL_CERT_FILE` names. Without HTTPS only `127.0.0.1` is accepted, for the tests.
+- **A program without arbiter support** is refused in a cluster that has one, and is told to update. Without an arbiter both versions work together.
+- **The arbiter speaks HTTPS**, and there is a client in Blood: the package `http`, with the TLS 1.3 of AWS-LC, in C. The library comes built, checked by its hash, and makes the program 2.5 MB larger. The authors of the package say that it was not audited. So nothing will depend on it alone: requests and answers of the arbiter are also signed with HMAC-SHA256, with a key that both know and a number that is used once. Whoever could break the TLS would read who leads, and could delay or drop messages, but not invent an answer.
 
 ## Updating without stopping
 
@@ -105,7 +109,7 @@ Each is a commit, or a few, that could go to production.
 - [x] 3. **Link between nodes**: key, encryption, versions. With it come `sys_events` and `sys_alerts`, which every later step adds to.
 - [x] 4. **Replication** with fixed roles, as without an arbiter: `--token`, `--join`, a commit waits for both disks, and the leader goes on alone when the follower fails.
 - [x] 5. **Decisions**, with an arbiter and without, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
-- [ ] 6. **Arbiter**: a Cloudflare Durable Object in `arbiter/`, run here with `wrangler dev`, and a stand-in inside the lab for the tests. Given to one node, known by all. A follower that fails leaves `in_sync`, and comes back through the log.
+- [x] 6. **Arbiter**: a Cloudflare Durable Object in `arbiter/`, run here with `wrangler dev`, and a stand-in inside the lab for the tests. Given to one node, known by all. A follower that fails leaves `in_sync`, and comes back through the log.
 - [ ] 7. **Taking over**: lease, new leader, old leader that returns, handing over on purpose, and promoting by hand.
 - [ ] 8. **Passing connections** to the leader.
 - [ ] 9. **Nodes that come and go**, with the copy over the network.

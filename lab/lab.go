@@ -38,6 +38,8 @@ type Lab struct {
 	sim   string
 	began time.Time
 	bank  *Bank
+	// arbiter is the one of the cluster, when it has one.
+	arbiter Arbiter
 
 	// one makes the commands wait for each other.
 	one sync.Mutex
@@ -82,6 +84,7 @@ func (l *Lab) Close() {
 		n.Kill()
 	}
 	l.bank.Set(0)
+	l.arbiter.close()
 }
 
 func (l *Lab) addNode(name string) (*Node, error) {
@@ -370,6 +373,19 @@ func (l *Lab) do(words []string) error {
 		}
 		l.tell("up", "%s started, to join", words[1])
 		return nil
+	case verb == "arbiter" && len(words) == 2:
+		if err := l.arbitrate(words[1]); err != nil {
+			return err
+		}
+		switch words[1] {
+		case "works":
+			l.tell("up", "arbiter works")
+		case "away":
+			l.tell("down", "arbiter away")
+		case "deaf":
+			l.tell("down", "arbiter deaf: it does what it is asked, and its answers get lost")
+		}
+		return nil
 	case verb == "load" && len(words) == 2:
 		clients, err := strconv.Atoi(words[1])
 		if err != nil {
@@ -409,7 +425,7 @@ func (l *Lab) do(words []string) error {
 }
 
 // expect waits for something to become true: `commits within 5s`, `A running within 3s`, `B in-sync
-// within 10s` or `B behind within 10s`. Or makes sure that it does not: `no commits for 2s`.
+// within 10s`, `B behind within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`.
 func (l *Lab) expect(words []string) error {
 	if len(words) == 4 && words[0] == "no" && words[1] == "commits" && words[2] == "for" {
 		d, err := time.ParseDuration(words[3])
@@ -436,6 +452,8 @@ func (l *Lab) expect(words []string) error {
 	case len(what) == 1 && what[0] == "commits":
 		before := l.bank.count()
 		is = func() bool { return l.bank.count() > before }
+	case len(what) == 2 && what[0] == "arbiter" && what[1] == "ready":
+		is = func() bool { return l.arbiter.view().Has != "" }
 	case len(what) == 2:
 		n, err := l.node(what[0])
 		if err != nil {
@@ -505,6 +523,9 @@ func (l *Lab) Play(name string) error {
 	go func() {
 		l.tell("load", "scenario %s", name)
 		// It begins with everything stopped, as in a test.
+		if l.arbiter.view().Mode != "" {
+			l.arbiter.set("works")
+		}
 		l.bank.Set(0)
 		for _, n := range l.all() {
 			if n.state() != "stopped" {
@@ -538,6 +559,12 @@ func (l *Lab) Record() {
 			if s == "paused" {
 				l.lines = append(l.lines, "pause "+n.Name)
 			}
+		}
+	}
+	if mode := l.arbiter.view().Mode; mode != "" {
+		l.lines = append(l.lines, "expect B in-sync within 10s", "arbiter works", "expect arbiter ready within 10s")
+		if mode != "works" {
+			l.lines = append(l.lines, "arbiter "+mode)
 		}
 	}
 	if clients := l.bank.size(); clients > 0 {
@@ -594,17 +621,18 @@ func (l *Lab) Simulate(ctx context.Context, kind, seed string) (string, error) {
 
 // View is everything the page shows.
 type View struct {
-	Now       float64    `json:"now"`
-	Nodes     []NodeView `json:"nodes"`
-	Load      LoadView   `json:"load"`
-	Points    []Point    `json:"points"`
-	Events    []Event    `json:"events"`
-	Broken    string     `json:"broken"`
-	Checked   float64    `json:"checked"`
-	Recording bool       `json:"recording"`
-	Lines     []string   `json:"lines"`
-	Playing   string     `json:"playing"`
-	Scenarios []string   `json:"scenarios"`
+	Now       float64     `json:"now"`
+	Nodes     []NodeView  `json:"nodes"`
+	Arbiter   ArbiterView `json:"arbiter"`
+	Load      LoadView    `json:"load"`
+	Points    []Point     `json:"points"`
+	Events    []Event     `json:"events"`
+	Broken    string      `json:"broken"`
+	Checked   float64     `json:"checked"`
+	Recording bool        `json:"recording"`
+	Lines     []string    `json:"lines"`
+	Playing   string      `json:"playing"`
+	Scenarios []string    `json:"scenarios"`
 }
 
 func (l *Lab) view() View {
@@ -612,7 +640,7 @@ func (l *Lab) view() View {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return View{
-		Now: l.now(), Nodes: slices.Clone(l.views), Load: l.load, Points: slices.Clone(l.points), Events: slices.Clone(l.events),
+		Now: l.now(), Nodes: slices.Clone(l.views), Arbiter: l.arbiter.view(), Load: l.load, Points: slices.Clone(l.points), Events: slices.Clone(l.events),
 		Broken: l.broken, Checked: l.checked, Recording: l.recording, Lines: slices.Clone(l.lines), Playing: l.playing, Scenarios: names,
 	}
 }

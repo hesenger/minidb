@@ -4,7 +4,7 @@ A small SQL database written in [Blood](https://github.com/anomalyco/blood), to 
 
 ## Try it
 
-Needs Blood 0.0.28.
+Needs Blood 0.0.28 and a C compiler.
 
 ```sh
 blood build -o minidb
@@ -50,6 +50,8 @@ MINIDB_JOIN=TOKEN ./minidb data          # on the second, in an empty folder
 
 The token is a secret: it has the key that the nodes use to know each other and to encrypt what they send. From then on `./minidb data` is enough on both. Clients use the first one. When the second fails, the first goes on alone after some seconds and says so, and the second catches up when it is back.
 
+An arbiter, a small service outside both machines, is what will let the second take the place of the first. It is in [arbiter/](arbiter/README.md), and is given to the first: `./minidb data --arbiter https://ADDRESS#KEY`. With one, the first only goes on alone after the arbiter wrote that down.
+
 This is not finished: when the first one fails, the second does not take its place yet. `sys_nodes` has the nodes as the first one sees them. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
 
 ## SQL
@@ -67,8 +69,8 @@ Not there yet: indexes, `ALTER TABLE`, users.
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
 - `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
-- `decide.blood`, `sim.blood`: who leads and whose disk counts, as code without network, disk or clock, and the simulator that tries it against everything that fails. Nothing uses the decisions yet
-- `cluster.blood`, `link.blood`: the nodes that keep the same databases, and the encrypted connection between them
+- `decide.blood`, `sim.blood`: who leads and whose disk counts, as code without network, disk or clock, and the simulator that tries it against everything that fails. `cluster.blood` does what they say
+- `cluster.blood`, `link.blood`, `arbiter.blood`: the nodes that keep the same databases, the encrypted connection between them, and the questions to the arbiter
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
@@ -106,7 +108,7 @@ blood build minidb.sim.main -o sim --release   # for the simulator in the page
 cd lab && go run .                              # http://127.0.0.1:7070
 ```
 
-A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
+A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients, an arbiter that goes away or whose answers get lost. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
 
 It also opens what a node has on its disk as if the others were gone, and looks for every confirmed transfer in it. Below, a run of the simulator for any seed.
 

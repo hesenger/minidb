@@ -1,0 +1,83 @@
+/// Asks the arbiter of a cluster, which is a small service outside both machines: the one in
+/// `arbiter/`, or another that speaks the same.
+///
+/// A question is `POST ADDRESS/v1/CLUSTER` with the text `read`, or `swap EPOCH` and the new state
+/// in the lines after it. The answer is `done`, `is` or `empty`, and the state in the lines after
+/// it. Both sides sign what they say with a key that both know, over HTTPS. The answer also signs
+/// the number that came in the question, so an old one cannot be given again.
+namespace minidb.arbiter
+
+/// How long an answer may take, in milliseconds.
+const PATIENCE: u64 = 2000
+const LARGEST: u64 = 65_536
+
+/// It did not answer, or not as it should. What was asked may have been done.
+pub struct Away { pub why: str }
+
+/// Splits `ADDRESS#KEY`. The address is `https://`, or `http://127.0.0.1` for tests on one machine.
+pub fn parts(arbiter: str) -> Option<(str, str)> {
+    let w = arbiter.trim().split("#")
+    if w.len() != 2 || w[1].len() < 32 || arbiter.trim().contains("\n") || arbiter.trim().contains(" ") { return .None }
+    // Without a name in it, which could hide where it goes.
+    if w[0].contains("@") { return .None }
+    let is_here = w[0].starts_with("http://127.0.0.1:")
+    if !w[0].starts_with("https://") && !is_here { return .None }
+    .Some((if w[0].ends_with("/") { w[0][0..w[0].len() - 1].clone() } else { w[0].clone() }, w[1].clone()))
+}
+
+fn sign(key: str, what: str) -> str { std.text.to_hex(std.crypto.hmac_sha256(std.bytes.of_str(key).view_of(), std.bytes.of_str(what).view_of()).to_vec()) }
+
+/// One question. The state in the answer has this arbiter in it.
+pub fn ask(arbiter: str, cluster: str, q: minidb.decide.Request) -> minidb.decide.Reply needs { http.Client, std.sys.Random } fails { Away } {
+    let .Some((address, key)) = parts(arbiter) else { fail Away { why: "its address makes no sense" } }
+    let number = std.text.to_hex(std.sys.Random.bytes(16) catch { _ => fail Away { why: "this machine gives no random numbers" } })
+    let path = "/v1/$cluster"
+    let body = match q { .Read => "read\n", .Swap { expect, state } => "swap $expect\n${state.text()}" }
+    let reply = try {
+        let r = http.ClientRequest.post("$address$path").with_text_body(body)
+            .with_header("x-minidb-number", number)?
+            .with_header("x-minidb-sign", sign(key, "question\n$number\n$path\n$body"))?
+            .with_timeout(http.ClientTimeout { connect_ms: PATIENCE, headers_ms: PATIENCE, total_ms: PATIENCE, idle_ms: PATIENCE })
+            .with_max_response_bytes(LARGEST)
+        http.Client.execute(r)?
+    } catch {
+        http.ClientError.Request { kind, .. } => fail Away { why: problem(kind) }
+        http.ClientError.Response { .. } => fail Away { why: "its answer could not be read" }
+        _ => fail Away { why: "its address makes no sense" }
+    }
+    if reply.status != 200 { fail Away { why: if reply.status == 401 { "it has another key" } else { "it answered with ${reply.status}" } } }
+    let text = std.bytes.Bytes.from_vec(reply.body.clone()).to_str() ?? ""
+    let signed = reply.headers.get("x-minidb-sign") ?? ""
+    if !std.crypto.ct_eq(std.bytes.of_str(signed).view_of(), std.bytes.of_str(sign(key, "answer\n$number\n$text")).view_of()) { fail Away { why: "its answer is not signed with the key" } }
+    read(text, arbiter) ?? fail Away { why: "its answer makes no sense" }
+}
+
+fn read(text: str, arbiter: str) -> Option<minidb.decide.Reply> {
+    let lines = text.split("\n")
+    if lines[0] == "empty" { return .Some(.Empty) }
+    let s = minidb.decide.no_state()
+    s.arbiter = arbiter.clone()
+    for i in 1..lines.len() { if !lines[i].is_empty() { if !s.read(lines[i]) { return .None } } }
+    if s.epoch == 0 || s.leader == 0 || s.members.is_empty() { return .None }
+    if lines[0] == "done" { .Some(.Done(s)) } else if lines[0] == "is" { .Some(.Is(s)) } else { .None }
+}
+
+fn problem(k: http.RequestError) -> str {
+    match k {
+        .Dns { .. } => "its name was not found"
+        .Connect { detail } | .Transport { detail } | .BodyRead { detail } => "no connection: $detail"
+        .Tls { detail, .. } => "no secure connection: $detail"
+        .Timeout { .. } => "it took too long"
+        .PrivateAddress { .. } | .Insecure => "its address is not a public one with https"
+        _ => "it could not be asked"
+    }
+}
+
+/// The certificates to trust: the ones of the system, or only the one in a file, for an arbiter
+/// with a certificate of its own.
+pub layer Roots(file: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if file.is_empty() { return provide { std.sys.TlsRoots.Live } { std.sys.TlsRoots.system_roots()? } }
+        .Pem { bytes: std.bytes.Bytes.from_vec(std.sys.Fs.read(file)?) }
+    }
+}

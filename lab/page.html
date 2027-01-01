@@ -51,6 +51,9 @@ pre { margin: 10px 0 0; max-height: 170px; overflow: auto; font: 13px/1.5 ui-mon
 <header><h1>minidb lab</h1><span id="verdict">…</span><span id="now"></span></header>
 <p id="problem" role="alert"></p>
 <div id="nodes"></div>
+<article class="node" id="arbiter"><div class="top"><span><b>Arbiter</b> <span class="soft">outside both machines; decides who is in sync, and is only asked when that changes</span></span><span class="state" id="arbiterstate"></span></div>
+<div id="arbiterhas" class="soft"></div>
+<div class="row" style="margin-top:10px"><button data-mode="works">Give one to the cluster</button><button data-mode="away">Take it away</button><button data-mode="deaf">Lose its answers</button></div></article>
 <div class="row"><button id="join">Add a node</button><span class="soft" id="joinwhat">It starts empty, joins the cluster and gets everything over the network.</span></div>
 <section>
   <h2>Load: clients that move money between accounts</h2>
@@ -169,6 +172,18 @@ function show(s) {
     c.buttons.resume.disabled = n.state !== 'paused'
     c.buttons.kill.disabled = !on
   }
+  const a = s.arbiter, [lines, names] = [a.has.trim().split('\n'), {}]
+  for (const n of s.nodes || []) names[n.number] = n.name
+  $('arbiter').className = 'node ' + ({ works: 'running', away: 'stopped', deaf: 'paused' }[a.mode] || '')
+  $('arbiterstate').textContent = { works: 'works', away: 'away', deaf: 'its answers get lost' }[a.mode] || 'there is none'
+  const members = lines.filter(l => l.startsWith('member ')).map(l => l.split(' ')), who = n => names[n] || 'node ' + n
+  $('arbiterhas').textContent = !a.mode ? 'Without one, every commit is still copied, and the leader goes on alone when the other fails. No other node can take its place.'
+    : !a.has ? 'It has nothing yet.'
+    : `Epoch ${lines[0].split(' ')[1]}: ${who(lines[1].split(' ')[1])} leads. In sync: ${members.filter(m => m[4] === 'in-sync').map(m => who(m[1])).join(', ')}.` + (members.some(m => m[4] !== 'in-sync') ? ` Behind: ${members.filter(m => m[4] !== 'in-sync').map(m => who(m[1])).join(', ')}.` : '')
+  for (const b of $('arbiter').querySelectorAll('button')) {
+    if (b.dataset.mode === 'works') b.textContent = a.mode ? 'Make it work' : 'Give one to the cluster'
+    b.disabled = a.mode ? a.mode === b.dataset.mode : b.dataset.mode !== 'works' || (s.nodes || []).length < 2
+  }
   $('join').disabled = (s.nodes || []).length > 3 || !s.nodes || s.nodes[0].state !== 'running'
   for (const b of $('loads').children) b.className = +b.dataset.n === s.load.clients ? 'on' : ''
   const rate = s.points.length ? s.points[s.points.length - 1].rate : 0
@@ -189,6 +204,7 @@ function show(s) {
   $('lines').textContent = s.recording ? ['● recording', ...(s.lines || [])].join('\n') : ''
 }
 
+for (const b of $('arbiter').querySelectorAll('button')) b.onclick = () => post('/do', 'arbiter ' + b.dataset.mode)
 $('join').onclick = () => post('/do', 'join ' + 'BCD'[cards.size - 1])
 $('play').onclick = () => post('/play', $('scenario').value)
 $('check').onclick = () => post('/do', 'check')

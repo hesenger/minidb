@@ -1,0 +1,32 @@
+# With an arbiter, the leader goes on without a follower only when the arbiter knows. So while the
+# arbiter is away commits only wait if a node fails too, and an answer that got lost is no answer.
+start A
+join B
+expect B in-sync within 10s
+arbiter works
+expect arbiter ready within 10s
+load 8
+expect commits within 5s
+arbiter away
+wait 2s
+expect commits within 1s
+kill B
+wait 300ms
+expect no commits for 3s
+arbiter deaf
+wait 1s
+expect no commits for 2s
+arbiter works
+expect commits within 5s
+start B
+expect B in-sync within 10s
+wait 300ms
+check B
+kill B
+expect commits within 5s
+kill A
+start A
+expect commits within 10s
+start B
+expect B in-sync within 10s
+check B

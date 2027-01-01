@@ -11,3 +11,7 @@
 *.db.log
 !server_test/testdata/**
 /sim
+/arbiter/node_modules/
+/arbiter/package-lock.json
+/arbiter/.wrangler/
+/arbiter/.dev.vars

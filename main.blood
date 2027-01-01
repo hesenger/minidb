@@ -5,25 +5,28 @@
 /// `minidb FOLDER --join TOKEN` makes that second node. The token is a secret, so it can also come
 /// from a file, with `--join-file`, or in `MINIDB_JOIN`. ADDRESS is where the other nodes reach
 /// this one, and a node that joins takes it with `--address`.
+///
+/// `minidb FOLDER --arbiter https://ADDRESS#KEY`, or `--arbiter-file FILE`, gives an arbiter to the
+/// cluster, in the folder of the node that leads.
 namespace minidb
 
-const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]"
+const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE"
 
-fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
+fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { std.sys.IoError, minidb.store.Error } {
     let plain: Vec<str> = []
     let token = std.sys.Env.var("MINIDB_JOIN") ?? ""
     let address = ""
+    let arbiter = ""
     let wants_token = false
     let i: u64 = 0
     while i < args.len() {
         let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
         match args[i] {
             "--token" => { wants_token = true; address = move next; i += 1 }
-            "--join" | "--join-file" | "--address" => {
+            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" => {
                 if next.is_empty() { fail .Sql(USAGE) }
-                if args[i] == "--address" { address = move next } else if args[i] == "--join" { token = move next } else {
-                    token = std.bytes.Bytes.from_vec(std.sys.Fs.read(next)?).to_str() ?? ""
-                }
+                let value = if args[i].ends_with("-file") { std.bytes.Bytes.from_vec(std.sys.Fs.read(next)?).to_str() ?? "" } else { move next }
+                match args[i] { "--address" => address = move value, "--join" | "--join-file" => token = move value, _ => arbiter = if value.is_empty() { "?" } else { move value } }
                 i += 1
             }
             a => { if a.starts_with("-") { fail .Sql(USAGE) }; plain.push(a.clone()) }
@@ -36,6 +39,11 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
         std.sys.Stdio.write_out("${minidb.cluster.token(plain[0], address)?}\n")?
         return
     }
+    if !arbiter.is_empty() {
+        if plain.len() > 1 { fail .Sql(USAGE) }
+        minidb.cluster.give_arbiter(plain[0], arbiter)?
+        return
+    }
     let port = if plain.len() > 1 { std.num.parse_u64(plain[1]) catch { _ => fail minidb.store.Error.Sql("bad port") } } else { 5433 }
     if port > 65_535 { fail .Sql("bad port") }
     let memory = if plain.len() > 2 { std.num.parse_u64(plain[2]) catch { _ => 0 } } else { minidb.pool.MEMORY / 1_048_576 }
@@ -44,9 +52,13 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     minidb.server.serve(plain[0], port.to_u16(), memory * 1_048_576)?
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Dns } {
     try {
-        provide { std.tasks.PoolTasks } { start(std.os.args())? }
+        provide {
+            std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, minidb.arbiter.Roots(std.sys.Env.var("SSL_CERT_FILE") ?? ""), http.DnsLookup,
+            // `arbiter.blood` only lets plain HTTP go to this machine.
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } { start(std.os.args())? }
         0
     } catch {
         std.sys.IoError { path, kind } => {

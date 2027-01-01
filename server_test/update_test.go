@@ -2,12 +2,15 @@ package server
 
 import (
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"minidb/arbiter/standin"
 )
 
 // before is the program of an earlier commit, given in MINIDB_BEFORE.
@@ -113,4 +116,25 @@ func TestUpdateAfterKill(t *testing.T) {
 		t.Errorf("%d rows after %d confirmed", rows, sure+1)
 	}
 	bothHave(t, a, b, rows)
+}
+
+// A node of the version before the arbiter cannot be in a cluster that has one, and says so.
+func TestOldProgramWithArbiter(t *testing.T) {
+	old := before(t)
+	a, b := oldPair(t, old)
+	a.kill()
+	a = restart(t, a)
+	arbiter := standin.New(arbiterKey)
+	s := httptest.NewServer(arbiter)
+	defer s.Close()
+	give(t, a, s.URL)
+	knows(t, a, s.URL)
+	happened(t, a.folder, "too old for a cluster with an arbiter")
+	nodes(t, a, "1 leader in sync;2 follower away")
+	exec1(t, a, "main", "INSERT INTO t VALUES (1, 'alone')")
+	b.kill()
+	b = restart(t, b)
+	inSync(t, a)
+	knows(t, b, s.URL)
+	bothHave(t, a, b, 2)
 }

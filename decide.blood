@@ -134,6 +134,9 @@ pub fn Node.serves(n: Node, now: u64) -> bool {
     true
 }
 
+/// Which arbiter the questions are for: the one of the cluster, or the one it is about to have.
+pub fn Node.asks(n: Node) -> str { if n.setting is .Some(a) { a.clone() } else { n.saved.state.arbiter.clone() } }
+
 /// Whether the arbiter answered a moment ago.
 pub fn Node.arbiter_is_there(n: Node, now: u64) -> bool { if n.answered is .Some(t) { now < t + LOOK + 3 * AGAIN } else { false } }
 

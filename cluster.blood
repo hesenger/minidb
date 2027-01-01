@@ -5,8 +5,7 @@
 ///
 /// The one that leads sends its log to the others, and a commit answers when it is on the disks
 /// of all that are in sync. Who leads and who is in sync is decided in `decide.blood`; here is the
-/// work that comes out of it. There is no arbiter yet, so the roles are fixed: when a follower
-/// fails the leader goes on without it, and a follower never leads.
+/// work that comes out of it. No node takes the place of the leader yet.
 namespace minidb.cluster
 
 /// The port between nodes, unless another is given.
@@ -16,6 +15,8 @@ const FORMAT: u64 = 2
 const KEEP: u64 = 10_240
 /// The most other nodes connected at once, and room to turn others away.
 const LINKS: u64 = 8
+/// For how long the arbiter does not answer before it is said, in milliseconds.
+const SILENCE: u64 = 5000
 /// How long a node may take to answer, in milliseconds.
 const ANSWER: u64 = 3000
 /// Nothing new to say for this long, and the leader says that it is there.
@@ -63,6 +64,13 @@ struct State {
     hint: str
     /// When a node was last turned away.
     refused: u64
+    /// What to ask the arbiter next. A newer question takes the place of one that was not sent.
+    question: Option<minidb.decide.Request>
+    /// Why the arbiter did not answer the last one, and since when it does not.
+    silence: str
+    silent: u64
+    /// What is wrong with what it has.
+    loss: str
 }
 
 pub linear struct Cluster {
@@ -74,7 +82,10 @@ pub linear struct Cluster {
 fn file_of(folder: str) -> str { "$folder/cluster.txt" }
 
 /// What every node has to know.
-fn shared_text(p: Plan) -> str { "keep ${p.keep}\n${p.saved.state.text()}" }
+fn shared_text(p: Plan) -> str {
+    let arbiter = p.saved.state.arbiter.clone()
+    "keep ${p.keep}\n${if arbiter.is_empty() { "" } else { "arbiter $arbiter\n" }}${p.saved.state.text()}"
+}
 
 /// What the entries of a leader say as their epoch: larger than of any leader before, and another
 /// one each time it starts.
@@ -86,9 +97,7 @@ fn number(s: str) -> u64 fails { minidb.store.Error } { std.num.parse_u64(s) cat
 
 /// Reads the lines over what `p` has.
 fn Plan.read(mut p: Plan, text: str) fails { minidb.store.Error } {
-    let arbiter = p.saved.state.arbiter.clone()
     p.saved = no_saved()
-    p.saved.state.arbiter = move arbiter
     for line in text.split("\n") {
         let w = line.trim().split(" ")
         if w[0].is_empty() || p.saved.state.read(line) { continue }
@@ -102,6 +111,7 @@ fn Plan.read(mut p: Plan, text: str) fails { minidb.store.Error } {
             "address" => p.address = w[1].clone()
             "keep" => p.keep = number(w[1])?
             "term" => p.term = number(w[1])?
+            "arbiter" => p.saved.state.arbiter = w[1].clone()
             "wary" => p.saved.wary.push(number(w[1])?)
             "waits" => p.saved.waits = w[1] == "yes"
             _ => fail .Corrupt("cluster.txt has an unknown line: ${w[0]}")
@@ -121,7 +131,12 @@ fn Plan.save(p: Plan, folder: str) needs { std.sys.Fs } fails { std.sys.IoError 
     let text = "format $FORMAT\ncluster ${p.cluster}\nkey ${p.key}\nnode ${p.node}\nid ${p.id}\naddress ${p.address}\nterm ${p.term}\nwaits ${if p.saved.waits { "yes" } else { "no" }}\n"
     for n in p.saved.wary { text.push("wary $n\n") }
     text.push(shared_text(p))
-    let fresh = "${file_of(folder)}.new"
+    write_private(folder, file_of(folder), text)?
+}
+
+/// Replaces a file as a whole, which only its owner can read.
+fn write_private(folder: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = "${path}.new"
     if std.sys.Fs.exists(fresh)? { std.sys.Fs.remove(fresh)? }
     {
         let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .ReadWriteCreate, 0o600)?
@@ -129,7 +144,7 @@ fn Plan.save(p: Plan, folder: str) needs { std.sys.Fs } fails { std.sys.IoError 
         let _ = std.sys.Fs.write_at(file, 0, std.bytes.of_str(text).view_of())?
         std.sys.Fs.sync(file, .Stable)?
     }
-    std.sys.Fs.rename(fresh, file_of(folder))?
+    std.sys.Fs.rename(fresh, path)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
 }
 
@@ -197,6 +212,23 @@ pub fn join(folder: str, token: str, address: str) needs { std.sys.Fs, std.sys.N
     p.save(folder)?
 }
 
+fn request_file(folder: str) -> str { "$folder/arbiter.txt" }
+
+/// Leaves the arbiter for the server of this folder, which puts it to use now or when it starts.
+pub fn give_arbiter(folder: str, arbiter: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if minidb.arbiter.parts(arbiter) is .None { fail .Sql("the arbiter is given as https://ADDRESS#KEY, with a key of at least 32 letters") }
+    let known = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
+    let .Some(p) = known else { fail .Sql("$folder is not in a cluster; make one first, with: minidb FOLDER --token") }
+    let has = p.saved.state.arbiter.clone()
+    if has == arbiter.trim() { return }
+    if !has.is_empty() { fail .Sql("the cluster already has the arbiter ${name_of(has)}") }
+    if !p.leads() { fail .Sql("give the arbiter to the node that leads, at ${p.address_of(p.saved.state.leader)}; the others get it from there") }
+    write_private(folder, request_file(folder), "${arbiter.trim()}\n")?
+}
+
+/// An arbiter without its key.
+fn name_of(arbiter: str) -> str { arbiter.split("#")[0].clone() }
+
 /// For two nodes on one machine, which is only good for tests.
 fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -224,7 +256,7 @@ pub fn open(folder: str) -> Cluster needs { std.sys.Fs } fails { std.sys.IoError
     let plan = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
     Cluster {
         folder: folder.clone(),
-        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0 }),
+        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "" }),
     }
 }
 
@@ -258,8 +290,7 @@ fn Cluster.think(c: Cluster, dbs: minidb.databases.Databases, sees: |mut minidb.
         for a in sees(mut n, clock()) {
             match a {
                 .Save => must_save = true
-                // No one can be asked yet.
-                .Ask(_) => {}
+                .Ask(q) => s.question = .Some(q.clone())
                 .Send(_, m) => letters.push(m.clone())
             }
         }
@@ -379,8 +410,72 @@ pub fn Cluster.watch(c: Cluster, dbs: minidb.databases.Databases) needs { std.sy
     while nap(if c.role() == .Alone { 400 } else { 100 }) {
         c.look_for_plan(dbs)
         let .Some(p) = c.plan() else { continue }
-        if p.leads() { c.try_think(dbs) { mut n, now => n.tick(now) } }
+        if p.leads() {
+            c.look_for_arbiter(dbs, p)
+            c.try_think(dbs) { mut n, now => n.tick(now) }
+        }
         c.tell(dbs, p)
+    }
+}
+
+/// In the one that leads: notices that someone gave it an arbiter.
+fn Cluster.look_for_arbiter(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
+    let path = request_file(c.folder)
+    try {
+        if !std.sys.Fs.exists(path)? { return }
+        let given = (std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?).to_str() ?? "").trim().clone()
+        let has = p.saved.state.arbiter.clone()
+        if minidb.arbiter.parts(given) is .None || !has.is_empty() {
+            if given == has { dbs.status.note("arbiter", "${name_of(has)} keeps the state of the cluster from now on") } else { dbs.status.note("arbiter", "the one that was given cannot be used") }
+            std.sys.Fs.remove(path)?
+            return
+        }
+        c.try_think(dbs) { mut n, _ => let _ = n.use_arbiter(given); [] }
+    } catch { std.sys.IoError { kind, .. } => dbs.status.alert("arbiter", .Some("cannot use $path: $kind")) }
+}
+
+/// Asks the arbiter what there is to ask, until the process ends. A node that follows only makes
+/// sure, from time to time, that it could.
+pub fn Cluster.consult(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, http.Client } {
+    let said = ""
+    let asked: u64 = 0
+    while nap(20) {
+        let (at, cluster, leads, question, is_silent) = c.state.with { mut s =>
+            let at = if s.mind is .Some(n) { n.asks() } else { "" }
+            (at, if s.plan is .Some(p) { p.cluster.clone() } else { "" }, if s.plan is .Some(p) { p.leads() } else { false }, std.mem.replace(mut s.question, .None), !s.silence.is_empty())
+        }
+        if at.is_empty() { if nap(200) { continue } else { return } }
+        let is_due = is_silent && clock() >= asked + 2 * minidb.decide.AGAIN || !leads && (asked == 0 || clock() >= asked + minidb.decide.LOOK)
+        let q = if question is .Some(x) { x.clone() } else if is_due { minidb.decide.Request.Read } else { continue }
+        asked = clock()
+        let (answer, silence) = try { (Option<minidb.decide.Reply>.Some(minidb.arbiter.ask(at, cluster, q)?), "") } catch { minidb.arbiter.Away { why } => (Option<minidb.decide.Reply>.None, move why) }
+        c.state.with { mut s =>
+            if s.silence.is_empty() { s.silent = clock() }
+            s.silence = silence.clone()
+        }
+        let .Some(r) = answer else { continue }
+        let mine = c.epoch()
+        let has = match r { .Is(there) | .Done(there) => there.epoch, .Empty => 0 }
+        // While it is being set up it has nothing yet.
+        let is_ours = c.state.with { mut s => if s.plan is .Some(p) { p.saved.state.arbiter == at } else { false } }
+        c.state.with { mut s => s.loss = if is_ours && has < mine { "it has ${if has == 0 { "nothing" } else { "epoch $has" }} and this node knows epoch $mine, as if it had been put back from an old copy" } else { "" } }
+        if q is .Swap { state, .. } {
+            let text = match r { .Done(_) => "${name_of(at)} accepted epoch ${state.epoch}", .Is(_) | .Empty => "${name_of(at)} did not accept epoch ${state.epoch}: it has $has" }
+            if text != said { dbs.status.note("arbiter", text); said = move text }
+        }
+        c.try_think(dbs) { mut n, now => n.answered(r, now) }
+    }
+}
+
+/// What is wrong with the arbiter, if anything.
+fn Cluster.arbiter_problem(c: Cluster, p: Plan) -> Option<str> {
+    c.state.with { mut s =>
+        if p.saved.state.arbiter.is_empty() {
+            return .Some(if s.silence.is_empty() { "there is none, so no node takes over by itself when the leader fails" } else { "the one that was given does not answer: ${s.silence}" })
+        }
+        if !s.loss.is_empty() { return .Some("${s.loss}; it accepts no change") }
+        // One answer that is lost is nothing to worry about.
+        if s.silence.is_empty() || clock() < s.silent + SILENCE { .None } else { .Some("it does not answer: ${s.silence}; if a node fails now, commits wait") }
     }
 }
 
@@ -388,7 +483,7 @@ pub fn Cluster.watch(c: Cluster, dbs: minidb.databases.Databases) needs { std.sy
 fn Cluster.tell(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
     let leads = p.leads()
     let now = p.saved.state.clone()
-    dbs.status.alert("arbiter", .Some("there is none, so no node takes over by itself when the leader fails"))
+    dbs.status.alert("arbiter", c.arbiter_problem(p))
     let rows: Vec<Vec<minidb.row.Value>> = []
     let copies: u64 = 0
     for m in now.members {
@@ -541,6 +636,7 @@ fn agree(log: minidb.wal.Log, last: u64, epoch: u64, start: u64, mark: u64) -> u
 /// Sends the log to a follower while the connection lasts.
 fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, node: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+    if l.version < 2 && c.has_arbiter() { fail minidb.link.Error.Refused("its program is too old for a cluster with an arbiter; update it") }
     let told = c.send_plan(mut l, node)?
     let from: u64 = 0
     while true {
@@ -574,6 +670,7 @@ fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.
             dbs.log.wait_news(feed.next - 1, BEAT)
             batch = dbs.log.read(mut feed, false)?
         }
+        if l.version < 2 && c.has_arbiter() { return }
         if c.version() != told { told = c.send_plan(mut l, node)? }
         let body = numbers([dbs.log.confirmed()])
         if batch is .Some(b) { body.push_bytes(b.bytes.view_of()) }
@@ -594,6 +691,8 @@ fn session_in(s: State, node: u64) -> u64 { (try s.sessions.get(node)).ok() ?? 0
 fn Cluster.session(c: Cluster, node: u64) -> u64 { c.state.with { mut s => session_in(s, node) } }
 
 fn Cluster.epoch(c: Cluster) -> u64 { c.state.with { mut s => if s.plan is .Some(p) { p.saved.state.epoch } else { 0 } } }
+
+fn Cluster.has_arbiter(c: Cluster) -> bool { c.state.with { mut s => if s.mind is .Some(n) { !n.asks().is_empty() } else { false } } }
 
 /// Whether commits wait for a node.
 fn Cluster.is_needed(c: Cluster, node: u64) -> bool { c.state.with { mut s => if s.mind is .Some(n) { n.needs().contains(node) } else { false } } }

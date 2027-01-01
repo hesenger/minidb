@@ -1,0 +1,14 @@
+name = "minidb-arbiter"
+main = "worker.js"
+compatibility_date = "2026-10-01"
+workers_dev = true
+send_metrics = false
+
+[[durable_objects.bindings]]
+name = "ARBITER"
+class_name = "Arbiter"
+
+# Kept in SQLite, which is what the free plan has.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Arbiter"]

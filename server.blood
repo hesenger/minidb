@@ -374,21 +374,22 @@ fn look_after(dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock
 }
 
 /// The work between nodes, each part in its own thread until the process ends.
-const PARTS: u64 = 5
+const PARTS: u64 = 6
 
-fn work(part: u64, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+fn work(part: u64, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, http.Client } {
     match part {
         0 => cluster.begin(dbs)
         1 => cluster.watch(dbs)
         2 => cluster.serve(dbs)
         3 => cluster.follow(dbs)
+        4 => cluster.consult(dbs)
         _ => cluster.repeat(dbs)
     }
 }
 
 /// Serves the databases in `folder` on `127.0.0.1:port` until the process ends. Killing it is
 /// safe: opening a database replays its log. `memory` is for the pages of all of them.
-pub fn serve(folder: str, port: u16, memory: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
+pub fn serve(folder: str, port: u16, memory: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { std.sys.IoError, minidb.store.Error } {
     let cluster = minidb.cluster.open(folder)?
     defer cluster.close()
     let role = cluster.role()
