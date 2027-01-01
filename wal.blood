@@ -539,6 +539,9 @@ pub fn Log.wait_news(l: Log, lsn: u64, ms: u64) { l.news.wait(lsn + 1, ms) { => 
 /// A node that follows did all up to entry `lsn`.
 pub fn Log.passed(l: Log, lsn: u64) { Shared.with_mutex(l.state) { mut s => s.floor = lsn + 1 } }
 
+/// The last entry that the databases of this node have, when it follows.
+pub fn Log.followed(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => if s.floor > 0 { s.floor - 1 } else { 0 } } }
+
 /// The epoch of entry `lsn` and its first entry, or `.None` when the log does not have it. Before
 /// the first entry of all is epoch 0.
 pub fn Log.epoch_at(l: Log, lsn: u64) -> Option<(u64, u64)> {

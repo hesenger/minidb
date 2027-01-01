@@ -655,3 +655,36 @@ func TestLeaderChangesDuringACopy(t *testing.T) {
 	a.kill()
 	same(t, b, c)
 }
+
+// A node that just started still goes through the log when it is in sync. It gets the lead only when
+// it can answer soon.
+func TestHandingOverToOneThatJustStarted(t *testing.T) {
+	t.Parallel()
+	a, b := pair(t)
+	exec1(t, a, "main", "CREATE DATABASE x")
+	exec1(t, a, "x", "CREATE TABLE t (id INT PRIMARY KEY)")
+	p := a.pool(t, 32)
+	var all sync.WaitGroup
+	for w := range 32 {
+		all.Go(func() {
+			for i := range 500 {
+				if _, err := p.Exec(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d)", w*500+i)); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	all.Wait()
+	b.kill()
+	b = restart(t, b)
+	inSync(t, a)
+	if out, err := command(a.folder, "--hand-over"); err != nil {
+		t.Fatal(out)
+	}
+	began := time.Now()
+	wants(t, b.on(t, "x"), "SELECT COUNT(*) FROM t", 16000)
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("the new leader answers after %v", took)
+	}
+}
