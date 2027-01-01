@@ -491,6 +491,8 @@ func TestDamagedDatabaseInTheFollower(t *testing.T) {
 	if err := os.WriteFile(file, bad, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// It may have stopped during the first checkpoint, which would repair the file.
+	os.Remove(file + ".pages")
 	b = restart(t, b)
 	b.says(t, "alert: database x")
 	inSync(t, a)

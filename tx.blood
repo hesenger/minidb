@@ -22,11 +22,20 @@ pub struct Writes {
 
 pub struct NewTable { pub name: str, pub columns: str }
 
-pub struct Tx { pub tables: Vec<Writes>, pub created: Vec<NewTable> }
+pub enum IndexChange {
+    /// With its row in the list of indexes, and the columns of that list, which the first one creates.
+    New { row: Vec<u8>, list: NewTable }
+    Gone { table: str, name: str }
+    /// The indexes of a table, which begins in this page, are made again.
+    Again { table: u64 }
+}
 
-pub fn new() -> Tx { Tx { tables: [], created: [] } }
+/// Indexes change alone, in a transaction without anything else.
+pub struct Tx { pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange> }
 
-pub fn Tx.is_empty(t: Tx) -> bool { t.tables.is_empty() && t.created.is_empty() }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None } }
+
+pub fn Tx.is_empty(t: Tx) -> bool { t.tables.is_empty() && t.created.is_empty() && t.index is .None }
 
 /// Where the changes to a table are, if there are any.
 pub fn Tx.find(t: Tx, table: u64) -> Option<u64> { t.tables.find_index { w => w.table == table } }

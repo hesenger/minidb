@@ -53,6 +53,13 @@ fn condition(mut s: u64) -> str {
     std.text.join(parts, if roll(mut s, 6) == 0 { " OR " } else { " AND " })
 }
 
+fn new_index(mut s: u64, name: str) -> str {
+    let columns: Vec<str> = ["a", "b", "c", "d", "e"]
+    let parts: Vec<str> = []
+    for _ in 0..1 + roll(mut s, 4) { parts.push("${columns.swap_remove(roll(mut s, columns.len())) ?? ""}${if roll(mut s, 3) == 0 { " DESC" } else { "" }}") }
+    "CREATE INDEX $name ON x (${std.text.join(parts, ", ")})"
+}
+
 fn change(mut s: u64, table: str) -> str {
     match roll(mut s, 10) {
         0 => "DELETE FROM $table WHERE ${condition(mut s)}"
@@ -77,6 +84,9 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE x ($COLUMNS, PRIMARY KEY (b, a))")?
         run(mut db, "CREATE TABLE y ($COLUMNS)")?
+        // Some are there from the beginning, and others come and go.
+        let made: Vec<str> = []
+        for i in 0..roll(mut s, 4) { made.push("i$i"); run(mut db, new_index(mut s, made[i]))? }
         let open = false
         for turn in 0..700u64 {
             let before = s
@@ -96,6 +106,14 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
             if roll(mut s, 8) == 0 {
                 if open { if roll(mut s, 3) == 0 { minidb.store.rollback(mut db) } else { minidb.store.commit(mut db)? } }
                 open = !open
+            }
+            if !open && roll(mut s, 40) == 0 {
+                match roll(mut s, 3) {
+                    0 => { made.push("t$turn"); run(mut db, new_index(mut s, "t$turn"))? }
+                    1 => { run(mut db, "REINDEX x")? }
+                    _ => if !made.is_empty() { let gone = made.swap_remove(roll(mut s, made.len())) ?? ""; run(mut db, "DROP INDEX $gone ON x")? } else { 0 }
+                }
+                assert all(db, "SELECT COUNT(*) FROM sys_indexes")? == "${made.len()}"
             }
             if !open && turn % 50 == 0 {
                 if roll(mut s, 2) == 0 { minidb.store.checkpoint(mut db)? }
@@ -129,6 +147,70 @@ test "a primary key of several columns" {
         assert all(db, "SELECT v, day FROM p WHERE shop = 1 ORDER BY v DESC")? == "3|2026-01-02;1|2026-01-03"
         assert outcome(mut db, "CREATE TABLE q (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))") == "there are two primary keys"
         assert outcome(mut db, "CREATE TABLE q (a INT, PRIMARY KEY (b))") == "no column b before the primary key"
+    }
+}
+
+test "indexes are created, listed and dropped" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/other")?
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        assert all(db, "SELECT * FROM sys_indexes")? == ""
+        run(mut db, "CREATE TABLE a (id INT PRIMARY KEY, [two words] TEXT, d DATE, [primary] INT)")?
+        run(mut db, "INSERT INTO a VALUES (1, 'x', '2026-01-01', 1), (2, 'x', NULL, 2), (3, NULL, NULL, 3)")?
+        run(mut db, "CREATE INDEX by_words ON a ([two words], d DESC) INCLUDE ([primary])")?
+        assert all(db, "SELECT * FROM sys_indexes")? == "by_words|a|[two words], d DESC|0|[primary]"
+        assert outcome(mut db, "CREATE INDEX by_words ON a (d)") == "index by_words already exists on a"
+        assert outcome(mut db, "CREATE UNIQUE INDEX u ON a (d)") == "a has rows that are equal for index u"
+        assert outcome(mut db, "CREATE INDEX u ON a (nothing)") == "no column nothing in a"
+        assert outcome(mut db, "CREATE INDEX u ON a (d) WHERE d IS NULL") == "an index of only some rows (CREATE INDEX .. WHERE) is not supported"
+        assert outcome(mut db, "CREATE INDEX u ON sys_events (what)") == "sys_events is read-only"
+        assert outcome(mut db, "DROP INDEX u ON a") == "no index u on a"
+        run(mut db, "CREATE UNIQUE INDEX u ON a ([two words], d)")?
+        assert outcome(mut db, "INSERT INTO a VALUES (4, 'x ', '2026-01-01', 1)") == "two words, d (x , 2026-01-01) already exists in a"
+        assert outcome(mut db, "INSERT INTO a VALUES (4, NULL, NULL, 1)") == "two words, d (NULL, NULL) already exists in a"
+        assert outcome(mut db, "UPDATE a SET d = NULL WHERE id = 1") == "two words, d (x, NULL) already exists in a"
+        // The values can change places.
+        assert run(mut db, "DELETE FROM a WHERE id = 3")? == 1
+        assert run(mut db, "INSERT INTO a VALUES (4, NULL, NULL, 1)")? == 1
+        run(mut db, "DROP INDEX by_words ON a")?
+        run(mut db, "REINDEX a")?
+        assert problems(db)? == ""
+        assert all(db, "SELECT name, is_unique FROM sys_indexes")? == "u|1"
+        minidb.store.close(std.mem.replace(mut db, minidb.store.open("/other/t.db")?))
+        minidb.store.close(std.mem.replace(mut db, minidb.store.open("/t.db")?))
+        assert db.rebuilt == ""
+        assert outcome(mut db, "INSERT INTO a VALUES (5, NULL, NULL, 1)") == "two words, d (NULL, NULL) already exists in a"
+    }
+}
+
+test "who began before an index keeps its key and its answers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT, v INT)")?
+        run(mut db, "INSERT INTO a VALUES ${std.text.join(["($i, $i)" for i in 0..2000u64], ", ")}")?
+        let other = minidb.store.share(db)?
+        defer minidb.store.close(move other)
+        let _ = minidb.change(mut other, minidb.sql.parse("INSERT INTO a VALUES (7, 1)")?)?
+        run(mut db, "CREATE UNIQUE INDEX one ON a (id)")?
+        let failed = try { minidb.store.commit(mut other)?; "" } catch { minidb.store.Error.Duplicate(m) => m, _ => "other" }
+        assert failed == "a unique index made meanwhile already has one of these values"
+        assert problems(db)? == ""
+        // A statement goes on with the tree it began with, also when its rows and its pages are gone.
+        minidb.store.begin(mut other)
+        let rows = minidb.select(other, minidb.sql.parse("SELECT id FROM a WHERE id BETWEEN 100 AND 150")?)?
+        defer rows.close()
+        assert rows.next(other)? is .Some(_)
+        run(mut db, "DELETE FROM a WHERE id > 120")?
+        run(mut db, "DROP INDEX one ON a")?
+        run(mut db, "CREATE INDEX two ON a (v)")?
+        run(mut db, "INSERT INTO a VALUES ${std.text.join(["(${i * 3}, $i)" for i in 0..2000u64], ", ")}")?
+        let count: u64 = 1
+        while rows.next(other)? is .Some(_) { count += 1 }
+        assert count == 51
+        minidb.store.end(mut other)
+        assert problems(db)? == ""
     }
 }
 
@@ -200,6 +282,9 @@ fn tried(phase: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError
         run(mut db, "INSERT INTO b VALUES (1, 'x'), (2, 'y')")?
         minidb.store.checkpoint(mut db)?
         run(mut db, "DELETE FROM a WHERE id < 6")?
+        run(mut db, "CREATE INDEX by_t ON a (t, id DESC)")?
+        run(mut db, "INSERT INTO b VALUES (3, 'z')")?
+        run(mut db, "REINDEX a")?
         run(mut db, "UPDATE a SET id = 99 WHERE id = 7")?
         minidb.store.checkpoint(mut db)?
     } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, _ => fail std.sys.IoError { kind: .Invalid, path: "minidb" } }

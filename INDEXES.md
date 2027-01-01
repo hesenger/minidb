@@ -22,11 +22,14 @@ A statement that wants few rows reads few pages, and a primary key or a unique i
 - **Building** reads the table once, sorts the entries in a fixed amount of memory and writes the pages in order, straight to the end of the file. The commits wait meanwhile; the reads do not.
 - **Long keys.** An entry takes a quarter of a page at most. A longer key keeps its beginning and a hash of all of it: enough to tell equal from different, and the condition is always tested again on the row.
 - **`NULL`** counts as a value, as in SQL Server: a unique index takes one row with it. A primary key takes none.
+- **`sys_indexes`** is a table like the others, made by the first `CREATE INDEX`. So an index begins and ends with a row in the log, and a version that knows nothing of indexes still reads that log. `REINDEX` is a commit without changes, which each node does on its own.
+- **`INCLUDE`** is accepted, listed and not used: the rows are always read from the table. **Indexes of only some rows** are refused.
+- **`CHECK INDEXES`** reads every index and every table, in one statement: the order, the keys of the unique ones, and that there is one entry for each row.
 - **Foreign keys** are not part of this.
 
 ## Steps
 
 - [x] 1. **The tree**, alone: insert, remove, seek, ranges in both directions, pages that split, empty and are used again. Random operations against a sorted list.
 - [x] 2. **Primary keys** in the tree: one or several columns, never repeated, and used by `=` and `IN` in `SELECT`, `UPDATE` and `DELETE`. The file, its checkpoint and its rebuilding.
-- [ ] 3. **`CREATE [UNIQUE] INDEX`**, `DROP INDEX`, `REINDEX` and the table `sys_indexes`. Several columns, also descending.
+- [x] 3. **`CREATE [UNIQUE] INDEX`**, `DROP INDEX`, `REINDEX` and the table `sys_indexes`. Several columns, also descending.
 - [ ] 4. **Choosing** between the scan and each index, from what the tree says of its size. Joins that seek few rows, `ORDER BY` with `LIMIT`, and `EXPLAIN SELECT`.

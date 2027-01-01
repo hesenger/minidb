@@ -101,6 +101,47 @@ func (r random) expression(tables []string) string {
 	return r.whole(tables, 0)
 }
 
+// far is a value that few rows have, and that no query names.
+func (r random) far(column string) string {
+	switch n := r.between(1000, 9999); column {
+	case "id", "k":
+		return strconv.Itoa(n*r.between(0, 1)*2 - n)
+	case "v":
+		return fmt.Sprintf("%d.%02d", n, r.IntN(100))
+	case "d":
+		return fmt.Sprintf("'%d-05-11'", r.between(1900, 2099))
+	default:
+		return fmt.Sprintf("'%s%d'", r.choice("", "x", "yy", "é"), n)
+	}
+}
+
+// index creates one in minidb, or drops it. They change what is read, and never what is answered.
+func (r random) index(table string, has map[string]bool) string {
+	name := fmt.Sprintf("%s%d", table, r.IntN(4))
+	has[name] = !has[name]
+	if !has[name] {
+		return "DROP INDEX " + name + " ON " + table
+	}
+	key := r.sample(columns, r.between(1, 4))
+	for i := range key {
+		key[i] += r.choice("", "", " DESC")
+	}
+	return "CREATE INDEX " + name + " ON " + table + " (" + strings.Join(key, ", ") + ")"
+}
+
+// change writes in one table, without making it grow much.
+func (r random) change(table string) string {
+	where := " WHERE " + r.condition([]string{table}, 1) + " AND " + r.condition([]string{table}, 1)
+	switch r.IntN(6) {
+	case 0:
+		return "DELETE FROM " + table + where + " AND " + table + ".id = " + r.literal("id")
+	case 1, 2:
+		return "INSERT INTO " + table + " (id, k, v, d, s) VALUES (" + r.values(5, func(i int) string { return columns[i] }) + ")"
+	}
+	c := r.choice(columns...)
+	return "UPDATE " + table + " SET " + c + " = " + r.value(c) + where
+}
+
 func (r random) condition(tables []string, depth int) string {
 	if depth < 2 && r.chance(0.45) {
 		parts := make([]string, r.between(2, 3))
@@ -272,13 +313,38 @@ func compareSQLite(program string, seconds float64, seed int64) {
 		for i := range rows {
 			rows[i] = "(" + r.values(len(order), func(i int) string { return order[i].like }) + ")"
 		}
+		// An index is for finding few rows among many.
+		for range r.between(0, 2) * 200 {
+			row := make([]string, len(order))
+			for i, c := range order {
+				row[i] = r.far(c.like)
+				if r.chance(0.02) {
+					row[i] = r.value(c.like)
+				}
+			}
+			rows = append(rows, "("+strings.Join(row, ", ")+")")
+		}
 		insert := "INSERT INTO " + t + " VALUES " + strings.Join(rows, ", ")
 		ask(db, insert)
 		ask(lite, insert)
 	}
 
 	n, filled := 0, 0
+	has := map[string]bool{}
+	for _, t := range []string{"a", "b", "c"} {
+		for range r.between(0, 3) {
+			ask(db, r.index(t, has))
+		}
+	}
 	for end := time.Now().Add(time.Duration(seconds * float64(time.Second))); time.Now().Before(end); n++ {
+		if r.chance(0.01) {
+			ask(db, r.index(r.choice("a", "b", "c"), has))
+		}
+		if r.chance(0.02) {
+			sql := r.change(r.choice("a", "b", "c"))
+			ask(db, sql)
+			ask(lite, sql)
+		}
 		sql, ordered := r.query()
 		got, want := ask(db, sql), ask(lite, sql)
 		first := func(a, b []string) bool { return a[0] == b[0] }
@@ -293,6 +359,11 @@ func compareSQLite(program string, seconds float64, seed int64) {
 		}
 		if len(want) > 0 {
 			filled++
+		}
+	}
+	for _, row := range ask(db, "CHECK INDEXES") {
+		if row[3] != plain(nil) {
+			check(fmt.Errorf("seed %d, index %q", seed, row))
 		}
 	}
 	fmt.Printf("%d queries equal to SQLite, %d with rows, seed %d\n", n, filled, seed)

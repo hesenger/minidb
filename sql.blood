@@ -50,8 +50,18 @@ pub struct Query {
     pub limit: Option<Expr>
 }
 
+/// What `CREATE INDEX` says: each column and whether it descends. The ones of `INCLUDE` are kept
+/// as they were written and have no use.
+pub struct IndexOf { pub name: str, pub table: str, pub columns: Vec<(str, bool)>, pub unique: bool, pub included: Vec<str> }
+
 pub enum Stmt {
     Create { table: str, columns: Vec<Column> }
+    CreateIndex { index: IndexOf }
+    DropIndex { name: str, table: str }
+    /// Makes the indexes of a table again.
+    Reindex { table: str }
+    /// Compares every index with its table, and answers a row for each.
+    CheckIndexes
     /// Empty `columns` means all, in table order.
     Insert { table: str, columns: Vec<str>, rows: Vec<Vec<minidb.row.Value>> }
     Select { query: Query }
@@ -362,8 +372,10 @@ fn Parser.columns(mut p: Parser) -> Vec<Column> fails { minidb.store.Error } {
 
 /// `[CONSTRAINT name] PRIMARY KEY (a, b)`, after the columns.
 fn Parser.key_list(mut p: Parser, mut columns: Vec<Column>) -> bool fails { minidb.store.Error } {
-    if p.take("constraint") { let _ = p.name()?; p.expect("primary")? } else if !p.take("primary") { return false }
-    p.expect("key")?
+    // A column can also have one of these names.
+    let start = p.at
+    if p.take("constraint") { p.at += 1 }
+    if p.at + 1 >= p.tokens.len() || !p.take("primary") || !p.take("key") { p.at = start; return false }
     p.expect("(")?
     if !key_of(columns).is_empty() { fail bad("there are two primary keys") }
     let names = p.names()?
@@ -384,6 +396,49 @@ pub fn key_of(columns: Vec<Column>) -> Vec<u64> {
         if next is .Some(i) { out.push(i) } else { return out }
     }
     out
+}
+
+/// What follows `CREATE`: `[UNIQUE] [NONCLUSTERED] INDEX name ON table (a, b DESC) [INCLUDE (c)]`.
+fn Parser.index(mut p: Parser) -> IndexOf fails { minidb.store.Error } {
+    let unique = p.take("unique")
+    if p.take("clustered") { fail bad("the rows are not kept in the order of an index: CLUSTERED is not supported") }
+    let plain = p.take("nonclustered")
+    if !p.take("index") { fail p.fail_at(if unique || plain { "INDEX" } else { "TABLE, INDEX or DATABASE" }) }
+    let name = p.name()?
+    p.expect("on")?
+    let table = p.table()?
+    p.expect("(")?
+    let columns = p.key_columns()?
+    p.expect(")")?
+    let included: Vec<str> = []
+    if p.take("include") {
+        p.expect("(")?
+        included = p.names()?
+        p.expect(")")?
+    }
+    if p.take("where") { fail bad("an index of only some rows (CREATE INDEX .. WHERE) is not supported") }
+    IndexOf { name: move name, table: move table, columns: move columns, unique, included: move included }
+}
+
+/// `a, b DESC`.
+fn Parser.key_columns(mut p: Parser) -> Vec<(str, bool)> fails { minidb.store.Error } {
+    let out: Vec<(str, bool)> = []
+    while true {
+        let name = p.name()?
+        for c in out { if c.0 == name { fail bad("column $name appears twice") } }
+        let descending = p.take("desc")
+        if !descending { let _ = p.take("asc") }
+        out.push((move name, descending))
+        if !p.take(",") { break }
+    }
+    out
+}
+
+pub fn show_key(columns: Vec<(str, bool)>) -> str { std.text.join([if c.1 { "${show_name(c.0)} DESC" } else { show_name(c.0) } for c in columns], ", ") }
+
+pub fn parse_key(text: str) -> Vec<(str, bool)> fails { minidb.store.Error } {
+    let p = Parser.new(text, [], false)?
+    p.key_columns()?
 }
 
 fn Parser.column_ref(mut p: Parser) -> ColumnRef fails { minidb.store.Error } {
@@ -583,7 +638,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
             p.at += 1
             return .CreateDatabase { name: move name, from: .Some(from.clone()) }
         }
-        p.expect("table")?
+        if !p.take("table") { return .CreateIndex(p.index()?) }
         let table = p.table()?
         p.expect("(")?
         let columns = p.columns()?
@@ -591,6 +646,11 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
         return .Create { table: move table, columns: move columns }
     }
     if p.take("drop") {
+        if p.take("index") {
+            let name = p.name()?
+            p.expect("on")?
+            return .DropIndex { name: move name, table: p.table()? }
+        }
         p.expect("database")?
         return .DropDatabase(p.name()?)
     }
@@ -610,6 +670,11 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
         }
         return .Insert { table: move table, columns: move columns, rows: move rows }
     }
+    if p.take("reindex") {
+        let _ = p.take("table")
+        return .Reindex(p.table()?)
+    }
+    if p.take("check") { p.expect("indexes")?; return .CheckIndexes }
     for word in ["with", "exec", "execute", "declare", "if"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     if p.take("select") {
         return .Select(p.query()?)
@@ -677,15 +742,22 @@ pub fn show_type(kind: Type) -> str {
     }
 }
 
+/// A name as it can be read again.
+pub fn show_name(name: str) -> str {
+    let plain = !name.is_empty() && is_letter(name.byte(0)) && name != "primary" && name != "constraint"
+    for i in 0..name.len() { if !is_letter(name.byte(i)) && !is_digit(name.byte(i)) || is_wide_space(name, i) { plain = false } }
+    if plain { name.clone() } else { "[$name]" }
+}
+
 /// The columns as the catalog stores them: `id INT, name TEXT`.
 pub fn show_columns(columns: Vec<Column>) -> str {
     let parts: Vec<str> = []
     let key = key_of(columns)
     for c in columns {
         let kind = show_type(c.kind)
-        parts.push(if c.key == 1 && key.len() == 1 { "${c.name} $kind PRIMARY KEY" } else { "${c.name} $kind" })
+        parts.push(if c.key == 1 && key.len() == 1 { "${show_name(c.name)} $kind PRIMARY KEY" } else { "${show_name(c.name)} $kind" })
     }
-    if key.len() > 1 { parts.push("PRIMARY KEY (${std.text.join([columns[i].name.clone() for i in key], ", ")})") }
+    if key.len() > 1 { parts.push("PRIMARY KEY (${std.text.join([show_name(columns[i].name) for i in key], ", ")})") }
     std.text.join(parts, ", ")
 }
 

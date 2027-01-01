@@ -57,6 +57,7 @@ This is not finished: when the first one fails, the second does not take its pla
 ## SQL
 
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
+- `CREATE [UNIQUE] INDEX name ON table (a, b DESC)`, `DROP INDEX name ON table`, `REINDEX table`, and the table `sys_indexes`. A unique index takes one row with `NULL`, as in SQL Server. `INCLUDE (c)` is accepted and has no use yet, and an index of only some rows (`WHERE`) is an error. While an index is made, the commits to its database wait and the reads go on. `CHECK INDEXES` compares each one with its table
 - `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
 - `SELECT`, also without `FROM`, with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `INSERT` and `SET` there are only plain values
@@ -75,7 +76,7 @@ What is not supported is an error that says its name, and is never ignored. Wher
 - Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
 - Capitals and accents count when texts are compared, searched and sorted
 
-Not there yet: subqueries, `UNION`, `WITH`, `APPLY`, windows, indexes besides the primary key, `ALTER TABLE`, users.
+Not there yet: subqueries, `UNION`, `WITH`, `APPLY`, windows, `ALTER TABLE`, users.
 
 ## How it works
 

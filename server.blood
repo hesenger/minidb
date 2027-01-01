@@ -150,11 +150,11 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
         fail minidb.databases.Refused { code: "25P02", msg: "the transaction failed; it only accepts ROLLBACK" }
     }
     // These take effect at once, so they cannot be undone with the rest.
-    if c.state == 'T' && stmt is .Create { .. } | .CreateDatabase { .. } | .DropDatabase(_) {
-        fail minidb.databases.Refused { code: "25001", msg: "tables and databases are created and dropped outside a transaction" }
+    if c.state == 'T' && stmt is .Create { .. } | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) {
+        fail minidb.databases.Refused { code: "25001", msg: "tables, indexes and databases are created and dropped outside a transaction" }
     }
     let tag = match stmt {
-        .Select { .. } => {
+        .Select { .. } | .CheckIndexes => {
             let count: u64 = 0
             minidb.store.begin(mut db)
             defer minidb.store.end(mut db)
@@ -169,6 +169,9 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
             "SELECT $count"
         }
         .Create { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE TABLE" }
+        .CreateIndex(_) => { let _ = save(c, dbs, mut db, stmt)?; "CREATE INDEX" }
+        .DropIndex { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP INDEX" }
+        .Reindex(_) => { let _ = save(c, dbs, mut db, stmt)?; "REINDEX" }
         .Insert { .. } => "INSERT 0 ${save(c, dbs, mut db, stmt)?}"
         .Update { .. } => "UPDATE ${save(c, dbs, mut db, stmt)?}"
         .Delete { .. } => "DELETE ${save(c, dbs, mut db, stmt)?}"

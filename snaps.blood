@@ -54,6 +54,15 @@ pub fn Snaps.replace(s: Snaps, replaced: Vec<Old>, moved: Vec<(u64, u64)>, lsn: 
     }
 }
 
+/// The commit that the oldest of the running statements sees.
+pub fn Snaps.oldest(s: Snaps) -> u64 {
+    Shared.with_mutex(s.table) { mut t =>
+        let oldest = t.last
+        for at in t.running { oldest = std.num.min(oldest, at) }
+        oldest
+    }
+}
+
 /// Where a row went when it left its page.
 pub fn Snaps.moved_to(s: Snaps, row: u64) -> Option<u64> {
     Shared.with_mutex(s.table) { mut t => if t.moved.get_view(row) is .Some(m) { .Some(m.to) } else { .None } }
