@@ -197,3 +197,26 @@ test "a follower that loses power while a file comes through the log goes on fro
     assert sweep.first_bad() == (0, false)
     assert sweep.passed()
 }
+
+/// The disk fills while pages are kept for a copy.
+fn keep_without_room() -> str needs { std.sim.Disk, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("/s")?
+        let file = std.sys.Fs.open("/s/x.db", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.write_at(file, 0, [0u8; 40960])?
+        let shelf = minidb.shelf.new("/s")
+        defer shelf.close()
+        shelf.begin("/s/x.db", 10)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 50_000 })
+        let pages = std.bytes.Bytes.new()
+        for n in 0..10u32 { pages.push_u32_le(n); pages.push_bytes([1u8; 4096]) }
+        shelf.keep("/s/x.db", file, pages.view_of())
+        let said = try { let _ = shelf.read(file)?; "read" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        "$said, ${std.sys.Fs.exists("/s/shelf.pages")?}"
+    } catch { std.sys.IoError { path, kind } => "$path $kind" }
+}
+
+test "a full disk ends the copy, and gives back what it took" {
+    provide { std.sim.SimDisk, std.sys.SimFs } { assert keep_without_room() == "a page could not be kept for the copy, false" }
+}

@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -654,6 +656,91 @@ func TestLeaderChangesDuringACopy(t *testing.T) {
 	}
 	a.kill()
 	same(t, b, c)
+}
+
+// smallDisk is a disk of its own, of so many megabytes.
+func smallDisk(t *testing.T, megabytes int) string {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		t.Skip("only macOS makes a disk without being root")
+	}
+	image, at := filepath.Join(t.TempDir(), "disk.dmg"), t.TempDir()
+	for _, args := range [][]string{
+		{"create", "-quiet", "-size", fmt.Sprintf("%dm", megabytes), "-fs", "HFS+", "-volname", "minidb-test", image},
+		{"attach", "-quiet", "-nobrowse", "-mountpoint", at, image},
+	} {
+		if out, err := exec.Command("hdiutil", args...).CombinedOutput(); err != nil {
+			t.Fatalf("hdiutil %v: %v %s", args, err, out)
+		}
+	}
+	t.Cleanup(func() { exec.Command("hdiutil", "detach", "-quiet", "-force", at).Run() })
+	return at
+}
+
+// The disk of the node that joins fills during the copy. Nothing else suffers, half a copy does not
+// stay there, and with more room it gets all of it.
+func TestFullDiskDuringACopy(t *testing.T) {
+	t.Parallel()
+	disk := smallDisk(t, 400)
+	ballast := filepath.Join(disk, "ballast")
+	if err := os.WriteFile(ballast, make([]byte, 340<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := worn(t)
+	token := tokenOf(t, a.folder)
+	end := busy(t, a)
+	b := start(t, filepath.Join(disk, "b"), "--join", token)
+	b.says(t, "alert: leader: "+filepath.Join(disk, "b", "copy"))
+	b.says(t, "alert ended: copy")
+	nodes(t, a, "1 leader in sync;2 follower away")
+	if _, err := os.Stat(filepath.Join(disk, "b", "copy", "x.db")); err == nil && !strings.Contains(events(t, b.folder), "\tcopied\t") {
+		t.Error("half a copy takes the room")
+	}
+	wants(t, a.on(t, "x"), "SELECT SUM(v) FROM t", 1000)
+	wants(t, b.on(t, "x"), "SELECT SUM(v) FROM t", 1000)
+	os.Remove(ballast)
+	b.says(t, "alert: copy: ")
+	for range 600 {
+		if strings.Contains(events(t, b.folder), "\tcopied\t") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	inSync(t, a)
+	end()
+	same(t, a, b)
+}
+
+// A node with commits that no one else has, and a leader of a version that cannot send a copy: it
+// says so and keeps what it has, until the leader is updated.
+func TestAskingAnOlderLeaderForACopy(t *testing.T) {
+	old := before(t)
+	if out, _ := exec.Command(old, "--help").CombinedOutput(); strings.Contains(string(out), "--drain") {
+		t.Skip("the program in MINIDB_BEFORE can send a copy")
+	}
+	t.Parallel()
+	a, b := oldPair(t, old)
+	b.kill()
+	happened(t, a.folder, "node 2 does not answer")
+	exec1(t, a, "main", "INSERT INTO t VALUES (1, 'only here')", "INSERT INTO t VALUES (2, 'only here')")
+	a.kill()
+	b = startWith(t, old, b.folder)
+	if out, err := exec.Command(old, b.folder, "--promote", "--sure").CombinedOutput(); err != nil {
+		t.Fatal(string(out))
+	}
+	nodes(t, b, "1 follower away;2 leader in sync")
+	a = restart(t, a)
+	happened(t, a.folder, "the program of the other node is too old for that")
+	a.kill()
+	wants(t, alone(t, a.folder).on(t, "main"), "SELECT COUNT(*) FROM t", 3)
+	a = restart(t, a)
+	b.kill()
+	b = restart(t, b)
+	nodes(t, b, secondLeads)
+	if found := asides(t, a.folder); len(found) != 1 {
+		t.Errorf("kept aside: %v", found)
+	}
+	bothHave(t, b, a, 1)
 }
 
 // A node that just started still goes through the log when it is in sync. It gets the lead only when

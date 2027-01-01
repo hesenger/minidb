@@ -21,15 +21,20 @@ const DONE: u64 = 35
 const COPIES: u64 = 5
 /// How long a message of a copy may take, in milliseconds: the disk of the other side may be busy.
 const SLOW: u64 = 30_000
-/// How long until the next try after one that failed.
+/// How long until the next try after one that failed. It doubles each time, up to the longest.
 const PAUSE: u64 = 3000
+const PAUSE_MOST: u64 = 60_000
+/// While clients write, the copy rests after each piece for so many times what the piece took, so that
+/// the disk and the network are mostly theirs, but never for longer than `REST_MOST` milliseconds.
+const YIELD: u64 = 3
+const REST_MOST: u64 = 100
 
 /// What a node is told when it cannot get one.
 fn too_old(why: str) -> minidb.store.Error { .Corrupt("$why; it needs a full copy, and the program of the other node is too old for that") }
 
 /// In the one that leads: sends everything to a node on which no commit counts.
 fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, node: u64, reason: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
     if c.is_needed(node) { fail minidb.link.Error.Refused("commits count on what it has, so it cannot begin again yet") }
     if !dbs.are_ready() { fail minidb.link.Error.Refused("it cannot make a copy before it serves") }
     let is_mine = c.state.with { mut s => if s.copying is .Some(_) { false } else { s.copying = .Some((node, 0, 0)); true } }
@@ -48,6 +53,7 @@ fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.
     head.push_str(reason)
     l.send(COPY, head.view_of(), SLOW)?
     let done: u64 = 0
+    let pace = Pace { entry: dbs.log.last(), since: clock() }
     for name in names {
         // One that was dropped meanwhile. The log says so.
         let frozen = dbs.freeze(name) catch { minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
@@ -61,6 +67,7 @@ fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.
                     if some.is_empty() { break }
                     if c.is_deposed() { fail minidb.link.Error.Refused("it does not lead any more") }
                     l.send(PAGES, some.view_of(), SLOW)?
+                    pace.yield(dbs)
                     done += some.len()
                     c.state.with { mut s => s.copying = .Some((node, done, std.num.max(total, done))) }
                 }
@@ -73,12 +80,27 @@ fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.
     while feed.next <= end {
         let .Some(batch) = dbs.log.read(mut feed, true)? else { break }
         l.send(LOG, batch.bytes.view_of(), SLOW)?
+        pace.yield(dbs)
     }
     l.send(DONE, numbers([feed.next - 1]).view_of(), SLOW)?
     let m = l.receive(SLOW)?
     if m.kind != HAVE || number_at(m, 0) != feed.next - 1 { fail minidb.link.Error.Refused("it did not say that it has the copy") }
     dbs.log.got(node, feed.next - 1)
     dbs.status.note("copied", "everything to node $node, ${done / 1_048_576} MB and the log from entry $from to ${feed.next - 1}")
+}
+
+struct Pace {
+    /// The last entry of the log, and the time, when the last piece was sent.
+    entry: u64
+    since: u64
+}
+
+fn Pace.yield(mut p: Pace, dbs: minidb.databases.Databases) needs { std.tasks.Tasks } {
+    let entry = dbs.log.last()
+    // One that no one writes to sends as fast as it can.
+    if entry != p.entry { let _ = nap(std.num.min((clock() - p.since + 1) * YIELD, REST_MOST)) }
+    p.entry = entry
+    p.since = clock()
 }
 
 fn copy_folder(folder: str) -> str { "$folder/copy" }
@@ -91,14 +113,44 @@ fn Cluster.take_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
     let counts = if c.plan() is .Some(p) { p.saved.state.in_sync.contains(p.node) } else { true }
     if counts { fail .Corrupt("the leader sends a full copy, and commits count on what is here") }
-    // If anything fails, not at once again.
-    c.state.with { mut s => s.rests = clock() + PAUSE }
+    // If anything fails, not at once again: what is wrong, such as a full disk, may take a while, and
+    // each try costs the leader something.
+    c.state.with { mut s => s.rests = clock() + std.num.min(PAUSE << std.num.min(s.tries, 10), PAUSE_MOST); s.tries += 1 }
+    try { c.receive_copy(dbs, mut l, first)? } catch {
+        std.sys.IoError { path, kind } => {
+            c.drop_copy(dbs)
+            fail std.sys.IoError { path: if path.is_empty() { copy_folder(c.folder) } else { move path }, kind }
+        }
+        e => { c.drop_copy(dbs); fail e }
+    }
+}
+
+/// Half a copy is of no use, and its room may be needed. One that this node already starts again to
+/// use stays.
+fn Cluster.drop_copy(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } {
+    if !c.is_deposed() { try { remove_copy(copy_folder(c.folder))? } catch { _ => {} } }
+    dbs.status.alert("copy", .None)
+}
+
+/// Removes a copy. First what says that it is whole, or a crash in the middle would leave a part that
+/// passes for all of it.
+fn remove_copy(copy: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(copy)? { return }
+    if std.sys.Fs.exists("$copy/whole")? {
+        std.sys.Fs.remove("$copy/whole")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(copy))?
+    }
+    std.sys.Fs.remove_tree(copy)?
+}
+
+fn Cluster.receive_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, first: minidb.link.Message)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
     let from = number_at(first, 0)
     let total = number_at(first, 1)
     let reason = std.bytes.Bytes.from_vec(first.body.view_range(std.num.min(16, first.body.len()), first.body.len()).to_vec()).to_str() ?? ""
     dbs.status.note("copying", "everything from node ${l.peer.node}, ${total / 1_048_576} MB: $reason")
     let to = copy_folder(c.folder)
-    if std.sys.Fs.exists(to)? { std.sys.Fs.remove_tree(to)? }
+    remove_copy(to)?
     std.sys.Fs.make_dir_all(to)?
     let files: u64 = 0
     let done: u64 = 0
@@ -187,10 +239,8 @@ pub fn use_copy(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, minid
             }
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$folder$part"))?
         }
-        std.sys.Fs.remove("$from/whole")?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(from))?
     }
-    std.sys.Fs.remove_tree(from)?
+    remove_copy(from)?
 }
 
 /// Moves the files of databases, or of the log, to a folder inside this one. Without one they go

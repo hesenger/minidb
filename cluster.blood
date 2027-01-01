@@ -113,6 +113,8 @@ struct State {
     lag: Map<u64, u64>
     /// This node does not call the leader until then.
     rests: u64
+    /// How many copies it began to get.
+    tries: u64
     /// Why it starts again.
     restarts: str
     /// Until when commits wait for a node that is almost there.
@@ -350,7 +352,7 @@ pub fn open(folder: str) -> Cluster needs { std.sys.Fs } fails { std.sys.IoError
     let plan = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
     Cluster {
         folder: folder.clone(),
-        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "", deposed: false, confirms: false, args: [], environment: std.sys.EnvMap.empty(), letting: 0, passed: 0, copying: .None, lag: Map.new(), rests: 0, restarts: "to follow the new leader", speaks: Map.new(), apart: 0 }),
+        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "", deposed: false, confirms: false, args: [], environment: std.sys.EnvMap.empty(), letting: 0, passed: 0, copying: .None, lag: Map.new(), rests: 0, tries: 0, restarts: "to follow the new leader", speaks: Map.new(), apart: 0 }),
     }
 }
 
@@ -1052,7 +1054,7 @@ pub fn Cluster.follow(c: Cluster, dbs: minidb.databases.Databases) needs { std.s
             _ => "the log cannot be written; start the server again"
         }
         failures += 1
-        if problem.is_empty() { failures = 0 } else if failures > 2 { dbs.status.alert("leader", .Some(move problem)) }
+        if problem.is_empty() { failures = 0 } else if failures > 2 || c.state.with({ mut s => s.tries > 0 }) { dbs.status.alert("leader", .Some(move problem)) }
     }
 }
 

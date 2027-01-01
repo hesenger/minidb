@@ -72,7 +72,13 @@ pub fn Shelf.keep(s: Shelf, path: str, data: std.os.Fd, pages: [u8]) needs { std
                 let _ = std.sys.Fs.write_at(beside, place, std.sys.Fs.read_exact_at(data, n * minidb.page.SIZE, minidb.page.SIZE)?.view_of())?
                 t.kept.insert(n, place)
             }
-        } catch { _ => t.failed = true }
+        } catch {
+            _ => {
+                // The disk may be full, and the log needs the room more.
+                t.failed = true
+                try { std.sys.Fs.remove(s.file)? } catch { _ => {} }
+            }
+        }
     }
 }
 
