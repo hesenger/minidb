@@ -94,3 +94,24 @@ func TestExpressions(t *testing.T) {
 	}
 	expect(t, c, "3", "SELECT COUNT(*) FROM customer")
 }
+
+// What is not supported is refused by its name when it is prepared, before anything is read.
+func TestQueryNotSupported(t *testing.T) {
+	c := shop(t)
+	for q, want := range map[string]string{
+		"SELECT id FROM sale WHERE customer IN (SELECT id FROM customer)": "subqueries are not supported",
+		"SELECT id FROM sale UNION SELECT id FROM customer":               "UNION is not supported",
+		"SELECT COUNT(DISTINCT customer) FROM sale":                       "count with DISTINCT is not supported",
+		"SELECT FORMAT(at, 'ddd') FROM sale":                              "FORMAT does not support the pattern ddd",
+	} {
+		if _, err := c.Prepare(ctx, "", q); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, and not %q", q, err, want)
+		}
+	}
+	expect(t, c, "3|<nil>", "SELECT @P0 + 1 AS n, CAST(NULL AS DATETIME) AS at", 2)
+	expect(t, c, "1|Ann|30.55|2026-02;2|Bob|-5|2026-02", `
+		SELECT TOP (@P2) c.id, c.name Customer, SUM(ISNULL(s.amount, 0)) AS [Sold],
+			CONCAT(YEAR(MAX(s.at)), '-', RIGHT('0' + CAST(MONTH(MAX(s.at)) AS VARCHAR(2)), 2))
+		FROM shop.customer c LEFT JOIN shop.sale s ON s.customer = c.id AND s.at >= @P0 AND s.at < DATEADD(dd, 1, @P1)
+		GROUP BY c.id, c.name HAVING COUNT(s.id) > 0 ORDER BY SUM(s.amount) DESC`, "2026-01-01", "2026-02-28", 5)
+}

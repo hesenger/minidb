@@ -58,7 +58,7 @@ This is not finished: when the first one fails, the second does not take its pla
 
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
 - `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
-- `SELECT` with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`
+- `SELECT`, also without `FROM`, with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `INSERT` and `SET` there are only plain values
 - `CASE`, `IIF`, `COALESCE`, `ISNULL`, `NULLIF`, `CAST`, `CONVERT` with the styles 103, 108 and 112, `ABS`
 - Texts: `+`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LEN`, `REPLACE`, `TRIM`, `LTRIM`, `RTRIM`, `UPPER`, `LOWER`, `CHARINDEX`, `CHAR`, `REPLICATE`, `TRANSLATE`

@@ -38,6 +38,7 @@ pub struct Query {
     pub distinct: bool
     /// Empty means `*`.
     pub outputs: Vec<Output>
+    /// An empty name when there is no `FROM`, which gives one row.
     pub from: Source
     pub joins: Vec<Join>
     pub conds: Option<Expr>
@@ -120,6 +121,9 @@ fn bad(msg: str) -> minidb.store.Error { .Sql(msg.clone()) }
 fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' || c >= 128 }
 fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
+/// The space that does not break a line, which comes with text copied from a page.
+fn is_wide_space(s: str, i: u64) -> bool { s.byte(i) == 0xC2 && i + 1 < s.len() && s.byte(i + 1) == 0xA0 }
+
 fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
     let out: Vec<Token> = []
     let i: u64 = 0
@@ -128,6 +132,8 @@ fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
         let start = i
         if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
             i += 1
+        } else if is_wide_space(s, i) {
+            i += 2
         } else if c == '-' && i + 1 < s.len() && s.byte(i + 1) == '-' {
             while i < s.len() && s.byte(i) != '\n' { i += 1 }
         } else if c == '/' && i + 1 < s.len() && s.byte(i + 1) == '*' {
@@ -159,7 +165,7 @@ fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
             if n == 0 || n > MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }
             out.push(.Param(n))
         } else if is_letter(c) && !((c | 32) == 'n' && i + 1 < s.len() && s.byte(i + 1) == '\'') {
-            while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
+            while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) && !is_wide_space(s, i) { i += 1 }
             out.push(.Word(s[start..i].clone()))
         } else if is_digit(c) {
             while i < s.len() && is_digit(s.byte(i)) { i += 1 }
@@ -386,6 +392,16 @@ fn Parser.output(mut p: Parser) -> Output fails { minidb.store.Error } {
     Output { item: move item, name: move name }
 }
 
+/// Whether what comes next can follow the columns of a `SELECT` without `FROM`.
+fn Parser.ends_select(p: Parser) -> bool {
+    match p.peek() {
+        .End => true
+        .Symbol(s) => s == ";"
+        .Word(s) => match std.text.ascii_lower_str(s) { "where" | "order" | "option" | "union" | "except" | "intersect" | "for" => true, _ => false }
+        _ => false
+    }
+}
+
 /// What follows `SELECT`.
 fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
     let distinct = p.take("distinct")
@@ -405,9 +421,11 @@ fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
             if !p.take(",") { break }
         }
     }
+    let from = Source { table: "", alias: "" }
     if p.take("into") { fail bad("SELECT INTO is not supported") }
-    p.expect("from")?
-    let from = p.source()?
+    if !p.take("from") {
+        if outputs.is_empty() || !p.ends_select() { p.expect("from")? }
+    } else { from = p.source()? }
     let joins = p.joins()?
     let conds = p.where_clause()?
     let group: Vec<Expr> = []
@@ -449,6 +467,7 @@ fn Parser.table(mut p: Parser) -> str fails { minidb.store.Error } {
 fn Parser.source(mut p: Parser) -> Source fails { minidb.store.Error } {
     if p.peek() == .Symbol("(") { fail bad("a subquery in FROM is not supported") }
     let table = p.table()?
+    if p.peek() == .Symbol("(") { fail bad("the function $table in FROM is not supported") }
     let alias = if p.take("as") || p.at_name() { p.name()? } else { table.clone() }
     if p.take("with") {
         p.expect("(")?
@@ -563,7 +582,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
         }
         return .Insert { table: move table, columns: move columns, rows: move rows }
     }
-    if p.take("with") { fail bad("WITH is not supported") }
+    for word in ["with", "exec", "execute", "declare", "if"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     if p.take("select") {
         return .Select(p.query()?)
     }

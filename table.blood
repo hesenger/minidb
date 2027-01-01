@@ -158,7 +158,8 @@ fn start_scan(db: minidb.store.Db, t: Table, move conds: minidb.filter.Filter, m
     Scan {
         gates: move gates, filter: move filter, keep: false, row: minidb.cells.new(t.columns, needed),
         page_no: 0, found: [], at: 0, next: t.first, own, added,
-        rows: if t.first == STATUS { db.status.rows(t.name)? } else { [] },
+        // Without a name it is the one row of a SELECT without FROM.
+        rows: if t.name.is_empty() { [minidb.row.encode([])] } else if t.first == STATUS { db.status.rows(t.name)? } else { [] },
     }
 }
 
@@ -244,7 +245,8 @@ fn Scan.count_page(mut s: Scan, page: [u8]) -> i64 {
 
 /// The tables of a query, and their columns side by side as one row.
 fn open_tables(db: minidb.store.Db, q: minidb.sql.Query) -> (Vec<Table>, Vec<minidb.filter.Source>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let tables: Vec<Table> = [open_table(db, q.from.table)?]
+    let first = if q.from.table.is_empty() { Table { name: "", columns: [], first: STATUS } } else { open_table(db, q.from.table)? }
+    let tables: Vec<Table> = [move first]
     let scope = scope_of(tables[0])
     scope[0].alias = q.from.alias.clone()
     let width = tables[0].columns.len()
