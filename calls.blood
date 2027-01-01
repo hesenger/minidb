@@ -1,0 +1,96 @@
+/// The functions: their names, what they take and what they give.
+namespace minidb.calls
+
+@derive(Copy, Eq)
+pub enum Function {
+    Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
+    CharIndex, Char, Replicate, Translate, Abs
+}
+
+/// The function with this name, in lower case, and the fewest and the most arguments it takes.
+pub fn named(name: str) -> Option<(Function, u64, u64)> {
+    .Some(match name {
+        "concat" => (Function.Concat, 2u64, 254u64)
+        "concat_ws" => (.ConcatWs, 3, 254)
+        "substring" => (.Substring, 3, 3)
+        "left" => (.Left, 2, 2)
+        "right" => (.Right, 2, 2)
+        "len" => (.Len, 1, 1)
+        "replace" => (.Replace, 3, 3)
+        "ltrim" => (.Ltrim, 1, 1)
+        "rtrim" => (.Rtrim, 1, 1)
+        "trim" => (.Trim, 1, 1)
+        "upper" => (.Upper, 1, 1)
+        "lower" => (.Lower, 1, 1)
+        "charindex" => (.CharIndex, 2, 3)
+        "char" => (.Char, 1, 1)
+        "replicate" => (.Replicate, 2, 2)
+        "translate" => (.Translate, 3, 3)
+        "abs" => (.Abs, 1, 1)
+        _ => return .None
+    })
+}
+
+/// The type that the argument `i` must have.
+pub fn wanted(f: Function, i: u64) -> minidb.sql.Type {
+    let number = match f {
+        .Substring | .Left | .Right | .Replicate => i > 0
+        .CharIndex => i == 2
+        .Char => true
+        _ => false
+    }
+    if number { .Int } else { .Text }
+}
+
+pub fn gives(f: Function) -> minidb.sql.Type { match f { .Len | .CharIndex => .Int, _ => .Text } }
+
+fn text(v: minidb.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
+
+fn int(v: minidb.row.Value) -> i64 { if v is .Int(n) { n } else { 0 } }
+
+/// A number of characters.
+fn count(v: minidb.row.Value) -> u64 fails { minidb.store.Error } {
+    if int(v) < 0 { fail .Sql("a length cannot be negative") }
+    int(v).to_u64()
+}
+
+/// What `f` gives for these arguments, which have the types it wants.
+pub fn run(f: Function, args: Vec<minidb.row.Value>) -> minidb.row.Value fails { minidb.store.Error } {
+    if f is .Concat | .ConcatWs { return joined(f, args) }
+    for a in args { if a is .Null { return .Null } }
+    let s = text(args[0])
+    match f {
+        .Substring => .Text(minidb.texts.slice(s, int(args[1]), count(args[2])?))
+        .Left => .Text(minidb.texts.left(s, count(args[1])?))
+        .Right => {
+            let n = count(args[1])?
+            let length = minidb.texts.length(s)
+            .Text(if n >= length { s } else { minidb.texts.slice(s, (length - n).to_i64() + 1, n) })
+        }
+        .Len => .Int(minidb.texts.length(minidb.texts.trimmed(s, false, true)).to_i64())
+        .Replace => { let what = text(args[1]); .Text(if what.is_empty() { s } else { s.replace(what, text(args[2])) }) }
+        .Ltrim => .Text(minidb.texts.trimmed(s, true, false))
+        .Rtrim => .Text(minidb.texts.trimmed(s, false, true))
+        .Trim => .Text(minidb.texts.trimmed(s, true, true))
+        .Upper => .Text(std.text.upper(s))
+        .Lower => .Text(std.text.lower(s))
+        .CharIndex => .Int(minidb.texts.place(s, text(args[1]), if args.len() == 3 { int(args[2]) } else { 1 }).to_i64())
+        .Char => minidb.texts.character(int(args[0]))?
+        .Replicate => if int(args[1]) < 0 { .Null } else { .Text(minidb.texts.repeated(s, int(args[1]).to_u64())) }
+        .Translate => .Text(minidb.texts.translated(s, text(args[1]), text(args[2]))?)
+        .Abs => match args[0] {
+            .Int(n) => if n < 0 { minidb.numbers.calculate(.Subtract, .Int(0), .Int(n), .Int)? } else { .Int(n) }
+            .Decimal { units, scale } => .Decimal { units: if units < 0 { -units } else { units }, scale }
+            _ => fail .Sql("${minidb.row.show(args[0])} is not a number")
+        }
+        _ => fail .Sql("this function is not ready")
+    }
+}
+
+/// `CONCAT` takes `NULL` as an empty text, and `CONCAT_WS` leaves it out, with its separator.
+fn joined(f: Function, args: Vec<minidb.row.Value>) -> minidb.row.Value {
+    if f is .Concat { return .Text(std.text.join([text(a) for a in args], "")) }
+    let parts: Vec<str> = []
+    for i in 1..args.len() { if !(args[i] is .Null) { parts.push(text(args[i])) } }
+    .Text(std.text.join(parts, text(args[0])))
+}

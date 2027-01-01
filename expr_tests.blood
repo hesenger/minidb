@@ -232,3 +232,29 @@ test "cast" {
         assert all(db, "SELECT CAST(? AS NVARCHAR(50)) FROM city WHERE id = 1", [.Text("x")]) == "x"
     }
 }
+
+// https://learn.microsoft.com/sql/t-sql/functions/string-functions-transact-sql, and the page of each
+test "functions on texts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer minidb.store.close(move db)
+        let cases: Vec<(str, str)> = [
+            // + gives NULL with a NULL, and CONCAT takes it as empty.
+            ("'a' + NULL", "NULL"), ("CONCAT('a', NULL, 1, '-', 2.50)", "a1-2.50"), ("CONCAT(NULL, NULL) + '|'", "|"), ("CONCAT_WS(', ', 'a', NULL, 'b', '')", "a, b, ")
+            ("LEN(' ab  ')", "3"), ("LEN('')", "0"), ("LEN('ção')", "3"), ("LEN(1234)", "4"), ("LEN(NULL)", "NULL")
+            ("SUBSTRING('abcdef', 2, 3)", "bcd"), ("SUBSTRING('abcdef', 5, 8000)", "ef"), ("SUBSTRING('abcdef', 0, 3)", "ab"), ("SUBSTRING('abcdef', -5, 3)", ""), ("SUBSTRING('abcdef', 7, 1)", ""), ("SUBSTRING('ação', 2, 2)", "çã"), ("SUBSTRING('a', 1, -1)", "error: a length cannot be negative"), ("SUBSTRING('abc', 9223372036854775807, 9223372036854775807)", ""), ("SUBSTRING('abc', 2, 9223372036854775807)", "bc"), ("SUBSTRING('abc', -9223372036854775807, 9223372036854775807)", "")
+            ("LEFT('ação', 3)", "açã"), ("LEFT('ab', 5)", "ab"), ("RIGHT('ação', 3)", "ção"), ("RIGHT('ab', 5)", "ab"), ("RIGHT('0' + CAST(7 AS VARCHAR(2)), 2)", "07"), ("LEFT('ab', -1)", "error: a length cannot be negative")
+            ("REPLACE('a.b.c', '.', '')", "abc"), ("REPLACE('abc', '', 'x')", "abc"), ("REPLACE('abc', 'b', NULL)", "NULL")
+            ("LTRIM('  a ') + '|'", "a |"), ("'|' + RTRIM('  a ') + '|'", "|  a|"), ("TRIM('  a ') + '|'", "a|"), ("UPPER('ação')", "AÇÃO"), ("LOWER('ÁB')", "áb")
+            ("CHARINDEX('c', 'ação c')", "6"), ("CHARINDEX('x', 'abc')", "0"), ("CHARINDEX('a', 'abca', 2)", "4"), ("CHARINDEX('', 'abc')", "0"), ("CHARINDEX('a', 'abca', -3)", "1"), ("CHARINDEX('a', 'abca', 99)", "0")
+            ("'a' + CHAR(13) + CHAR(10) + 'b'", "a\r\nb"), ("CHAR(233)", "é"), ("CHAR(256)", "NULL"), ("CHAR(130)", "error: CHAR(130) is not supported")
+            ("REPLICATE('ab', 3)", "ababab"), ("REPLICATE('a', -1)", "NULL"), ("LEN(REPLICATE('abc', 99999))", "8000"), ("TRANSLATE('a1b2', '12', '*-')", "a*b-"), ("TRANSLATE('a', 'ab', 'x')", "error: TRANSLATE needs as many characters as it replaces")
+            ("ABS(-2.50)", "2.50"), ("ABS(3)", "3"), ("ABS('x')", "error: ABS needs a number, not TEXT")
+            ("LEN('a', 'b')", "error: len with 2 arguments"), ("SOUNDEX('a')", "error: no function soundex")
+        ]
+        for c in cases { assert "${c.0} = ${one(db, c.0)}" == "${c.0} = ${c.1}" }
+        assert all(db, "SELECT id FROM customer WHERE LEFT(name, 1) = 'B' OR LEN(name) = 4") == "2;4"
+        assert all(db, "SELECT LEFT(name, 1) AS first, COUNT(*) FROM city GROUP BY LEFT(name, 1) ORDER BY first") == "B|1;L|1;P|1"
+        assert all(db, "SELECT c.id FROM customer c LEFT JOIN city t ON t.id = c.city WHERE CONCAT(t.name, c.name) LIKE '%o%'") == "1;2;4"
+    }
+}

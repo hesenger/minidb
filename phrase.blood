@@ -17,6 +17,7 @@ pub enum What {
     /// A condition and its value, as many times as needed, and then the value when none is true.
     /// Without that one it is `NULL`.
     Case
+    Call { f: minidb.calls.Function }
     /// The first argument that is not null. `Isnull` has two, and the type of the first one.
     Coalesce, Isnull
     /// To the type of the expression. `size` is the most characters of a text or the bits of an
@@ -189,7 +190,8 @@ fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
 /// What begins with a word: a column or a function.
 fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
     if p.take("case") { return p.cases()? }
-    if is_reserved(word) { fail p.fail_at("an expression") }
+    // LEFT and RIGHT are functions too.
+    if is_reserved(word) && !(p.tokens[p.at + 1] == .Symbol("(") && minidb.calls.named(std.text.ascii_lower_str(word)) is .Some(_)) { fail p.fail_at("an expression") }
     if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
     let name = p.name()?
     p.expect("(")?
@@ -214,6 +216,12 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
             }
         }
         _ => {}
+    }
+    if minidb.calls.named(name) is .Some(c) {
+        let args = p.exprs()?
+        p.expect(")")?
+        if args.len() < c.1 || args.len() > c.2 { fail bad("$name with ${args.len()} arguments") }
+        return expr(.Call(c.0), move args)
     }
     let total = total_named(name) ?? fail bad("no function $name")
     if total == .Count && p.take("*") {

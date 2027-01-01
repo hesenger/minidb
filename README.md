@@ -60,7 +60,8 @@ This is not finished: when the first one fails, the second does not take its pla
 - `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
 - `SELECT` with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `COUNT`, `SUM`, `MIN`, `MAX`, `ORDER BY`, `LIMIT`
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `INSERT` and `SET` there are only plain values
-- `CASE`, `IIF`, `COALESCE`, `ISNULL`, `NULLIF`, `CAST`
+- `CASE`, `IIF`, `COALESCE`, `ISNULL`, `NULLIF`, `CAST`, `ABS`
+- Texts: `+`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LEN`, `REPLACE`, `TRIM`, `LTRIM`, `RTRIM`, `UPPER`, `LOWER`, `CHARINDEX`, `CHAR`, `REPLICATE`, `TRANSLATE`
 - Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `DATETIME` (whole seconds without a time zone: a fraction is cut, towards the past), `TEXT`, and `PRIMARY KEY` on one column
 - Parameters `?` and `$1`
 
@@ -83,6 +84,7 @@ Not there yet: indexes, `ALTER TABLE`, users.
 - `keys.blood`: a cuckoo filter that tells most new primary keys without reading the table
 - `databases.blood`, `server.blood`, `queue.blood`, `wire.blood`: the server
 - `phrase.blood`, `expr.blood`: expressions, as they are read and as they are worked out. What is known before the first row is worked out once
+- `calls.blood`, `texts.blood`: the functions
 - `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
 - `sql.blood`, `plan.blood`, `filter.blood`, `report.blood`: the parser, what a `SELECT` has to do, `WHERE` and totals

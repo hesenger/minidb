@@ -26,6 +26,66 @@ pub fn length(s: str) -> u64 {
 
 pub fn left(s: str, n: u64) -> str { s[0..bytes_of(s, n)].clone() }
 
+/// `n` characters from the one at `start`, which can be before the first: those also count.
+/// https://learn.microsoft.com/sql/t-sql/functions/substring-transact-sql
+pub fn slice(s: str, start: i64, n: u64) -> str {
+    let last = (if n > s.len() && start > 0 { s.len().to_i64() } else { std.num.min(n, 1u64 << 62).to_i64() }) + std.num.min(start, s.len().to_i64() + 1) - 1
+    let first = std.num.max(start, 1)
+    if last < first { return "" }
+    let from = bytes_of(s, first.to_u64() - 1)
+    s[from..from + bytes_of(s[from..s.len()], (last - first + 1).to_u64())].clone()
+}
+
+/// Without the spaces, and only the spaces, at the sides that are asked for.
+pub fn trimmed(s: str, before: bool, after: bool) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while before && from < to && s.byte(from) == ' ' { from += 1 }
+    while after && to > from && s.byte(to - 1) == ' ' { to -= 1 }
+    s[from..to].clone()
+}
+
+/// Where `what` begins in `s`, looking from the character `start`, or 0 when it is not there.
+pub fn place(what: str, s: str, start: i64) -> u64 {
+    if what.is_empty() { return 0 }
+    let from = bytes_of(s, std.num.max(start, 1).to_u64() - 1)
+    let at = s.find_from(what, from) catch { NotFound { .. } => return 0 }
+    length(s[0..at]) + 1
+}
+
+/// The most that `REPLICATE` gives.
+const MOST: u64 = 8000
+
+pub fn repeated(s: str, n: u64) -> str {
+    let most = MOST / std.num.max(s.len(), 1)
+    if s.is_empty() || n <= most { return if s.is_empty() { "" } else { s.repeat(n) } }
+    left(s.repeat(most + 1), MOST)
+}
+
+/// The character of a code up to 255, or `NULL` past that.
+pub fn character(code: i64) -> minidb.row.Value fails { minidb.store.Error } {
+    if code < 0 || code > 255 { return .Null }
+    // Windows has other characters here.
+    if code >= 128 && code < 160 { fail .Sql("CHAR($code) is not supported") }
+    let b = std.bytes.Bytes.new()
+    if code < 128 { b.push_byte(code.to_u8()) } else { b.push_byte(0xC0u8 | (code / 64).to_u8()); b.push_byte(0x80u8 | (code % 64).to_u8()) }
+    .Text(b.to_str() catch { _ => fail .Sql("CHAR($code) is not supported") })
+}
+
+/// Each character of `from` becomes the one in the same place of `to`.
+pub fn translated(s: str, from: str, to: str) -> str fails { minidb.store.Error } {
+    if length(from) != length(to) { fail .Sql("TRANSLATE needs as many characters as it replaces") }
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let end = after(s, at)
+        let n = place(s[at..end], from, 1)
+        if n == 0 { out.push(s[at..end]) } else { out.push(slice(to, n.to_i64(), 1)) }
+        at = end
+    }
+    out
+}
+
 /// Whether all of `s` is as `pattern` says: `%` is any text, `_` any character, and `[a-c]` or `[^a-c]`
 /// one that is among them or not. Spaces that `s` has at its end besides are ignored.
 /// https://learn.microsoft.com/sql/t-sql/language-elements/like-transact-sql

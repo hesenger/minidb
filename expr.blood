@@ -86,6 +86,7 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
             make(.Negate, [move a], kind)
         }
         .Case => b.cases(e)?
+        .Call(f) => b.call(e, f)?
         .Coalesce => {
             let args = b.unified(e.args)?
             let kind = args[0].kind
@@ -163,6 +164,21 @@ fn Binder.unified(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Exp
     let kind: Option<minidb.sql.Type> = .None
     for i in 0..args.len() { if !is_plain_null(es[i]) { kind = .Some(if kind is .Some(k) { stronger(k, args[i].kind) } else { args[i].kind }) } }
     [converted(a.clone(), kind ?? a.kind) for a in args]
+}
+
+fn Binder.call(mut b: Binder, e: minidb.sql.Expr, f: minidb.calls.Function) -> minidb.sql.Expr fails { minidb.store.Error } {
+    if f is .Abs {
+        let a = b.value(e.args[0])?
+        if !minidb.numbers.is_number(a.kind) { fail .Sql("ABS needs a number, not ${minidb.sql.show_type(a.kind)}") }
+        let kind = a.kind
+        return make(.Call(f), [move a], kind)
+    }
+    let args: Vec<minidb.sql.Expr> = []
+    for i in 0..e.args.len() {
+        let kind = minidb.calls.wanted(f, i)
+        args.push(converted(b.param(e.args[i], kind)?, kind))
+    }
+    make(.Call(f), move args, minidb.calls.gives(f))
 }
 
 /// The conditions stay where they are and the values get one type.
@@ -374,6 +390,11 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
                 i += 2
             }
             if i < e.args.len() { value(e.args[i], row)? } else { .Null }
+        }
+        .Call(f) => {
+            let args: Vec<minidb.row.Value> = []
+            for a in e.args { args.push(value(a, row)?) }
+            minidb.calls.run(f, args)?
         }
         .Coalesce | .Isnull => {
             for a in e.args {
