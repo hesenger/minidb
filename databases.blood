@@ -423,6 +423,8 @@ pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, nam
 /// Gives the file of a new database its name. What may be beside it has nothing.
 fn finish(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for beside in [".new.log", ".new.pages", ".pages"] { if std.sys.Fs.exists("$path$beside")? { std.sys.Fs.remove("$path$beside")? } }
+    let indexes = minidb.store.index_path(path)
+    if std.sys.Fs.exists(indexes)? { std.sys.Fs.remove(indexes)? }
     std.sys.Fs.rename("${path}.new", path)?
     sync_folder(path)?
 }
@@ -430,6 +432,8 @@ fn finish(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 /// What is beside goes first: left alone, it would be brought into a new database of the same name.
 fn remove_files(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for beside in [".log", ".pages"] { if std.sys.Fs.exists("$path$beside")? { std.sys.Fs.remove("$path$beside")? } }
+    let indexes = minidb.store.index_path(path)
+    if std.sys.Fs.exists(indexes)? { std.sys.Fs.remove(indexes)? }
     if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
     sync_folder(path)?
 }

@@ -1,0 +1,134 @@
+/// The index file of a database, `NAME.idx`: pages of trees, which `minidb.tree` reads and changes.
+///
+/// It holds nothing that the data file does not, so one that is missing or in doubt is made again when
+/// the database opens. Its pages go through the same commits, memory and checkpoints as the data, with
+/// numbers from `INDEX` on.
+///
+/// The first page: `[crc u32]["IDX1"][version u32][pages u32][free u32][last commit u64][crc of the
+/// first page of the data u32]`. `free` is the first page of a list of pages that no tree uses:
+/// `[crc u32][next u32][count u32][page u32]..`
+namespace minidb.store
+
+/// Added to the numbers of the pages of this file.
+pub const INDEX: u64 = 1 << 31
+const INDEX_MAGIC: u64 = 0x3158_4449
+/// Changes with the layout of the pages and of the entries, and with how keys compare.
+const INDEX_VERSION: u64 = 1
+/// Numbers in a page of the list of free ones.
+const LISTED: u64 = (minidb.page.SIZE - 12) / 4
+
+/// Where the indexes of the database at `path` are.
+pub fn index_path(path: str) -> str { if path.ends_with(".db") { "${path[0..path.len() - 3]}.idx" } else { "${path}.idx" } }
+
+fn index_fd(path: str, wanted: bool) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wanted { .Some(std.sys.Fs.open(index_path(path), .ReadWriteCreate)?) } else { .None }
+}
+
+/// Opens the index file, and makes it again when it cannot be trusted. `saved` is the last commit in
+/// the data file.
+fn open_index(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let why = index_fault(db, saved)?
+    if why.is_empty() { return }
+    if db.index is .Some(fd) { std.sys.Fs.truncate(fd, 0)? }
+    db.pool.forget_from(INDEX)
+    let head = minidb.page.blank()
+    head.put_u32_le(4, INDEX_MAGIC.to_u32())
+    head.put_u32_le(8, INDEX_VERSION.to_u32())
+    head.put_u32_le(12, 1)
+    let _ = put(mut db, INDEX, move head, true)
+    show(mut db, saved)?
+    discard(mut db)
+    write_pages(mut db)?
+    db.rebuilt = move why
+}
+
+/// What is wrong with the index file, or empty. Reads all of it.
+fn index_fault(db: Db, saved: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Some(fd) = db.index else { return "" }
+    let size = std.sys.Fs.size(fd)?
+    if size == 0 { return "there was no file" }
+    if size < minidb.page.SIZE { return "the file was cut" }
+    let head = std.sys.Fs.read_exact_at(fd, 0, minidb.page.SIZE)?
+    let h = head.view_of()
+    if minidb.page.u32_at(h, 4) != INDEX_MAGIC { return "it is not an index file" }
+    if minidb.page.u32_at(h, 8) != INDEX_VERSION { return "it is of another version" }
+    if !minidb.page.is_sound(h) { return "the first page is damaged" }
+    let data = std.sys.Fs.read_exact_at(db.data, 0, 4)?
+    if std.bytes.load_u64_le(h, 20) != saved || minidb.page.u32_at(h, 28) != minidb.page.u32_at(data.view_of(), 0) { return "it does not belong to the data as it is" }
+    let pages = minidb.page.u32_at(h, 12)
+    if size < pages * minidb.page.SIZE { return "the file was cut" }
+    let at: u64 = 1
+    while at < pages {
+        let some = std.num.min(pages - at, 256)
+        let lot = std.sys.Fs.read_exact_at(fd, at * minidb.page.SIZE, some * minidb.page.SIZE)?
+        for i in 0..some {
+            if !minidb.page.is_sound(lot.view_range(i * minidb.page.SIZE, (i + 1) * minidb.page.SIZE)) { return "page ${at + i} is damaged" }
+        }
+        at += some
+    }
+    ""
+}
+
+/// Lends to `use` the statement's own copy of a page, to change it.
+pub fn edit<R>(mut db: Db, n: u64, use: |mut std.bytes.Bytes| -> R) -> R needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let i = own(mut db, n)?
+    use(mut db.changed[i].bytes)
+}
+
+/// Puts a page in the index file, where one is free or at the end, and answers its number.
+pub fn take_page(mut db: Db, move page: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let list = view(db, INDEX) { p => minidb.page.u32_at(p.view_of(), 16) }?
+    if list == 0 {
+        let n = index_end(mut db)?
+        keep_past(mut db, n + 1)?
+        let _ = put(mut db, n, move page, true)
+        return n
+    }
+    let count = view(db, list) { p => minidb.page.u32_at(p.view_of(), 8) }?
+    let n = list
+    if count > 0 {
+        n = edit(mut db, list) { mut p => p.put_u32_le(8, (count - 1).to_u32()); minidb.page.u32_at(p.view_of(), 8 + count * 4) }?
+    } else {
+        // A list with nothing left is itself a free page.
+        let next = view(db, list) { p => minidb.page.u32_at(p.view_of(), 4) }?
+        edit(mut db, INDEX) { mut p => p.put_u32_le(16, next.to_u32()) }?
+    }
+    if (try db.places.get(n)).ok() is .Some(i) { db.changed[i].bytes = move page } else { let _ = put(mut db, n, move page, false) }
+    n
+}
+
+/// Lets a page of the index file be used again. Who still reads it as it was finds the old version.
+pub fn give_page(mut db: Db, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let list = view(db, INDEX) { p => minidb.page.u32_at(p.view_of(), 16) }?
+    if list != 0 {
+        let noted = edit(mut db, list) { mut p =>
+            let count = minidb.page.u32_at(p.view_of(), 8)
+            if count == LISTED { return false }
+            p.put_u32_le(12 + count * 4, n.to_u32())
+            p.put_u32_le(8, (count + 1).to_u32())
+            true
+        }?
+        if noted { return }
+    }
+    let fresh = minidb.page.blank()
+    fresh.put_u32_le(4, list.to_u32())
+    edit(mut db, n) { mut p => p = fresh.clone() }?
+    edit(mut db, INDEX) { mut p => p.put_u32_le(16, n.to_u32()) }?
+}
+
+/// The number after the last page of the index file.
+pub fn index_end(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } { view(db, INDEX) { p => INDEX + minidb.page.u32_at(p.view_of(), 12) }? }
+
+/// Writes pages that no one can know of yet, from `n` on, past the end of the index file. They only
+/// count with `keep_past` and the commit it is part of.
+pub fn write_past(mut db: Db, n: u64, pages: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Some(fd) = db.index else { return }
+    let _ = std.sys.Fs.write_at(fd, (n - INDEX) * minidb.page.SIZE, pages)?
+    // A commit that failed may have left others with these numbers.
+    for i in 0..pages.len / minidb.page.SIZE { db.pool.lose(n + i) }
+}
+
+/// Makes `end` the new end of the index file.
+pub fn keep_past(mut db: Db, end: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    edit(mut db, INDEX) { mut p => p.put_u32_le(12, (end - INDEX).to_u32()) }?
+}

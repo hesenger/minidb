@@ -68,12 +68,15 @@ pub fn Pool.close(move p: Pool) {
 }
 
 /// Drops every page of this database, saved or not. No one may be reading it.
-pub fn Pool.forget(p: Pool) {
+pub fn Pool.forget(p: Pool) { p.forget_from(0) }
+
+/// The same from page `first` on.
+pub fn Pool.forget_from(p: Pool, first: u64) {
     for i in 0..SHARDS {
         Shared.with_mutex(p.shards[i]) { mut s =>
             let at: u64 = 0
             while at < s.frames.len() {
-                if s.frames[at].key >> 32 == p.owner { s.remove(at) } else { at += 1 }
+                if s.frames[at].key >> 32 == p.owner && s.frames[at].key & 0xffff_ffff >= first { s.remove(at) } else { at += 1 }
             }
         }
     }
@@ -190,6 +193,11 @@ pub fn Pool.drop_older(p: Pool, n: u64, since: u64) {
             }
         }
     }
+}
+
+/// Drops page `n`, which was written by other means and no one reads.
+pub fn Pool.lose(p: Pool, n: u64) {
+    Shared.with_mutex(p.shards[n % SHARDS]) { mut s => if (try s.places.get(p.key(n))).ok() is .Some(at) { s.remove(at) } }
 }
 
 /// Notes that the data file has the newest version of page `n`.

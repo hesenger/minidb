@@ -1,0 +1,119 @@
+/// A page of a tree: records in the order of their bytes.
+///
+/// `[crc u32][level u16][count u16][end u16][used u16][0 u32][slot 0][slot 1]..  free  ..[record][record]`
+///
+/// In a leaf, at level 0, a record is an entry. Above, it is the lowest entry under a child and the
+/// number of the child's page, in 4 bytes. The first child takes everything below the second, so what
+/// its record says of it does not count. `used` is what the records take, without their slots.
+namespace minidb.node
+
+const HEADER: u64 = 16
+const SLOT: u64 = 4
+/// What records and their slots can take.
+pub const ROOM: u64 = minidb.page.SIZE - HEADER
+/// The longest record. Two halves of a page with one more always fit in two pages.
+pub const MAX_RECORD: u64 = ROOM / 4 - SLOT
+
+fn u16_at(p: [u8], at: u64) -> u64 { std.bytes.load_u16_le(p, at).to_u64() }
+
+pub fn new(level: u64) -> std.bytes.Bytes {
+    let p = minidb.page.blank()
+    p.put_u16_le(4, level.to_u16())
+    p.put_u16_le(8, minidb.page.SIZE.to_u16())
+    p
+}
+
+pub fn level(p: [u8]) -> u64 { u16_at(p, 4) }
+pub fn count(p: [u8]) -> u64 { u16_at(p, 6) }
+/// What the records and their slots take.
+pub fn fill(p: [u8]) -> u64 { u16_at(p, 10) + count(p) * SLOT }
+
+@inline
+pub fn record(p: [u8], i: u64) -> [u8] {
+    let at = u16_at(p, HEADER + i * SLOT)
+    p[at..at + u16_at(p, HEADER + i * SLOT + 2)]
+}
+
+/// The lowest entry under child `i`.
+pub fn key(p: [u8], i: u64) -> [u8] {
+    let r = record(p, i)
+    r[0..r.len - 4]
+}
+
+pub fn child(p: [u8], i: u64) -> u64 {
+    let r = record(p, i)
+    std.bytes.load_u32_le(r, r.len - 4).to_u64()
+}
+
+/// The first entry of a leaf that is not before `wanted`, or `count`.
+pub fn lower(p: [u8], wanted: [u8]) -> u64 {
+    let low: u64 = 0
+    let high = count(p)
+    while low < high {
+        let middle = (low + high) / 2
+        if std.bytes.cmp(record(p, middle), wanted) is .Less { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The child where `wanted` belongs.
+pub fn towards(p: [u8], wanted: [u8]) -> u64 {
+    let low: u64 = 1
+    let high = count(p)
+    while low < high {
+        let middle = (low + high) / 2
+        if std.bytes.cmp(key(p, middle), wanted) is .Greater { high = middle } else { low = middle + 1 }
+    }
+    low - 1
+}
+
+/// Puts a record in place `i`, before the one there, or answers `false` when it does not fit.
+pub fn insert(mut p: std.bytes.Bytes, i: u64, bytes: [u8]) -> bool {
+    let n = count(p.view_of())
+    if fill(p.view_of()) + bytes.len + SLOT > ROOM { return false }
+    if u16_at(p.view_of(), 8) < HEADER + (n + 1) * SLOT + bytes.len { compact(mut p) }
+    let at = u16_at(p.view_of(), 8) - bytes.len
+    let _ = std.slice.copy_bytes(mut p.slice_mut(at, at + bytes.len), bytes)
+    let slot = HEADER + i * SLOT
+    p.copy_within(slot + SLOT, slot, (n - i) * SLOT)
+    p.put_u16_le(slot, at.to_u16())
+    p.put_u16_le(slot + 2, bytes.len.to_u16())
+    p.put_u16_le(6, (n + 1).to_u16())
+    p.put_u16_le(8, at.to_u16())
+    let used = u16_at(p.view_of(), 10)
+    p.put_u16_le(10, (used + bytes.len).to_u16())
+    true
+}
+
+pub fn remove(mut p: std.bytes.Bytes, i: u64) {
+    let n = count(p.view_of())
+    let slot = HEADER + i * SLOT
+    let size = u16_at(p.view_of(), slot + 2)
+    p.copy_within(slot, slot + SLOT, (n - i - 1) * SLOT)
+    p.put_u16_le(6, (n - 1).to_u16())
+    let used = u16_at(p.view_of(), 10)
+    p.put_u16_le(10, (used - size).to_u16())
+}
+
+/// Puts the records side by side, so that what was removed becomes free space.
+fn compact(mut p: std.bytes.Bytes) {
+    let old = p.clone()
+    let end = minidb.page.SIZE
+    for i in 0..count(old.view_of()) {
+        let r = record(old.view_of(), i)
+        end -= r.len
+        let _ = std.slice.copy_bytes(mut p.slice_mut(end, end + r.len), r)
+        p.put_u16_le(HEADER + i * SLOT, end.to_u16())
+    }
+    p.put_u16_le(8, end.to_u16())
+}
+
+/// The record of a child.
+pub fn of_child(lowest: [u8], page: u64) -> Vec<u8> {
+    let out = lowest.to_vec()
+    for shift in [0u32, 8, 16, 24] { out.push((page >> shift & 255).to_u8()) }
+    out
+}
+
+/// The shortest bytes that are after `a` and not after `b`.
+pub fn between(a: [u8], b: [u8]) -> [u8] { b[0..std.num.min(std.bytes.common_prefix_len(a, b) + 1, b.len)] }

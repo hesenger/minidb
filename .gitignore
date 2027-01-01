@@ -9,6 +9,8 @@
 /minidb
 *.db
 *.db.log
+*.idx
+*.db.pages
 !server_test/testdata/**
 /sim
 /arbiter/node_modules/

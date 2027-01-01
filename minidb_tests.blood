@@ -458,7 +458,7 @@ test "sorting in little memory answers the same" {
             for memory in [1u64, 5_000, 200_000, 400_000] { assert all(db, query, [], memory)? == want }
         }
         assert std.sys.Fs.exists("/t.db")?
-        assert std.sys.Fs.list("/")?.len() == 2
+        for e in std.sys.Fs.list("/")? { assert !e.name.contains("sort") }
     }
 }
 
