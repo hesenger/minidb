@@ -5,6 +5,10 @@ namespace minidb.calls
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
     CharIndex, Char, Replicate, Translate, Abs
+    DateAdd { part: minidb.dates.Part }
+    DateDiff { part: minidb.dates.Part }
+    DatePart { part: minidb.dates.Part }
+    DateFromParts
 }
 
 /// The function with this name, in lower case, and the fewest and the most arguments it takes.
@@ -27,26 +31,51 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "replicate" => (.Replicate, 2, 2)
         "translate" => (.Translate, 3, 3)
         "abs" => (.Abs, 1, 1)
+        "year" => (.DatePart(.Year), 1, 1)
+        "month" => (.DatePart(.Month), 1, 1)
+        "day" => (.DatePart(.Day), 1, 1)
+        "datefromparts" => (.DateFromParts, 3, 3)
         _ => return .None
     })
 }
 
-/// The type that the argument `i` must have.
+/// The ones whose first argument is a part of a date. Counts the others.
+pub fn named_with_part(name: str, part: minidb.dates.Part) -> Option<(Function, u64)> {
+    match name {
+        "dateadd" => .Some((.DateAdd(part), 2))
+        "datediff" => .Some((.DateDiff(part), 2))
+        "datepart" => .Some((.DatePart(part), 1))
+        _ => .None
+    }
+}
+
+/// Whether the argument `i` is a date, with or without time.
+pub fn wants_date(f: Function, i: u64) -> bool {
+    match f { .DateAdd(_) => i == 1, .DateDiff(_) | .DatePart(_) => true, _ => false }
+}
+
+/// The type that the argument `i` must have when it is not a date.
 pub fn wanted(f: Function, i: u64) -> minidb.sql.Type {
     let number = match f {
         .Substring | .Left | .Right | .Replicate => i > 0
         .CharIndex => i == 2
-        .Char => true
+        .Char | .DateFromParts | .DateAdd(_) => true
         _ => false
     }
     if number { .Int } else { .Text }
 }
 
-pub fn gives(f: Function) -> minidb.sql.Type { match f { .Len | .CharIndex => .Int, _ => .Text } }
+/// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
+pub fn gives(f: Function) -> minidb.sql.Type {
+    match f { .Len | .CharIndex | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, _ => .Text }
+}
 
 fn text(v: minidb.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
 
 fn int(v: minidb.row.Value) -> i64 { if v is .Int(n) { n } else { 0 } }
+
+/// In seconds, also for a date.
+fn moment(v: minidb.row.Value) -> i64 { match v { .DateTime(t) => t, .Date(days) => days * minidb.dates.DAY, _ => 0 } }
 
 /// A number of characters.
 fn count(v: minidb.row.Value) -> u64 fails { minidb.store.Error } {
@@ -83,6 +112,13 @@ pub fn run(f: Function, args: Vec<minidb.row.Value>) -> minidb.row.Value fails {
             .Decimal { units, scale } => .Decimal { units: if units < 0 { -units } else { units }, scale }
             _ => fail .Sql("${minidb.row.show(args[0])} is not a number")
         }
+        .DateAdd(part) => {
+            let t = minidb.dates.add(part, int(args[0]), moment(args[1])) ?? fail .Sql("DATEADD leaves the years 1 to 9999")
+            if args[1] is .Date(_) { .Date(minidb.dates.day_of(t)) } else { .DateTime(t) }
+        }
+        .DateDiff(part) => .Int(minidb.dates.between(part, moment(args[0]), moment(args[1])))
+        .DatePart(part) => .Int(minidb.dates.part_of(part, moment(args[0])))
+        .DateFromParts => .Date(minidb.dates.from_parts(int(args[0]), int(args[1]), int(args[2])) ?? fail .Sql("there is no date ${int(args[0])}-${int(args[1])}-${int(args[2])}"))
         _ => fail .Sql("this function is not ready")
     }
 }

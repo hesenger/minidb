@@ -175,10 +175,24 @@ fn Binder.call(mut b: Binder, e: minidb.sql.Expr, f: minidb.calls.Function) -> m
     }
     let args: Vec<minidb.sql.Expr> = []
     for i in 0..e.args.len() {
+        if minidb.calls.wants_date(f, i) { args.push(b.moment(e.args[i])?); continue }
         let kind = minidb.calls.wanted(f, i)
         args.push(converted(b.param(e.args[i], kind)?, kind))
     }
+    if f is .DateAdd(part) {
+        let kind = args[1].kind
+        if kind is .Date && part is .Hour | .Minute | .Second { fail .Sql("DATEADD cannot add hours, minutes or seconds to a DATE; use CAST(.. AS DATETIME)") }
+        return make(.Call(f), move args, kind)
+    }
     make(.Call(f), move args, minidb.calls.gives(f))
+}
+
+/// A date, with or without time. A text is one with time.
+fn Binder.moment(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+    let a = b.param(e, .DateTime)?
+    if a.kind is .Date | .DateTime { return a }
+    if !(a.kind is .Text) && !is_plain_null(e) { fail .Sql("expected a date, found ${minidb.sql.show_type(a.kind)}") }
+    converted(move a, .DateTime)
 }
 
 /// The conditions stay where they are and the values get one type.

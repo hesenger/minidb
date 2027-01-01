@@ -144,7 +144,8 @@ fn finish(mut c: Client, dbs: minidb.databases.Databases, mut db: minidb.store.D
 fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, p: Portal, described: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Gone } {
     if minidb.sql.is_blank(p.text)? { minidb.wire.push_empty(mut c.output, 'I'); return }
-    let stmt = minidb.sql.parse(p.text, p.params)?
+    let now = minidb.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
+    let stmt = minidb.sql.parse(p.text, p.params, now)?
     if c.state == 'E' && !(stmt is .Commit | .Rollback) {
         fail minidb.databases.Refused { code: "25P02", msg: "the transaction failed; it only accepts ROLLBACK" }
     }

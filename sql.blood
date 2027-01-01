@@ -99,12 +99,14 @@ struct Parser {
     /// Where the value being read goes.
     place: Place
     slots: Vec<Slot>
+    /// What `GETDATE()` gives, the same in all of the statement.
+    now: i64
     /// Levels of the expression being read.
     depth: u64
 }
 
-fn Parser.new(text: str, params: Vec<minidb.row.Value>, preparing: bool) -> Parser fails { minidb.store.Error } {
-    Parser { tokens: tokenize(text)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], depth: 0 }
+fn Parser.new(text: str, params: Vec<minidb.row.Value>, preparing: bool, now: i64 = 0) -> Parser fails { minidb.store.Error } {
+    Parser { tokens: tokenize(text)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0 }
 }
 
 fn bad(msg: str) -> minidb.store.Error { .Sql(msg.clone()) }
@@ -495,8 +497,9 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
     fail p.fail_at("CREATE, DROP, INSERT, SELECT, UPDATE or DELETE")
 }
 
-pub fn parse(text: str, params: Vec<minidb.row.Value> = []) -> Stmt fails { minidb.store.Error } {
-    let p = Parser.new(text, params, false)?
+/// `now` is in seconds since 1970, for `GETDATE()`.
+pub fn parse(text: str, params: Vec<minidb.row.Value> = [], now: i64 = 0) -> Stmt fails { minidb.store.Error } {
+    let p = Parser.new(text, params, false, now)?
     let stmt = p.whole()?
     if p.highest < p.params.len() { fail bad("too many parameters") }
     stmt

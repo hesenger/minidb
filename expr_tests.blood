@@ -258,3 +258,35 @@ test "functions on texts" {
         assert all(db, "SELECT c.id FROM customer c LEFT JOIN city t ON t.id = c.city WHERE CONCAT(t.name, c.name) LIKE '%o%'") == "1;2;4"
     }
 }
+
+// https://learn.microsoft.com/sql/t-sql/functions/date-and-time-data-types-and-functions-transact-sql
+test "functions on dates" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer minidb.store.close(move db)
+        let cases: Vec<(str, str)> = [
+            // The type is the one of the date, and a text is a DATETIME.
+            ("DATEADD(month, 1, '20240830')", "2024-09-30 00:00:00"), ("DATEADD(month, 1, '2024-08-31')", "2024-09-30 00:00:00"), ("DATEADD(dd, 1, CAST('2024-02-28' AS DATE))", "2024-02-29")
+            ("DATEADD(year, 1, CAST('2024-02-29' AS DATE))", "2025-02-28"), ("DATEADD(mm, -13, CAST('2024-03-31' AS DATE))", "2023-02-28"), ("DATEADD(hh, -3, '2024-01-01 02:30:15')", "2023-12-31 23:30:15"), ("DATEADD(DAY, 2.9, '2024-01-01')", "2024-01-03 00:00:00")
+            ("DATEADD(hour, 1, CAST('2024-01-01' AS DATE))", "error: DATEADD cannot add hours, minutes or seconds to a DATE; use CAST(.. AS DATETIME)"), ("DATEADD(year, 2147483647, '20240731')", "error: DATEADD leaves the years 1 to 9999"), ("DATEADD(second, -9223372036854775807, '20240731')", "error: DATEADD leaves the years 1 to 9999"), ("DATEADD(day, 1, '9999-12-31')", "error: DATEADD leaves the years 1 to 9999"), ("DATEADD(day, NULL, '9999-12-31')", "NULL"), ("DATEADD(day, 1, NULL)", "NULL")
+            ("DATEADD(week, 1, '2024-01-01')", "error: dateadd does not support week"), ("DATEADD(day, 1, 5)", "error: expected a date, found INT")
+            // It counts the limits that are crossed.
+            ("DATEDIFF(year, '2005-12-31 23:59:59', '2006-01-01 00:00:00')", "1"), ("DATEDIFF(month, '2005-12-31 23:59:59', '2006-01-01 00:00:00')", "1"), ("DATEDIFF(day, '2005-12-31 23:59:59', '2006-01-01 00:00:00')", "1"), ("DATEDIFF(hour, '2005-12-31 23:59:59', '2006-01-01 00:00:00')", "1"), ("DATEDIFF(minute, '2005-12-31 23:59:59', '2006-01-01 00:00:00')", "1"), ("DATEDIFF(second, '2005-12-31 23:59:59', '2006-01-01 00:00:00')", "1")
+            ("DATEDIFF(month, '2026-01-01', '2026-01-31')", "0"), ("DATEDIFF(dd, '2026-03-01', '2024-03-01')", "-730"), ("DATEDIFF(day, '1969-12-31 12:00', '1970-01-01')", "1")
+            ("DATEPART(year, '1969-07-20 20:17:40')", "1969"), ("DATEPART(hh, '1969-07-20 20:17:40')", "20"), ("DATEPART(n, '1969-07-20 20:17:40')", "17"), ("DATEPART(ss, '1969-07-20 20:17:40')", "40"), ("MONTH('2026-12-31')", "12"), ("DAY('2026-12-31')", "31"), ("YEAR(NULL)", "NULL")
+            ("DATEFROMPARTS(2024, 2, 29)", "2024-02-29"), ("DATEFROMPARTS(2023, 2, 29)", "error: there is no date 2023-2-29"), ("DATEADD(MONTH, 1, DATEFROMPARTS(YEAR('2026-12-25'), MONTH('2026-12-25'), 1))", "2027-01-01")
+        ]
+        for c in cases { assert "${c.0} = ${one(db, c.0)}" == "${c.0} = ${c.1}" }
+        assert all(db, "SELECT id FROM sale WHERE at < DATEADD(dd, 1, ?)", [.Text("2026-01-31")]) == "1;5"
+        assert all(db, "SELECT id FROM sale WHERE YEAR(at) = 2026 AND MONTH(at) = 2") == "2;3"
+        assert all(db, "SELECT YEAR(at), MONTH(at), COUNT(*) FROM sale GROUP BY YEAR(at), MONTH(at) ORDER BY YEAR(at), MONTH(at) DESC") == "NULL|NULL|1;2024|2|1;2026|2|2;2026|1|1"
+        assert all(db, "SELECT id FROM customer WHERE DATEDIFF(year, since, '2024-06-01') >= 3") == "1;2"
+        // 1769904000 is 2026-02-01 00:00:00.
+        let now = minidb.sql.parse("SELECT id, GETDATE() FROM sale WHERE at >= DATEADD(hh, -1, GETUTCDATE()) AND at <= GETDATE()", [], 1_769_904_000)?
+        let rows = minidb.select(db, now)?
+        defer rows.close()
+        assert rows.next(db)? == .Some([.Int(1), .DateTime(1_769_904_000)])
+        assert rows.next(db)? == .Some([.Int(2), .DateTime(1_769_904_000)])
+        assert rows.next(db)? is .None
+    }
+}

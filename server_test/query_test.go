@@ -85,6 +85,8 @@ func TestExpressions(t *testing.T) {
 	expect(t, c, "1;2;3;4", "SELECT id FROM sale WHERE ($1 = 0 OR customer = $1)", 0)
 	day := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	expect(t, c, "1;2", "SELECT id FROM sale WHERE at BETWEEN $1 AND $2", day.AddDate(0, 0, -1), day)
+	expect(t, c, "1;2", "SELECT id FROM sale WHERE at < DATEADD(day, $1, $2)", 1, day)
+	expect(t, c, "4", "SELECT COUNT(*) FROM sale WHERE ABS(DATEDIFF(minute, $1, GETDATE())) <= 1", time.Now().UTC())
 	// The server goes on after a failure while it answers.
 	if _, err := c.Exec(ctx, "SELECT 1 / units FROM sale"); code(err) != "42000" {
 		t.Errorf("division by zero: %v", err)

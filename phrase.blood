@@ -217,6 +217,20 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
         }
         _ => {}
     }
+    if name == "getdate" || name == "getutcdate" {
+        p.expect(")")?
+        return expr(.Value(.DateTime(p.now)), [])
+    }
+    if name == "dateadd" || name == "datediff" || name == "datepart" {
+        let word = p.name()?
+        let part = minidb.dates.part_named(word) ?? fail bad("$name does not support $word")
+        p.expect(",")?
+        let args = p.exprs()?
+        p.expect(")")?
+        let .Some(c) = minidb.calls.named_with_part(name, part) else { fail bad("no function $name") }
+        if args.len() != c.1 { fail bad("$name with ${args.len() + 1} arguments") }
+        return expr(.Call(c.0), move args)
+    }
     if minidb.calls.named(name) is .Some(c) {
         let args = p.exprs()?
         p.expect(")")?

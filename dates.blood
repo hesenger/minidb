@@ -74,6 +74,75 @@ pub fn parse(s: str) -> Option<i64> {
     .Some(read.0 * DAY + hour * 3600 + minute * 60 + second)
 }
 
+@derive(Copy, Eq)
+pub enum Part { Year, Month, Day, Hour, Minute, Second }
+
+/// With the short names of SQL Server.
+pub fn part_named(name: str) -> Option<Part> {
+    .Some(match name {
+        "year" | "yy" | "yyyy" => Part.Year
+        "month" | "mm" | "m" => .Month
+        "day" | "dd" | "d" => .Day
+        "hour" | "hh" => .Hour
+        "minute" | "mi" | "n" => .Minute
+        "second" | "ss" | "s" => .Second
+        _ => return .None
+    })
+}
+
+/// How many whole units of this part there are until `t`, counted from the same moment for all. The
+/// month is the one of the year 0.
+fn count_to(part: Part, t: i64) -> i64 {
+    let date = std.time.civil_from_days(day_of(t))
+    match part {
+        .Year => date.year.to_i64()
+        .Month => date.year.to_i64() * 12 + date.month.to_i64() - 1
+        .Day => day_of(t)
+        .Hour => floor(t, 3600)
+        .Minute => floor(t, 60)
+        .Second => t
+    }
+}
+
+/// The part itself: 1 to 12 for the month, 0 to 23 for the hour.
+pub fn part_of(part: Part, t: i64) -> i64 {
+    match part {
+        .Year => count_to(.Year, t)
+        .Month => count_to(.Month, t) % 12 + 1
+        .Day => std.time.civil_from_days(day_of(t)).day.to_i64()
+        .Hour => (t - day_of(t) * DAY) / 3600
+        .Minute => (t - day_of(t) * DAY) / 60 % 60
+        .Second => (t - day_of(t) * DAY) % 60
+    }
+}
+
+/// How many times this part changes between two moments: 1 year from December 31 to January 1.
+/// https://learn.microsoft.com/sql/t-sql/functions/datediff-transact-sql
+pub fn between(part: Part, from: i64, to: i64) -> i64 { count_to(part, to) - count_to(part, from) }
+
+/// `n` years, months.. later. A day that the month does not have becomes its last one.
+/// https://learn.microsoft.com/sql/t-sql/functions/dateadd-transact-sql
+pub fn add(part: Part, n: i64, t: i64) -> Option<i64> {
+    // More than this leaves the years 1 to 9999 whatever the part.
+    let most = (LAST - FIRST + 1) * DAY
+    if n > most || n < -most { return .None }
+    let out = match part {
+        .Year | .Month => {
+            let months = count_to(.Month, t) + n * (if part is .Year { 12 } else { 1 })
+            let year = floor(months, 12)
+            if year < 1 || year > 9999 { return .None }
+            let m = std.time.Month((months - year * 12 + 1).to_u8())
+            let day = std.num.min(part_of(.Day, t), std.time.days_in_month(year.to_i32(), m).to_i64())
+            (from_parts(year, months - year * 12 + 1, day) ?? 0) * DAY + t - day_of(t) * DAY
+        }
+        .Day => if n > LAST - FIRST || n < FIRST - LAST { return .None } else { t + n * DAY }
+        .Hour => if n > most / 3600 || n < -most / 3600 { return .None } else { t + n * 3600 }
+        .Minute => if n > most / 60 || n < -most / 60 { return .None } else { t + n * 60 }
+        .Second => t + n
+    }
+    if is_day(day_of(out)) { .Some(out) } else { .None }
+}
+
 pub fn show_day(days: i64) -> str { std.time.format_date(std.time.civil_from_days(days)) }
 
 /// `n` with zeros before it.
