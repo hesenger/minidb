@@ -68,6 +68,8 @@ pub enum Stmt {
 @derive(Eq)
 enum Token {
     Word { s: str }
+    /// A name in brackets, which is never a word of SQL.
+    Name { s: str }
     Number { s: str }
     Text { s: str }
     Symbol { s: str }
@@ -114,7 +116,8 @@ fn Parser.new(text: str, params: Vec<minidb.row.Value>, preparing: bool, now: i6
 
 fn bad(msg: str) -> minidb.store.Error { .Sql(msg.clone()) }
 
-fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' }
+/// Or a part of one that is not ASCII.
+fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' || c >= 128 }
 fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
@@ -127,13 +130,35 @@ fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
             i += 1
         } else if c == '-' && i + 1 < s.len() && s.byte(i + 1) == '-' {
             while i < s.len() && s.byte(i) != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < s.len() && s.byte(i + 1) == '*' {
+            // One can be inside another.
+            let open: u64 = 0
+            while true {
+                if i + 1 >= s.len() { fail bad("unclosed comment") }
+                let (a, b) = (s.byte(i), s.byte(i + 1))
+                if a == '/' && b == '*' { open += 1; i += 2 } else if a == '*' && b == '/' { open -= 1; i += 2 } else { i += 1 }
+                if open == 0 { break }
+            }
+        } else if c == '[' {
+            let end = s.find_from("]", i) catch { NotFound { .. } => fail bad("unclosed [ at byte $i") }
+            if end == i + 1 { fail bad("a name is empty at byte $i") }
+            out.push(.Name(s[i + 1..end].clone()))
+            i = end + 1
+        } else if c == '@' {
+            // @P0 is the first parameter.
+            i += 1
+            while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
+            let digits = if i > start + 2 && (s.byte(start + 1) | 32) == 'p' { s[start + 2..i].clone() } else { "" }
+            let n = std.num.parse_u64(digits) catch { _ => fail bad("no parameter ${s[start..i]}; they are @P0, @P1..") }
+            if n >= MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }
+            out.push(.Param(n + 1))
         } else if c == '$' {
             i += 1
             while i < s.len() && is_digit(s.byte(i)) { i += 1 }
             let n = std.num.parse_u64(s[start + 1..i]) catch { _ => fail bad("bad parameter at byte $start") }
             if n == 0 || n > MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }
             out.push(.Param(n))
-        } else if is_letter(c) {
+        } else if is_letter(c) && !((c | 32) == 'n' && i + 1 < s.len() && s.byte(i + 1) == '\'') {
             while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
             out.push(.Word(s[start..i].clone()))
         } else if is_digit(c) {
@@ -145,9 +170,10 @@ fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
             // `1e5`, or a name that begins with a digit.
             if i < s.len() && is_letter(s.byte(i)) { fail bad("unexpected character at byte $i") }
             out.push(.Number(s[start..i].clone()))
-        } else if c == '\'' {
+        } else if c == '\'' || (c | 32) == 'n' {
+            // N'..' is the same as '..'.
             let text = ""
-            i += 1
+            i += if c == '\'' { 1 } else { 2 }
             while true {
                 let end = s.find_from("'", i) catch { NotFound { .. } => fail bad("unclosed text") }
                 text.push(s[i..end])
@@ -157,7 +183,6 @@ fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
             }
             out.push(.Text(move text))
         } else {
-            if c >= 128 { fail bad("unexpected character at byte $i") }
             let two = if i + 1 < s.len() && s.is_char_boundary(i + 2) { s[i..i + 2].clone() } else { "" }
             if two == "<=" || two == ">=" || two == "<>" || two == "!=" {
                 out.push(.Symbol(move two))
@@ -175,6 +200,7 @@ fn tokenize(s: str) -> Vec<Token> fails { minidb.store.Error } {
 fn Token.show(t: Token) -> str {
     match t {
         .Word(s) => s.clone()
+        .Name(s) => "[$s]"
         .Number(s) => s.clone()
         .Text(s) => "'$s'"
         .Symbol(s) => s.clone()
@@ -207,7 +233,7 @@ fn Parser.expect(mut p: Parser, word: str) fails { minidb.store.Error } {
 
 /// Names are case-insensitive and kept in lower case.
 fn Parser.name(mut p: Parser) -> str fails { minidb.store.Error } {
-    if p.peek() is .Word(s) {
+    if p.peek() is .Word(s) | .Name(s) {
         p.at += 1
         return std.text.ascii_lower_str(s)
     }
@@ -343,7 +369,14 @@ fn Parser.exprs(mut p: Parser) -> Vec<Expr> fails { minidb.store.Error } {
 
 fn Parser.output(mut p: Parser) -> Output fails { minidb.store.Error } {
     let item = p.expr()?
-    let name = if p.take("as") { p.name()? } else {
+    let named = p.take("as")
+    if p.peek() is .Text(s) {
+        // 'x' as a title, but not where an operator is missing.
+        if !named { fail p.fail_at("a name after AS") }
+        p.at += 1
+        return Output { item: move item, name: std.text.ascii_lower_str(s) }
+    }
+    let name = if named || p.at_name() { p.name()? } else {
         match item.what {
             .Name(c) => c.name.clone()
             .Total(total) => match total { .Count => "count", .Sum => "sum", .Min => "min", .Max => "max" }
@@ -372,6 +405,7 @@ fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
             if !p.take(",") { break }
         }
     }
+    if p.take("into") { fail bad("SELECT INTO is not supported") }
     p.expect("from")?
     let from = p.source()?
     let joins = p.joins()?
@@ -394,6 +428,7 @@ fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
         }
     }
     if limit is .None && p.take("limit") { limit = .Some(p.expr()?) }
+    p.options()?
     Query { distinct, outputs: move outputs, from: move from, joins: move joins, conds: move conds, group: move group, having: move having, order: move order, limit: move limit }
 }
 
@@ -401,18 +436,62 @@ fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { minidb.store.Error
     if p.take("where") { .Some(p.expr()?) } else { .None }
 }
 
-/// `table [[AS] alias]`.
+/// Whether a name comes next, and not a word of SQL.
+fn Parser.at_name(p: Parser) -> bool { match p.peek() { .Word(s) => !is_reserved(s), .Name(_) => true, _ => false } }
+
+/// The name of a table. A database has no schemas: in `x.table`, the `x` is read and ignored.
+fn Parser.table(mut p: Parser) -> str fails { minidb.store.Error } {
+    let name = p.name()?
+    if p.take(".") { p.name()? } else { name }
+}
+
+/// `table [[AS] alias] [WITH (hint, ..)]`.
 fn Parser.source(mut p: Parser) -> Source fails { minidb.store.Error } {
-    let table = p.name()?
-    let plain = match p.peek() { .Word(s) => is_reserved(s), _ => true }
-    let named = p.take("as")
-    let alias = if named || !plain { p.name()? } else { table.clone() }
+    if p.peek() == .Symbol("(") { fail bad("a subquery in FROM is not supported") }
+    let table = p.table()?
+    let alias = if p.take("as") || p.at_name() { p.name()? } else { table.clone() }
+    if p.take("with") {
+        p.expect("(")?
+        while true { p.hint()?; if !p.take(",") { break } }
+        p.expect(")")?
+    }
     Source { table: move table, alias: move alias }
+}
+
+/// A hint about how to read a table, when it does not change what is answered.
+fn Parser.hint(mut p: Parser) fails { minidb.store.Error } {
+    let name = p.name()?
+    match name {
+        "nolock" | "readuncommitted" | "readcommitted" | "rowlock" | "paglock" | "forcescan" => {}
+        "index" | "forceseek" => if p.take("(") {
+            // The names of an index and its columns.
+            let open: u64 = 1
+            while open > 0 {
+                if p.peek() is .End { fail p.fail_at(")") }
+                if p.peek() == .Symbol("(") { open += 1 } else if p.peek() == .Symbol(")") { open -= 1 }
+                p.at += 1
+            }
+        }
+        _ => fail bad("the hint $name is not supported")
+    }
+}
+
+/// `OPTION (..)`, with what does not change the answer.
+fn Parser.options(mut p: Parser) fails { minidb.store.Error } {
+    if !p.take("option") { return }
+    p.expect("(")?
+    while true {
+        if p.take("maxdop") { let _ = p.size()? } else if !p.take("recompile") { fail p.fail_at("RECOMPILE or MAXDOP") }
+        if !p.take(",") { break }
+    }
+    p.expect(")")?
 }
 
 fn Parser.joins(mut p: Parser) -> Vec<Join> fails { minidb.store.Error } {
     let out: Vec<Join> = []
     while true {
+        for word in ["right", "full", "cross", "outer"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} ${std.text.ascii_upper_str(p.peek().show())} is not supported") } }
+        if p.peek() == .Symbol(",") { fail bad("FROM with a comma is not supported; use JOIN") }
         let left = p.take("left")
         if left { let _ = p.take("outer"); p.expect("join")? }
         else if p.take("inner") { p.expect("join")? }
@@ -458,7 +537,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
             return .CreateDatabase { name: move name, from: .Some(from.clone()) }
         }
         p.expect("table")?
-        let table = p.name()?
+        let table = p.table()?
         p.expect("(")?
         let columns = p.columns()?
         p.expect(")")?
@@ -470,7 +549,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
     }
     if p.take("insert") {
         p.expect("into")?
-        let table = p.name()?
+        let table = p.table()?
         let columns: Vec<str> = []
         if p.take("(") {
             columns = p.names()?
@@ -484,11 +563,12 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
         }
         return .Insert { table: move table, columns: move columns, rows: move rows }
     }
+    if p.take("with") { fail bad("WITH is not supported") }
     if p.take("select") {
         return .Select(p.query()?)
     }
     if p.take("update") {
-        let table = p.name()?
+        let table = p.table()?
         p.expect("set")?
         let sets: Vec<Assign> = []
         while true {
@@ -504,7 +584,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
     }
     if p.take("delete") {
         p.expect("from")?
-        let table = p.name()?
+        let table = p.table()?
         let conds = p.where_clause()?
         return .Delete { table: move table, conds: move conds }
     }
@@ -534,7 +614,8 @@ pub fn is_blank(text: str) -> bool fails { minidb.store.Error } {
 
 fn Parser.whole(mut p: Parser) -> Stmt fails { minidb.store.Error } {
     let stmt = p.statement()?
-    let _ = p.take(";")
+    for word in ["union", "except", "intersect", "for", "offset", "over"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    while p.take(";") {}
     if p.peek() != .End { fail p.fail_at("end of statement") }
     stmt
 }

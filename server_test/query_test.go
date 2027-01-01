@@ -83,6 +83,7 @@ func TestExpressions(t *testing.T) {
 	c := shop(t)
 	expect(t, c, "1|20.00|7;2|41.10|<nil>", "SELECT id, amount * 2, units + $1 FROM sale WHERE ($2 = 0 OR customer = $2) ORDER BY id", 4, 1)
 	expect(t, c, "1;2;3;4", "SELECT id FROM sale WHERE ($1 = 0 OR customer = $1)", 0)
+	expect(t, c, "1;3", "SELECT [s].id AS [The sale] FROM shop.sale s WITH (NOLOCK) WHERE (@P1 IS NULL OR units >= @P1) AND amount < @P0 OPTION (RECOMPILE)", 20, 2)
 	day := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	expect(t, c, "1;2", "SELECT id FROM sale WHERE at BETWEEN $1 AND $2", day.AddDate(0, 0, -1), day)
 	expect(t, c, "1;2", "SELECT id FROM sale WHERE at < DATEADD(day, $1, $2)", 1, day)

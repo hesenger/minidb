@@ -180,6 +180,7 @@ fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
         p.expect(")")?
         return a
     }
+    if p.peek() is .Name(_) { return expr(.Name(p.column_ref()?), []) }
     if p.peek() is .Word(s) {
         if !std.text.eq_ignore_ascii_case(s, "null") { return p.named(s)? }
     }
@@ -193,6 +194,8 @@ fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
 fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
     if p.take("case") { return p.cases()? }
     // LEFT and RIGHT are functions too.
+    if p.take("select") { fail bad("subqueries are not supported") }
+    if p.take("exists") { fail bad("EXISTS is not supported") }
     if is_reserved(word) && !(p.tokens[p.at + 1] == .Symbol("(") && minidb.calls.named(std.text.ascii_lower_str(word)) is .Some(_)) { fail p.fail_at("an expression") }
     if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
     let name = p.name()?
@@ -267,6 +270,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
     }
     let of = p.expr()?
     p.expect(")")?
+    if p.take("over") { fail bad("OVER is not supported") }
     expr(.Total(total), [move of])
 }
 

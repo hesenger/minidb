@@ -65,9 +65,17 @@ This is not finished: when the first one fails, the second does not take its pla
 - Dates: `DATEADD`, `DATEDIFF` and `DATEPART` of years, months, days, hours, minutes and seconds, `YEAR`, `MONTH`, `DAY`, `DATEFROMPARTS`, and `GETDATE` and `GETUTCDATE`, which both give UTC
 - `FORMAT` with the cultures `en-US` and `pt-BR`, and only these patterns: `dd`, `MM`, `MMMM`, `yyyy`, `HH`, `mm` and `ss` in a date, and `000`, `N0`, `N2` and, in `pt-BR`, `C` for a number
 - Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `DATETIME` (whole seconds without a time zone: a fraction is cut, towards the past), `TEXT`, and `PRIMARY KEY` on one column
-- Parameters `?` and `$1`
+- Parameters `?`, `$1` and `@P0`, which is the first
+- Names can be in `[brackets]`. A database has no schemas: in `shop.sale`, `shop` is ignored. The hints that only say how to read a table, such as `WITH (NOLOCK)` and `OPTION (RECOMPILE)`, are ignored too
 
-Not there yet: indexes, `ALTER TABLE`, users.
+What is not supported is an error that says its name, and is never ignored. Where the meaning follows SQL Server, these differ:
+
+- `DECIMAL` has 18 digits instead of 38. So `/` and `*` can give fewer decimals, never less than 6, and a result with more than 18 digits is an error
+- `INT` has 64 bits. Only `CAST(.. AS INT)` checks for 32
+- Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
+- Capitals and accents count when texts are compared, searched and sorted
+
+Not there yet: subqueries, `UNION`, `WITH`, `APPLY`, windows, indexes, `ALTER TABLE`, users.
 
 ## How it works
 

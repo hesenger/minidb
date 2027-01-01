@@ -252,7 +252,7 @@ test "the parser refuses what it does not know" {
     assert sql_error("INSERT INTO a VALUES ('x") == "unclosed text"
     assert sql_error("SELECT * FROM a WHERE id = 99999999999999999999") == "99999999999999999999 has too many digits"
     assert sql_error("SELECT * FROM a WHERE id = ?") == "missing parameter 1"
-    assert sql_error("SELECT é FROM a") == "unexpected character at byte 7"
+    assert sql_error("SELECT ! FROM a") == "unexpected character at byte 7"
 }
 
 test "a damaged page is reported, not returned" {
