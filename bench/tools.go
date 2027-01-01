@@ -9,8 +9,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/microsoft/go-mssqldb"
 )
 
 var (
@@ -38,18 +40,22 @@ func check(err error) {
 
 type server struct {
 	folder, address string
-	stop            func()
+	// tds is the address for clients of SQL Server, when it was asked for.
+	tds  string
+	stop func()
 }
 
 // start runs a server on a free port. Without a folder, it gets one that goes away with it.
-func start(program, folder string) server {
+func start(program, folder string) server { return startWith(program, folder) }
+
+func startWith(program, folder string, more ...string) server {
 	own := folder == ""
 	if own {
 		var err error
 		folder, err = os.MkdirTemp("", "minidb")
 		check(err)
 	}
-	cmd := exec.Command(program, folder, "0")
+	cmd := exec.Command(program, append([]string{folder, "0"}, more...)...)
 	errs, err := cmd.StderrPipe()
 	check(err)
 	check(cmd.Start())
@@ -61,12 +67,18 @@ func start(program, folder string) server {
 		}
 	}}
 	atQuit = append(atQuit, s.stop)
-	line, err := bufio.NewReader(errs).ReadString('\n')
+	r := bufio.NewReader(errs)
+	line, err := r.ReadString('\n')
 	address, ok := strings.CutPrefix(strings.TrimSpace(line), "listening on ")
 	if !ok {
 		check(fmt.Errorf("the server did not start: %q %v", line, err))
 	}
 	s.address = address
+	if len(more) > 0 {
+		line, err := r.ReadString('\n')
+		check(err)
+		s.tds = strings.TrimSpace(line[strings.LastIndex(line, " ")+1:])
+	}
 	return s
 }
 
@@ -115,6 +127,56 @@ func (db minidb) query(sql string) (names []string, rows [][]any, err error) {
 }
 
 func (db minidb) close() { db.Close(ctx) }
+
+// tds is minidb through a driver of SQL Server.
+type tds struct{ *sql.DB }
+
+func (s server) createTDS(name string) tds {
+	s.create(name).close()
+	db, err := sql.Open("sqlserver", "sqlserver://tools:x@"+s.tds+"?encrypt=disable&database="+name)
+	check(err)
+	return tds{db}
+}
+
+// query gives the values as the text that minidb sends to the others.
+func (db tds) query(sql string) (names []string, rows [][]any, err error) {
+	r, err := db.Query(sql)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer r.Close()
+	types, err := r.ColumnTypes()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, t := range types {
+		names = append(names, t.Name())
+	}
+	for r.Next() {
+		row, to := make([]any, len(names)), make([]any, len(names))
+		for i := range row {
+			to[i] = &row[i]
+		}
+		if err := r.Scan(to...); err != nil {
+			return nil, nil, err
+		}
+		for i, v := range row {
+			switch v := v.(type) {
+			case nil, string:
+			case []byte:
+				row[i] = string(v)
+			case time.Time:
+				row[i] = v.Format(map[bool]string{true: "2006-01-02", false: "2006-01-02 15:04:05"}[types[i].DatabaseTypeName() == "DATE"])
+			default:
+				row[i] = fmt.Sprint(v)
+			}
+		}
+		rows = append(rows, row)
+	}
+	return names, rows, r.Err()
+}
+
+func (db tds) close() { db.Close() }
 
 type sqlite struct{ *sql.DB }
 

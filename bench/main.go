@@ -2,7 +2,7 @@
 //
 //	blood build -o minidb && cd bench
 //	go run .                                  # clients at the same time
-//	go run . compare_sqlite [SECONDS] [SEED]  # random queries
+//	go run . compare_sqlite [SECONDS] [SEED]  # random queries, and with -driver tds as a client of SQL Server
 //	go run . shop [SCALE]                     # reports on a small shop with made-up data
 //	go run . indexes [ROWS]                   # what an index gives and costs, 500000 rows by default
 //	go run . backup [MEGABYTES]               # what the backups cost to commits, their size, and a restore
@@ -271,7 +271,7 @@ func bench(driver string, db *sql.DB) {
 }
 
 const usage = `usage: go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sqlite]
-       go run . [-minidb PROGRAM] compare_sqlite [SECONDS] [SEED]
+       go run . [-minidb PROGRAM] [-driver tds] compare_sqlite [SECONDS] [SEED]
        go run . [-minidb PROGRAM] shop [SCALE]
        go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sqlite] indexes [ROWS]
        go run . [-minidb PROGRAM] [-seconds N] cluster [MEGABYTES]
@@ -280,7 +280,7 @@ const usage = `usage: go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sq
 `
 
 func main() {
-	only := flag.String("driver", "", "minidb or sqlite; both when empty")
+	only := flag.String("driver", "", "minidb or sqlite; both when empty. tds, for compare_sqlite, is minidb as SQL Server")
 	program := flag.String("minidb", "../minidb", "the server to measure")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
@@ -303,7 +303,7 @@ func main() {
 			seed, err = strconv.ParseInt(flag.Arg(2), 10, 64)
 			check(err)
 		}
-		compareSQLite(*program, length, seed)
+		compareSQLite(*program, *only, length, seed)
 	case command == "shop" && flag.NArg() <= 2:
 		scale, err := 1, error(nil)
 		if flag.NArg() > 1 {

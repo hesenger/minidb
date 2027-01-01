@@ -403,14 +403,22 @@ var low = []limit{
 }
 
 // compareSQLite runs random queries in minidb, twice, and in SQLite and compares the answers.
-func compareSQLite(program string, seconds float64, seed int64) {
+// With `driver` tds, through the protocol of SQL Server.
+func compareSQLite(program, driver string, seconds float64, seed int64) {
 	r := random{rand.New(rand.NewPCG(uint64(seed), 0))}
 	folder, err := os.MkdirTemp("", "low")
 	check(err)
 	atQuit = append(atQuit, func() { os.RemoveAll(folder) })
 	buildWith(filepath.Join(folder, "src"), low...)
 	// As it is, and with low limits.
-	dbs := []database{start(program, "").create("t"), start(filepath.Join(folder, "src", "minidb"), "").create("t")}
+	dbs := []database{}
+	for _, program := range []string{program, filepath.Join(folder, "src", "minidb")} {
+		if driver == "tds" {
+			dbs = append(dbs, startWith(program, "", "--tds", "0").createTDS("t"))
+		} else {
+			dbs = append(dbs, start(program, "").create("t"))
+		}
+	}
 	lite := openLite(":memory:")
 	ask := func(db database, sql string) [][]string {
 		_, rows, err := db.query(sql)
