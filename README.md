@@ -56,6 +56,7 @@ Not there yet: indexes, `ALTER TABLE`, users.
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
 - `link.blood`: the encrypted connection between two nodes of a cluster, which nothing uses yet
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
+- `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever

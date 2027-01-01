@@ -101,7 +101,7 @@ fn Databases.upgrade(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails { s
 pub fn Databases.look_after(d: Databases) needs { std.sys.Fs, std.sys.Clock } {
     d.status.alert("backup", .Some("there is no copy outside this machine, and this version cannot make one"))
     d.status.alert("write", if d.log.is_broken() { .Some("the log could not be written; nothing can change until the server starts again") } else { .None })
-    let size = d.log.size()
+    let (size, _) = d.log.size()
     d.status.alert("log", if size > LONG { .Some("it has ${size / 1_048_576} MB, because these databases could not be saved: ${std.text.join(d.log.unsaved(), ", ")}") } else { .None })
 }
 
@@ -109,7 +109,7 @@ pub fn Databases.look_after(d: Databases) needs { std.sys.Fs, std.sys.Clock } {
 fn Databases.recover(d: Databases) needs { std.sys.Fs, std.sys.Clock } {
     for name in d.log.unsaved() {
         d.registry.with { mut r =>
-            if name != MAIN && !r.known.contains(name) { d.log.saved(name); return }
+            if name != MAIN && !r.known.contains(name) { d.log.forget(name); return }
             if r.names.contains(name) { return }
             // One that fails keeps its part of the log, and fails again when a client wants it.
             try { let _ = d.take_slot(mut r, name)? } catch { _ => {} }

@@ -4,7 +4,12 @@
 /// ones waiting. So a sync, which takes milliseconds, serves everyone who arrived during the last.
 ///
 /// The files are segments, each named after the first entry in it. Entries only go to the last
-/// one. The others never change, and go away when every database has in its own file what they say.
+/// one. The others never change, and go away when every database has in its own file what they say
+/// and every node has them.
+///
+/// An entry is durable when it is on this disk, and confirmed when it also is on the disks of the
+/// nodes that count. Only confirmed entries are seen by anyone or get to the data files. Without
+/// other nodes both are the same.
 ///
 /// Segment: `[magic u32][format u32][first u64]` and records. Record: `[crc u32][kind u32][lsn u64]
 /// [epoch u64][time u64][size u64]`, the name of the database as `[length u8][bytes]`, and the rest.
@@ -15,6 +20,8 @@ const MAGIC: u32 = 0x6c64_626d
 const FORMAT: u32 = 1
 const SEGMENT_HEADER: u64 = 16
 const HEADER: u64 = 40
+/// How much is read at a time.
+const SOME: u64 = 1_048_576
 /// When a segment ends.
 pub const SEGMENT: u64 = 16 * 1_048_576
 /// With more than this, databases that changed little are saved too, so that old segments can go.
@@ -28,37 +35,66 @@ pub const CREATE: u64 = 2
 /// A database that ends here.
 pub const DROP: u64 = 3
 
+@derive(Copy)
+struct Segment { first: u64, size: u64 }
+
+/// The first entry of an epoch.
+@derive(Copy)
+struct Began { epoch: u64, first: u64 }
+
+/// A node that receives the log, and the last entry on its disk. When it `counts`, nothing is
+/// confirmed without it.
+@derive(Copy)
+struct Follower { node: u64, has: u64, counts: bool }
+
 struct State {
     /// Records not written yet.
     waiting: std.bytes.Bytes
-    /// The last entry added, and the last one on the disk.
+    /// The last entry added, written to the file, on the disk, and confirmed.
     last: u64
+    written: u64
     durable: u64
+    confirmed: u64
     /// Which leader made the entries; always 0 without a cluster.
     epoch: u64
-    /// Bytes of records in all the segments, and how many came since databases were last saved to shorten it.
-    size: u64
+    epochs: Vec<Began>
+    segments: Vec<Segment>
+    /// Bytes written since databases were last saved to shorten it.
     since: u64
-    /// The first entry that the file of each database does not have, for the ones that lack any.
+    /// The first entry that the file of each database does not have, for the ones that lack any,
+    /// and the last entry of each one of them.
     pending: Map<str, u64>
+    latest: Map<str, u64>
+    /// Whether this node decides what is confirmed. If not, the leader says it.
+    leads: bool
+    followers: Vec<Follower>
+    /// The first entry that a node that follows did not look at yet.
+    floor: u64
+    /// Bytes to keep, at most, for nodes that do not have them.
+    keep: u64
     /// After a failed write the state of the files is unknown.
     broken: bool
 }
-
-@derive(Copy)
-struct Segment { first: u64, size: u64 }
 
 linear struct Files {
     folder: str
     /// Held while the log is open, so that no other process opens it.
     lock: std.os.Fd
-    /// The last segment, if there is any.
+    /// The last segment, if there is any, and how much it has.
     file: Option<std.os.Fd>
-    segments: Vec<Segment>
+    size: u64
 }
 
-/// One handle, for one thread at a time.
-pub linear struct Log { priv state: Shared<Mutex<State>>, priv files: Shared<Mutex<Files>>, priv turn: Shared<minidb.queue.Queue> }
+/// One handle, for one thread at a time. Who needs both takes `files` before `state`.
+pub linear struct Log {
+    priv folder: str
+    priv state: Shared<Mutex<State>>
+    priv files: Shared<Mutex<Files>>
+    priv turn: Shared<minidb.queue.Queue>
+    /// For who waits for entries to be written, and to be confirmed.
+    priv news: minidb.line.Line
+    priv sure: minidb.line.Line
+}
 
 /// Where a record is in a segment. Its rest goes from `start` to `next`.
 @derive(Copy)
@@ -71,12 +107,16 @@ pub fn Record.name(r: Record, segment: [u8]) -> str { std.bytes.Bytes.from_vec(s
 pub fn open(folder: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     std.sys.Fs.make_dir_all(folder)?
     let lock = std.sys.Fs.open("$folder/lock", .ReadWriteCreate)?
-    let state = State { waiting: std.bytes.Bytes.new(), last: 0, durable: 0, epoch: 0, size: 0, since: 0, pending: Map.new(), broken: false }
-    let files = Files { folder: folder.clone(), lock: move lock, file: .None, segments: [] }
+    let state = State {
+        waiting: std.bytes.Bytes.new(), last: 0, written: 0, durable: 0, confirmed: 0, epoch: 0, epochs: [], segments: [], since: 0,
+        pending: Map.new(), latest: Map.new(), leads: true, followers: [], floor: std.u64.MAX, keep: std.u64.MAX, broken: false,
+    }
+    let files = Files { folder: folder.clone(), lock: move lock, file: .None, size: 0 }
     errdefer files.close()
     std.sys.Fs.lock(files.lock, .ExclusiveNonBlocking)?
     files.find(mut state)?
-    Log { state: Shared.new_mutex(move state), files: Shared.new_mutex(move files), turn: Shared.new(minidb.queue.new()) }
+    state.confirmed = state.last
+    Log { folder: folder.clone(), state: Shared.new_mutex(move state), files: Shared.new_mutex(move files), turn: Shared.new(minidb.queue.new()), news: minidb.line.new(), sure: minidb.line.new() }
 }
 
 fn Files.close(move f: Files) needs { std.sys.Fs } {
@@ -92,6 +132,11 @@ fn segment_path(folder: str, first: u64) -> str {
 
 /// Finds the segments and what is in them.
 fn Files.find(mut f: Files, mut s: State) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    s.last = 0
+    s.epochs = []
+    s.segments = []
+    s.pending = Map.new()
+    s.latest = Map.new()
     let firsts: Vec<u64> = []
     for e in std.sys.Fs.list(f.folder)? {
         if !e.name.ends_with(".log") || e.name.len() != 24 { continue }
@@ -114,34 +159,30 @@ fn Files.find(mut f: Files, mut s: State) needs { std.sys.Fs } fails { std.sys.I
             size = SEGMENT_HEADER
             while record_at(b, size) is .Some(r) {
                 if r.lsn != s.last + 1 { break }
-                s.note(r.kind, r.name(b), r.lsn)
-                s.last = r.lsn
+                s.note(r.kind, r.name(b), r.lsn, r.epoch)
                 s.epoch = r.epoch
                 size = r.next
             }
         }
         // Only the last one can have been cut by a crash, and no one was told of what is lost.
         if size < b.len && !is_last { fail .Corrupt("$path is damaged at byte $size") }
-        s.size += std.num.max(size, SEGMENT_HEADER) - SEGMENT_HEADER
-        f.segments.push(Segment { first, size })
-        if is_last { f.take_last(path, size)? }
+        s.segments.push(Segment { first, size: std.num.max(size, SEGMENT_HEADER) })
+        if is_last { f.take_last(path, first, size)? }
     }
+    s.written = s.last
     s.durable = s.last
 }
 
 /// Opens the last segment to go on after `size`.
-fn Files.take_last(mut f: Files, path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Files.take_last(mut f: Files, path: str, first: u64, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.Fs.open(path, .ReadWrite)?
     errdefer std.sys.Fs.close_quiet(move file)
     if size < std.sys.Fs.size(file)? {
         std.sys.Fs.truncate(file, size)?
         std.sys.Fs.sync(file, .Stable)?
     }
-    if size == 0 {
-        let first = f.segments[f.segments.len() - 1].first
-        write_header(file, first)?
-        f.segments[f.segments.len() - 1].size = SEGMENT_HEADER
-    }
+    if size == 0 { write_header(file, first)? }
+    f.size = std.num.max(size, SEGMENT_HEADER)
     match std.mem.replace(mut f.file, .Some(move file)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
 }
 
@@ -160,7 +201,7 @@ fn Files.add_segment(mut f: Files, first: u64) needs { std.sys.Fs } fails { std.
     errdefer std.sys.Fs.close_quiet(move file)
     write_header(file, first)?
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.folder))?
-    f.segments.push(Segment { first, size: SEGMENT_HEADER })
+    f.size = SEGMENT_HEADER
     match std.mem.replace(mut f.file, .Some(move file)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
 }
 
@@ -180,43 +221,91 @@ pub fn record_at(segment: [u8], at: u64) -> Option<Record> {
     })
 }
 
-/// Keeps track of which databases lack something.
-fn State.note(mut s: State, kind: u64, name: str, lsn: u64) {
-    if kind != CHANGES { let _ = s.pending.remove(name) } else if !s.pending.contains(name) { s.pending.insert(name.clone(), lsn) }
+/// Keeps track of the last entry, of where epochs begin and of which databases lack something.
+fn State.note(mut s: State, kind: u64, name: str, lsn: u64, epoch: u64) {
+    s.last = lsn
+    if s.epochs.is_empty() || s.epochs[s.epochs.len() - 1].epoch != epoch { s.epochs.push(Began { epoch, first: lsn }) }
+    if kind != CHANGES {
+        let _ = s.pending.remove(name)
+        let _ = s.latest.remove(name)
+        return
+    }
+    if !s.pending.contains(name) { s.pending.insert(name.clone(), lsn) }
+    s.latest.insert(name.clone(), lsn)
 }
 
-pub fn Log.share(l: Log) -> Log { Log { state: l.state.share(), files: l.files.share(), turn: l.turn.share() } }
+/// Confirms what all the nodes that count have.
+fn State.confirm(mut s: State) {
+    if !s.leads { return }
+    let all = s.durable
+    for f in s.followers { if f.counts { all = std.num.min(all, f.has) } }
+    s.confirmed = std.num.max(s.confirmed, all)
+}
+
+pub fn Log.share(l: Log) -> Log { Log { folder: l.folder.clone(), state: l.state.share(), files: l.files.share(), turn: l.turn.share(), news: l.news.share(), sure: l.sure.share() } }
 
 pub fn Log.close(move l: Log) needs { std.sys.Fs } {
-    let Log { state, files, turn } = move l
+    let Log { state, files, turn, news, sure, .. } = move l
     Shared.release_mutex(move state)
     Shared.release_mutex_with(move files) { move f => f.close() }
     Shared.release(move turn)
+    news.close()
+    sure.close()
 }
 
 /// Whether the log has no segment yet.
-pub fn Log.is_new(l: Log) -> bool { Shared.with_mutex(l.files) { mut f => f.segments.is_empty() } }
+pub fn Log.is_new(l: Log) -> bool { Shared.with_mutex(l.state) { mut s => s.segments.is_empty() } }
 
 /// Makes the first segment, for the entries from `first` on.
 pub fn Log.begin(l: Log, first: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     Shared.with_mutex(l.files) { mut f => f.add_segment(first)? }
-    Shared.with_mutex(l.state) { mut s => s.last = first - 1; s.durable = first - 1 }
+    Shared.with_mutex(l.state) { mut s =>
+        s.segments.push(Segment { first, size: SEGMENT_HEADER })
+        s.last = first - 1
+        s.written = s.last
+        s.durable = s.last
+        s.confirmed = s.last
+    }
 }
 
 pub fn Log.is_broken(l: Log) -> bool { Shared.with_mutex(l.state) { mut s => s.broken } }
 
-pub fn Log.break_off(l: Log) { Shared.with_mutex(l.state) { mut s => s.broken = true } }
+/// After this nothing else is written, and no one waits.
+pub fn Log.break_off(l: Log) {
+    Shared.with_mutex(l.state) { mut s => s.broken = true }
+    l.news.reach(std.u64.MAX)
+    l.sure.reach(std.u64.MAX)
+}
 
 pub fn Log.last(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.last } }
 
+pub fn Log.durable(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.durable } }
+
+pub fn Log.confirmed(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.confirmed } }
+
 /// Whether it is time to save the databases that changed little, because old segments stay for
 /// them. One that cannot be saved does not make every commit try again.
-pub fn Log.is_long(l: Log) -> bool { Shared.with_mutex(l.state) { mut s => s.size >= ENOUGH && s.since >= SEGMENT } }
+pub fn Log.is_long(l: Log) -> bool { Shared.with_mutex(l.state) { mut s => s.since >= SEGMENT && s.pinned() >= ENOUGH } }
 
 pub fn Log.shortened(l: Log) { Shared.with_mutex(l.state) { mut s => s.since = 0 } }
 
-/// Bytes of records in it.
-pub fn Log.size(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.size } }
+/// Bytes that databases need.
+fn State.pinned(s: State) -> u64 {
+    let first = s.last + 1
+    for n in s.pending.values() { first = std.num.min(first, n) }
+    let size: u64 = 0
+    for i in 0..s.segments.len() { if i + 1 == s.segments.len() || s.segments[i + 1].first > first { size += s.segments[i].size } }
+    size
+}
+
+/// Bytes in it that databases still need, and all of them.
+pub fn Log.size(l: Log) -> (u64, u64) { Shared.with_mutex(l.state) { mut s => (s.pinned(), s.total()) } }
+
+fn State.total(s: State) -> u64 {
+    let size: u64 = 0
+    for g in s.segments { size += g.size }
+    size
+}
 
 /// The databases whose files lack something.
 pub fn Log.unsaved(l: Log) -> Vec<str> { Shared.with_mutex(l.state) { mut s => s.pending.keys() } }
@@ -224,19 +313,26 @@ pub fn Log.unsaved(l: Log) -> Vec<str> { Shared.with_mutex(l.state) { mut s => s
 /// The first entry that the file of a database does not have.
 pub fn Log.pending(l: Log, name: str) -> Option<u64> { Shared.with_mutex(l.state) { mut s => (try s.pending.get(name)).ok() } }
 
-/// Says that the file of a database has everything, or that no one wants what it lacks.
-pub fn Log.saved(l: Log, name: str) { Shared.with_mutex(l.state) { mut s => let _ = s.pending.remove(name) } }
+/// Says that the file of a database has everything up to entry `lsn`.
+pub fn Log.saved(l: Log, name: str, lsn: u64) {
+    Shared.with_mutex(l.state) { mut s =>
+        let more = ((try s.latest.get(name)).ok() ?? 0) > lsn
+        if more { s.pending.insert(name.clone(), lsn + 1) } else { let _ = s.pending.remove(name); let _ = s.latest.remove(name) }
+    }
+}
+
+/// Says that no one wants what the file of a database lacks.
+pub fn Log.forget(l: Log, name: str) { l.saved(name, std.u64.MAX) }
 
 /// Adds the next entry and answers its number. It only counts after `flush`.
 pub fn Log.add(l: Log, kind: u64, name: str, rest: [u8]) -> u64 needs { std.sys.Clock } {
     let now = (std.time.wall_ns() / 1_000_000).to_u64()
     Shared.with_mutex(l.state) { mut s =>
-        s.last += 1
-        s.note(kind, name, s.last)
         let start = s.waiting.len()
+        let lsn = s.last + 1
         s.waiting.push_u32_le(0)
         s.waiting.push_u32_le(kind.to_u32())
-        s.waiting.push_u64_le(s.last)
+        s.waiting.push_u64_le(lsn)
         s.waiting.push_u64_le(s.epoch)
         s.waiting.push_u64_le(now)
         s.waiting.push_u64_le(1 + name.len() + rest.len)
@@ -245,98 +341,269 @@ pub fn Log.add(l: Log, kind: u64, name: str, rest: [u8]) -> u64 needs { std.sys.
         s.waiting.push_bytes(rest)
         let crc = std.hash.crc32c(s.waiting.view_range(start + 4, s.waiting.len()))
         s.waiting.put_u32_le(start, crc)
+        let epoch = s.epoch
+        s.note(kind, name, lsn, epoch)
+        lsn
+    }
+}
+
+/// Adds the records that the leader sent, which must be the next ones, and answers the last.
+pub fn Log.take(l: Log, records: [u8]) -> u64 fails { minidb.store.Error } {
+    Shared.with_mutex(l.state) { mut s =>
+        let at: u64 = 0
+        while at < records.len {
+            let .Some(r) = record_at(records, at) else { fail .Corrupt("the leader sent a damaged entry after ${s.last}") }
+            if r.lsn != s.last + 1 { fail .Corrupt("the leader sent entry ${r.lsn} after ${s.last}") }
+            s.waiting.push_bytes(records[at..r.next])
+            s.note(r.kind, r.name(records), r.lsn, r.epoch)
+            s.epoch = r.epoch
+            at = r.next
+        }
         s.last
     }
 }
 
-/// Waits until entry `lsn` is on the disk.
+/// Waits until entry `lsn` is on this disk.
 pub fn Log.flush(l: Log, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let turn = Shared.with(l.turn) { q => q.enter() }
     defer Shared.with(l.turn) { q => q.leave(turn) }
-    let done = Shared.with_mutex(l.state) { mut s => s.durable >= lsn }
-    if done { return }
+    if l.durable() >= lsn { return }
     if l.is_broken() { fail minidb.store.Error.Poisoned }
     errdefer l.break_off()
-    let (bytes, last) = Shared.with_mutex(l.state) { mut s =>
-        s.size += s.waiting.len()
-        s.since += s.waiting.len()
-        (std.mem.replace(mut s.waiting, std.bytes.Bytes.new()), s.last)
+    let (bytes, last) = Shared.with_mutex(l.state) { mut s => (std.mem.replace(mut s.waiting, std.bytes.Bytes.new()), s.last) }
+    Shared.with_mutex(l.files) { mut f =>
+        f.write(bytes.view_of())?
+        // The followers can have it while this disk works.
+        let size = f.size
+        Shared.with_mutex(l.state) { mut s =>
+            s.segments[s.segments.len() - 1].size = size
+            s.since += bytes.len()
+            s.written = last
+        }
+        l.news.reach(last)
+        f.sync()?
+        if size >= SEGMENT {
+            f.add_segment(last + 1)?
+            Shared.with_mutex(l.state) { mut s => s.segments.push(Segment { first: last + 1, size: SEGMENT_HEADER }) }
+        }
     }
-    Shared.with_mutex(l.files) { mut f => f.append(bytes.view_of(), last)? }
-    Shared.with_mutex(l.state) { mut s => s.durable = last }
+    l.sure.reach(Shared.with_mutex(l.state) { mut s => s.durable = last; s.confirm(); s.confirmed })
 }
 
-/// Writes records at the end of the last segment, and syncs them. `last` is the last entry in them.
-fn Files.append(mut f: Files, bytes: [u8], last: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let i = f.segments.len() - 1
-    if f.file is .Some(file) {
-        let _ = std.sys.Fs.write_at(file, f.segments[i].size, bytes)?
-        std.sys.Fs.sync(file, .Stable)?
-    } else { fail .Corrupt("the log has no file") }
-    f.segments[i].size += bytes.len
-    if f.segments[i].size >= SEGMENT { f.add_segment(last + 1)? }
+/// Waits until entry `lsn`, which is on this disk, is confirmed.
+pub fn Log.settle(l: Log, lsn: u64) fails { minidb.store.Error } {
+    while l.confirmed() < lsn {
+        if l.is_broken() { fail minidb.store.Error.Poisoned }
+        l.sure.wait(lsn, 1000) { => if l.is_broken() { std.u64.MAX } else { l.confirmed() } }
+    }
 }
 
-/// Removes the segments that no database needs, but never the last.
+/// Writes records at the end of the last segment.
+fn Files.write(mut f: Files, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if f.file is .Some(file) { let _ = std.sys.Fs.write_at(file, f.size, bytes)? } else { fail .Corrupt("the log has no file") }
+    f.size += bytes.len
+}
+
+fn Files.sync(f: Files) needs { std.sys.Fs } fails { std.sys.IoError } { if f.file is .Some(file) { std.sys.Fs.sync(file, .Stable)? } }
+
+/// In a cluster. The entries that are not known to be confirmed wait until they are: for the other
+/// nodes, when this one leads, or for the leader to say so.
+pub fn Log.doubt(l: Log, leads: bool) {
+    Shared.with_mutex(l.state) { mut s =>
+        s.confirmed = 0
+        s.leads = leads
+        if !leads { s.floor = 0 }
+    }
+}
+
+/// Changes who makes the entries from now on.
+pub fn Log.set_epoch(l: Log, epoch: u64) { Shared.with_mutex(l.state) { mut s => s.epoch = epoch } }
+
+/// How much to keep for nodes that are away.
+pub fn Log.keep(l: Log, bytes: u64) { Shared.with_mutex(l.state) { mut s => s.keep = bytes } }
+
+/// A node that receives the log from now on, or no longer `counts`, or has more.
+pub fn Log.follower(l: Log, node: u64, has: u64, counts: bool) {
+    l.sure.reach(Shared.with_mutex(l.state) { mut s =>
+        let at = s.followers.find_index { f => f.node == node }
+        if at is .Some(i) { s.followers[i] = Follower { node, has: std.num.max(has, s.followers[i].has), counts } } else { s.followers.push(Follower { node, has, counts }) }
+        s.confirm()
+        s.confirmed
+    })
+}
+
+/// Lets a follower count, unless it lacks something already confirmed.
+pub fn Log.let_count(l: Log, node: u64) -> bool {
+    Shared.with_mutex(l.state) { mut s =>
+        let at = s.followers.find_index { f => f.node == node } ?? return false
+        if s.followers[at].has >= s.confirmed { s.followers[at].counts = true }
+        s.followers[at].counts
+    }
+}
+
+/// The last entry a follower has.
+pub fn Log.has(l: Log, node: u64) -> u64 {
+    Shared.with_mutex(l.state) { mut s => for f in s.followers { if f.node == node { return f.has } }; 0 }
+}
+
+pub fn Log.drop_follower(l: Log, node: u64) {
+    l.sure.reach(Shared.with_mutex(l.state) { mut s => s.followers.retain { f => f.node != node }; s.confirm(); s.confirmed })
+}
+
+/// What the leader confirmed, for a node that follows.
+pub fn Log.confirm_to(l: Log, lsn: u64) {
+    l.sure.reach(Shared.with_mutex(l.state) { mut s => s.confirmed = std.num.max(s.confirmed, std.num.min(lsn, s.durable)); s.confirmed })
+}
+
+/// Waits for an entry after `lsn` to be confirmed, for up to `ms` milliseconds.
+pub fn Log.wait_confirmed(l: Log, lsn: u64, ms: u64) { l.sure.wait(lsn + 1, ms) { => l.confirmed() } }
+
+/// Waits for an entry after `lsn` to be written, for up to `ms` milliseconds.
+pub fn Log.wait_news(l: Log, lsn: u64, ms: u64) { l.news.wait(lsn + 1, ms) { => Shared.with_mutex(l.state) { mut s => s.written } } }
+
+/// A node that follows did all up to entry `lsn`.
+pub fn Log.passed(l: Log, lsn: u64) { Shared.with_mutex(l.state) { mut s => s.floor = lsn + 1 } }
+
+/// The epoch of entry `lsn` and its first entry, or `.None` when the log does not have it. Before
+/// the first entry of all is epoch 0.
+pub fn Log.epoch_at(l: Log, lsn: u64) -> Option<(u64, u64)> {
+    Shared.with_mutex(l.state) { mut s =>
+        if lsn == 0 { return .Some((0, 0)) }
+        if lsn > s.last || s.segments.is_empty() || lsn < s.segments[0].first { return .None }
+        let i = s.epochs.len() - 1
+        while i > 0 && s.epochs[i].first > lsn { i -= 1 }
+        .Some((s.epochs[i].epoch, s.epochs[i].first))
+    }
+}
+
+/// The last entry of an epoch not after `epoch`, or 0.
+pub fn Log.end_of(l: Log, epoch: u64) -> u64 {
+    Shared.with_mutex(l.state) { mut s =>
+        for b in s.epochs { if b.epoch > epoch { return b.first - 1 } }
+        s.last
+    }
+}
+
+/// Drops the entries after `lsn`, which were never confirmed: another leader went on without them.
+pub fn Log.cut(l: Log, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let turn = Shared.with(l.turn) { q => q.enter() }
+    defer Shared.with(l.turn) { q => q.leave(turn) }
+    if l.confirmed() > lsn { fail .Corrupt("entry ${lsn + 1} is confirmed, and the leader does not have it") }
+    errdefer l.break_off()
+    Shared.with_mutex(l.files) { mut f =>
+        let segments = Shared.with_mutex(l.state) { mut s => s.waiting.clear(); s.segments.clone() }
+        let i = segments.len()
+        while i > 1 && segments[i - 1].first > lsn {
+            i -= 1
+            std.sys.Fs.remove(segment_path(f.folder, segments[i].first))?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.folder))?
+        }
+        let path = segment_path(f.folder, segments[i - 1].first)
+        let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+        let at = SEGMENT_HEADER
+        while record_at(bytes.view_of(), at) is .Some(r) { if r.lsn > lsn { break }; at = r.next }
+        {
+            let file = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.truncate(file, at)?
+            std.sys.Fs.sync(file, .Stable)?
+        }
+        Shared.with_mutex(l.state) { mut s => f.find(mut s)? }
+    }
+}
+
+/// Removes the segments that neither a database nor another node needs, but never the last.
 pub fn Log.trim(l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let needed = Shared.with_mutex(l.state) { mut s =>
-        let first = s.durable + 1
-        for n in s.pending.values() { first = std.num.min(first, n) }
-        first
+    Shared.with_mutex(l.files) { mut f =>
+        while true {
+            let first = Shared.with_mutex(l.state) { mut s => if s.is_first_free() { s.segments.try_remove(0) } else { Option<Segment>.None } }
+            let .Some(g) = first else { return }
+            std.sys.Fs.remove(segment_path(f.folder, g.first))?
+            // One at a time, so that a crash never leaves a hole.
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.folder))?
+        }
     }
-    let freed = Shared.with_mutex(l.files) { mut f => f.remove_before(needed)? }
-    Shared.with_mutex(l.state) { mut s => s.size -= freed }
 }
 
-fn Files.remove_before(mut f: Files, needed: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let freed: u64 = 0
-    while f.segments.len() > 1 && f.segments[1].first <= needed {
-        std.sys.Fs.remove(segment_path(f.folder, f.segments[0].first))?
-        // One at a time, so that a crash never leaves a hole.
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.folder))?
-        freed += f.segments[0].size - SEGMENT_HEADER
-        let _ = f.segments.try_remove(0)
-    }
-    freed
+fn State.is_first_free(s: State) -> bool {
+    if s.segments.len() < 2 { return false }
+    let next = s.segments[1].first
+    let needed = std.num.min(s.confirmed + 1, s.floor)
+    for n in s.pending.values() { needed = std.num.min(needed, n) }
+    if next > needed { return false }
+    let has = next
+    for f in s.followers { has = std.num.min(has, f.has + 1) }
+    next <= has || s.total() > s.keep
 }
 
-/// The segment that has entry `lsn`, as far as it is on the disk, or `.None` after the last entry.
-/// Fails when the log no longer has it.
-pub fn Log.segment(l: Log, lsn: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let durable = Shared.with_mutex(l.state) { mut s => s.durable }
-    if lsn > durable { return .None }
-    let (path, size) = Shared.with_mutex(l.files) { mut f =>
-        let at = f.segments.len()
-        while at > 0 && f.segments[at - 1].first > lsn { at -= 1 }
-        if at == 0 { ("", 0u64) } else { (segment_path(f.folder, f.segments[at - 1].first), f.segments[at - 1].size) }
-    }
-    if size == 0 { fail .Corrupt("the log no longer has entry $lsn") }
-    let bytes = std.sys.Fs.read(path)?
-    .Some(std.bytes.Bytes.from_vec(bytes[0..std.num.min(size, bytes.len())].to_vec()))
-}
+/// A place in the log to go on reading from.
+pub struct Feed { pub next: u64, segment: u64, at: u64 }
 
-/// Goes through the commits of one database, in order.
-pub struct Reader { name: str, wanted: u64, segment: std.bytes.Bytes, at: u64 }
+/// Whole records, one after another, and the number of the last.
+pub struct Batch { pub bytes: std.bytes.Bytes, pub last: u64 }
 
-/// A commit, and its changes one after another.
-pub struct Commit { pub lsn: u64, pub changes: std.bytes.Bytes }
+pub fn feed_from(lsn: u64) -> Feed { Feed { next: lsn, segment: std.u64.MAX, at: 0 } }
 
-/// Reads the commits of a database from entry `first` on.
-pub fn read_from(name: str, first: u64) -> Reader { Reader { name: name.clone(), wanted: first, segment: std.bytes.Bytes.new(), at: 0 } }
-
-/// The next commit, or `.None` after the last.
-pub fn Log.next(l: Log, mut r: Reader) -> Option<Commit> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+/// The next records, some `SOME` bytes or one larger than that, or `.None` after the last one that
+/// is written, or `sure`. Fails when the log no longer has them.
+pub fn Log.read(l: Log, mut feed: Feed, sure: bool) -> Option<Batch> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     while true {
-        while record_at(r.segment.view_of(), r.at) is .Some(found) {
+        let (end, found) = Shared.with_mutex(l.state) { mut s =>
+            let i = s.segments.len()
+            while i > 0 && s.segments[i - 1].first > feed.next { i -= 1 }
+            (if sure { s.confirmed } else { s.written }, if i == 0 { Option<Segment>.None } else { Option<Segment>.Some(s.segments[i - 1]) })
+        }
+        if feed.next > end { return .None }
+        let .Some(g) = found else { fail .Corrupt("the log no longer has entry ${feed.next}") }
+        if feed.segment != g.first { feed.segment = g.first; feed.at = SEGMENT_HEADER }
+        let file = std.sys.Fs.open(segment_path(l.folder, g.first), .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let size = std.num.min(SOME, g.size - feed.at)
+        let bytes = std.sys.Fs.read_exact_at(file, feed.at, size)?
+        if size >= HEADER && feed.at + size < g.size && record_at(bytes.view_of(), 0) is .None {
+            // One record larger than what was read.
+            let whole = HEADER + std.bytes.load_u64_le(bytes.view_of(), 32)
+            if whole <= g.size - feed.at { bytes = std.sys.Fs.read_exact_at(file, feed.at, whole)? }
+        }
+        let start: u64 = 0
+        let at: u64 = 0
+        let last: u64 = 0
+        while record_at(bytes.view_of(), at) is .Some(r) {
+            if r.lsn > end { break }
+            at = r.next
+            if r.lsn < feed.next { start = at } else { last = r.lsn }
+        }
+        if at == 0 { fail .Corrupt("the log is damaged at entry ${feed.next}") }
+        feed.at += at
+        if last > 0 {
+            feed.next = last + 1
+            return .Some(Batch { bytes: std.bytes.Bytes.from_vec(bytes.view_range(start, at).to_vec()), last })
+        }
+    }
+    .None
+}
+
+/// Goes through confirmed entries in order.
+pub struct Reader { feed: Feed, name: str, batch: std.bytes.Bytes, at: u64 }
+
+pub struct Entry { pub kind: u64, pub lsn: u64, pub name: str, pub rest: std.bytes.Bytes }
+
+/// Reads from entry `first` on: the changes of one database, or everything when `name` is empty.
+pub fn read_from(name: str, first: u64) -> Reader { Reader { feed: feed_from(first), name: name.clone(), batch: std.bytes.Bytes.new(), at: 0 } }
+
+/// The next entry, or `.None` after the last. Later there may be more.
+pub fn Log.next(l: Log, mut r: Reader) -> Option<Entry> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    while true {
+        while record_at(r.batch.view_of(), r.at) is .Some(found) {
             r.at = found.next
-            if found.lsn < r.wanted { continue }
-            r.wanted = found.lsn + 1
-            if found.kind == CHANGES && found.name(r.segment.view_of()) == r.name {
-                return .Some(Commit { lsn: found.lsn, changes: std.bytes.Bytes.from_vec(r.segment.view_range(found.start, found.next).to_vec()) })
+            let b = r.batch.view_of()
+            let name = found.name(b)
+            if r.name.is_empty() || (found.kind == CHANGES && name == r.name) {
+                return .Some(Entry { kind: found.kind, lsn: found.lsn, name: move name, rest: std.bytes.Bytes.from_vec(b[found.start..found.next].to_vec()) })
             }
         }
-        match l.segment(r.wanted)? {
-            .Some(bytes) => { r.segment = move bytes; r.at = SEGMENT_HEADER }
+        match l.read(mut r.feed, true)? {
+            .Some(batch) => { let Batch { bytes, .. } = move batch; r.batch = move bytes; r.at = 0 }
             .None => return .None
         }
     }

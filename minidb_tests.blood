@@ -669,7 +669,7 @@ test "segments stay while a database lacks something in them, and closed ones mu
             assert segments()? == "1 4 7"
             let reader = minidb.wal.read_from("b", 3)
             let found: Vec<str> = []
-            while log.next(mut reader)? is .Some(c) { assert c.changes.len() == 6_000_000; found.push("${c.lsn}") }
+            while log.next(mut reader)? is .Some(c) { assert c.rest.len() == 6_000_000; found.push("${c.lsn}") }
             assert std.text.join(found, " ") == "3 4 5 6 7"
         }
         assert reopened() == "a 1 b 2 last 7"
@@ -689,7 +689,7 @@ test "segments stay while a database lacks something in them, and closed ones mu
         {
             let log = minidb.wal.open("/log")?
             defer log.close()
-            log.saved("a")
+            log.forget("a")
             log.trim()?
             assert segments()? == "1 4 7"
             // One that ends is needed no more, nor is what it had.

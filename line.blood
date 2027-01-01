@@ -1,0 +1,58 @@
+/// Waiting for a number that only grows, such as the last entry on the disk, to get to a value.
+namespace minidb.line
+
+struct Waiter { target: u64, bed: u64 }
+
+struct Table { waiting: Vec<Waiter>, free: Vec<u64> }
+
+/// One handle, for one thread at a time.
+pub linear struct Line { priv table: Shared<Mutex<Table>>, priv beds: Shared<Vec<std.sync.Semaphore>> }
+
+pub fn new() -> Line {
+    let beds: Vec<std.sync.Semaphore> = []
+    let free: Vec<u64> = []
+    for i in 0..minidb.queue.THREADS { beds.push(std.sync.Semaphore.new(0)); free.push(i) }
+    Line { table: Shared.new_mutex(Table { waiting: [], free: move free }), beds: Shared.new(move beds) }
+}
+
+pub fn Line.share(l: Line) -> Line { Line { table: l.table.share(), beds: l.beds.share() } }
+
+pub fn Line.close(move l: Line) {
+    let Line { table, beds } = move l
+    Shared.release_mutex(move table)
+    Shared.release(move beds)
+}
+
+/// Waits until the number, which `now` tells, gets to `target`, or for `ms` milliseconds. It can
+/// also come back before that, so look again.
+pub fn Line.wait(l: Line, target: u64, ms: u64, now: || -> u64) {
+    let bed = Shared.with_mutex(l.table) { mut t =>
+        let b = (try t.free.pop()).ok()
+        if b is .Some(n) { t.waiting.push(Waiter { target, bed: n }) }
+        b
+    }
+    let .Some(mine) = bed else { return }
+    // It may have got there before this thread was in the line.
+    let came = now() < target && Shared.with(l.beds) { b => b[mine].acquire_timeout(1, std.time.millis(ms.to_i64())) }
+    if !came {
+        let left = Shared.with_mutex(l.table) { mut t =>
+            let at = t.waiting.find_index { w => w.bed == mine }
+            if at is .Some(i) { let _ = t.waiting.try_remove(i); true } else { false }
+        }
+        // It was called at the last moment.
+        if !left { Shared.with(l.beds) { b => b[mine].acquire(1) } }
+    }
+    Shared.with_mutex(l.table) { mut t => t.free.push(mine) }
+}
+
+/// Says that the number got to `value`.
+pub fn Line.reach(l: Line, value: u64) {
+    let called: Vec<u64> = []
+    Shared.with_mutex(l.table) { mut t =>
+        if t.waiting.is_empty() { return }
+        for w in t.waiting { if w.target <= value { called.push(w.bed) } }
+        if !called.is_empty() { t.waiting.retain { w => w.target > value } }
+    }
+    if called.is_empty() { return }
+    Shared.with(l.beds) { b => for n in called { b[n].release(1) } }
+}
