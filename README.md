@@ -58,6 +58,7 @@ This is not finished: when the first one fails, the second does not take its pla
 
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
 - `CREATE [UNIQUE] INDEX name ON table (a, b DESC)`, `DROP INDEX name ON table`, `REINDEX table`, and the table `sys_indexes`. A unique index takes one row with `NULL`, as in SQL Server. `INCLUDE (c)` is accepted and has no use yet, and an index of only some rows (`WHERE`) is an error. While an index is made, the commits to its database wait and the reads go on. `CHECK INDEXES` compares each one with its table
+- A statement reads by an index when its conditions set the first columns, with `=`, `IN` or `IS NULL`, and maybe a range on the next one, and that gives a small part of the table. Joins do when few rows look for a match, and `ORDER BY` with `LIMIT` when an index has that order, except by a text. `EXPLAIN SELECT ..` answers a line for each table: a scan, or which index
 - `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
 - `SELECT`, also without `FROM`, with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `INSERT` and `SET` there are only plain values

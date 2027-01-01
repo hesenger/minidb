@@ -1,6 +1,6 @@
 # Indexes
 
-The plan for B+ tree indexes, and how far it is. Nothing here works until its step is checked.
+How the B+ tree indexes work, and why. All the steps are done.
 
 ## Goal
 
@@ -24,12 +24,21 @@ A statement that wants few rows reads few pages, and a primary key or a unique i
 - **`NULL`** counts as a value, as in SQL Server: a unique index takes one row with it. A primary key takes none.
 - **`sys_indexes`** is a table like the others, made by the first `CREATE INDEX`. So an index begins and ends with a row in the log, and a version that knows nothing of indexes still reads that log. `REINDEX` is a commit without changes, which each node does on its own.
 - **`INCLUDE`** is accepted, listed and not used: the rows are always read from the table. **Indexes of only some rows** are refused.
+- **Choosing.** The tree tells more or less how many entries a range has, from the pages on the way to its two ends. An index is used when that, times 12, is less than the whole table, since each row it finds is a page to look up; otherwise the scan is faster. Nothing is stored about the values, so there is nothing to keep up to date.
+- **Joins** still match in memory. What an index does is to read from the next table only the rows with the keys of the first, when those are 4096 rows or fewer.
+- **Every condition is tested again** on the row, whatever the index said.
 - **`CHECK INDEXES`** reads every index and every table, in one statement: the order, the keys of the unique ones, and that there is one entry for each row.
 - **Foreign keys** are not part of this.
+
+## Not yet
+
+- The columns of `INCLUDE` in the entries, or answering only from the index when it has all the columns.
+- Two indexes for one `OR`.
+- An order with texts, or after a join.
 
 ## Steps
 
 - [x] 1. **The tree**, alone: insert, remove, seek, ranges in both directions, pages that split, empty and are used again. Random operations against a sorted list.
 - [x] 2. **Primary keys** in the tree: one or several columns, never repeated, and used by `=` and `IN` in `SELECT`, `UPDATE` and `DELETE`. The file, its checkpoint and its rebuilding.
 - [x] 3. **`CREATE [UNIQUE] INDEX`**, `DROP INDEX`, `REINDEX` and the table `sys_indexes`. Several columns, also descending.
-- [ ] 4. **Choosing** between the scan and each index, from what the tree says of its size. Joins that seek few rows, `ORDER BY` with `LIMIT`, and `EXPLAIN SELECT`.
+- [x] 4. **Choosing** between the scan and each index, from what the tree says of its size. Joins that seek few rows, `ORDER BY` with `LIMIT`, and `EXPLAIN SELECT`.

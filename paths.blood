@@ -20,7 +20,9 @@ pub struct Path {
     pub limited: bool
     /// More or less how many rows it gives.
     pub rows: f64
-    pub backwards: bool
+    /// Whether the rows come in the order that was asked for.
+    pub ordered: bool
+    backwards: bool
     /// The range to read next, and the walk over the one before it, if it did not end.
     next: u64
     cursor: Vec<minidb.tree.Cursor>
@@ -161,18 +163,21 @@ fn part(x: minidb.indexes.Index, conds: Vec<minidb.sql.Expr>, wanted: Wanted) ->
         }
         ranges.push(move r)
     }
-    .Some(Path { index: x.clone(), ranges: move ranges, equal, limited: !limits.is_empty(), rows: 0.0, backwards: false, next: 0, cursor: [], places: [], at: 0 })
+    .Some(Path { index: x.clone(), ranges: move ranges, equal, limited: !limits.is_empty(), rows: 0.0, ordered: false, backwards: false, next: 0, cursor: [], places: [], at: 0 })
 }
 
 /// The index that gives the fewest rows, when that is better than reading all of the table.
 pub fn choose(db: minidb.store.Db, t: minidb.indexes.Table, conds: Vec<minidb.sql.Expr>, wanted: Wanted) -> Option<Path> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let best: Option<Path> = .None
     if conds.is_empty() && wanted.columns.is_empty() { return .None }
+    let found: Vec<Path> = []
     for x in t.indexes {
-        let found = part(x, conds, wanted)
-        let .Some(p) = found else { continue }
+        if part(x, conds, wanted) is .Some(p) { found.push(p.clone()) }
+        if !wanted.columns.is_empty() { if part(x, conds, nothing()) is .Some(p) { found.push(p.clone()) } }
+    }
+    for p in mut found {
         // One row at most, and no index does better.
-        if p.ranges.is_empty() || (x.unique && p.equal == x.columns.len() && p.ranges.len() == 1) {
+        if p.ranges.is_empty() || (p.index.unique && p.equal == p.index.columns.len() && p.ranges.len() == 1) {
             p.rows = p.ranges.len().to_f64()
             return .Some(p.clone())
         }
@@ -182,6 +187,56 @@ pub fn choose(db: minidb.store.Db, t: minidb.indexes.Table, conds: Vec<minidb.sq
         best = .Some(p.clone())
     }
     best
+}
+
+/// The index that gives the first `limit` rows in this order, when that is less than what there is
+/// to read otherwise, with `now` or with a scan. Only for conditions that it can follow, or it could
+/// read all of the table to find a few.
+pub fn in_order(db: minidb.store.Db, t: minidb.indexes.Table, conds: Vec<minidb.sql.Expr>, order: Vec<(u64, bool)>, limit: u64, now: Vec<Path>) -> Option<Path> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    // Long texts are cut, and then the order is not exact.
+    for o in order { if t.columns[o.0].kind is .Text { return .None } }
+    for x in t.indexes {
+        let whole = Path { index: x.clone(), ranges: [Range { low: [], high: [] }], equal: 0, limited: false, rows: 0.0, ordered: false, backwards: false, next: 0, cursor: [], places: [], at: 0 }
+        let p = part(x, conds, nothing()) ?? whole
+        if p.ranges.len() != 1 || minidb.entries.may_be_cut(p.ranges[0].low.view_of()) { continue }
+        let used = p.equal + if p.limited { 1 } else { 0 }
+        let all = true
+        for e in conds {
+            let here = false
+            for c in x.columns.slice(0, used) { if fact(e, c.0) is .Some(_) { here = true } }
+            all = all && here
+        }
+        if !all { continue }
+        // The columns with one value do not change the order.
+        let rest: Vec<(u64, bool)> = []
+        for o in order {
+            let fixed = x.columns.slice(0, p.equal).find_index { c => c.0 == o.0 }
+            if fixed is .None { rest.push(o) }
+        }
+        if p.equal + rest.len() > x.columns.len() { continue }
+        let (along, against) = (true, true)
+        for i in 0..rest.len() {
+            let (column, descending) = x.columns[p.equal + i]
+            if column != rest[i].0 { along = false; against = false }
+            if descending == rest[i].1 { against = false } else { along = false }
+        }
+        if !along && !against { continue }
+        let entries = p.measure(db)?
+        if p.rows > limit.to_f64() { p.rows = limit.to_f64() }
+        if p.rows * DEAR > entries { continue }
+        if !now.is_empty() { if now[0].rows <= p.rows { continue } }
+        p.backwards = !along
+        p.ordered = true
+        return .Some(p.clone())
+    }
+    .None
+}
+
+/// What `EXPLAIN` says of it.
+pub fn Path.show(p: Path, t: minidb.indexes.Table) -> str {
+    let names = std.text.join([t.columns[c.0].name.clone() for c in p.index.columns.slice(0, p.equal + if p.limited { 1 } else { 0 })], ", ")
+    let by = if names.is_empty() { "" } else { " by $names" }
+    "${p.index.show()}$by, about ${std.num.max(p.rows, 0.0).round().to_u64()} rows${if p.ordered { ", in order" } else { "" }}"
 }
 
 /// Guesses `rows`, and answers how many the table has.

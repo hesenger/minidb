@@ -216,13 +216,16 @@ func TestIndexFileInDoubt(t *testing.T) {
 	}
 	exec1(t, s, "main", "CREATE TABLE t (id INT PRIMARY KEY, a INT)", "CREATE INDEX by_a ON t (a)")
 	insert(0)
+	// Starting brings into the files what was only in the log.
+	s = start(t, folder)
+	insert(200)
 	file := filepath.Join(folder, "main.idx")
 	past, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s = start(t, folder)
-	insert(200)
+	insert(400)
 	for i, spoil := range []func() error{
 		func() error { return os.Remove(file) },
 		func() error { return os.WriteFile(file, past, 0o600) },
@@ -243,7 +246,7 @@ func TestIndexFileInDoubt(t *testing.T) {
 		if n := sound(t, s, "main"); n != 2 {
 			t.Errorf("%d indexes", n)
 		}
-		if got := values(t, s.on(t, "main"), "SELECT COUNT(*) FROM t WHERE id = 399"); got != "1" {
+		if got := values(t, s.on(t, "main"), "SELECT COUNT(*) FROM t WHERE id = 599"); got != "1" {
 			t.Errorf("found %s rows", got)
 		}
 		if got := strings.Count(events(t, folder), "indexes made again"); got != i+1 {

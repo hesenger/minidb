@@ -230,6 +230,14 @@ func (r random) query() (sql string, ordered bool) {
 		refs[0] += " AS o"
 		return "SELECT " + strings.Join(refs, ", ") + sql + " ORDER BY o" + r.choice("", " DESC"), true
 	}
+	if r.chance(0.3) {
+		// Only what it is sorted by, because the rows that are equal can come in any order.
+		by := r.sample(columns, r.between(1, 2))
+		for i := range by {
+			by[i] = r.choice(used...) + "." + by[i]
+		}
+		return "SELECT " + strings.Join(by, ", ") + sql + " ORDER BY " + by[0] + r.choice("", " DESC") + ", " + strings.Join(by, r.choice("", " DESC")+", ") + r.choice("", " DESC") + " LIMIT " + strconv.Itoa(r.between(0, 5)), true
+	}
 	return "SELECT " + strings.Join(refs, ", ") + sql, false
 }
 

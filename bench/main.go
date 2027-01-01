@@ -4,6 +4,7 @@
 //	go run .                                  # clients at the same time
 //	go run . compare_sqlite [SECONDS] [SEED]  # random queries
 //	go run . shop [SCALE]                     # reports on a small shop with made-up data
+//	go run . indexes [ROWS]                   # what an index gives and costs, 500000 rows by default
 //	go run . compare_pages NEW_FOLDER         # pages of 4, 8 and 16 KB
 //
 // SCALE multiplies the rows; without it there are 10 cities, 40 customers, 300 sales and 30 refunds.
@@ -270,6 +271,7 @@ func bench(driver string, db *sql.DB) {
 const usage = `usage: go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sqlite]
        go run . [-minidb PROGRAM] compare_sqlite [SECONDS] [SEED]
        go run . [-minidb PROGRAM] shop [SCALE]
+       go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sqlite] indexes [ROWS]
        go run . compare_pages NEW_FOLDER
 `
 
@@ -305,6 +307,13 @@ func main() {
 			check(err)
 		}
 		shop(*program, max(scale, 1))
+	case command == "indexes" && flag.NArg() <= 2:
+		count, err := 500_000, error(nil)
+		if flag.NArg() > 1 {
+			count, err = strconv.Atoi(flag.Arg(1))
+			check(err)
+		}
+		indexes(*program, *only, max(count, 1000))
 	case command == "compare_pages" && flag.NArg() == 2:
 		comparePages(flag.Arg(1))
 	case command == "":

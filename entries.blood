@@ -73,6 +73,9 @@ pub fn begins(key: [u8]) -> [u8] { key[0..std.num.min(key.len, KEPT)] }
 
 pub fn is_cut(key: [u8]) -> bool { key.len > KEPT }
 
+/// Whether a stored key that begins like this may have lost its end.
+pub fn may_be_cut(key: [u8]) -> bool { key.len >= KEPT }
+
 /// The entry of the row in `row`, a place as `minidb.locks.row` says it.
 pub fn entry(key: [u8], row: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(key.len + PLACE)

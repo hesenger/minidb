@@ -154,7 +154,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
         fail minidb.databases.Refused { code: "25001", msg: "tables, indexes and databases are created and dropped outside a transaction" }
     }
     let tag = match stmt {
-        .Select { .. } | .CheckIndexes => {
+        .Select { .. } | .CheckIndexes | .Explain { .. } => {
             let count: u64 = 0
             minidb.store.begin(mut db)
             defer minidb.store.end(mut db)

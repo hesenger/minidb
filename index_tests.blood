@@ -103,6 +103,15 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
                 let want = all(db, "SELECT * FROM y WHERE $where", true)?
                 assert all(db, "SELECT * FROM x WHERE $where", true)? == want
             }
+            // The rows of few values, sought in the other table, and the first ones in some order.
+            let c = ["a", "b", "c", "d", "e"][roll(mut s, 5)].clone()
+            let kind = if roll(mut s, 2) == 0 { "JOIN" } else { "LEFT JOIN" }
+            let few = "q $kind x ON q.$c = x.$c AND q.a = x.a WHERE q.a = ${literal(mut s, "a")}"
+            assert all(db, "SELECT q.a, q.b, x.a, x.b, x.c FROM x $few", true)? == all(db, "SELECT q.a, q.b, x.a, x.b, x.c FROM y ${few.replace(" x ON", " y x ON")}", true)?
+            let order = "$c${[", a", " DESC", " DESC, a DESC", ", e DESC"][roll(mut s, 4)]}"
+            let only = ["", "WHERE a = ${literal(mut s, "a")}", "WHERE ${condition(mut s)}"][roll(mut s, 3)]
+            let shown = if order.contains("a") && !order.contains("e") { "$c, a" } else if order.contains("e DESC") { "$c, e" } else { c }
+            assert all(db, "SELECT $shown FROM x $only ORDER BY $order LIMIT 5")? == all(db, "SELECT $shown FROM y $only ORDER BY $order LIMIT 5")?
             if roll(mut s, 8) == 0 {
                 if open { if roll(mut s, 3) == 0 { minidb.store.rollback(mut db) } else { minidb.store.commit(mut db)? } }
                 open = !open
@@ -184,12 +193,47 @@ test "indexes are created, listed and dropped" {
     }
 }
 
+test "explain says which index, and a scan when it is no use" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE a (id INT PRIMARY KEY, k INT, d INT, t TEXT)")?
+        run(mut db, "CREATE TABLE b (id INT PRIMARY KEY, a INT)")?
+        for from in 0..5u64 { run(mut db, "INSERT INTO a VALUES ${std.text.join(["($i, ${i % 50}, $i, 't$i')" for i in from * 1000..from * 1000 + 1000], ", ")}")? }
+        run(mut db, "INSERT INTO b VALUES (1, 10), (2, 20), (3, NULL), (4, 20)")?
+        run(mut db, "CREATE INDEX by_k ON a (k, d DESC)")?
+        run(mut db, "CREATE INDEX by_t ON a (t)")?
+        for c in [
+            ("a WHERE id = 7", "a: the primary key by id, about 1 rows"),
+            ("a WHERE id IN (7, 9, NULL)", "a: the primary key by id, about 2 rows"),
+            ("a WHERE id > 7", "a: scan"),
+            ("a WHERE d = 7", "a: scan"),
+            ("a WHERE k = 7 OR id = 7", "a: scan"),
+            ("a WHERE t = 't9'", "a: index by_t by t, about 1 rows"),
+            ("a x WHERE k = 7 AND d = 57", "x: index by_k by k, d, about 1 rows"),
+            ("a ORDER BY k DESC, d LIMIT 3", "a: index by_k, about 3 rows, in order"),
+            ("a WHERE k = 7 ORDER BY d LIMIT 3", "a: index by_k by k, about 3 rows, in order"),
+            ("a WHERE k = 7 AND t LIKE '%9' ORDER BY d LIMIT 3", "a: index by_k by k, about 100 rows"),
+            ("a ORDER BY d LIMIT 3", "a: scan"),
+            ("a ORDER BY t LIMIT 3", "a: scan"),
+            ("b JOIN a ON b.a = a.id", "b: scan;a: the primary key by id, about 2 rows for 2 keys of b"),
+            ("a JOIN b ON b.a = a.id", "a: scan;b: scan"),
+        ] {
+            let plan = all(db, "EXPLAIN SELECT * FROM ${c.0}")?
+            assert plan == c.1
+        }
+        assert all(db, "SELECT id FROM a WHERE k = 7 ORDER BY d LIMIT 3")? == "7;57;107"
+        assert all(db, "SELECT id FROM a WHERE k = 7 ORDER BY d DESC LIMIT 2")? == "4957;4907"
+        assert all(db, "SELECT b.id, a.d FROM b LEFT JOIN a ON b.a = a.id ORDER BY b.id")? == "1|10;2|20;3|NULL;4|20"
+    }
+}
+
 test "who began before an index keeps its key and its answers" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, v INT)")?
-        run(mut db, "INSERT INTO a VALUES ${std.text.join(["($i, $i)" for i in 0..2000u64], ", ")}")?
+        run(mut db, "INSERT INTO a VALUES ${std.text.join(["($i, $i)" for i in 0..12_000u64], ", ")}")?
         let other = minidb.store.share(db)?
         defer minidb.store.close(move other)
         let _ = minidb.change(mut other, minidb.sql.parse("INSERT INTO a VALUES (7, 1)")?)?
@@ -197,18 +241,18 @@ test "who began before an index keeps its key and its answers" {
         let failed = try { minidb.store.commit(mut other)?; "" } catch { minidb.store.Error.Duplicate(m) => m, _ => "other" }
         assert failed == "a unique index made meanwhile already has one of these values"
         assert problems(db)? == ""
-        // A statement goes on with the tree it began with, also when its rows and its pages are gone.
+        // A statement that has read one page of several goes on with the tree it began with, also when its rows and its pages are gone.
         minidb.store.begin(mut other)
-        let rows = minidb.select(other, minidb.sql.parse("SELECT id FROM a WHERE id BETWEEN 100 AND 150")?)?
+        let rows = minidb.select(other, minidb.sql.parse("SELECT id FROM a WHERE id BETWEEN 100 AND 899")?)?
         defer rows.close()
         assert rows.next(other)? is .Some(_)
-        run(mut db, "DELETE FROM a WHERE id > 120")?
+        run(mut db, "DELETE FROM a WHERE id > 300")?
         run(mut db, "DROP INDEX one ON a")?
         run(mut db, "CREATE INDEX two ON a (v)")?
         run(mut db, "INSERT INTO a VALUES ${std.text.join(["(${i * 3}, $i)" for i in 0..2000u64], ", ")}")?
         let count: u64 = 1
         while rows.next(other)? is .Some(_) { count += 1 }
-        assert count == 51
+        assert count == 800
         minidb.store.end(mut other)
         assert problems(db)? == ""
     }

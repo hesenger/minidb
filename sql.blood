@@ -62,6 +62,8 @@ pub enum Stmt {
     Reindex { table: str }
     /// Compares every index with its table, and answers a row for each.
     CheckIndexes
+    /// Says how each table of a `SELECT` is read.
+    Explain { query: Query }
     /// Empty `columns` means all, in table order.
     Insert { table: str, columns: Vec<str>, rows: Vec<Vec<minidb.row.Value>> }
     Select { query: Query }
@@ -676,6 +678,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
     }
     if p.take("check") { p.expect("indexes")?; return .CheckIndexes }
     for word in ["with", "exec", "execute", "declare", "if"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    if p.take("explain") { p.expect("select")?; return .Explain(p.query()?) }
     if p.take("select") {
         return .Select(p.query()?)
     }

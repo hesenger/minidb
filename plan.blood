@@ -79,6 +79,20 @@ pub fn of(scope: Vec<minidb.filter.Source>, q: minidb.sql.Query) -> Plan fails {
 }
 
 /// How many rows can be answered.
+/// What each row answers, and then what the rows are sorted by.
+pub fn Plan.answer(p: Plan) -> Vec<minidb.sql.Expr> {
+    let out = p.outputs.clone()
+    for o in p.order { out.push(o.0.clone()) }
+    out
+}
+
+/// What the groups need of each joined row.
+pub fn Plan.inputs(p: Plan) -> Vec<minidb.sql.Expr> {
+    let out = p.keys.clone()
+    for t in p.totals { if !t.args.is_empty() { out.push(t.args[0].clone()) } }
+    out
+}
+
 pub fn Plan.most(p: Plan) -> u64 fails { minidb.store.Error } {
     let .Some(e) = p.limit else { return std.u64.MAX }
     if e.what is .Value(.Int(n)) { if n >= 0 { return n.to_u64() } }

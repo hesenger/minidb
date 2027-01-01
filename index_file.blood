@@ -43,8 +43,28 @@ fn open_index(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoErr
     db.planned = [catalog.clone()]
     show(mut db, saved)?
     discard(mut db)
-    write_pages(mut db)?
-    for t in catalog.tables { if !t.indexes.is_empty() { db.rebuilt = why.clone() } }
+    let some = false
+    for t in catalog.tables { if !t.indexes.is_empty() { some = true } }
+    write_index(db, saved, some)?
+    if some { db.rebuilt = move why }
+}
+
+/// Writes a file that was just made. It needs no protection: after a crash in the middle it is made
+/// again, and so it does not even have to reach the disk when there is nothing in it.
+fn write_index(db: Db, saved: u64, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let .Some(fd) = db.index else { return }
+    let numbers = Shared.with_mutex(db.common) { mut c => c.unsaved.keys() }
+    for n in numbers { if n != INDEX { let p = view(db, n) { p => p.clone() }?; seal(mut p); let _ = std.sys.Fs.write_at(fd, (n - INDEX) * minidb.page.SIZE, p.view_of())? } }
+    if sync { std.sys.Fs.sync(fd, .Stable)? }
+    // The first page goes last, because it says that the others are there.
+    let head = view(db, INDEX) { p => p.clone() }?
+    head.put_u64_le(20, saved)
+    head.put_u32_le(28, minidb.page.u32_at(std.sys.Fs.read_exact_at(db.data, 0, 4)?.view_of(), 0).to_u32())
+    seal(mut head)
+    let _ = std.sys.Fs.write_at(fd, 0, head.view_of())?
+    if sync { std.sys.Fs.sync(fd, .Stable)? }
+    for n in numbers { db.pool.saved(n) }
+    Shared.with_mutex(db.common) { mut c => c.unsaved = Map.new(); c.logged = 0 }
 }
 
 /// What is wrong with the index file, or empty. Reads all of it.
