@@ -258,6 +258,9 @@ pub fn Databases.size_of(d: Databases, name: str) -> u64 needs { std.sys.Fs } { 
 /// The data file of a database, to be read from the shelf of the log as it is now, or nothing when
 /// there is no such database any more.
 pub fn Databases.freeze(d: Databases, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    // `drop` waits for this turn, and does not take the copy for a client.
+    let ticket = d.saving.enter()
+    defer d.saving.leave(ticket)
     // Opening it also finishes a checkpoint that a crash stopped.
     let p = d.enter(name) catch {
         Refused { .. } => return .None
