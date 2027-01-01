@@ -588,6 +588,15 @@ func TestCopyWithTheVersionBefore(t *testing.T) {
 	a := worn(t)
 	token := tokenOf(t, a.folder)
 	b := startWith(t, old, filepath.Join(t.TempDir(), "b"), "--join", token)
+	for range 50 {
+		if strings.Contains(events(t, b.folder), "\tcopied\t") {
+			t.Skip("the program in MINIDB_BEFORE is not that old")
+		}
+		if strings.Contains(events(t, a.folder), "is too old for that") {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 	happened(t, a.folder, "is too old for that")
 	exec1(t, a, "x", "INSERT INTO t VALUES (10, 0)")
 	// Updated, it gets the copy.

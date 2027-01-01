@@ -20,13 +20,13 @@ namespace minidb.backup
 
 const FORMAT: u64 = 1
 /// Pages in each file of a full backup, and bytes of the log in each piece, unless one entry has more.
-const PART: u64 = 8 * 1_048_576
+pub const PART: u64 = 8 * 1_048_576
 const PIECE: u64 = 16 * 1_048_576
 /// How long until the log goes again, in seconds, when there is less than a piece of it.
 const EVERY: u64 = 60
-/// When there is a new full backup: after so many milliseconds, or when the log since the last one is
+/// When there is a new full backup: after so many seconds, or when the log since the last one is
 /// larger than the databases and than this.
-const WEEK: u64 = 7 * 86_400_000
+const WEEK: u64 = 7 * 86_400
 const ENOUGH: u64 = 64 * 1_048_576
 /// What the log keeps for backups that are late, in megabytes, in a server without a cluster.
 const KEEP: u64 = 10_240
@@ -40,12 +40,12 @@ const DIGITS: u64 = 20
 fn clock() -> u64 { minidb.databases.clock() }
 
 /// What `backup.txt` says.
-pub struct Config { pub key: str, stored: bool, every: u64, keep: u64, pub places: Vec<str> }
+pub struct Config { pub key: str, stored: bool, every: u64, full: u64, keep: u64, pub places: Vec<str> }
 
 fn file_of(folder: str) -> str { "$folder/backup.txt" }
 
 fn read_config(text: str) -> Option<Config> {
-    let c = Config { key: "", stored: false, every: EVERY, keep: KEEP, places: [] }
+    let c = Config { key: "", stored: false, every: EVERY, full: WEEK, keep: KEEP, places: [] }
     for line in text.split("\n") {
         if line.is_empty() { continue }
         let at = line.find(" ") catch { _ => return .None }
@@ -56,6 +56,7 @@ fn read_config(text: str) -> Option<Config> {
             "key" => c.key = move rest
             "stored" => c.stored = rest == "yes"
             "every" => c.every = n
+            "full" => c.full = n
             "keep" => c.keep = n
             "to" => c.places.push(move rest)
             _ => return .None
@@ -71,7 +72,7 @@ fn load(folder: str) -> Option<Config> needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 fn Config.save(c: Config, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = "format $FORMAT\nkey ${c.key}\nstored ${if c.stored { "yes" } else { "no" }}\nevery ${c.every}\nkeep ${c.keep}\n"
+    let text = "format $FORMAT\nkey ${c.key}\nstored ${if c.stored { "yes" } else { "no" }}\nevery ${c.every}\nfull ${c.full}\nkeep ${c.keep}\n"
     for p in c.places { text.push("to $p\n") }
     minidb.cluster.write_private(folder, file_of(folder), text)?
 }
@@ -100,7 +101,7 @@ pub fn turn_on(folder: str, wanted: Vec<str>, given: str) -> str needs { std.sys
         places.push(move path)
     }
     let is_new = known is .None && given.is_empty()
-    let c = known ?? Config { key: "", stored: false, every: EVERY, keep: KEEP, places: [] }
+    let c = known ?? Config { key: "", stored: false, every: EVERY, full: WEEK, keep: KEEP, places: [] }
     if is_new { c.key = std.text.to_hex(std.sys.Random.bytes(32) catch { _ => fail minidb.store.Error.Sql("this machine gives no random numbers") }) }
     if !given.is_empty() { c.key = std.text.ascii_lower_str(given.trim()); c.stored = true }
     c.places = places.clone()
@@ -118,13 +119,15 @@ pub fn key_stored(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
     "Good. To try it, restore into an empty folder."
 }
 
-/// Lets the databases know that there are backups, before any client comes.
-pub fn prepare(folder: str, dbs: minidb.databases.Databases) needs { std.sys.Fs } {
-    let c = load(folder) catch { _ => return }
-    dbs.back_up(if c is .Some(x) { !x.places.is_empty() } else { false })
+/// Lets the databases know that there are backups, and what these may lack of the log. It has to be
+/// before any client comes, because the log goes away as soon as no one needs it.
+pub fn prepare(folder: str, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(c) = load(folder) catch { _ => return } else { return }
+    dbs.back_up(!c.places.is_empty())
+    for i in 0..c.places.len() { let _ = start(folder, i, c.places[i], c.key, dbs) }
 }
 
-fn digits(n: u64) -> str { let d = "$n"; "${"0".repeat(DIGITS - d.len())}$d" }
+pub fn digits(n: u64) -> str { let d = "$n"; "${"0".repeat(DIGITS - d.len())}$d" }
 
 /// A piece of the log, as its name says it: what comes before, and its last entry.
 pub struct Piece { pub before: minidb.seal.Spot, pub end: minidb.seal.Spot }
@@ -390,16 +393,16 @@ fn Work.send_log(mut w: Work, dbs: minidb.databases.Databases, to: u64) needs { 
 }
 
 /// Whether there is enough to send, or it waited enough.
-fn Work.is_log_due(w: Work, dbs: minidb.databases.Databases, every: u64) -> bool {
+fn Work.is_log_due(w: Work, dbs: minidb.databases.Databases, c: Config) -> bool {
     let has = dbs.log.confirmed()
-    has > w.at.lsn && (clock() >= w.went + every * 1000 || dbs.log.grown() >= w.grown + PIECE)
+    has > w.at.lsn && (clock() >= w.went + c.every * 1000 || dbs.log.grown() >= w.grown + PIECE)
 }
 
-fn Work.is_full_due(w: Work, dbs: minidb.databases.Databases) -> bool needs { std.sys.Fs, std.sys.Clock } {
+fn Work.is_full_due(w: Work, dbs: minidb.databases.Databases, c: Config) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let .Some(f) = w.full else { return true }
     if w.filling > 0 { return true }
     let now = minidb.databases.wall()
-    if now > f.made + WEEK { return true }
+    if now > f.made + c.full * 1000 { return true }
     if w.logged < ENOUGH { return false }
     let size: u64 = 0
     for name in dbs.names() { size += dbs.size_of(name) }
@@ -408,7 +411,7 @@ fn Work.is_full_due(w: Work, dbs: minidb.databases.Databases) -> bool needs { st
 
 /// Copies every database while the server works. One that stopped goes on with the files that are
 /// there already and would be the same.
-fn Work.fill(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+fn Work.fill(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
     let reader = minidb.shelf.BACKUP + w.i
     defer dbs.log.shelf.end(reader)
     let began = clock()
@@ -451,7 +454,7 @@ fn Work.fill(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { s
                     if !there.contains(file) { w.put("$folder/$file", part.view_of())? }
                     pace.yield(dbs.log)
                     // The log does not wait for a copy that takes long.
-                    if w.is_log_due(dbs, every) { w.send_log(dbs, dbs.log.confirmed())?; w.went = clock() }
+                    if w.is_log_due(dbs, c) { w.send_log(dbs, dbs.log.confirmed())?; w.went = clock() }
                 }
                 databases.push(move d)
             }
@@ -471,7 +474,7 @@ fn Work.fill(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { s
 }
 
 /// Does what there is to do now.
-fn Work.turn(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+fn Work.turn(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
     w.place.check()?
     if !w.ready {
         w.find(dbs)?
@@ -479,13 +482,13 @@ fn Work.turn(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { s
         w.ready = true
         w.went = 0
     }
-    if w.is_log_due(dbs, every) || clock() >= w.went + every * 1000 {
+    if w.is_log_due(dbs, c) || clock() >= w.went + c.every * 1000 {
         let why = w.look(dbs)?
         if !why.is_empty() { w.begin(dbs, why)? }
         w.send_log(dbs, dbs.log.confirmed())?
         w.went = clock()
     }
-    if w.is_full_due(dbs) { w.fill(dbs, every)? }
+    if w.is_full_due(dbs, c) { w.fill(dbs, c)? }
 }
 
 fn Work.tell(w: Work, dbs: minidb.databases.Databases) {
@@ -506,7 +509,7 @@ pub fn work(folder: str, i: u64, dbs: minidb.databases.Databases) needs { std.sy
         let config: Option<Config> = load(folder) catch { minidb.store.Error.Sql(m) => { problem = move m; .None }, _ => { problem = "backup.txt cannot be read"; .None } }
         if i == 0 { look_after(dbs, config, problem) }
         if !problem.is_empty() { continue }
-        let c = config ?? Config { key: "", stored: false, every: EVERY, keep: KEEP, places: [] }
+        let c = config ?? Config { key: "", stored: false, every: EVERY, full: WEEK, keep: KEEP, places: [] }
         let text = if i < c.places.len() { c.places[i].clone() } else { "" }
         if !now.is_empty() {
             let was = now[0].text.clone()
@@ -520,9 +523,10 @@ pub fn work(folder: str, i: u64, dbs: minidb.databases.Databases) needs { std.sy
         }
         if text.is_empty() { continue }
         if now.is_empty() { if start(folder, i, text, c.key, dbs) is .Some(w) { now.push(w.clone()) } else { continue } }
+        dbs.status.alert("${alert_of(text)} disk", if is_same_disk(folder, now[0].place) { .Some("it is on the same disk as the databases, and is lost with it") } else { .None })
         // Without a cluster nothing else says how much to keep.
         if !dbs.is_shared() { dbs.log.keep(c.keep * 1_048_576) }
-        if dbs.are_ready() && (now[0].pause == 0 || clock() >= now[0].went + now[0].pause) { now[0].try_turn(dbs, c.every) }
+        if dbs.are_ready() && (now[0].pause == 0 || clock() >= now[0].went + now[0].pause) { now[0].try_turn(dbs, c) }
         now[0].tell(dbs)
     }
 }
@@ -539,7 +543,6 @@ fn start(folder: str, i: u64, text: str, key: str, dbs: minidb.databases.Databas
     w.load() catch { _ => {} }
     // What it may lack stays, before anything is known.
     dbs.log.backed_up(i, w.at.lsn)
-    dbs.status.alert("${alert_of(text)} disk", if is_same_disk(folder, w.place) { .Some("it is on the same disk as the databases, and is lost with it") } else { .None })
     .Some(move w)
 }
 
@@ -548,8 +551,8 @@ fn is_same_disk(folder: str, place: minidb.vault.Place) -> bool needs { std.sys.
     try { std.sys.Fs.stat(path)?.dev == std.sys.Fs.stat(folder)?.dev } catch { _ => false }
 }
 
-fn Work.try_turn(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    w.problem = try { w.turn(dbs, every)?; "" } catch {
+fn Work.try_turn(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    w.problem = try { w.turn(dbs, c)?; "" } catch {
         minidb.vault.Error.Away(m) | minidb.vault.Error.Damaged(m) => move m
         std.sys.IoError { path, kind } => "$path: $kind"
         minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => move m
