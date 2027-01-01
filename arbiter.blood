@@ -62,7 +62,8 @@ fn read(text: str, arbiter: str) -> Option<minidb.decide.Reply> {
     if lines[0] == "done" { .Some(.Done(s)) } else if lines[0] == "is" { .Some(.Is(s)) } else { .None }
 }
 
-fn problem(k: http.RequestError) -> str {
+/// What went wrong with a question, in words.
+pub fn problem(k: http.RequestError) -> str {
     match k {
         .Dns { .. } => "its name was not found"
         .Connect { detail } | .Transport { detail } | .BodyRead { detail } => "no connection: $detail"

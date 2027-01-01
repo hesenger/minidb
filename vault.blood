@@ -1,4 +1,5 @@
-/// A place for backups outside this machine: a folder, such as another disk or one of the network.
+/// A place for backups outside this machine: a folder, such as another disk or one of the network, or a
+/// bucket of S3 or R2.
 ///
 /// It only has to keep files by name. A file gets its name when all of it is there, and never changes
 /// after that.
@@ -18,32 +19,85 @@ pub enum Error {
 
 pub struct File { pub name: str, pub size: u64 }
 
-pub enum Place { Folder(str) }
+pub enum Place { Folder(str), Bucket(minidb.bucket.Bucket) }
 
-/// The place that a person wrote.
-pub fn place_of(text: str) -> Option<Place> { if text.starts_with("/") { .Some(.Folder(text.clone())) } else { .None } }
+/// The place that this is. For a folder, only `text` counts.
+pub fn place_of(t: minidb.bucket.Bucket) -> Option<Place> {
+    if t.text.starts_with("/") { return .Some(.Folder(t.text.clone())) }
+    if t.problem().is_empty() { .Some(.Bucket(t.clone())) } else { .None }
+}
+
+/// What a person wrote, and for a bucket what the environment says about it.
+pub fn target_of(text: str) -> minidb.bucket.Bucket needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, minidb.store.Error } {
+    if !text.starts_with("s3://") { return folder_of(std.sys.Fs.resolve(text)?) }
+    let t = minidb.bucket.Bucket {
+        text: if text.ends_with("/") { text[0..text.len() - 1].clone() } else { text.clone() },
+        endpoint: (std.sys.Env.var("AWS_ENDPOINT_URL_S3") ?? std.sys.Env.var("AWS_ENDPOINT_URL") ?? "").trim(),
+        zone: (std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "").trim(),
+        access: (std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "").trim(), secret: (std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "").trim(), token: (std.sys.Env.var("AWS_SESSION_TOKEN") ?? "").trim(),
+    }
+    let why = t.problem()
+    if !why.is_empty() { fail .Sql(why) }
+    t
+}
+
+pub fn folder_of(path: str) -> minidb.bucket.Bucket { minidb.bucket.Bucket { text: path.clone(), endpoint: "", zone: "", access: "", secret: "", token: "" } }
 
 fn away(e: std.sys.IoError) -> Error { .Away("${e.path}: ${e.kind}") }
 
-/// Gets a folder ready to be used for the first time.
-pub fn prepare(path: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if !std.sys.Fs.exists(std.path.parent(path) ?? "/")? { fail .Sql("there is no folder ${std.path.parent(path) ?? "/"}; is the disk there?") }
-    std.sys.Fs.make_dir_all(path)?
-    if std.sys.Fs.exists("$path/$SIGN")? { return }
-    if !std.sys.Fs.list(path)?.is_empty() { fail .Sql("$path is not empty, and has no backups of minidb") }
-    std.sys.Fs.write("$path/$SIGN", std.bytes.of_str("Backups of minidb. Only minidb removes what is here, when it is not needed any more.\n"))?
+const SIGNED: str = "Backups of minidb. Only minidb removes what is here, when it is not needed any more.\n"
+
+/// Gets a place ready to be used for the first time.
+pub fn Place.prepare(p: Place) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error, std.sys.IoError, minidb.store.Error } {
+    match p {
+        .Folder(path) => {
+            if !std.sys.Fs.exists(std.path.parent(path) ?? "/")? { fail .Sql("there is no folder ${std.path.parent(path) ?? "/"}; is the disk there?") }
+            std.sys.Fs.make_dir_all(path)?
+            if std.sys.Fs.exists("$path/$SIGN")? { return }
+            if !std.sys.Fs.list(path)?.is_empty() { fail .Sql("$path is not empty, and has no backups of minidb") }
+            std.sys.Fs.write("$path/$SIGN", std.bytes.of_str(SIGNED))?
+        }
+        .Bucket(b) => {
+            if b.get(SIGN)? is .None && !(b.list("", "", false)?.is_empty() && b.list("", "", true)?.is_empty()) { fail .Sql("${b.text} is not empty, and has no backups of minidb") }
+            // Also when it is there, to know that it can be written.
+            b.put(SIGN, std.bytes.of_str(SIGNED).view_of())?
+        }
+    }
 }
 
 /// Fails when it is not there.
-pub fn Place.check(p: Place) needs { std.sys.Fs } fails { Error } {
-    let .Folder(root) = p
-    let is_there = std.sys.Fs.exists("$root/$SIGN") catch { e => fail away(e) }
-    if !is_there { fail .Away("$root has no backups of minidb; is the disk there?") }
+pub fn Place.check(p: Place) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    match p {
+        .Folder(root) => {
+            let is_there = std.sys.Fs.exists("$root/$SIGN") catch { e => fail away(e) }
+            if !is_there { fail .Away("$root has no backups of minidb; is the disk there?") }
+        }
+        .Bucket(b) => if b.get(SIGN)? is .None { fail .Away("${b.text} has no backups of minidb; is the name right?") }
+    }
 }
 
 /// Puts a file there, as a whole or not at all. One that is there already is the same.
-pub fn Place.put(p: Place, name: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
-    let .Folder(root) = p
+pub fn Place.put(p: Place, name: str, bytes: [u8]) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    match p { .Folder(root) => put_in(root, name, bytes)?, .Bucket(b) => b.put(name, bytes)? }
+}
+
+/// What is in a file, or nothing when it is not there.
+pub fn Place.get(p: Place, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    match p { .Folder(root) => get_in(root, name)?, .Bucket(b) => b.get(name)? }
+}
+
+/// The files in a folder of the place, in the order of their names, from the ones that begin with
+/// `from` on.
+pub fn Place.list(p: Place, folder: str, from: str) -> Vec<File> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    match p { .Folder(root) => list_in(root, folder, from)?, .Bucket(b) => b.list(folder, from, false)? }
+}
+
+/// The folders in a folder of the place, in the order of their names.
+pub fn Place.folders(p: Place, folder: str) -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    match p { .Folder(root) => folders_in(root, folder)?, .Bucket(b) => [f.name.clone() for f in b.list(folder, "", true)?] }
+}
+
+fn put_in(root: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
     let path = "$root/$name"
     try {
         if std.sys.Fs.exists(path)? { return }
@@ -78,18 +132,14 @@ fn make_folder(root: str, folder: str) needs { std.sys.Fs } fails { std.sys.IoEr
     }
 }
 
-/// What is in a file, or nothing when it is not there.
-pub fn Place.get(p: Place, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
-    let .Folder(root) = p
+fn get_in(root: str, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
     try {
         if !std.sys.Fs.exists("$root/$name")? { return .None }
         .Some(std.bytes.Bytes.from_vec(std.sys.Fs.read("$root/$name")?))
     } catch { e => fail away(e) }
 }
 
-/// The files in a folder of the place, in the order of their names, from `from` on.
-pub fn Place.list(p: Place, folder: str, from: str) -> Vec<File> needs { std.sys.Fs } fails { Error } {
-    let .Folder(root) = p
+fn list_in(root: str, folder: str, from: str) -> Vec<File> needs { std.sys.Fs } fails { Error } {
     let out: Vec<File> = []
     try {
         if !std.sys.Fs.exists("$root/$folder")? { return out }
@@ -101,9 +151,7 @@ pub fn Place.list(p: Place, folder: str, from: str) -> Vec<File> needs { std.sys
     out
 }
 
-/// The folders in a folder of the place, in the order of their names.
-pub fn Place.folders(p: Place, folder: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    let .Folder(root) = p
+fn folders_in(root: str, folder: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     let out: Vec<str> = []
     try {
         if !std.sys.Fs.exists("$root/$folder")? { return out }

@@ -76,11 +76,28 @@ The credential of the servers should not be able to delete or replace, or the bu
 - **What comes back is a new server**, alone and without backups, with a log that begins after the last entry restored. Since it has no entry of the past, it can neither join the old cluster nor go on with the old history, and its first backup begins another.
 - **Commits** go first: while clients write, a full backup rests three times as long as it works.
 
+## With a real bucket
+
+- **What it asks** is only `PutObject`, `GetObject` and `ListObjectsV2`, with the signature version 4 and the bucket in the path. Who asks needs `s3:PutObject`, `s3:GetObject` and, for the bucket, `s3:ListBucket`. Use a bucket for the backups only, and credentials that reach nothing else. They go from the environment of `--backup` to `backup.txt`, next to the key. Temporary credentials, with `AWS_SESSION_TOKEN`, are only for `--restore`.
+- **R2** has the address `https://ACCOUNT.r2.cloudflarestorage.com` in `AWS_ENDPOINT_URL`, and its region is `auto`, which is used when there is none. Its documentation says that it takes `start-after`, `delimiter` and `Content-MD5`, and that it has no Object Lock in this API.
+- **Every file goes with its `Content-MD5`**, because AWS refuses files without a checksum in a bucket with Object Lock.
+- **Directory buckets** of S3 Express do not work: they have no `start-after`, no order, and no bucket in the path.
+- **A request** is made four times before it counts as a failure. After that the server waits for a second, and then twice as long each time, up to a minute.
+
+This was only tried with the server of the tests, which was written from the same documentation. Before trusting a real bucket, try there:
+
+1. `--backup`, `sys_backups` after some minutes, and `--restore` into an empty folder, with S3 and with R2. This checks the signature, the certificates and the lists.
+2. A wrong secret, a bucket that does not exist, another region, and the clock of the machine wrong by 20 minutes: `sys_alerts` has to say what is wrong.
+3. More than 1000 files in one folder of a history, so that the list comes in parts with a real token.
+4. A full backup of some gigabytes over the real line, with the network going away in the middle.
+5. Credentials that cannot remove, and a bucket with Object Lock or versions.
+6. How many requests are made in a day, and what they cost. An idle server makes one a minute; one that is written to makes three.
+
 ## Steps
 
 - [x] B1. **Full and log to a folder**, and `sys_backups`.
 - [x] B2. **`--restore`** from a folder, also `--until`, and going on after a `kill -9`.
-- [ ] B3. **S3 and R2**: the same over HTTPS, tested against a server of the lab that fails and answers late.
+- [x] B3. **S3 and R2**: the same over HTTPS, tested against a server of the tests that checks the signatures, and fails, answers late, cuts, loses answers and damages data. Never tried with a real bucket: see below.
 - [ ] B4. **`--verify`** and removing old ones.
 - [ ] B5. **In the cluster**: the follower does it, and goes on after a takeover. In the lab, a button that loses every machine and starts again from the backup.
 

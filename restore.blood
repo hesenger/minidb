@@ -50,29 +50,27 @@ pub fn moment_of(text: str) -> Option<u64> {
 }
 
 /// The place and the key that a person gave.
-pub fn source_of(text: str, key: str, until: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn source_of(target: minidb.bucket.Bucket, key: str, until: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if key.trim().is_empty() { fail .Sql("give the key of the backups, in MINIDB_BACKUP_KEY or in a file, with --key-file") }
     let .Some(k) = minidb.seal.key_of(key) else { fail .Sql("the key of the backups has 64 hexadecimal digits") }
-    let full = std.sys.Fs.resolve(text)?
-    let .Some(place) = minidb.vault.place_of(full) else { fail .Sql("$text is not a place for backups") }
+    let .Some(place) = minidb.vault.place_of(target) else { fail .Sql("${target.text} is not a place for backups") }
     let at = if until.is_empty() { std.u64.MAX } else { moment_of(until) ?? fail minidb.store.Error.Sql("\"$until\" is not a moment such as 2027-01-31 14:30:00, in UTC") }
-    Source { place: move place, key: move k, text: move full, until: at }
+    Source { place: move place, key: move k, text: target.text.clone(), until: at }
 }
 
 fn plain(e: minidb.vault.Error) -> minidb.store.Error { match e { .Away(m) => .Sql(m.clone()), .Damaged(m) => .Corrupt(m.clone()) } }
 
 /// The pieces of the log in a history.
-fn Source.pieces(s: Source, history: str) -> Vec<minidb.backup.Piece> needs { std.sys.Fs } fails { minidb.vault.Error } {
+fn Source.pieces(s: Source, history: str) -> Vec<minidb.backup.Piece> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let out: Vec<minidb.backup.Piece> = []
     for f in s.place.list("$history/log", "")? { if minidb.backup.piece_of(f.name) is .Some(p) { out.push(p.clone()) } }
     out
 }
 
 /// A piece of the log as it was written, with everything its name says.
-fn Source.piece(s: Source, history: str, p: minidb.backup.Piece) -> std.bytes.Bytes needs { std.sys.Fs } fails { minidb.vault.Error } {
+fn Source.piece(s: Source, history: str, p: minidb.backup.Piece) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let name = "$history/log/${p.name()}"
-    let .Some(sealed) = s.place.get(name)? else { fail minidb.vault.Error.Damaged("$name is missing") }
-    let .Some(bytes) = s.key.open(name, sealed.view_of()) else { fail minidb.vault.Error.Damaged("$name is damaged") }
+    let bytes = minidb.backup.fetch(s.place, s.key, name)?
     let now = p.before
     let at: u64 = 0
     while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
@@ -127,7 +125,7 @@ fn after(pieces: Vec<minidb.backup.Piece>, from: minidb.seal.Spot) -> (Vec<minid
 }
 
 /// The time of the last entry in a piece.
-fn Source.last_time(s: Source, history: str, p: minidb.backup.Piece) -> u64 needs { std.sys.Fs } fails { minidb.vault.Error } {
+fn Source.last_time(s: Source, history: str, p: minidb.backup.Piece) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let bytes = s.piece(history, p)?
     let at: u64 = 0
     let time: u64 = 0
@@ -137,7 +135,7 @@ fn Source.last_time(s: Source, history: str, p: minidb.backup.Piece) -> u64 need
 
 /// The newest full backup of a history that is whole at the moment asked, other than `not` and the
 /// ones after it, and what is wrong with the ones that were passed over.
-fn Source.full(s: Source, history: str, not: str) -> (Option<minidb.backup.Full>, str) needs { std.sys.Fs } fails { minidb.vault.Error } {
+fn Source.full(s: Source, history: str, not: str) -> (Option<minidb.backup.Full>, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let names = s.place.list("$history/full", "")?
     names.reverse()
     let wrong = ""
@@ -150,7 +148,7 @@ fn Source.full(s: Source, history: str, not: str) -> (Option<minidb.backup.Full>
 }
 
 /// The history to restore from, and its full backup.
-fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { std.sys.Fs, std.sys.Stdio } fails { minidb.vault.Error, minidb.store.Error } {
+fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, minidb.store.Error } {
     let all = minidb.backup.histories(s.place, s.key)?
     if all.is_empty() {
         let others = s.place.folders("")?
@@ -180,7 +178,7 @@ fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { st
 }
 
 /// Brings the data files of a full backup, except the parts that are there already.
-fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { minidb.vault.Error, std.sys.IoError } {
+fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError } {
     let total: u64 = 0
     for d in full.databases { total += d.pages * minidb.page.SIZE }
     let done: u64 = 0
@@ -197,8 +195,7 @@ fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str
             let _ = std.sys.Fs.read_at(file, at, len, mut here)?
             done += len
             if here.len() == len && minidb.seal.hex(s.key.sum(here.view_of())) == d.parts[i] { continue }
-            let .Some(sealed) = s.place.get(name)? else { fail minidb.vault.Error.Damaged("$name is missing") }
-            let .Some(part) = s.key.open(name, sealed.view_of()) else { fail minidb.vault.Error.Damaged("$name is damaged") }
+            let part = minidb.backup.fetch(s.place, s.key, name)?
             if part.len() != len { fail minidb.vault.Error.Damaged("$name does not have the size that it should") }
             let _ = std.sys.Fs.write_at(file, at, part.view_of())?
             if clock() > said + QUIET { said = clock(); std.sys.Stdio.eprintln("${done / 1_048_576} of ${total / 1_048_576} MB") }
@@ -211,7 +208,7 @@ fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str
 
 /// Makes the databases follow the log of a backup, until the moment asked or the end.
 fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, full: minidb.backup.Full) -> Progress
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
     let all = s.pieces(history)?
     let way = before(all, full)?
     let (rest, hole) = after(all, full.to)
@@ -256,12 +253,17 @@ fn Source.how_far(s: Source, full: minidb.backup.Full, now: Progress) -> str {
 }
 
 /// Restores into a folder that is empty, or that has a restore of the same that stopped.
-pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
     let asked = "from ${s.text}\nuntil ${s.until}\nwanted $wanted\n"
     let here = "$folder/restore"
     let goes_on = std.sys.Fs.exists(plan_file(folder)) catch { _ => false }
     if goes_on {
         if !read(plan_file(folder))?.starts_with(asked) { fail .Sql("$folder has a restore that stopped, of another place or moment. Give the same again, or use an empty folder") }
+    } else if std.sys.Fs.exists(done_file(folder)) catch { _ => false } {
+        // It stopped after the last step that matters.
+        let what = read(done_file(folder))?.trim().replace("\n", ", ")
+        std.sys.Fs.remove_tree(here)?
+        return "It was restored already: $what"
     } else if std.sys.Fs.exists(folder)? {
         for e in std.sys.Fs.list(folder)? { if e.name != "restore" { fail .Sql("$folder is not empty, and was not touched; restore into an empty folder") } }
     }
@@ -289,7 +291,7 @@ pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, s
 
 /// Restores with one full backup. When that one is damaged, answers the one before it.
 fn Source.bring(s: Source, folder: str, asked: str, history: str, full: minidb.backup.Full) -> Option<minidb.backup.Full>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
     let here = "$folder/restore"
     let data = "$here/data"
     if !std.sys.Fs.exists(plan_file(folder))? || !read(plan_file(folder))?.contains("full ${full.name}\n") {

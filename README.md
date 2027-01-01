@@ -55,6 +55,16 @@ Without a backup, there is always one alert that says so.
 ./minidb data --backup /mnt/disk/minidb   # also while the server runs; an empty folder in another disk
 ```
 
+To S3, or to R2 and others that speak like it, with credentials that reach only that bucket:
+
+```sh
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=eu-west-1
+export AWS_ENDPOINT_URL=https://ACCOUNT.r2.cloudflarestorage.com    # only when it is not AWS
+./minidb data --backup s3://bucket/minidb
+```
+
+**This was never tried with a real bucket**, only with a small server of the tests. [BACKUP.md](BACKUP.md) says what to try first. Give `--backup` twice, in the same command, for two places.
+
 It shows the key of the backups, once. **Without the key they cannot be restored**, so store it outside this machine, and then end the alert with `./minidb data --key-stored`. From then on the server sends its log every minute, encrypted, and a full copy of everything each week, by itself. `sys_backups` says until when the backup goes, and `sys_alerts` when it fails or when there is none.
 
 ```sh
@@ -157,6 +167,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `pass.blood`, `copy.blood`, `shelf.blood`: the clients of a node that follows, the copy of everything for one that joins, and how a data file is read as it was while the database goes on
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `backup.blood`, `seal.blood`, `vault.blood`: what goes to the backups and when, how it is encrypted, and the places that keep it
+- `bucket.blood`: the requests to S3 and R2, and their signature
 - `restore.blood`: brings a backup back into an empty folder
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files

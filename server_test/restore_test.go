@@ -45,6 +45,13 @@ func refused(t *testing.T, why string, k keys, place string, args ...string) str
 	return string(out)
 }
 
+// wasDone is whether a restore that was killed had nothing more to do than to say so.
+func wasDone(folder string) bool {
+	_, err := os.Stat(filepath.Join(folder, "restore"))
+	b, _ := os.ReadFile(filepath.Join(folder, "events.txt"))
+	return os.IsNotExist(err) && strings.Contains(string(b), "\trestored\t")
+}
+
 // sameFiles fails unless the databases of two folders are the same byte by byte.
 func sameFiles(t *testing.T, a, b string) {
 	t.Helper()
@@ -301,7 +308,7 @@ func TestRestoreAfterKills(t *testing.T) {
 				done = true
 			case <-time.After(time.Duration(rand.Int64N(int64(takes)))):
 				c.Process.Kill()
-				if <-ended == nil {
+				if <-ended == nil || wasDone(folder) {
 					done = true
 					break
 				}

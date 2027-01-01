@@ -18,7 +18,8 @@
 /// `minidb FOLDER --backup PLACE` makes backups from now on, also when the server of the folder is
 /// already running. The first time it makes their key and shows it, unless there is one in
 /// `MINIDB_BACKUP_KEY` or in a file, with `--key-file`. It can be given twice, for two places, and
-/// `--backup off` ends them. `--key-stored` says that the key is in a safe place.
+/// `--backup off` ends them. A place is a folder, or `s3://BUCKET/FOLDER`, with who asks in
+/// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and where in `AWS_REGION` or `AWS_ENDPOINT_URL`. `--key-stored` says that the key is in a safe place.
 ///
 /// `minidb FOLDER --restore PLACE` brings everything back into an empty folder, and with `--until
 /// '2027-01-31 14:30:00'` only what was there at that moment, in UTC. It needs the key, given the same
@@ -75,14 +76,19 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     }
     if !restores.is_empty() {
         if plain.len() > 1 || !backups.is_empty() { fail .Sql(USAGE) }
-        let source = minidb.restore.source_of(restores, key, until)?
+        let source = minidb.restore.source_of(minidb.vault.target_of(restores)?, key, until)?
         std.sys.Stdio.write_out("${minidb.restore.restore(plain[0], source, history)?}\n")?
         return
     }
     if !until.is_empty() || !history.is_empty() { fail .Sql(USAGE) }
     if !backups.is_empty() || is_stored {
         if plain.len() > 1 { fail .Sql(USAGE) }
-        std.sys.Stdio.write_out("${if is_stored { minidb.backup.key_stored(plain[0])? } else { minidb.backup.turn_on(plain[0], backups, key)? }}\n")?
+        let said = if is_stored { minidb.backup.key_stored(plain[0])? } else if backups.len() == 1 && backups[0] == "off" { minidb.backup.turn_off(plain[0])? } else {
+            let places: Vec<minidb.bucket.Bucket> = []
+            for b in backups { places.push(minidb.vault.target_of(b)?) }
+            minidb.backup.turn_on(plain[0], places, key)?
+        }
+        std.sys.Stdio.write_out("$said\n")?
         return
     }
     if !arbiter.is_empty() {
