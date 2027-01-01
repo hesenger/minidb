@@ -2,6 +2,14 @@
 
 A small SQL database written in [Blood](https://github.com/anomalyco/blood), to learn how databases work inside: pages, a redo log, joins, sorting on disk and the Postgres protocol. It is an experiment. Do not keep data in it that you cannot lose.
 
+- One program and a folder: several databases, any Postgres client
+- Transactions with locks on rows, and reads that wait for no one
+- B+ tree indexes, and a planner that chooses between them and the scan
+- Two nodes with the same data, where one takes over when the other fails
+- A [lab](#lab) to watch the nodes, and to kill them while clients move money
+
+![The lab: two nodes, the arbiter, the load and what happened when the leader was killed](lab/lab.png)
+
 ## Try it
 
 Needs Blood 0.0.28 and a C compiler.
@@ -50,11 +58,24 @@ MINIDB_JOIN=TOKEN ./minidb data          # on the second, in an empty folder
 
 The token is a secret: it has the key that the nodes use to know each other and to encrypt what they send. From then on `./minidb data` is enough on both. Clients connect to either, each application to the one on its own machine: the one that does not lead passes them on. When the second fails, the first goes on alone after some seconds and says so, and the second catches up when it is back.
 
-An arbiter, a small service outside both machines, is what will let the second take the place of the first. It is in [arbiter/](arbiter/README.md), and is given to the first: `./minidb data --arbiter https://ADDRESS#KEY`. With one, the first only goes on alone after the arbiter wrote that down, and when it fails the second takes its place some 4 to 5 seconds later.
+An arbiter, a small service outside both machines, is what lets the second take the place of the first. It is a Cloudflare Worker with a Durable Object that is only written to when something changes, and holds no data of the databases. It is in [arbiter/](arbiter/README.md), and is given to the first: `./minidb data --arbiter https://ADDRESS#KEY`. With one, the first only goes on alone after the arbiter wrote that down, and when it fails the second takes its place some 4 to 5 seconds later.
 
 `./minidb data --hand-over` gives the lead to the other node, for an update, and takes a fraction of a second. Without an arbiter, or when it is lost, `./minidb data2 --promote` makes a node lead; it first says what may be lost.
 
-This is not finished. `sys_nodes` has the nodes as the leader sees them. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
+What to expect:
+
+| | |
+|---|---|
+| The leader dies or freezes | With an arbiter, the other leads after 4 to 5 seconds. The old one follows when it is back |
+| The other node dies | The leader goes on alone after some seconds |
+| The arbiter is away | Nothing stops, while both nodes work |
+| The arbiter is away and a node is dead | The one left answers nothing until one of them is back, not even reads, so that there are never two leaders |
+| The lead changes | Clients are cut off and have to connect again |
+| An update | The node that follows goes first, then `--hand-over`, then the other |
+
+`sys_nodes` has the nodes as the leader sees them.
+
+This is not finished: a node joins through the log, so it cannot yet join a server whose log no longer goes back to the beginning. Two real machines, Linux and an arbiter published at Cloudflare were not tried yet, only processes on a Mac and `wrangler dev`. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
 
 ## SQL
 
@@ -80,6 +101,24 @@ What is not supported is an error that says its name, and is never ignored. Wher
 - Capitals and accents count when texts are compared, searched and sorted
 
 Not there yet: subqueries, `UNION`, `WITH`, `APPLY`, windows, `ALTER TABLE`, users.
+
+## Speed
+
+On a Mac, on 2027-01-01, while other programs ran, so take them as a rough idea. A commit is on the disk when it answers, in both. SQLite runs inside the process that measures, without a network, which helps its reads most.
+
+A table of 500 thousand rows, with `bench indexes`:
+
+| | minidb | SQLite |
+|---|---:|---:|
+| `SELECT` by key, 1 client | 5,450 to 6,130/s | 117,500/s |
+| `SELECT` by key, 16 clients | 20,750 to 23,300/s | 375,800/s |
+| `UPDATE` by key, 1 client | 356 to 508/s | 332/s |
+| `UPDATE` by key, 16 clients | 2,740 to 2,850/s | 470/s |
+| `INSERT`, 1,000 rows at a time, no index | 239,000 to 259,000 rows/s | 343,000 rows/s |
+| The same with 3 indexes | 109,000 to 142,000 rows/s | 71,000 rows/s |
+| Making an index | 0.15 s | 0.18 s |
+
+The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 
 ## How it works
 
@@ -114,6 +153,7 @@ blood test                                      # includes a crash at every disk
 (cd bench && go run . compare_sqlite)           # random queries, compared with SQLite
 (cd bench && go run . shop)                     # reports on a small shop with made-up data
 (cd bench && go run . compare_pages /tmp/pages) # speed, next to SQLite
+(cd bench && go run . indexes)                  # speed with indexes, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
                                                # MINIDB_BEFORE=PROGRAM also updates files of an earlier version
 (cd lab && go test -race -count=1 ./...)         # servers that are killed and paused while clients move money
