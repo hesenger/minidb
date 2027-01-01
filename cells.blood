@@ -11,7 +11,7 @@ pub const NONE: u64 = std.u64.MAX
 @derive(Copy)
 struct Step { size: u64, text: bool, cell: u64 }
 
-/// Rows of one table. A cell is the number, the days of a date, the units of a decimal, or where
+/// Rows of one table. A cell is the number, the days or seconds of a date, the units of a decimal, or where
 /// a text is in `text`: `offset * 65536 + length`.
 struct Batch { steps: Vec<Step>, width: u64, len: u64, cells: Vec<i64>, nulls: Vec<bool>, text: std.bytes.Bytes }
 
@@ -139,6 +139,7 @@ pub fn Row.value(r: Row, column: u64) -> minidb.row.Value fails { minidb.store.E
         .Int => .Int(r.cell(column))
         .Decimal { scale, .. } => .Decimal { units: r.cell(column), scale }
         .Date => .Date(r.cell(column))
+        .DateTime => .DateTime(r.cell(column))
         .Text => .Text(std.text.from_utf8_slice(r.text(column)) catch { _ => fail minidb.store.Error.Corrupt("a text is not UTF-8") })
     }
 }
@@ -164,7 +165,7 @@ pub fn Row.compare(r: Row, column: u64, v: minidb.row.Value) -> Option<Ordering>
 fn Row.alike(r: Row, a: u64, b: u64) -> bool {
     match (r.places[a].kind, r.places[b].kind) {
         (.Decimal { scale: x, .. }, .Decimal { scale: y, .. }) => x == y
-        (.Int, .Int) | (.Date, .Date) => true
+        (.Int, .Int) | (.Date, .Date) | (.DateTime, .DateTime) => true
         _ => false
     }
 }

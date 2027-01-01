@@ -67,6 +67,7 @@ fn against(scope: Vec<Source>, column: u64, op: minidb.sql.Op, value: minidb.row
     match minidb.row.for_store(value, column_at(scope, column).kind) {
         .Some(.Int(n)) => .CompareCell { column, op, cell: n }
         .Some(.Date(days)) => .CompareCell { column, op, cell: days }
+        .Some(.DateTime(seconds)) => .CompareCell { column, op, cell: seconds }
         .Some(.Decimal { units, .. }) => .CompareCell { column, op, cell: units }
         _ => .Compare { column, op, value: value.clone() }
     }
@@ -80,6 +81,7 @@ fn among(scope: Vec<Source>, column: u64, values: Vec<minidb.row.Value>) -> Test
         match minidb.row.for_store(v, column_at(scope, column).kind) {
             .Some(.Int(n)) => cells.push(n)
             .Some(.Date(days)) => cells.push(days)
+            .Some(.DateTime(seconds)) => cells.push(seconds)
             .Some(.Decimal { units, .. }) => cells.push(units)
             .Some(.Null) => unknown = true
             // No row can have a value the column cannot hold.

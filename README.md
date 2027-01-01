@@ -59,7 +59,7 @@ This is not finished: when the first one fails, the second does not take its pla
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
 - `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
 - `SELECT` with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `COUNT`, `SUM`, `MIN`, `MAX`, `ORDER BY`, `LIMIT`
-- Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `TEXT`, and `PRIMARY KEY` on one column
+- Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `DATETIME` (whole seconds without a time zone: a fraction is cut, towards the past), `TEXT`, and `PRIMARY KEY` on one column
 - Parameters `?` and `$1`
 
 Not there yet: indexes, `ALTER TABLE`, users.

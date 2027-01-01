@@ -1,0 +1,92 @@
+/// Dates and dates with time as numbers: days and whole seconds since 1970-01-01, negative before it.
+/// There is no time zone: a date with time is what a clock on the wall says.
+namespace minidb.dates
+
+pub const DAY: i64 = 86_400
+
+/// The days of 0001-01-01 and 9999-12-31, the first and last ones there are.
+const FIRST: i64 = -719_162
+const LAST: i64 = 2_932_896
+
+/// Rounds towards the past, also before 1970.
+pub fn floor(n: i64, by: i64) -> i64 { if n % by < 0 { n / by - 1 } else { n / by } }
+
+pub fn is_day(days: i64) -> bool { days >= FIRST && days <= LAST }
+
+/// The day a second is in.
+pub fn day_of(seconds: i64) -> i64 { floor(seconds, DAY) }
+
+/// The digits `s[from..to]` as a number, or `.None`.
+fn digits(s: str, from: u64, to: u64) -> Option<i64> {
+    if to > s.len() { return .None }
+    let n: i64 = 0
+    for i in from..to {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// The days of a date, or `.None` when there is no such date.
+pub fn from_parts(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let m = std.time.Month(month.to_u8())
+    if day > std.time.days_in_month(year.to_i32(), m).to_i64() { return .None }
+    .Some(std.time.days_from_civil(std.time.Date { year: year.to_i32(), month: m, day: std.time.Day(day.to_u8()) }))
+}
+
+/// Reads the date at the beginning, and answers where it ends: `2026-12-31`, `20261231`, or the month
+/// first, as SQL Server reads it unless told otherwise: `12/31/2026`, `12.31.2026`.
+fn read_day(s: str) -> Option<(i64, u64)> {
+    if digits(s, 0, 8) is .Some(_) {
+        let days = from_parts(digits(s, 0, 4) ?? 0, digits(s, 4, 6) ?? 0, digits(s, 6, 8) ?? 0)
+        return if days is .Some(d) { .Some((d, 8)) } else { .None }
+    }
+    if s.len() < 10 { return .None }
+    let year_first = s.byte(4) == '-' && s.byte(7) == '-'
+    let month_first = s.byte(2) == s.byte(5) && (s.byte(2) == '/' || s.byte(2) == '.' || s.byte(2) == '-')
+    if !year_first && !month_first { return .None }
+    let parts = if year_first { (digits(s, 0, 4), digits(s, 5, 7), digits(s, 8, 10)) } else { (digits(s, 6, 10), digits(s, 0, 2), digits(s, 3, 5)) }
+    match parts {
+        (.Some(year), .Some(month), .Some(day)) => if from_parts(year, month, day) is .Some(d) { .Some((d, 10)) } else { .None }
+        _ => .None
+    }
+}
+
+/// The seconds of a date, with `hh:mm`, `hh:mm:ss` or `hh:mm:ss.fff` after a space or a `T`, or
+/// without. A fraction of a second is cut.
+pub fn parse(s: str) -> Option<i64> {
+    let .Some(read) = read_day(s) else { return .None }
+    let at = read.1
+    if at == s.len() { return .Some(read.0 * DAY) }
+    if s.byte(at) != ' ' && s.byte(at) != 'T' { return .None }
+    if s.len() < at + 6 || s.byte(at + 3) != ':' { return .None }
+    let hour = digits(s, at + 1, at + 3) ?? 99
+    let minute = digits(s, at + 4, at + 6) ?? 99
+    let second: i64 = 0
+    if s.len() > at + 6 {
+        if s.byte(at + 6) != ':' { return .None }
+        second = digits(s, at + 7, at + 9) ?? 99
+        if s.len() > at + 9 && (s.byte(at + 9) != '.' || s.len() == at + 10 || digits(s, at + 10, s.len()) is .None) { return .None }
+    }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(read.0 * DAY + hour * 3600 + minute * 60 + second)
+}
+
+pub fn show_day(days: i64) -> str { std.time.format_date(std.time.civil_from_days(days)) }
+
+/// `n` with zeros before it.
+pub fn padded(n: i64, width: u64) -> str {
+    let out = "$n"
+    while out.len() < width { out = "0$out" }
+    out
+}
+
+/// `10:20:30`.
+pub fn show_time(seconds: i64) -> str {
+    let s = seconds - day_of(seconds) * DAY
+    "${padded(s / 3600, 2)}:${padded(s / 60 % 60, 2)}:${padded(s % 60, 2)}"
+}
+
+pub fn show(seconds: i64) -> str { "${show_day(day_of(seconds))} ${show_time(seconds)}" }

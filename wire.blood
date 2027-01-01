@@ -8,10 +8,13 @@ const INT8: u32 = 20
 const TEXT: u32 = 25
 const VARCHAR: u32 = 1043
 const DATE: u32 = 1082
+const TIMESTAMP: u32 = 1114
 const NUMERIC: u32 = 1700
 const UNKNOWN: u32 = 705
 /// 2000-01-01, where Postgres counts days from, in days since 1970.
 const EPOCH: i64 = 10_957
+/// In a second. Postgres counts time in these.
+const MICROS: i64 = 1_000_000
 
 /// The client sent something this server cannot read (`Protocol`, and the connection ends) or
 /// does not do.
@@ -46,6 +49,13 @@ pub fn Fields.int32(mut f: Fields) -> u32 fails { Fault } {
     f.need(4)?
     f.at += 4
     std.bytes.load_u32_be(f.bytes.view_of(), f.at - 4)
+}
+
+/// As a signed number.
+fn Fields.int64(mut f: Fields) -> i64 fails { Fault } {
+    f.need(8)?
+    f.at += 8
+    std.bytes.load_i64_be(f.bytes.view_of(), f.at - 8)
 }
 
 /// Text that ends in a zero byte.
@@ -97,7 +107,7 @@ pub fn push_error(mut out: std.bytes.Bytes, severity: str, code: str, msg: str) 
 }
 
 pub fn oid(kind: minidb.sql.Type) -> u32 {
-    match kind { .Int => INT8, .Text => TEXT, .Date => DATE, .Decimal { .. } => NUMERIC }
+    match kind { .Int => INT8, .Text => TEXT, .Date => DATE, .DateTime => TIMESTAMP, .Decimal { .. } => NUMERIC }
 }
 
 /// Whether column `i` goes in binary: one format for all, one for each, or none for text.
@@ -115,7 +125,7 @@ pub fn push_columns(mut out: std.bytes.Bytes, columns: Vec<minidb.sql.Column>, f
         out.push_u32_be(0)
         out.push_u16_be(0)
         out.push_u32_be(oid(columns[i].kind))
-        out.push_u16_be(match columns[i].kind { .Int => 8, .Date => 4, _ => 65_535 })
+        out.push_u16_be(match columns[i].kind { .Int | .DateTime => 8, .Date => 4, _ => 65_535 })
         out.push_u32_be(match columns[i].kind {
             .Decimal { precision, scale } => (precision * 65_536 + scale + 4).to_u32()
             _ => std.u32.MAX
@@ -144,6 +154,7 @@ fn push_binary(mut out: std.bytes.Bytes, v: minidb.row.Value) {
         .Int(n) => out.push_u64_be(n.to_u64())
         .Text(s) => out.push_str(s)
         .Date(days) => out.push_u32_be((days - EPOCH).to_u32())
+        .DateTime(t) => out.push_u64_be(((t - EPOCH * minidb.dates.DAY) * MICROS).to_u64())
         .Decimal { units, scale } => push_numeric(mut out, units, scale)
     }
 }
@@ -212,15 +223,14 @@ pub fn read_param(move bytes: std.bytes.Bytes, binary: bool, kind: u32) -> minid
     let v: minidb.row.Value = match kind {
         INT2 => { let n = f.int16()?.to_i64(); .Int(if n >= 32_768 { n - 65_536 } else { n }) }
         INT4 => .Int(f.int32()?.to_i32().to_i64())
-        INT8 => {
-            f.need(8)?
-            f.at += 8
-            .Int(std.bytes.load_i64_be(f.bytes.view_of(), 0))
-        }
+        INT8 => .Int(f.int64()?)
+        TIMESTAMP => .DateTime(minidb.dates.floor(f.int64()?, MICROS) + EPOCH * minidb.dates.DAY)
         DATE => .Date(f.int32()?.to_i32().to_i64() + EPOCH)
         NUMERIC => .Text(numeric_text(mut f)?)
         _ => fail Fault.Unsupported("binary parameters of type $kind")
     }
+    let days = match v { .Date(d) => d, .DateTime(t) => minidb.dates.day_of(t), _ => 0 }
+    if !minidb.dates.is_day(days) { fail .Unsupported("a date outside the years 1 to 9999") }
     if f.at != f.bytes.len() { fail .Protocol("a parameter has the wrong size") }
     v
 }

@@ -5,7 +5,7 @@ namespace minidb.sql
 const MAX_PARAMS: u64 = 65_535
 
 @derive(Copy, Eq)
-pub enum Type { Int, Text, Date, Decimal { precision: u64, scale: u64 } }
+pub enum Type { Int, Text, Date, DateTime, Decimal { precision: u64, scale: u64 } }
 
 @derive(Eq)
 pub struct Column {
@@ -302,7 +302,8 @@ fn Parser.column_type(mut p: Parser) -> Type fails { minidb.store.Error } {
     if p.take("int") { return .Int }
     if p.take("text") { return .Text }
     if p.take("date") { return .Date }
-    if !p.take("decimal") { fail p.fail_at("INT, TEXT, DATE or DECIMAL") }
+    if p.take("datetime") { return .DateTime }
+    if !p.take("decimal") { fail p.fail_at("INT, TEXT, DATE, DATETIME or DECIMAL") }
     p.expect("(")?
     let precision = p.size()?
     p.expect(",")?
@@ -642,6 +643,7 @@ pub fn show_columns(columns: Vec<Column>) -> str {
             .Int => "INT"
             .Text => "TEXT"
             .Date => "DATE"
+            .DateTime => "DATETIME"
             .Decimal { precision, scale } => "DECIMAL($precision,$scale)"
         }
         parts.push(if c.key { "${c.name} $kind PRIMARY KEY" } else { "${c.name} $kind" })

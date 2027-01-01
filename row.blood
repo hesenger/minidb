@@ -1,5 +1,5 @@
 /// Values and how a row is laid out: `[ncols u16][null bitmap][value]..`, without the null ones.
-/// `INT` and `DECIMAL` take 8 bytes, `DATE` 4, and `TEXT` its length in 4 bytes and then UTF-8.
+/// `INT`, `DECIMAL` and `DATETIME` take 8 bytes, `DATE` 4, and `TEXT` its length in 4 bytes and then UTF-8.
 namespace minidb.row
 
 /// The digits a `DECIMAL` can hold.
@@ -12,6 +12,8 @@ pub enum Value {
     Text { s: str }
     /// Days since 1970-01-01.
     Date { days: i64 }
+    /// Seconds since 1970-01-01, without a time zone.
+    DateTime { seconds: i64 }
     /// `units / 10^scale`, exact: `12.50` is `1250` with scale 2.
     Decimal { units: i64, scale: u64 }
 }
@@ -33,6 +35,7 @@ pub fn encode(values: Vec<Value>) -> Vec<u8> {
             .Int(n) => b.push_u64_le(n.to_u64())
             .Decimal { units, .. } => b.push_u64_le(units.to_u64())
             .Date(days) => b.push_u32_le(days.to_u32())
+            .DateTime(seconds) => b.push_u64_le(seconds.to_u64())
             .Text(s) => {
                 b.push_u32_le(s.len().to_u32())
                 b.push_str(s)
@@ -65,6 +68,7 @@ pub fn decode(bytes: [u8], columns: Vec<minidb.sql.Column>, needed: Vec<bool>) -
                 .Int => out.push(.Int(std.bytes.load_i64_le(bytes, at)))
                 .Decimal { scale, .. } => out.push(.Decimal { units: std.bytes.load_i64_le(bytes, at), scale })
                 .Date => out.push(.Date(std.bytes.load_i32_le(bytes, at).to_i64()))
+                .DateTime => out.push(.DateTime(std.bytes.load_i64_le(bytes, at)))
                 .Text => out.push(.Text(std.text.from_utf8_slice(bytes[at + 4..at + size])?))
             }
         }
@@ -106,7 +110,8 @@ pub fn show(v: Value) -> str {
         .Null => "NULL"
         .Int(n) => "$n"
         .Text(s) => s.clone()
-        .Date(days) => std.time.format_date(std.time.civil_from_days(days))
+        .Date(days) => minidb.dates.show_day(days)
+        .DateTime(seconds) => minidb.dates.show(seconds)
         .Decimal { units, scale } => {
             let digits = "${if units < 0 { -units } else { units }}"
             while digits.len() <= scale { digits = "0$digits" }
@@ -125,26 +130,36 @@ pub fn for_compare(v: Value, kind: minidb.sql.Type) -> Option<Value> {
         .Text => if v is .Text(_) { .Some(v.clone()) } else { .None }
         .Date => match v {
             .Date(days) => .Some(.Date(days))
-            .Text(s) => if s.len() == 10 {
-                try { .Some(.Date(std.time.days_from_civil(std.time.parse_date(s)?))) } catch { std.Malformed { .. } => .None }
-            } else { .None }
+            .Text(s) => if minidb.dates.parse(s) is .Some(t) { .Some(.Date(minidb.dates.day_of(t))) } else { .None }
+            // Not cut: no day is equal to the middle of it.
+            .DateTime(t) => .Some(if t % minidb.dates.DAY == 0 { .Date(t / minidb.dates.DAY) } else { .DateTime(t) })
+            _ => .None
+        }
+        .DateTime => match v {
+            .Date(days) => .Some(.DateTime(days * minidb.dates.DAY))
+            .DateTime(t) => .Some(.DateTime(t))
+            .Text(s) => if minidb.dates.parse(s) is .Some(t) { .Some(.DateTime(t)) } else { .None }
             _ => .None
         }
         _ => match v {
             .Text(s) => parse_number(s)
-            .Date(_) => .None
+            .Date(_) | .DateTime(_) => .None
             _ => .Some(v.clone())
         }
     }
 }
 
 /// `v` as stored in a column of this type, or `.None` when it does not fit exactly. A decimal is
-/// never rounded: `1.005` does not fit `DECIMAL(10,2)`, and `1.500` does.
+/// never rounded: `1.005` does not fit `DECIMAL(10,2)`, and `1.500` does. Nor is the time cut off a date.
 pub fn for_store(v: Value, kind: minidb.sql.Type) -> Option<Value> {
     let .Some(plain) = for_compare(v, kind) else { return .None }
     let wanted: u64 = match kind {
         .Decimal { scale, .. } => scale
         .Int => 0
+        .Date => {
+            let cut = if v is .Text(s) { (minidb.dates.parse(s) ?? 0) % minidb.dates.DAY != 0 } else { plain is .DateTime(_) }
+            return if cut { .None } else { .Some(move plain) }
+        }
         _ => return .Some(move plain)
     }
     let (units, scale): (i64, u64) = match plain {
@@ -184,6 +199,9 @@ pub fn compare(a: Value, b: Value) -> Option<Ordering> {
         (.Int(x), .Int(y)) => .Some(x.cmp(y))
         (.Text(x), .Text(y)) => .Some(x.cmp(y))
         (.Date(x), .Date(y)) => .Some(x.cmp(y))
+        (.DateTime(x), .DateTime(y)) => .Some(x.cmp(y))
+        (.Date(x), .DateTime(y)) => .Some((x * minidb.dates.DAY).cmp(y))
+        (.DateTime(x), .Date(y)) => .Some(x.cmp(y * minidb.dates.DAY))
         (.Decimal { units: x, scale: s }, .Decimal { units: y, scale: t }) => .Some(compare_numbers(x, s, y, t))
         (.Int(x), .Decimal { units: y, scale: t }) => .Some(compare_numbers(x, 0, y, t))
         (.Decimal { units: x, scale: s }, .Int(y)) => .Some(compare_numbers(x, s, y, 0))
@@ -205,6 +223,7 @@ pub fn push_key(mut key: std.bytes.Bytes, v: Value) {
             key.push_byte(decimals.to_u8())
         }
         .Date(days) => { key.push_byte(2); key.push_u64_le(days.to_u64()) }
+        .DateTime(t) => { key.push_byte(4); key.push_u64_le(t.to_u64()) }
         .Text(s) => { key.push_byte(3); key.push_u64_le(s.len()); key.push_str(s) }
     }
 }
