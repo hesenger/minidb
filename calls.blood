@@ -9,6 +9,7 @@ pub enum Function {
     DateDiff { part: minidb.dates.Part }
     DatePart { part: minidb.dates.Part }
     DateFromParts
+    Format
 }
 
 /// The function with this name, in lower case, and the fewest and the most arguments it takes.
@@ -31,6 +32,7 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "replicate" => (.Replicate, 2, 2)
         "translate" => (.Translate, 3, 3)
         "abs" => (.Abs, 1, 1)
+        "format" => (.Format, 2, 3)
         "year" => (.DatePart(.Year), 1, 1)
         "month" => (.DatePart(.Month), 1, 1)
         "day" => (.DatePart(.Day), 1, 1)
@@ -112,6 +114,7 @@ pub fn run(f: Function, args: Vec<minidb.row.Value>) -> minidb.row.Value fails {
             .Decimal { units, scale } => .Decimal { units: if units < 0 { -units } else { units }, scale }
             _ => fail .Sql("${minidb.row.show(args[0])} is not a number")
         }
+        .Format => .Text(formatted(args[0], text(args[1]), if args.len() == 3 { text(args[2]) } else { "en-us" })?)
         .DateAdd(part) => {
             let t = minidb.dates.add(part, int(args[0]), moment(args[1])) ?? fail .Sql("DATEADD leaves the years 1 to 9999")
             if args[1] is .Date(_) { .Date(minidb.dates.day_of(t)) } else { .DateTime(t) }
@@ -121,6 +124,21 @@ pub fn run(f: Function, args: Vec<minidb.row.Value>) -> minidb.row.Value fails {
         .DateFromParts => .Date(minidb.dates.from_parts(int(args[0]), int(args[1]), int(args[2])) ?? fail .Sql("there is no date ${int(args[0])}-${int(args[1])}-${int(args[2])}"))
         _ => fail .Sql("this function is not ready")
     }
+}
+
+/// Whether a pattern of `FORMAT` is for a date.
+pub fn is_date_pattern(pattern: str) -> bool {
+    for c in ["d", "M", "y", "H", "s"] { if pattern.contains(c) { return true } }
+    false
+}
+
+fn formatted(v: minidb.row.Value, pattern: str, culture: str) -> str fails { minidb.store.Error } {
+    let portuguese = match std.text.ascii_lower_str(culture) { "pt-br" => true, "en-us" => false, _ => fail .Sql("FORMAT does not support the culture $culture") }
+    let out = match v {
+        .Date(_) | .DateTime(_) => minidb.dates.format(moment(v), pattern, portuguese)
+        _ => minidb.numbers.format(v, pattern, portuguese)?
+    }
+    out ?? fail .Sql("FORMAT does not support the pattern $pattern")
 }
 
 /// `CONCAT` takes `NULL` as an empty text, and `CONCAT_WS` leaves it out, with its separator.

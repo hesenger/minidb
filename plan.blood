@@ -10,6 +10,10 @@ pub struct Plan {
     /// what it is grouped by, and then the totals. Otherwise over the joined row.
     pub outputs: Vec<minidb.sql.Expr>
     pub order: Vec<(minidb.sql.Expr, bool)>
+    /// Over the same as `outputs`.
+    pub having: minidb.filter.Filter
+    pub distinct: bool
+    pub limit: Option<minidb.sql.Expr>
     pub grouped: bool
     /// These are always over the joined row.
     pub keys: Vec<minidb.sql.Expr>
@@ -46,20 +50,39 @@ pub fn of(scope: Vec<minidb.filter.Source>, q: minidb.sql.Query) -> Plan fails {
             }
         }
     }
+    let having: Vec<minidb.sql.Expr> = if q.having is .Some(e) { minidb.expr.parts(b.condition(e)?) } else { [] }
     let order: Vec<(minidb.sql.Expr, bool)> = []
     for o in q.order {
         // The name of an answered column comes before the ones of the tables.
-        let named: Option<u64> = if o.by.what is .Name(c) { if c.table.is_empty() { names.find_index { n => n == c.name } } else { .None } } else { .None }
-        order.push((if named is .Some(i) { outputs[i].clone() } else { b.value(o.by)? }, o.descending))
+        // A number is its place.
+        let named: Option<u64> = match o.by.what {
+            .Name(c) if c.table.is_empty() => names.find_index { n => n == c.name }
+            .Value(.Int(n)) => if n >= 1 && n.to_u64() <= outputs.len() { .Some(n.to_u64() - 1) } else { fail .Sql("ORDER BY $n, but ${outputs.len()} columns are answered") }
+            _ => .None
+        }
+        let by = if named is .Some(i) { outputs[i].clone() } else { b.value(o.by)? }
+        if q.distinct && !outputs.contains(by) { fail .Sql("with DISTINCT, what ORDER BY sorts by must be answered") }
+        order.push((move by, o.descending))
     }
-    let p = Plan { on: move on, conds: minidb.filter.Filter { parts: move conds }, names: move names, outputs: move outputs, order: move order, grouped: !keys.is_empty(), keys: move keys, totals: [], params: move b.params }
+    b.place = "LIMIT or TOP"
+    let limit: Option<minidb.sql.Expr> = .None
+    if q.limit is .Some(e) { limit = .Some(b.param(e, .Int)?) }
+    let p = Plan { on: move on, conds: minidb.filter.Filter { parts: move conds }, names: move names, outputs: move outputs, order: move order, having: minidb.filter.Filter { parts: move having }, distinct: q.distinct, limit: move limit, grouped: !keys.is_empty() || q.having is .Some(_), keys: move keys, totals: [], params: move b.params }
     for e in p.outputs { if has_total(e) { p.grouped = true } }
     for o in p.order { if has_total(o.0) { p.grouped = true } }
     if p.grouped {
         for i in 0..p.outputs.len() { p.outputs[i] = p.over_groups(scope, p.outputs[i].clone())? }
+        for i in 0..p.having.parts.len() { p.having.parts[i] = p.over_groups(scope, p.having.parts[i].clone())? }
         for i in 0..p.order.len() { p.order[i].0 = p.over_groups(scope, p.order[i].0.clone())? }
     }
     p
+}
+
+/// How many rows can be answered.
+pub fn Plan.most(p: Plan) -> u64 fails { minidb.store.Error } {
+    let .Some(e) = p.limit else { return std.u64.MAX }
+    if e.what is .Value(.Int(n)) { if n >= 0 { return n.to_u64() } }
+    fail .Sql("LIMIT and TOP need a whole number, not negative")
 }
 
 fn has_total(e: minidb.sql.Expr) -> bool {

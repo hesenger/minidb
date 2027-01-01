@@ -107,6 +107,12 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
             make(e.what.clone(), [move a], e.kind)
         }
         .Total(total) => b.total(e, total)?
+        .Average => {
+            let args: Vec<minidb.sql.Expr> = [b.value(e.args[0])?, b.value(e.args[1])?]
+            // https://learn.microsoft.com/sql/t-sql/functions/avg-transact-sql
+            let kind: minidb.sql.Type = if args[0].kind is .Decimal { scale, .. } { .Decimal { precision: minidb.row.MAX_DIGITS, scale: std.num.max(scale, 6) } } else { .Int }
+            make(.Average, move args, kind)
+        }
         .And | .Or | .Not => {
             let args: Vec<minidb.sql.Expr> = []
             for a in e.args { args.push(b.condition(a)?) }
@@ -174,6 +180,22 @@ fn Binder.call(mut b: Binder, e: minidb.sql.Expr, f: minidb.calls.Function) -> m
         return make(.Call(f), [move a], kind)
     }
     let args: Vec<minidb.sql.Expr> = []
+    if f is .Format {
+        // The pattern says what a parameter is.
+        let date = if e.args[1].what is .Value(.Text(pattern)) { minidb.calls.is_date_pattern(pattern) } else { false }
+        let a = b.param(e.args[0], if date { .DateTime } else { .Decimal { precision: minidb.row.MAX_DIGITS, scale: 2 } })?
+        if a.kind is .Text { fail .Sql("FORMAT needs a number or a date, not TEXT") }
+        // What it does not support is an error also when there is no row.
+        let sample: minidb.row.Value = if a.kind is .Date | .DateTime { .Date(0) } else { .Int(0) }
+        args.push(move a)
+        for i in 1..e.args.len() { args.push(b.value(e.args[i])?) }
+        let samples: Vec<minidb.row.Value> = [move sample]
+        for i in 1..args.len() {
+            if args[i].what is .Value(v) { samples.push(v.clone()) } else { fail .Sql("FORMAT needs its pattern and culture written in the statement") }
+        }
+        let _ = minidb.calls.run(f, samples)?
+        return make(.Call(f), move args, .Text)
+    }
     for i in 0..e.args.len() {
         if minidb.calls.wants_date(f, i) { args.push(b.moment(e.args[i])?); continue }
         let kind = minidb.calls.wanted(f, i)
@@ -386,6 +408,10 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
             let a = value(e.args[0], row)?
             let b = value(e.args[1], row)?
             if a is .Null || b is .Null { .Null } else { minidb.numbers.calculate(e.what, a, b, e.kind)? }
+        }
+        .Average => {
+            let sum = value(e.args[0], row)?
+            if sum is .Null { .Null } else { minidb.numbers.calculate(.Divide, sum, value(e.args[1], row)?, e.kind)? }
         }
         .Negate => match value(e.args[0], row)? {
             .Null => .Null

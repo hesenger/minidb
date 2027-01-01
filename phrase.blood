@@ -25,6 +25,8 @@ pub enum What {
     Convert { size: u64, fixed: bool }
     /// Without an argument it is `COUNT(*)`.
     Total { total: Total }
+    /// The sum and the count of the same.
+    Average
 
     // The ones below are conditions: true, false or unknown.
     And, Or, Not
@@ -203,6 +205,21 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
             p.expect(")")?
             return out
         }
+        // The type goes first, and a style is a pattern of FORMAT.
+        "convert" => {
+            let to = p.conversion(expr(.Value(.Null), []))?
+            p.expect(",")?
+            let of = p.expr()?
+            if p.take(",") {
+                let style = p.size()?
+                let pattern = match style { 103 => "dd/MM/yyyy", 108 => "HH:mm:ss", 112 => "yyyyMMdd", _ => fail bad("CONVERT does not support the style $style") }
+                if !(to.kind is .Text) { fail bad("CONVERT only supports a style to make a text") }
+                of = expr(.Call(.Format), [move of, expr(.Value(.Text(move pattern)), [])])
+            }
+            p.expect(")")?
+            to.args = [move of]
+            return to
+        }
         "coalesce" | "isnull" | "nullif" | "iif" => {
             let args = p.exprs()?
             p.expect(")")?
@@ -236,6 +253,12 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
         p.expect(")")?
         if args.len() < c.1 || args.len() > c.2 { fail bad("$name with ${args.len()} arguments") }
         return expr(.Call(c.0), move args)
+    }
+    if total_named(name) is .Some(_) && p.take("distinct") { fail bad("$name with DISTINCT is not supported") }
+    if name == "avg" {
+        let of = p.expr()?
+        p.expect(")")?
+        return expr(.Average, [expr(.Total(.Sum), [of.clone()]), expr(.Total(.Count), [move of])])
     }
     let total = total_named(name) ?? fail bad("no function $name")
     if total == .Count && p.take("*") {

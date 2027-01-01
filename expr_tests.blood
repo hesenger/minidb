@@ -290,3 +290,60 @@ test "functions on dates" {
         assert rows.next(db)? is .None
     }
 }
+
+// https://learn.microsoft.com/dotnet/standard/base-types/custom-date-and-time-format-strings
+test "format and the styles of convert" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer minidb.store.close(move db)
+        let cases: Vec<(str, str)> = [
+            ("FORMAT(CAST('2026-03-05 07:08:09' AS DATETIME), 'dd/MM/yyyy HH:mm:ss', 'PT-BR')", "05/03/2026 07:08:09"), ("FORMAT(CAST('2026-03-05' AS DATE), 'MM/yyyy')", "03/2026"), ("FORMAT(CAST('2026-03-05' AS DATE), 'yyyyMMdd')", "20260305"), ("FORMAT(CAST('2026-03-05' AS DATE), 'MMMM', 'pt-BR')", "março"), ("FORMAT(CAST('2026-03-05' AS DATE), 'MMMM')", "March")
+            ("FORMAT(7, '000')", "007"), ("FORMAT(-7, '000')", "-007"), ("FORMAT(1234, '000')", "1234"), ("FORMAT(6.5, '000')", "007"), ("FORMAT(1234567, 'N0', 'pt-BR')", "1.234.567"), ("FORMAT(-1234.565, 'N2')", "-1,234.57"), ("FORMAT(0.05, 'C', 'pt-BR')", "R$$ 0,05"), ("FORMAT(1234567.5, 'C', 'pt-br')", "R$$ 1.234.567,50"), ("FORMAT(NULL, 'N0')", "NULL")
+            ("FORMAT(CAST('2026-03-05' AS DATE), 'd')", "error: FORMAT does not support the pattern d"), ("FORMAT(CAST('2026-03-05' AS DATE), 'dd/MM/yy')", "error: FORMAT does not support the pattern dd/MM/yy"), ("FORMAT(1, '#,##0')", "error: FORMAT does not support the pattern #,##0"), ("FORMAT(1, 'C')", "error: FORMAT does not support the pattern C"), ("FORMAT(1, 'N0', 'de-DE')", "error: FORMAT does not support the culture de-DE"), ("FORMAT('a', 'N0')", "error: FORMAT needs a number or a date, not TEXT")
+            ("CONVERT(CHAR(10), CAST('2026-03-05' AS DATE), 103)", "05/03/2026"), ("CONVERT(CHAR(5), CAST('2026-03-05 07:08:09' AS DATETIME), 108)", "07:08"), ("CONVERT(VARCHAR(20), CAST(1.5 AS DECIMAL(12, 6)))", "1.500000"), ("CONVERT(INT, '12')", "12"), ("CONVERT(VARCHAR(10), CAST('2026-03-05' AS DATE), 1)", "error: CONVERT does not support the style 1")
+        ]
+        for c in cases { assert "${c.0} = ${one(db, c.0)}" == "${c.0} = ${c.1}" }
+        assert all(db, "SELECT FORMAT(at, 'MM/yyyy') AS month, COUNT(*) FROM sale GROUP BY FORMAT(at, 'MM/yyyy') ORDER BY month") == "NULL|1;01/2026|1;02/2024|1;02/2026|2"
+        assert all(db, "SELECT FORMAT(MAX(at), 'dd/MM/yyyy') FROM sale") == "28/02/2026"
+        assert all(db, "SELECT FORMAT(at, 'ddd') FROM sale WHERE id = 99") == "error: FORMAT does not support the pattern ddd"
+        assert all(db, "SELECT FORMAT(?, 'dd/MM/yyyy') FROM city WHERE id = 1", [.Text("2026-03-05")]) == "05/03/2026"
+    }
+}
+
+// https://learn.microsoft.com/sql/t-sql/functions/avg-transact-sql
+// https://learn.microsoft.com/sql/t-sql/queries/select-having-transact-sql
+test "avg, having, distinct and top" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer minidb.store.close(move db)
+        // Over INT it is an INT, cut, and NULL is not counted: 12 / 4 and 5 / 2.
+        assert all(db, "SELECT AVG(units), AVG(amount), AVG(rate * 2) FROM sale") == "3|25.110000|2.166666"
+        assert all(db, "SELECT AVG(units) FROM sale WHERE id IN (1, 3)") == "2"
+        assert all(db, "SELECT AVG(units) FROM sale WHERE id = 2") == "NULL"
+        assert all(db, "SELECT AVG(name) FROM city") == "error: cannot SUM TEXT"
+        assert all(db, "SELECT customer FROM sale GROUP BY customer HAVING COUNT(*) > 1") == "1"
+        assert all(db, "SELECT customer, SUM(amount) FROM sale GROUP BY customer HAVING SUM(amount) > 0 AND customer <> 9 ORDER BY 2 DESC") == "1|30.55;4|0.01"
+        assert all(db, "SELECT COUNT(*) FROM sale HAVING COUNT(*) > 9") == ""
+        assert all(db, "SELECT customer FROM sale GROUP BY customer HAVING SUM(IIF(units > 2, amount, 0)) + 1 > 10") == "1;9"
+        // Unknown is not true.
+        assert all(db, "SELECT customer FROM sale GROUP BY customer HAVING SUM(rate) < 5") == "1;4;9"
+        assert all(db, "SELECT id FROM sale HAVING id > 1") == "error: column id must be in GROUP BY"
+        assert all(db, "SELECT DISTINCT customer FROM sale") == "1;2;4;9"
+        // For DISTINCT one NULL is equal to another, and 'n' to 'n '.
+        assert all(db, "SELECT DISTINCT city FROM customer ORDER BY city DESC") == "2;1;NULL"
+        assert all(db, "SELECT DISTINCT name + CASE WHEN id = 1 THEN ' ' ELSE '' END FROM city WHERE id < 3") == "Lisbon ;Porto"
+        assert all(db, "SELECT DISTINCT COUNT(*) FROM sale GROUP BY customer ORDER BY COUNT(*)") == "1;2"
+        assert all(db, "SELECT DISTINCT TOP 2 customer FROM sale ORDER BY customer DESC") == "9;4"
+        assert all(db, "SELECT DISTINCT customer FROM sale ORDER BY id") == "error: with DISTINCT, what ORDER BY sorts by must be answered"
+        assert all(db, "SELECT COUNT(DISTINCT customer) FROM sale") == "error: count with DISTINCT is not supported"
+        assert all(db, "SELECT TOP 2 id, amount FROM sale ORDER BY amount DESC") == "5|99.99;2|20.55"
+        assert all(db, "SELECT TOP (1 + 1) id FROM sale") == "1;2"
+        assert all(db, "SELECT TOP (?) id FROM sale ORDER BY 1", [.Int(3)]) == "1;2;3"
+        assert all(db, "SELECT TOP 0 id FROM sale") == ""
+        assert all(db, "SELECT TOP 1 customer, COUNT(*) FROM sale GROUP BY customer ORDER BY COUNT(*) DESC, 1") == "1|2"
+        assert all(db, "SELECT TOP (-1) id FROM sale") == "error: LIMIT and TOP need a whole number, not negative"
+        assert all(db, "SELECT TOP 10 PERCENT id FROM sale") == "error: TOP with PERCENT is not supported"
+        assert all(db, "SELECT TOP 1 WITH TIES id FROM sale") == "error: TOP with WITH is not supported"
+        assert all(db, "SELECT id FROM sale ORDER BY 2") == "error: ORDER BY 2, but 1 columns are answered"
+    }
+}

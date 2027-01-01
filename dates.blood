@@ -159,3 +159,37 @@ pub fn show_time(seconds: i64) -> str {
 }
 
 pub fn show(seconds: i64) -> str { "${show_day(day_of(seconds))} ${show_time(seconds)}" }
+
+/// The names of the months, for `FORMAT`.
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const MESES: [str; 12] = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+
+/// A date as `pattern` says: `dd`, `MM`, `MMMM`, `yyyy`, `HH`, `mm`, `ss` and what is not a letter.
+/// `.None` when there is something else in it.
+pub fn format(t: i64, pattern: str, portuguese: bool) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        let end = at + 1
+        if (c | 32) < 'a' || (c | 32) > 'z' {
+            if c >= 128 || c == '\\' || c == '\'' || c == '"' || c == '%' { return .None }
+            out.push(pattern[at..end])
+            at = end
+            continue
+        }
+        while end < pattern.len() && pattern.byte(end) == c { end += 1 }
+        match pattern[at..end] {
+            "dd" => out.push(padded(part_of(.Day, t), 2))
+            "MM" => out.push(padded(part_of(.Month, t), 2))
+            "MMMM" => { let m = part_of(.Month, t).to_u64() - 1; out.push(if portuguese { MESES[m] } else { MONTHS[m] }) }
+            "yyyy" => out.push(padded(part_of(.Year, t), 4))
+            "HH" => out.push(padded(part_of(.Hour, t), 2))
+            "mm" => out.push(padded(part_of(.Minute, t), 2))
+            "ss" => out.push(padded(part_of(.Second, t), 2))
+            _ => return .None
+        }
+        at = end
+    }
+    .Some(move out)
+}

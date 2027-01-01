@@ -124,3 +124,25 @@ fn quotient(x: i64, y: i64, more: u64, less: u64) -> i64 fails { minidb.store.Er
     }
     if (x < 0) != (y < 0) { -n.to_i64() } else { n.to_i64() }
 }
+
+/// A number as `pattern` says: `000` for at least three digits, `N2` for groups of three digits and
+/// two decimals, and `C`, in Brazil, for money. `.None` for any other.
+pub fn format(v: minidb.row.Value, pattern: str, portuguese: bool) -> Option<str> fails { minidb.store.Error } {
+    let (units, scale) = parts(v)?
+    if pattern == "0".repeat(pattern.len()) && !pattern.is_empty() {
+        let n = rescale(units, scale, 0)?
+        return .Some("${if n < 0 { "-" } else { "" }}${minidb.dates.padded(if n < 0 { -n } else { n }, pattern.len())}")
+    }
+    let decimals: u64 = match pattern { "N0" | "n0" => 0, "N2" | "n2" | "N" | "n" => 2, "C" | "c" if portuguese => 2, _ => return .None }
+    let n = rescale(units, scale, decimals)?
+    let text = minidb.row.show(.Decimal { units: if n < 0 { -n } else { n }, scale: decimals })
+    let whole = text.len() - (if decimals == 0 { 0 } else { decimals + 1 })
+    let out = if n < 0 { "-" } else { "" }
+    if (pattern.byte(0) | 32) == 'c' { out.push("R$$ ") }
+    for i in 0..whole {
+        if i > 0 && (whole - i) % 3 == 0 { out.push(if portuguese { "." } else { "," }) }
+        out.push(text[i..i + 1])
+    }
+    if decimals > 0 { out.push(if portuguese { "," } else { "." }); out.push(text[whole + 1..text.len()]) }
+    .Some(move out)
+}

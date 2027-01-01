@@ -35,14 +35,17 @@ pub struct Output { pub item: Expr, pub name: str }
 pub struct Order { pub by: Expr, pub descending: bool }
 
 pub struct Query {
+    pub distinct: bool
     /// Empty means `*`.
     pub outputs: Vec<Output>
     pub from: Source
     pub joins: Vec<Join>
     pub conds: Option<Expr>
     pub group: Vec<Expr>
+    pub having: Option<Expr>
     pub order: Vec<Order>
-    pub limit: Option<u64>
+    /// `TOP` or `LIMIT`.
+    pub limit: Option<Expr>
 }
 
 pub enum Stmt {
@@ -352,6 +355,16 @@ fn Parser.output(mut p: Parser) -> Output fails { minidb.store.Error } {
 
 /// What follows `SELECT`.
 fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
+    let distinct = p.take("distinct")
+    if !distinct { let _ = p.take("all") }
+    let limit: Option<Expr> = .None
+    if p.take("top") {
+        // Without parentheses it is a number, and what follows is the first column.
+        let wrapped = p.take("(")
+        limit = .Some(if wrapped { p.expr()? } else { expr(.Value(.Int(p.size()?.to_i64())), []) })
+        if wrapped { p.expect(")")? }
+        for word in ["percent", "with"] { if p.take(word) { fail bad("TOP with ${std.text.ascii_upper_str(word)} is not supported") } }
+    }
     let outputs: Vec<Output> = []
     if !p.take("*") {
         while true {
@@ -368,6 +381,7 @@ fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
         p.expect("by")?
         group = p.exprs()?
     }
+    let having: Option<Expr> = if p.take("having") { .Some(p.expr()?) } else { .None }
     let order: Vec<Order> = []
     if p.take("order") {
         p.expect("by")?
@@ -379,8 +393,8 @@ fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
             if !p.take(",") { break }
         }
     }
-    let limit: Option<u64> = if p.take("limit") { .Some(p.size()?) } else { .None }
-    Query { outputs: move outputs, from: move from, joins: move joins, conds: move conds, group: move group, order: move order, limit }
+    if limit is .None && p.take("limit") { limit = .Some(p.expr()?) }
+    Query { distinct, outputs: move outputs, from: move from, joins: move joins, conds: move conds, group: move group, having: move having, order: move order, limit: move limit }
 }
 
 fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { minidb.store.Error } {

@@ -70,6 +70,10 @@ pub linear struct Rows {
     priv groups: minidb.report.Groups
     /// Over the joined row or over the one of a group: what is answered and then what it is sorted by.
     priv shape: minidb.plan.Shape
+    priv having: minidb.filter.Filter
+    /// With `DISTINCT`, the rows that were answered already.
+    priv distinct: bool
+    priv seen: Set<Vec<u8>>
     priv stage: Stage
     /// Unused when `Streaming`.
     priv sorter: minidb.sort.Sorter
@@ -307,7 +311,7 @@ pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = min
     let .Select(q) = stmt else { fail minidb.store.Error.Sql("not a SELECT") }
     let (tables, scope) = open_tables(db, q)?
     let p = minidb.plan.of(scope, q)?
-    let left = q.limit ?? std.u64.MAX
+    let left = p.most()?
     let answer = p.outputs.clone()
     for o in p.order { answer.push(o.0.clone()) }
     let inputs: Vec<minidb.sql.Expr> = p.keys.clone()
@@ -334,11 +338,28 @@ pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = min
     for i in 0..p.outputs.len() { columns.push(minidb.sql.Column { name: p.names[i].clone(), kind: p.outputs[i].kind }) }
     let sorter = minidb.sort.new(db.path, columns, shape.columns, order, left, sort_memory)
     let stage: Stage = if order.is_empty() { .Streaming } else { .Unsorted }
-    Rows { source: move source, grouped: p.grouped, groups: move groups, shape: move shape, stage, sorter: move sorter, left, names: p.names.clone() }
+    Rows { source: move source, grouped: p.grouped, groups: move groups, shape: move shape, having: p.having.clone(), distinct: p.distinct, seen: Set.new(), stage, sorter: move sorter, left, names: p.names.clone() }
 }
 
-/// Moves to the next joined row or group, with its computed columns.
+/// Moves to the next row to answer, with its computed columns.
 fn Rows.advance(mut r: Rows, db: minidb.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    while r.move_on(db)? {
+        if r.grouped && !r.having.passes(r.groups.row)? { continue }
+        if !r.distinct { return true }
+        let values = r.values()?
+        let key = std.bytes.Bytes.new()
+        for v in values { minidb.row.push_key(mut key, v) }
+        if r.seen.insert(key.into_vec()) { return true }
+    }
+    false
+}
+
+fn Rows.values(r: Rows) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
+    if r.grouped { r.groups.row.pick(r.shape.columns.view_of())? } else { r.source.scan.row.pick(r.shape.columns.view_of())? }
+}
+
+/// Moves to the next joined row or group.
+fn Rows.move_on(mut r: Rows, db: minidb.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if r.grouped {
         if !r.groups.next() { return false }
         r.shape.fill(mut r.groups.row)?
@@ -354,7 +375,7 @@ pub fn Rows.next(mut r: Rows, db: minidb.store.Db) -> Option<Vec<minidb.row.Valu
     r.left -= 1
     if r.stage == .Streaming {
         if !r.advance(db)? { return .None }
-        return .Some(if r.grouped { r.groups.row.pick(r.shape.columns.view_of())? } else { r.source.scan.row.pick(r.shape.columns.view_of())? })
+        return .Some(r.values()?)
     }
     if r.stage == .Unsorted {
         while r.advance(db)? { if r.grouped { r.sorter.add(r.groups.row)? } else { r.sorter.add(r.source.scan.row)? } }

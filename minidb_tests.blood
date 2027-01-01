@@ -236,10 +236,10 @@ test "totals, groups, order and limit" {
         assert all(db, "SELECT id FROM f ORDER BY due DESC, id")? == "1;4;2;3"
         assert all(db, "SELECT id AS x FROM f ORDER BY x DESC LIMIT 2")? == "4;3"
         assert all(db, "SELECT id FROM f LIMIT 0")? == ""
-        let failures = ["SELECT id, SUM(price) FROM f", "SELECT SUM(team) FROM f", "SELECT AVG(id) FROM f"]
+        let failures = ["SELECT id, SUM(price) FROM f", "SELECT SUM(team) FROM f", "SELECT STDEV(id) FROM f"]
         let messages: Vec<str> = []
         for q in failures { messages.push(try { all(db, q)? } catch { minidb.store.Error.Sql(m) => m.clone(), _ => "other" }) }
-        assert std.text.join(messages, ";") == "column id must be in GROUP BY;cannot SUM TEXT;no function avg"
+        assert std.text.join(messages, ";") == "column id must be in GROUP BY;cannot SUM TEXT;no function stdev"
         run(mut db, "CREATE TABLE big (n INT)")?
         run(mut db, "INSERT INTO big VALUES (9223372036854775807), (1)")?
         assert try { all(db, "SELECT SUM(n) FROM big")? } catch { minidb.store.Error.Sql(m) => m, _ => "other" } == "SUM is too large"
