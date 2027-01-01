@@ -264,7 +264,19 @@ func (r random) query() (sql string, ordered bool) {
 	used, sql := []string{"a"}, " FROM "+r.source("a")
 	for _, t := range r.sample([]string{"b", "c"}, r.between(0, 2)) {
 		c := r.choice(columns...)
-		sql += fmt.Sprintf(" %s %s ON %s.%s = %s.%s", r.choice("JOIN", "LEFT JOIN"), r.source(t), r.choice(used...), c, t, c)
+		same := func(c string) string { return fmt.Sprintf("%s.%s = %s.%s", r.choice(used...), c, t, c) }
+		on := same(c)
+		if r.chance(0.2) {
+			parts := []string{on, same(r.choice(columns...))}
+			if r.chance(0.3) {
+				parts[1] += " AND " + r.condition([]string{t}, 2)
+			}
+			if r.chance(0.3) {
+				parts = append(parts, t+".id = "+r.choice(used...)+".k")
+			}
+			on = "(" + strings.Join(parts, " OR ") + ")"
+		}
+		sql += " " + r.choice("JOIN", "LEFT JOIN") + " " + r.source(t) + " ON " + on
 		used = append(used, t)
 		if r.chance(0.3) {
 			sql += " AND " + r.condition(used, 1)

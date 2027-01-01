@@ -51,6 +51,9 @@ struct Side {
     /// The first row for each hash, and the next one after each row, or `NONE`.
     heads: Vec<u64>
     after: Vec<u64>
+    /// For an `OR` of equalities, a hash table for each. Then `after` links only the rows that may
+    /// match the ones before it now, each of them once.
+    either: Vec<Side>
 }
 
 /// The rows that pass `WHERE`, joined. The first table is streamed; the joined ones are held in
@@ -621,18 +624,17 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
     // conditions of its ON. The ones on the new table alone only choose what there is to match.
     let sides: Vec<Side> = []
     for j in 0..p.on.len() {
-        let side = Side { before: [], own: [], left: tables[j + 1].left, also: everything(), heads: [], after: [] }
+        let side = new_side(tables[j + 1].left)
         for e in p.on[j] {
             if minidb.expr.asks(e) { asks = true; need(mut needed, e); side.also.parts.push(e.clone()); continue }
             if only_table(scope, e) == .Some(j + 1) { set_early(mut early, mut needed, scope, j + 1, e); continue }
             need(mut needed, e)
             let start = scope[j + 1].offset
-            match linked(e) {
-                .Some(pair) if pair.0 < start && pair.1 >= start => { side.before.push(pair.0); side.own.push(pair.1) }
-                .Some(pair) if pair.1 < start && pair.0 >= start => { side.before.push(pair.1); side.own.push(pair.0) }
-                _ => side.also.parts.push(e.clone())
-            }
+            if linked(e, start) is .Some(pair) { side.before.push(pair.0); side.own.push(pair.1); continue }
+            if side.either.is_empty() { side.either = one_of(e, start) }
+            side.also.parts.push(e.clone())
         }
+        if !side.own.is_empty() { side.either = [] }
         sides.push(move side)
     }
 
@@ -759,18 +761,43 @@ fn set_early(mut early: Vec<Vec<minidb.sql.Expr>>, mut needed: Vec<bool>, scope:
     early[t].push(move own)
 }
 
-/// The two columns that `e` says are equal, when a hash table can find them.
-fn linked(e: minidb.sql.Expr) -> Option<(u64, u64)> {
+fn new_side(left: bool) -> Side { Side { before: [], own: [], left, also: everything(), heads: [], after: [], either: [] } }
+
+/// For an `OR` that is true only with one of some equalities, all of them.
+fn one_of(e: minidb.sql.Expr, start: u64) -> Vec<Side> {
+    let out: Vec<Side> = []
+    if !(e.what is .Or) { return out }
+    for a in e.args {
+        let side = new_side(false)
+        let parts: Vec<minidb.sql.Expr> = if a.what is .And { a.args.clone() } else { [a.clone()] }
+        for part in parts {
+            if linked(part, start) is .Some(pair) { side.before.push(pair.0); side.own.push(pair.1) }
+        }
+        if side.own.is_empty() { return [] }
+        out.push(move side)
+    }
+    out
+}
+
+/// The two columns that `e` says are equal, when a hash table can find them: one of the tables
+/// before, and one of the table that begins at `start`.
+fn linked(e: minidb.sql.Expr, start: u64) -> Option<(u64, u64)> {
     if e.what != .Compare(.Eq) { return .None }
     let .Column(a) = e.args[0].what else { return .None }
     let .Column(b) = e.args[1].what else { return .None }
     let numbers = minidb.numbers.is_number(e.args[0].kind) && minidb.numbers.is_number(e.args[1].kind)
-    if numbers || e.args[0].kind == e.args[1].kind { .Some((a, b)) } else { .None }
+    if !numbers && e.args[0].kind != e.args[1].kind { return .None }
+    if a < start && b >= start { .Some((a, b)) } else if b < start && a >= start { .Some((b, a)) } else { .None }
 }
 
 /// Chains the rows of table `t` by the hash of their key.
 fn Side.index(mut s: Side, mut row: minidb.cells.Row, t: u64) {
     let count = row.count(t)
+    if !s.either.is_empty() {
+        for k in 0..s.either.len() { s.either[k].index(mut row, t) }
+        s.after = Vec.filled(count, minidb.cells.NONE)
+        return
+    }
     let size: u64 = 16
     while size < count * 2 { size *= 2 }
     let heads: Vec<u64> = Vec.filled(size, minidb.cells.NONE)
@@ -803,9 +830,30 @@ fn match_from(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, m
     false
 }
 
+/// Links the rows that one of the equalities of an `OR` finds, in the order of the table, and
+/// answers the first.
+fn Side.link(mut s: Side, row: minidb.cells.Row) -> u64 {
+    let found: Vec<u64> = []
+    for k in 0..s.either.len() {
+        let .Some(h) = row.hash(s.either[k].before) else { continue }
+        let i = s.either[k].heads[h & (s.either[k].heads.len() - 1)]
+        while i != minidb.cells.NONE { found.push(i); i = s.either[k].after[i] }
+    }
+    found.sort_unstable()
+    let next = minidb.cells.NONE
+    for back in 0..found.len() {
+        let i = found[found.len() - 1 - back]
+        if i != next { s.after[i] = next; next = i }
+    }
+    next
+}
+
 /// Moves table `t` to its first match. A `LEFT JOIN` without one gets a row of `NULL`.
 fn enter(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if r.scan.row.hash(r.sides[t - 1].before) is .Some(h) {
+    if !r.sides[t - 1].either.is_empty() {
+        let first = r.sides[t - 1].link(r.scan.row)
+        if match_from(db, subs, mut memo, mut r, t, first)? { return true }
+    } else if r.scan.row.hash(r.sides[t - 1].before) is .Some(h) {
         let head = r.sides[t - 1].heads[h & (r.sides[t - 1].heads.len() - 1)]
         if match_from(db, subs, mut memo, mut r, t, head)? { return true }
     }
