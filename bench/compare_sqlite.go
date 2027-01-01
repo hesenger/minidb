@@ -433,7 +433,7 @@ func compareSQLite(program, driver string, seconds float64, seed int64) {
 		}
 	}
 
-	kinds := map[string]string{"id": "INT", "k": "INT", "v": "DECIMAL(10,2)", "d": "DATE", "s": "TEXT"}
+	kinds := map[string]string{"id": "BIGINT", "k": "BIGINT", "v": "DECIMAL(10,2)", "d": "DATE", "s": "TEXT"}
 	for _, t := range []string{"a", "b", "c"} {
 		// Any order, among others that no query reads: where a column is changes how it is found.
 		type column struct{ name, like string }
