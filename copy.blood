@@ -18,14 +18,11 @@ const FILE: u64 = 32
 const PAGES: u64 = 33
 const LOG: u64 = 34
 const DONE: u64 = 35
-const COPIES: u64 = 5
 /// How long a message of a copy may take, in milliseconds: the disk of the other side may be busy.
 const SLOW: u64 = 30_000
 /// How long until the next try after one that failed. It doubles each time, up to the longest.
 const PAUSE: u64 = 3000
 const PAUSE_MOST: u64 = 60_000
-/// What a node is told when it cannot get one.
-fn too_old(why: str) -> minidb.store.Error { .Corrupt("$why; it needs a full copy, and the program of the other node is too old for that") }
 
 /// In the one that leads: sends everything to a node on which no commit counts.
 fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, node: u64, reason: str)

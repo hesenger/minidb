@@ -189,8 +189,9 @@ This is not finished: two real machines, Linux and an arbiter published at Cloud
 
 Stop the server, put the new program in its place, and start it. **Update one version at a time**: a program is made to open the folders, and to restore the backups, of its own version and of the one right before it.
 
-- **Folders**: when a version changes the files, it changes them in place the first time it opens the folder, and makes no copy. To be able to go back, copy the folder first, with the server stopped. Do not open a folder with an older version than the last one that used it: not every case is noticed.
+- **Folders**: when a version changes the files, it changes them in place the first time it opens the folder, and makes no copy. To be able to go back, copy the folder first, with the server stopped. `version.txt` says which version the folder is of, and a program refuses one that a later version used, and does not touch it. The programs of before 0.4.0 do not look at it, so do not open a folder with them after this one used it.
 - **Indexes** in a format that is not the one of the program are made again from the data, when the database opens. `sys_events` says so, and how long it took.
+- **Nodes** of a cluster talk with the version before too, so they can be [updated one at a time](CLUSTER.md#updating-without-stopping).
 - **Backups**: a restore refuses one of another format before it writes anything, and says which version made it. Restore with that version, and then update one at a time. After an update that changes the format, the server makes a new full backup at once. The older ones still need an older program, so keep it with them.
 
 - **Clusters**: change the nodes one at a time, and create no tables until all of them have the new program. The one before cannot read the names of types that it does not know: it keeps them, and reads them once it is updated.
@@ -254,7 +255,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `bucket.blood`: the requests to S3 and R2, and their signature
 - `restore.blood`: brings a backup back into an empty folder
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
-- `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
+- `folder.blood`: which version the folder is of, and refusing one that this program does not read
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever
 - `tds.blood`, `session.blood`, `batch.blood`: the protocol of SQL Server, its connections, and the batches that they send

@@ -31,7 +31,7 @@ type peer struct {
 const (
 	kindHello, kindRefused                           = 1, 2
 	kindJoin, kindPlan, kindFollow, kindBack, kindGo = 16, 17, 19, 20, 21
-	kindAppend, kindHave                             = 22, 23
+	kindAppend, kindHave, kindState                  = 22, 23, 24
 )
 
 func call(t *testing.T, token string, node uint64) *peer {
@@ -59,8 +59,8 @@ func call(t *testing.T, token string, node uint64) *peer {
 	l := &peer{Conn: conn}
 	l.out, _ = chacha20poly1305.New(keys[:32])
 	l.in, _ = chacha20poly1305.New(keys[32:])
-	hello := binary.LittleEndian.AppendUint32(nil, 1)
-	hello = binary.LittleEndian.AppendUint32(hello, 1)
+	hello := binary.LittleEndian.AppendUint32(nil, 5)
+	hello = binary.LittleEndian.AppendUint32(hello, 5)
 	hello = binary.LittleEndian.AppendUint64(hello, node)
 	l.send(kindHello, text(text(hello, p[1]), "9.9.9"))
 	if kind, body := l.receive(t); kind != kindHello || !strings.Contains(string(body), p[1]) {
@@ -152,11 +152,21 @@ func (p *peer) refused(t *testing.T, why string) {
 
 func word(b []byte, i int) uint64 { return binary.LittleEndian.Uint64(b[8*i:]) }
 
-func join(t *testing.T, token, id string) (*peer, uint64) {
+// join gives the number of the node, and what the leader told it about the cluster.
+func join(t *testing.T, token, id string) (*peer, uint64, []byte) {
 	t.Helper()
 	p := call(t, token, 0)
 	p.send(kindJoin, text(text(nil, id), "127.0.0.1:1"))
-	return p, word(p.until(t, kindPlan), 0)
+	plan := p.until(t, kindPlan)
+	return p, word(plan, 0), plan[8:]
+}
+
+// callAs is a node that joined before, and says first what it knows.
+func callAs(t *testing.T, token string, node uint64, plan []byte) *peer {
+	t.Helper()
+	p := call(t, token, node)
+	p.send(kindState, append(make([]byte, 8), plan...))
+	return p
 }
 
 func TestProtocolBetweenNodes(t *testing.T) {
@@ -164,11 +174,11 @@ func TestProtocolBetweenNodes(t *testing.T) {
 	token := tokenOf(t, a.folder)
 	a.says(t, "alert: arbiter")
 	time.Sleep(300 * time.Millisecond)
-	p, node := join(t, token, "0123456789abcdef")
+	p, node, plan := join(t, token, "0123456789abcdef")
 	if node != 2 {
 		t.Fatalf("node %d", node)
 	}
-	if again, n := join(t, token, "0123456789abcdef"); n != 2 {
+	if again, n, _ := join(t, token, "0123456789abcdef"); n != 2 {
 		t.Errorf("the same node is now %d", n)
 	} else {
 		again.Close()
@@ -227,7 +237,7 @@ func TestProtocolBetweenNodes(t *testing.T) {
 	p.refused(t, "not sent")
 
 	// It counts for a little longer, and until then it has to have what it had.
-	early := call(t, token, 2)
+	early := callAs(t, token, 2, plan)
 	early.until(t, kindPlan)
 	early.numbers(kindFollow, 0, 0, 0, 1, 0)
 	early.refused(t, "only has up to entry 0")
@@ -238,7 +248,7 @@ func TestProtocolBetweenNodes(t *testing.T) {
 	const term = 1 << 20
 	at := func(last, epoch, first, mark uint64) string {
 		t.Helper()
-		p := call(t, token, 2)
+		p := callAs(t, token, 2, plan)
 		defer p.Close()
 		p.until(t, kindPlan)
 		out := ""
@@ -268,7 +278,7 @@ func TestProtocolBetweenNodes(t *testing.T) {
 	}
 
 	// Who knows a later leader does not follow this one.
-	late := call(t, token, 2)
+	late := callAs(t, token, 2, plan)
 	late.until(t, kindPlan)
 	late.numbers(kindFollow, 0, 0, 0, 9, 0)
 	late.refused(t, "epoch 9")

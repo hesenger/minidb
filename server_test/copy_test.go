@@ -580,32 +580,6 @@ func TestLeavingOutAndRemoving(t *testing.T) {
 	}
 }
 
-// The leader of the version before cannot send a copy, nor can a node of the version before take
-// one. Both say so, and nothing else changes.
-func TestCopyWithTheVersionBefore(t *testing.T) {
-	old := before(t)
-	t.Parallel()
-	a := worn(t)
-	token := tokenOf(t, a.folder)
-	b := startWith(t, old, filepath.Join(t.TempDir(), "b"), "--join", token)
-	for range 50 {
-		if strings.Contains(events(t, b.folder), "\tcopied\t") {
-			t.Skip("the program in MINIDB_BEFORE is not that old")
-		}
-		if strings.Contains(events(t, a.folder), "is too old for that") {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	happened(t, a.folder, "is too old for that")
-	exec1(t, a, "x", "INSERT INTO t VALUES (10, 0)")
-	// Updated, it gets the copy.
-	b.kill()
-	b = start(t, b.folder, "--join", token)
-	inSync(t, a)
-	same(t, a, b)
-}
-
 // Files that the version before left at a kill become a cluster, and its pair is updated.
 func TestCopyOfFilesOfTheVersionBefore(t *testing.T) {
 	old := before(t)
@@ -718,38 +692,6 @@ func TestFullDiskDuringACopy(t *testing.T) {
 	inSync(t, a)
 	end()
 	same(t, a, b)
-}
-
-// A node with commits that no one else has, and a leader of a version that cannot send a copy: it
-// says so and keeps what it has, until the leader is updated.
-func TestAskingAnOlderLeaderForACopy(t *testing.T) {
-	old := before(t)
-	if out, _ := exec.Command(old, "--help").CombinedOutput(); strings.Contains(string(out), "--drain") {
-		t.Skip("the program in MINIDB_BEFORE can send a copy")
-	}
-	t.Parallel()
-	a, b := oldPair(t, old)
-	b.kill()
-	happened(t, a.folder, "node 2 does not answer")
-	exec1(t, a, "main", "INSERT INTO t VALUES (1, 'only here')", "INSERT INTO t VALUES (2, 'only here')")
-	a.kill()
-	b = startWith(t, old, b.folder)
-	if out, err := exec.Command(old, b.folder, "--promote", "--sure").CombinedOutput(); err != nil {
-		t.Fatal(string(out))
-	}
-	nodes(t, b, "1 follower away;2 leader in sync")
-	a = restart(t, a)
-	happened(t, a.folder, "the program of the other node is too old for that")
-	a.kill()
-	wants(t, alone(t, a.folder).on(t, "main"), "SELECT COUNT(*) FROM t", 3)
-	a = restart(t, a)
-	b.kill()
-	b = restart(t, b)
-	nodes(t, b, secondLeads)
-	if found := asides(t, a.folder); len(found) != 1 {
-		t.Errorf("kept aside: %v", found)
-	}
-	bothHave(t, b, a, 1)
 }
 
 // A node that just started still goes through the log when it is in sync. It gets the lead only when

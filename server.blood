@@ -508,6 +508,8 @@ pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, environment:
     if !why.is_empty() { fail .Sql(why) }
     // Each of these is there until the end, and one that does not fit would never begin.
     if tds is .Some(_) && std.tasks.Tasks.carrier_limit() < PARTS + minidb.cluster.THREADS + THREADS + minidb.tds.THREADS { fail .Sql("this machine does not let a program have the threads that --tds needs") }
+    if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) { fail .Sql("$folder is a file, and minidb serves a folder") }
+    minidb.folder.take(folder)?
     use_copy(folder)?
     let cluster = minidb.cluster.open(folder)?
     defer cluster.close()

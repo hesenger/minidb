@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,41 +56,66 @@ func values(t *testing.T, c *pgx.Conn, q string) string {
 }
 
 // The files in testdata/own-logs were left by kill -9 of the last version that kept a log beside
-// each database, commit d6abf8e, with every row only in the logs.
-func TestOpensFilesOfTheVersionBefore(t *testing.T) {
-	const old = "testdata/own-logs"
-	check := func(c *pgx.Conn, name string, rows int) {
+// each database, commit d6abf8e, with every row only in the logs. To open them as if the logs were
+// not there would lose those rows.
+func TestFilesOfAnotherVersionAreRefused(t *testing.T) {
+	refused := func(folder, why string) {
 		t.Helper()
-		want := fmt.Sprintf("%d 10", rows)
-		if got := values(t, c, "SELECT COUNT(*) FROM t") + " " + values(t, c, "SELECT COUNT(*) FROM t WHERE name = '"+name+" changed'"); got != want {
-			t.Errorf("%s has %s, want %s", name, got, want)
+		was := map[string]string{}
+		look := func(into map[string]string) {
+			filepath.WalkDir(folder, func(path string, d fs.DirEntry, err error) error {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !d.IsDir() {
+					b, _ := os.ReadFile(path)
+					into[path] = string(b)
+				}
+				return nil
+			})
+		}
+		look(was)
+		c, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		out, err := exec.CommandContext(c, "../minidb", folder, "0").CombinedOutput()
+		if err == nil || !strings.Contains(string(out), why) {
+			t.Errorf("%v: %s", err, out)
+		}
+		now := map[string]string{}
+		look(now)
+		for path, text := range was {
+			if now[path] != text {
+				t.Error("changed:", path)
+			}
 		}
 	}
+	old, _ := filepath.Abs("testdata/own-logs")
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := os.CopyFS(dir, os.DirFS(old)); err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
-		s := start(t, dir)
-		shop, people := s.on(t, "shop"), s.on(t, "people")
-		check(shop, "shop", 39)
-		check(people, "people", 24)
-		run(t, shop, "INSERT INTO t VALUES (0, 'again')", "23505")
-		// What is written now survives too.
-		run(t, shop, "UPDATE t SET name = 'shop changed' WHERE id = 5", "")
-		s.kill()
-	}
-	if left, _ := filepath.Glob(filepath.Join(dir, "*.log")); len(left) > 0 {
-		t.Error("old logs were left:", left)
-	}
-	// One of them alone, brought in with the log beside it.
+	refused(dir, "is of an older version")
 	s := start(t, t.TempDir())
-	from, _ := filepath.Abs(filepath.Join(old, "shop.db"))
-	run(t, s.on(t, "main"), "CREATE DATABASE copy FROM '"+from+"'", "")
-	check(s.on(t, "copy"), "shop", 39)
-	if _, err := os.Stat(filepath.Join(old, "log")); err == nil {
-		t.Error("a log was made in the folder it was copied from")
+	if _, err := s.on(t, "main").Exec(ctx, "CREATE DATABASE copy FROM '"+filepath.Join(old, "shop.db")+"'"); err == nil || !strings.Contains(err.Error(), "of an older version") {
+		t.Error("a file with its own log:", err)
 	}
+	run(t, s.on(t, "main"), "CREATE DATABASE copy", "")
+	s.kill()
+
+	// A later version only has to raise the number, whatever it changed.
+	file := filepath.Join(s.folder, "version.txt")
+	own, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("format 2\nprogram 9.0.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused(s.folder, "was used by a later version, program 9.0.0")
+	if err := os.WriteFile(file, own, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start(t, s.folder).on(t, "copy")
 }
 
 // Databases write to the same log at once. After a kill each has what is its own.

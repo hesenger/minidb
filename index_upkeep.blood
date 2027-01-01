@@ -188,20 +188,6 @@ fn is_unique(db: Db, root: u64) -> bool {
     Shared.with_mutex(db.common) { mut c => c.catalog.is_unique(root) }
 }
 
-/// The table of a page, for the logs of the version before, whose deletions do not say it. Reads
-/// every table once.
-fn table_of_page(mut db: Db, page: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    if !db.tables_of.contains(page) {
-        let firsts: Vec<u64> = [CATALOG]
-        walk_rows(db, CATALOG) { _, row => if listed_first(row) is .Some(n) { firsts.push(n) } }?
-        for first in firsts {
-            let n = first
-            while n != 0 { db.tables_of.insert(n, first); n = view(db, n) { p => minidb.page.next(p.view_of()) }? }
-        }
-    }
-    db.tables_of.get(page) ?? 0
-}
-
 /// A table by its name, as the current statement sees it.
 pub fn table_named(db: Db, name: str) -> Option<minidb.indexes.Table> {
     Shared.with_mutex(db.common) { mut c =>

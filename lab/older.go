@@ -9,9 +9,8 @@ import (
 	"sync"
 )
 
-// The program that an update starts from: the last commit whose nodes could not be left out before
-// they stop, nor send a full copy.
-const olderCommit = "ce1481b"
+// The program that an update starts from: the last commit of version 0.3.0, the one before this.
+const olderCommit = "9b71899"
 
 var (
 	building sync.Mutex

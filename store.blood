@@ -22,9 +22,10 @@ pub const CATALOG: u64 = 1
 /// what the kind does not use. A table is its first page.
 /// Who has the pages of a database only open to be copied.
 pub const COPYING: u64 = 0xffff_fff0
-/// What the first page says of the file: the size of the pages, and above it the version. The
-/// versions that kept a log beside each database refuse it, instead of missing what is in the log.
-const WRITTEN: u32 = (minidb.page.SIZE | 1 << 24).to_u32()
+/// The version of the data files. What the first page says of the file is the size of the pages, and
+/// above it the version.
+const VERSION: u64 = 1
+const WRITTEN: u32 = (minidb.page.SIZE | VERSION << 24).to_u32()
 const CHANGE_HEADER: u64 = 15
 const NEW_TABLE: u8 = 1
 const INSERT: u8 = 2
@@ -107,8 +108,6 @@ pub linear struct Db {
     priv planned: Vec<minidb.indexes.Catalog>
     /// The table of the last change.
     priv table: Option<minidb.indexes.Table>
-    /// The table of each page, only while repeating an old log.
-    priv tables_of: Map<u64, u64>
 }
 
 /// Opens or creates the database at `path`, and the log of its folder. Fails `WouldBlock` when
@@ -155,18 +154,14 @@ pub fn open_in(path: str, name: str, log: minidb.wal.Log, status: minidb.status.
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
     if db.index is .Some(fd) { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
-    check_page_size(db.data)?
+    check_written(path, db.data)?
     restore_pages(db)?
-    let has_old_log = std.sys.Fs.exists("${path}.log")?
-    // Once a checkpoint of this version is in the file, the pages in the old log are of the past.
-    if has_old_log && !is_written_anew(db.data)? { restore_old_pages(db)? }
     let magic = view(db, 0) { p => minidb.page.u32_at(p.view_of(), 4) }?
     if magic != MAGIC { fail .Corrupt("not a minidb file") }
     let saved = view(db, 0) { p => std.bytes.load_u64_le(p.view_of(), 12) }?
     Shared.with_mutex(db.common) { mut c => c.last = saved }
     reveal(db, saved)
     open_index(mut db, saved)?
-    if has_old_log { take_old_log(mut db, saved)? }
     db
 }
 
@@ -198,7 +193,8 @@ pub fn copy(source: str, to: str, saved: u64, used: minidb.wal.Log, status: mini
     let held = std.sys.Fs.open(source, .Read)?
     defer std.sys.Fs.close_quiet(move held)
     std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
-    for beside in ["", ".log", ".pages"] {
+    check_written(source, held)?
+    for beside in ["", ".pages"] {
         if std.sys.Fs.exists("$source$beside")? { let _ = std.sys.Fs.copy_file("$source$beside", "$to$beside")? }
     }
     let db = open_in(to, name_of(source), used, status, pool, COPYING)?
@@ -218,7 +214,7 @@ fn handle(
 ) -> Db {
     Db {
         path: path.clone(), name: name.clone(), data: move data, index: move index, rebuilt: "", rebuilt_in: 0, log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
-        tx: minidb.tx.new(), at: minidb.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None, tables_of: Map.new(),
+        tx: minidb.tx.new(), at: minidb.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None,
     }
 }
 
@@ -236,46 +232,6 @@ fn restore_pages(db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.bytes.load_u32_le(bytes.view_of(), 0) != std.hash.crc32c(bytes.view_range(4, 12 + size)) { return }
     db.log.shelf.keep(db.path, db.data, bytes.view_range(12, 12 + size))
     save(db.data, db.index, bytes.view_range(12, 12 + size))?
-}
-
-fn is_written_anew(data: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let head = std.sys.Fs.read_exact_at(data, 0, 24)?
-    std.bytes.load_u32_le(head.view_of(), 20) == WRITTEN
-}
-
-/// The same for the log that the database had beside it once.
-fn restore_old_pages(db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let old = std.sys.Fs.open("${db.path}.log", .Read)?
-    defer std.sys.Fs.close_quiet(move old)
-    if minidb.legacy.is_too_old(old)? { fail .Sql("the log of ${db.path} is from an older version; open it once with commit 5792a2a and stop it, or remove the log to lose its last commits") }
-    let at: u64 = 0
-    while minidb.legacy.read(old, at)? is .Some(record) {
-        if record.kind == minidb.legacy.PAGES { save(db.data, db.index, record.body.view_of())?; return }
-        at = record.next
-    }
-}
-
-/// Brings into the data file what is in the log that the database had beside it once, and removes
-/// that log. Until the end, opening again starts over.
-fn take_old_log(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let path = "${db.path}.log"
-    {
-        let old = std.sys.Fs.open(path, .Read)?
-        defer std.sys.Fs.close_quiet(move old)
-        let at: u64 = 0
-        let last = saved
-        while minidb.legacy.read(old, at)? is .Some(record) {
-            at = record.next
-            // The pages were saved, and they had everything.
-            if record.kind != minidb.legacy.CHANGES || record.lsn <= saved { continue }
-            if record.lsn != last + 1 { fail .Corrupt("the log does not follow the data file") }
-            last = record.lsn
-            redo_all(mut db, last, record.body.view_of())?
-        }
-    }
-    write_pages(mut db)?
-    std.sys.Fs.remove(path)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
 }
 
 /// Makes again the commit of entry `lsn`, in a node that follows. One that is already there does
@@ -350,20 +306,21 @@ fn redo(mut db: Db, c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error
         NEW_TABLE => { let _ = new_table(mut db)? }
         INSERT => insert(mut db, table, row)?
         UPDATE => update(mut db, table, page, slot, row)?
-        // The version before did not say the table.
-        DELETE => delete(mut db, if table == 0 { table_of_page(mut db, page)? } else { table }, page, slot)?
+        DELETE => delete(mut db, table, page, slot)?
         _ => fail .Corrupt("unknown change in the log")
     }
 }
 
-/// Refuses a file made with another page size, before the log is replayed over it.
-fn check_page_size(data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// Refuses a file that this program does not read, before the log is replayed over it.
+fn check_written(path: str, data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    // The first versions had a log beside each file.
+    if std.sys.Fs.exists("${path}.log")? { fail .Sql("$path is of an older version, because it has its own log, ${path}.log; update it one version at a time") }
     if std.sys.Fs.size(data)? < 24 { return }
     let head = std.sys.Fs.read_exact_at(data, 0, 24)?
     if std.bytes.load_u32_le(head.view_of(), 4).to_u64() != MAGIC { return }
-    // The first files did not say it, and were all 4096.
     let written = std.bytes.load_u32_le(head.view_of(), 20).to_u64()
-    let size: u64 = if written == 0 { 4096 } else { written % (1 << 24) }
+    if written >> 24 > VERSION { fail .Sql("$path is of a later version than this program, ${minidb.status.VERSION}") }
+    let size = written % (1 << 24)
     if size != minidb.page.SIZE { fail .Sql("the file has pages of $size bytes and this program uses ${minidb.page.SIZE}") }
 }
 

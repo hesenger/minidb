@@ -282,8 +282,7 @@ func (l *Lab) update(n *Node) error {
 		return errors.New("it leads; hand over first")
 	}
 	if n != leader {
-		// A leader of an older version does not know how to leave it out first, and notices later.
-		if err := leader.order("--drain", strconv.Itoa(n.number())); err != nil && !strings.HasPrefix(err.Error(), "usage:") {
+		if err := leader.order("--drain", strconv.Itoa(n.number())); err != nil {
 			return err
 		}
 	}

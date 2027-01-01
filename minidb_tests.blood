@@ -561,100 +561,42 @@ test "the log is repeated in order" {
     }
 }
 
-fn old_record(mut out: std.bytes.Bytes, kind: u64, lsn: u64, body: [u8]) {
-    let start = out.len()
-    out.push_u32_le(0)
-    out.push_u32_le(kind.to_u32())
-    out.push_u64_le(lsn)
-    out.push_u64_le(body.len)
-    out.push_bytes(body)
-    let crc = std.hash.crc32c(out.view_range(start + 4, out.len()))
-    out.put_u32_le(start, crc)
-}
-
-/// The data file with the mark of the versions that kept a log beside each database.
-fn as_before() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let data = std.bytes.Bytes.from_vec(std.sys.Fs.read("/t.db")?)
-    data.put_u32_le(20, minidb.page.SIZE.to_u32())
-    let crc = std.hash.crc32c(data.view_range(4, minidb.page.SIZE))
-    data.put_u32_le(0, crc)
-    data.view_of().to_vec()
-}
-
-/// The same database as the version before left it in a crash: its own log beside it, here with a
-/// checkpoint that only wrote part of page 2.
-fn leave_as_before() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    fill_two_tables()?
-    leave_in_log()?
-    let data = as_before()?
-    let pages = std.bytes.Bytes.new()
-    pages.push_u32_le(2)
-    pages.push_bytes(data[2 * minidb.page.SIZE..3 * minidb.page.SIZE])
-    let old = std.bytes.Bytes.new()
-    old_record(mut old, minidb.legacy.PAGES, 122, pages.view_of())
-    for name in ["00000000000000000001"] {
-        let bytes = std.sys.Fs.read("/log/$name.log")?
-        let at: u64 = 16
-        while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
-            if r.lsn > 122 { old_record(mut old, minidb.legacy.CHANGES, r.lsn, bytes[r.start..r.next]) }
-            at = r.next
-        }
-        std.sys.Fs.remove("/log/$name.log")?
-    }
-    // One cut by the crash, which no one was told of.
-    old.push_u32_le(7)
-    std.sys.Fs.write("/t.db.log", old.view_of().to_vec())?
-    for i in 0..1000u64 { data[2 * minidb.page.SIZE + i] = 0 }
-    std.sys.Fs.write("/t.db", data)?
-    for path in ["/t.db", "/t.db.log"] {
-        let file = std.sys.Fs.open(path, .ReadWrite)?
-        defer std.sys.Fs.close_quiet(move file)
-        std.sys.Fs.sync(file, .Stable)?
-    }
-    for path in ["/", "/log"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
-}
-
-test "a database that had its own log is opened with all its commits" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        leave_as_before()?
-        assert summary() == LEFT
-        assert !std.sys.Fs.exists("/t.db.log")?
-        assert summary() == LEFT
-    }
-}
-
-/// Power loss at any point of that.
-priv layer UpgradeCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
-    fn setup() fails { std.sys.IoError } { try { leave_as_before()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) } }
-    fn run() fails { std.sys.IoError } {
-        try { minidb.store.close(minidb.store.open("/t.db")?) } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) }
-    }
-    fn verify() -> bool fails { std.sys.IoError } { summary() == LEFT && summary() == LEFT }
-}
-
-test "a crash while bringing in an old log loses nothing" {
-    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, UpgradeCut } { std.sim.sim_fs_cut_sweep()? }
-    assert sweep.baseline()
-    assert sweep.first_bad() == (0, false)
-    assert sweep.passed()
-    assert sweep.edges() > 10
-}
-
-test "the log of the first versions is refused" {
+test "files of another version are refused and not touched" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
-        std.sys.Fs.write("/t.db", as_before()?)?
-        let old = std.bytes.Bytes.new()
-        old.push_u32_le(0)
-        old.push_u64_le(9)
-        old.push_u32_le(1)
-        old.push_u32_le(0)
-        old.push_bytes(minidb.page.blank().view_of())
-        let crc = std.hash.crc32c(old.view_range(4, old.len()))
-        old.put_u32_le(0, crc)
-        std.sys.Fs.write("/t.db.log", old.view_of().to_vec())?
-        assert summary().starts_with("the log of /t.db is from an older version")
-        assert std.sys.Fs.exists("/t.db.log")?
+        let data = std.sys.Fs.read("/t.db")?
+        // What the next version would write in the first page.
+        let later = std.bytes.Bytes.from_vec(data.clone())
+        later.put_u32_le(20, (minidb.page.SIZE | 2 << 24).to_u32())
+        let crc = std.hash.crc32c(later.view_range(4, minidb.page.SIZE))
+        later.put_u32_le(0, crc)
+        std.sys.Fs.write("/t.db", later.view_of().to_vec())?
+        assert summary() == "/t.db is of a later version than this program, ${minidb.status.VERSION}"
+        assert std.sys.Fs.read("/t.db")? == later.view_of().to_vec()
+        std.sys.Fs.write("/t.db", data)?
+        // And the first ones left.
+        std.sys.Fs.write("/t.db.log", [1, 2, 3])?
+        assert summary().starts_with("/t.db is of an older version")
+        assert std.sys.Fs.read("/t.db.log")? == [1, 2, 3]
+    }
+}
+
+fn taken(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/f/version.txt", std.bytes.of_str(text))?
+    let said = try { minidb.folder.take("/f")?; "taken" } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Corrupt(m) => move m, _ => "another" }
+    if said == "taken" { said } else { "$said, and ${if std.sys.Fs.read("/f/version.txt")? == std.bytes.of_str(text) { "not touched" } else { "touched" }}" }
+}
+
+test "a folder that a later version used is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // The version before did not write it.
+        minidb.folder.take("/f")?
+        let own = std.bytes.Bytes.from_vec(std.sys.Fs.read("/f/version.txt")?).to_str() ?? ""
+        assert own == "format 1\nprogram ${minidb.status.VERSION}\n"
+        assert taken(own)? == "taken"
+        assert taken("format 2\nprogram 9.1.0\n")? == "/f was used by a later version, program 9.1.0, and this is ${minidb.status.VERSION}, which could damage it; use that one or a later one, and not touched"
+        assert taken("format 2\nprogram 9.1.0\nmore\n")?.ends_with("not touched")
+        for bad in ["", "format\n", "format x\nprogram 1\n", "format 0\nprogram 1\n"] { assert taken(bad)? == "/f/version.txt makes no sense, and not touched" }
     }
 }
 

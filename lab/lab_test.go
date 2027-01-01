@@ -54,35 +54,6 @@ func TestScenarios(t *testing.T) {
 	}
 }
 
-// The same update from other versions: the one that began to take over by itself, and the one before
-// this.
-func TestUpdates(t *testing.T) {
-	text, err := os.ReadFile("scenarios/update.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, commit := range []string{"71d273c", "8758887"} {
-		t.Run(commit, func(t *testing.T) {
-			t.Parallel()
-			l := testLab(t)
-			l.olderCommit = commit
-			defer func() {
-				for _, e := range l.view().Events {
-					if e.Kind == "good" {
-						t.Log(e.Text)
-					}
-				}
-			}()
-			if err := l.Run(string(text)); err != nil {
-				for _, e := range l.view().Events {
-					t.Logf("%6.2fs %-5s %s", e.At, e.Kind, e.Text)
-				}
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
 // A little of what `go run . -random 1h` does.
 func TestRandom(t *testing.T) {
 	for _, seed := range []uint64{1, 2, 3} {

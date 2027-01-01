@@ -5,11 +5,6 @@
 namespace minidb.databases
 
 pub const MAIN: str = "main"
-/// More than the clients there can be, so one is always free or idle.
-/// Who has the pages of a database only open to be upgraded.
-const UPGRADING: u64 = minidb.store.COPYING + 1
-/// Between the commits of the old logs and the first of the new one.
-const GAP: u64 = 1 << 32
 /// A log longer than this is being kept by a database that cannot be saved.
 const LONG: u64 = 16 * minidb.wal.SEGMENT
 /// How long a statement waits until this node can answer, in milliseconds.
@@ -95,7 +90,10 @@ pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.F
         registry: Mutex.new(Registry { known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
     }
     errdefer d.close()
-    if d.log.is_new() { if role == .Follows { d.log.begin(1)? } else { d.upgrade()? } }
+    if d.log.is_new() {
+        if role != .Follows && std.sys.Fs.exists(d.path(MAIN))? { fail .Sql("$folder has databases and no log: it is of an older version, to update one version at a time, or its log was removed") }
+        d.log.begin(1)?
+    }
     // What the other nodes may not have waits until it is known.
     if role != .Alone { d.log.doubt() }
     d.registry.with { mut r => d.start(mut r, 0, MAIN)? }
@@ -361,30 +359,6 @@ fn Databases.stop_named(d: Databases, mut r: Registry, name: str) needs { std.sy
     if at is .Some(i) { d.stop(mut r, i) }
 }
 
-/// Starts the log. In a folder of the time when each database had its own, it first brings those
-/// into the data files. A crash before the end starts over.
-fn Databases.upgrade(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    let existed = std.sys.Fs.exists(d.path(MAIN))?
-    let names: Vec<str> = [MAIN.clone()]
-    let last: u64 = 0
-    let at: u64 = 0
-    while at < names.len() {
-        try {
-            let db = minidb.store.open_in(d.path(names[at]), names[at], d.log, d.status, d.pages, UPGRADING)?
-            defer minidb.store.retire(move db)
-            last = std.num.max(last, minidb.store.lsn(db))
-            if at == 0 { if minidb.has_table(db, "sys_databases")? { for n in names_in(db)? { if std.sys.Fs.exists(d.path(n))? { names.push(n.clone()) } } } }
-        } catch {
-            // Only main is needed to go on. Another one fails again when a client wants it.
-            e => { if at == 0 { fail e } }
-        }
-        at += 1
-    }
-    // The databases counted their commits apart, and one that could not be read may have more.
-    d.log.begin(if existed { last + GAP } else { 1 })?
-    if existed { d.status.note("files updated", "one log for the server, in place of one for each database") }
-}
-
 /// Keeps the alerts as things are. Call it from time to time.
 pub fn Databases.look_after(d: Databases) needs { std.sys.Fs, std.sys.Clock } {
     d.status.alert("write", if d.log.is_broken() { .Some("the log could not be written; nothing can change until the server starts again") } else { .None })
@@ -606,8 +580,8 @@ pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, nam
         std.sys.Fs.rename(path, aside)?
         d.status.note("file set aside", "$path was not in sys_databases, and is now $aside")
     }
-    if std.sys.Fs.exists(path)? || std.sys.Fs.exists("${path}.log")? {
-        fail Refused { code: "58P02", msg: "$path or its log exists and is not in sys_databases; move it away first" }
+    if std.sys.Fs.exists(path)? {
+        fail Refused { code: "58P02", msg: "$path exists and is not in sys_databases; move it away first" }
     }
     let fresh = "${path}.new"
     remove_files(fresh)?
@@ -629,7 +603,7 @@ pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, nam
 
 /// Gives the file of a new database its name. What may be beside it has nothing.
 fn finish(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for beside in [".new.log", ".new.pages", ".pages"] { if std.sys.Fs.exists("$path$beside")? { std.sys.Fs.remove("$path$beside")? } }
+    for beside in [".new.pages", ".pages"] { if std.sys.Fs.exists("$path$beside")? { std.sys.Fs.remove("$path$beside")? } }
     let indexes = minidb.store.index_path(path)
     if std.sys.Fs.exists(indexes)? { std.sys.Fs.remove(indexes)? }
     std.sys.Fs.rename("${path}.new", path)?
@@ -638,7 +612,7 @@ fn finish(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// What is beside goes first: left alone, it would be brought into a new database of the same name.
 fn remove_files(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for beside in [".log", ".pages"] { if std.sys.Fs.exists("$path$beside")? { std.sys.Fs.remove("$path$beside")? } }
+    if std.sys.Fs.exists("${path}.pages")? { std.sys.Fs.remove("${path}.pages")? }
     let indexes = minidb.store.index_path(path)
     if std.sys.Fs.exists(indexes)? { std.sys.Fs.remove(indexes)? }
     if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
