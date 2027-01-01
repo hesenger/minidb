@@ -542,7 +542,10 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
             // After reading the row, when it is known what to ask for.
             asks = true
             need(mut needed, e)
-            if t is .Some(0) || t is .None { first_asks.parts.push(e.clone()) } else { rest.parts.push(e.clone()) }
+            // Of no table at all, or only of the first.
+            let used: Vec<u64> = []
+            minidb.expr.columns(e, mut used)
+            if t is .Some(0) || used.is_empty() { first_asks.parts.push(e.clone()) } else { rest.parts.push(e.clone()) }
             continue
         }
         if !(t is .Some(0)) && !(t is .Some(i) && !tables[i].left) { rest.parts.push(e.clone()); need(mut needed, e); continue }

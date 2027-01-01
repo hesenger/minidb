@@ -142,6 +142,76 @@ func (r random) change(table string) string {
 	return "UPDATE " + table + " SET " + c + " = " + r.value(c) + where
 }
 
+// inner is a subquery over one or two tables that answers one column, maybe reading the row outside.
+// Its tables have names of their own, as the ones outside go up to three. No total is asked for a
+// value that only some rows would have.
+func (r random) inner(outside []string, column func(tables []string) string) string {
+	tables, sql := []string{"q"}, " FROM "+r.choice("a", "b", "c")+" q"
+	if r.chance(0.2) {
+		tables = append(tables, "p")
+		sql += fmt.Sprintf(" JOIN %s p ON p.%s = q.%[2]s", r.choice("a", "b", "c"), r.choice(columns...))
+	}
+	var conds []string
+	if len(outside) > 0 && r.chance(0.7) {
+		c := r.choice(columns...)
+		conds = append(conds, fmt.Sprintf("%s.%s = %s.%[2]s", r.choice(tables...), c, r.choice(outside...)))
+	}
+	if r.chance(0.3) {
+		conds = append(conds, r.condition(append(tables, outside...), 2))
+	}
+	if r.chance(0.4) {
+		conds = append(conds, r.condition(tables, 1))
+	}
+	r.Shuffle(len(conds), func(i, j int) { conds[i], conds[j] = conds[j], conds[i] })
+	if len(conds) > 0 {
+		sql += " WHERE " + strings.Join(conds, " AND ")
+	}
+	return "(SELECT " + column(tables) + sql
+}
+
+// asks is a condition with a subquery.
+func (r random) asks(tables []string) string {
+	c := r.choice(columns...)
+	same := func(inside []string) string { return r.choice(inside...) + "." + c }
+	not := r.choice("", "NOT ")
+	switch r.IntN(4) {
+	case 0:
+		return not + "EXISTS " + r.inner(tables, func([]string) string { return "1" }) + ")"
+	case 1, 2:
+		return r.choice(tables...) + "." + c + " " + not + "IN " + r.inner(tables, same) + ")"
+	}
+	return r.choice(tables...) + "." + c + r.choice(" = ", " < ", " >= ") + r.single(tables, c)
+}
+
+// single is a subquery that gives one value: a total, or the first row by its value.
+func (r random) single(tables []string, c string) string {
+	if r.chance(0.6) || c == "v" {
+		total := r.choice("MIN", "MAX")
+		return r.inner(tables, func(inside []string) string { return total + "(" + r.choice(inside...) + "." + c + ")" }) + ")"
+	}
+	return r.inner(tables, func([]string) string { return "q." + c }) + " ORDER BY q." + c + r.choice("", " DESC") + " LIMIT 1)"
+}
+
+// source is a table, or a subquery that has all of its columns.
+func (r random) source(t string) string {
+	if r.chance(0.8) {
+		return t
+	}
+	where := ""
+	if r.chance(0.5) {
+		where = " WHERE " + r.condition([]string{"q"}, 1)
+	}
+	switch r.IntN(4) {
+	case 0:
+		return "(SELECT k AS id, k, MAX(v) AS v, MIN(d) AS d, MAX(s) AS s FROM " + t + " q" + where + " GROUP BY k) " + t
+	case 1:
+		return "(SELECT id, k, v, d, s FROM " + t + " q" + where + " UNION " + r.choice("", "ALL ") + "SELECT id, k, v, d, s FROM " + r.choice("a", "b", "c") + ") " + t
+	case 2:
+		return "(SELECT DISTINCT k + 1 AS id, k, v, d, s FROM " + t + " q" + where + ") " + t
+	}
+	return "(SELECT id, k, v, d, s FROM " + t + " q" + where + ") " + t
+}
+
 func (r random) condition(tables []string, depth int) string {
 	if depth < 2 && r.chance(0.45) {
 		parts := make([]string, r.between(2, 3))
@@ -177,10 +247,10 @@ func (r random) condition(tables []string, depth int) string {
 
 // query also says whether the first column defines the order of the rows.
 func (r random) query() (sql string, ordered bool) {
-	used, sql := []string{"a"}, " FROM a"
+	used, sql := []string{"a"}, " FROM "+r.source("a")
 	for _, t := range r.sample([]string{"b", "c"}, r.between(0, 2)) {
 		c := r.choice(columns...)
-		sql += fmt.Sprintf(" %s %s ON %s.%s = %s.%s", r.choice("JOIN", "LEFT JOIN"), t, r.choice(used...), c, t, c)
+		sql += fmt.Sprintf(" %s %s ON %s.%s = %s.%s", r.choice("JOIN", "LEFT JOIN"), r.source(t), r.choice(used...), c, t, c)
 		used = append(used, t)
 		if r.chance(0.3) {
 			sql += " AND " + r.condition(used, 1)
@@ -188,6 +258,9 @@ func (r random) query() (sql string, ordered bool) {
 	}
 	if r.chance(0.8) {
 		sql += " WHERE " + r.condition(used, 0)
+		if r.chance(0.4) {
+			sql += r.choice(" AND ", " AND ", " OR ") + r.asks(used)
+		}
 	}
 	if r.chance(0.4) {
 		group := ""
@@ -225,6 +298,10 @@ func (r random) query() (sql string, ordered bool) {
 	}
 	if r.chance(0.5) {
 		refs[0] = r.expression(used)
+	}
+	if r.chance(0.2) {
+		c := r.choice(columns...)
+		refs[len(refs)-1] = r.single(used, c)
 	}
 	if r.chance(0.4) {
 		refs[0] += " AS o"
