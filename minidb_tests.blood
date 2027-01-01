@@ -255,6 +255,16 @@ test "the parser refuses what it does not know" {
     assert sql_error("SELECT ! FROM a") == "unexpected character at byte 7"
 }
 
+test "a statement can end anywhere" {
+    let long = [
+        "SELECT DISTINCT TOP 5 a.x AS [the x], COUNT(*), CASE WHEN -a.y > (1 + 2) THEN 'it''s' ELSE NULL END FROM dbo.t AS a WITH (NOLOCK) LEFT JOIN (SELECT x FROM u UNION ALL SELECT 1) b ON a.x = b.x AND NOT EXISTS (SELECT 1 FROM v WHERE v.x = a.x) WHERE a.x IN (1, 2, $1) AND a.y BETWEEN 1 AND 2 AND a.z LIKE 'a%' AND a.z IS NOT NULL GROUP BY a.x HAVING SUM(a.y) > 1.5 ORDER BY 1 DESC, a.x",
+        "WITH q (a, b) AS (SELECT x, CAST(y AS DECIMAL(9, 2)) FROM t) SELECT * FROM q JOIN q r ON q.a = r.a ORDER BY a LIMIT 3",
+        "INSERT INTO t (a, b) VALUES (1, 'x'), (-2, NULL)", "UPDATE t SET a = 1, b = 'x' WHERE a = 2", "DELETE FROM t WHERE a = 1 OR b = 'x'",
+        "CREATE TABLE t (a INT PRIMARY KEY, b TEXT, c DECIMAL(9, 2), d DATE)", "CREATE UNIQUE INDEX i ON t (a, b) INCLUDE (c)", "CREATE VIEW v AS SELECT a FROM t",
+    ]
+    for s in long { for n in 0..s.len() { try { let _ = minidb.sql.parse(s[0..n], [.Int(1)], 0)? } catch { _ => {} } } }
+}
+
 test "a damaged page is reported, not returned" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?

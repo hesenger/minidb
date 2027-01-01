@@ -655,7 +655,7 @@ fn Parser.source(mut p: Parser) -> Source fails { minidb.store.Error } {
         let alias = p.name()?
         return Source { table: "", alias: move alias, parts: [Part { q: q.clone(), all: true }], titles: p.titles()? }
     }
-    let plain = p.tokens[p.at + 1] != .Symbol(".")
+    let plain = p.peek() == .End || p.tokens[p.at + 1] != .Symbol(".")
     let table = p.table()?
     if p.peek() == .Symbol("(") { fail bad("the function $table in FROM is not supported") }
     let alias = if p.take("as") || p.at_name() { p.name()? } else { table.clone() }
