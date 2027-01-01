@@ -11,3 +11,4 @@ __pycache__/
 *.db
 *.db.log
 !server_test/testdata/**
+/sim

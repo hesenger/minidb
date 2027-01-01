@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -33,8 +34,10 @@ type Point struct {
 // same commands.
 type Lab struct {
 	folder, program, scenarios string
-	began                      time.Time
-	bank                       *Bank
+	// sim is the simulator of the decisions, a program of its own.
+	sim   string
+	began time.Time
+	bank  *Bank
 
 	// one makes the commands wait for each other.
 	one sync.Mutex
@@ -59,7 +62,7 @@ type Lab struct {
 }
 
 func newLab(folder, program, scenarios string) (*Lab, error) {
-	l := &Lab{folder: folder, program: program, scenarios: scenarios, began: time.Now()}
+	l := &Lab{folder: folder, program: program, sim: filepath.Join(filepath.Dir(program), "sim"), scenarios: scenarios, began: time.Now()}
 	if _, err := l.addNode("A"); err != nil {
 		return nil, err
 	}
@@ -564,6 +567,29 @@ func (l *Lab) Save(name string) error {
 	}
 	l.recording, l.lines = false, nil
 	return nil
+}
+
+// Simulate runs one seed of the simulator and answers what happened, a line for each thing: the
+// time in milliseconds, the node, 0 being the arbiter or all of them, and what it was.
+func (l *Lab) Simulate(ctx context.Context, kind, seed string) (string, error) {
+	if !slices.Contains([]string{"arbiter", "later", "without", "by-hand"}, kind) {
+		return "", errors.New("unknown kind")
+	}
+	if _, err := strconv.ParseUint(seed, 10, 32); err != nil {
+		return "", errors.New("a seed is a number")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, l.sim, "--show", kind, seed).Output()
+	var ended *exec.ExitError
+	if errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("there is no simulator; make it with: blood build minidb.sim.main -o sim")
+	}
+	// It ends with 1 when something went wrong, and then the last line says what.
+	if err != nil && !(errors.As(err, &ended) && ended.ExitCode() == 1) {
+		return "", err
+	}
+	return string(out), nil
 }
 
 // View is everything the page shows.

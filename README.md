@@ -67,6 +67,7 @@ Not there yet: indexes, `ALTER TABLE`, users.
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
 - `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
+- `decide.blood`, `sim.blood`: who leads and whose disk counts, as code without network, disk or clock, and the simulator that tries it against everything that fails. Nothing uses the decisions yet
 - `cluster.blood`, `link.blood`: the nodes that keep the same databases, and the encrypted connection between them
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
@@ -91,6 +92,7 @@ python3 tools/shop.py                           # reports on a small shop with m
 python3 tools/compare_pages.py /tmp/pages       # speed, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
 (cd lab && go test -race -count=1 ./...)         # servers that are killed and paused while clients move money
+blood build minidb.sim.main -o sim --release && ./sim 1 3000   # the decisions of a cluster, with failures of every kind
 (cd bench && go run .)                          # clients changing the same rows and pages, and SQLite doing the same
 ```
 
@@ -99,12 +101,13 @@ All data in the tests is made up when they run.
 ## Lab
 
 ```sh
-cd lab && go run .    # http://127.0.0.1:7070
+blood build minidb.sim.main -o sim --release   # for the simulator in the page
+cd lab && go run .                              # http://127.0.0.1:7070
 ```
 
 A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
 
-It also opens what a node has on its disk as if the others were gone, and looks for every confirmed transfer in it.
+It also opens what a node has on its disk as if the others were gone, and looks for every confirmed transfer in it. Below, a run of the simulator for any seed.
 
 ## License
 

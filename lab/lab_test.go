@@ -155,3 +155,21 @@ func TestShowsWhatTheServerSays(t *testing.T) {
 		}
 	}
 }
+
+func TestSimulator(t *testing.T) {
+	l := testLab(t)
+	for _, kind := range []string{"arbiter", "later", "without", "by-hand"} {
+		text, err := l.Simulate(context.Background(), kind, "7")
+		if err != nil || !strings.Contains(text, "\t1\tserves clients\n") || strings.Contains(text, "WRONG") {
+			t.Errorf("%s: %v\n%s", kind, err, text)
+		}
+		if again, _ := l.Simulate(context.Background(), kind, "7"); again != text {
+			t.Errorf("%s: the same seed gives another run", kind)
+		}
+	}
+	for _, bad := range [][2]string{{"arbiter", "1; ls"}, {"--help", "1"}} {
+		if text, err := l.Simulate(context.Background(), bad[0], bad[1]); err == nil {
+			t.Errorf("%v: %s", bad, text)
+		}
+	}
+}

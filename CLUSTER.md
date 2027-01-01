@@ -15,7 +15,7 @@ Two machines, each with the application and minidb, and a tiny arbiter outside b
 - **The leader fails.** A node in `in_sync` waits until the leader's lease is over and then swaps itself in, with a new epoch. A node out of `in_sync` never does, because it may lack commits.
 - **Lease.** The leader answers clients, reads included, only while every other node in `in_sync` confirmed it a moment ago, or while it is alone there. A node that confirms a leader promises not to replace it for that long. Clocks only measure durations.
 - **Old leader.** Nodes refuse messages of an older epoch. A leader that lost its place ends its clients, drops what was not confirmed and follows the new one.
-- **Uncertain swap.** When the arbiter does not answer, the swap may have happened. The node reads the object again before it does anything that depends on it.
+- **Uncertain swap.** When the arbiter does not answer, the swap may have happened, or may still happen much later. The node asks for a change on the same epoch again until an answer says what the epoch became, because reading the old one proves nothing. Until then the leader needs the disks and the leases that both outcomes need.
 - **Uncertain commit.** When a connection ends during `COMMIT`, the client cannot know whether it happened, as in any database.
 - **Joining and coming back.** From the log, when the leader still has it. If not, the leader sends each data file over the network while it works: the file only changes at a checkpoint, and a page that is about to be overwritten before it was sent is kept aside. Then the log since that checkpoint. Only then does the node enter `in_sync`.
 - **Keeping the log.** The leader keeps the log until every member has it, up to a limit by size: 10 GB, or what the configuration says. A node that was away for longer than that gets a full copy.
@@ -52,7 +52,7 @@ Promoting a follower by hand is possible, and warns of two things:
 - **Commits may be lost.** The leader may have gone on alone, and only its disk says so. A follower cannot prove that it was up to date, except when the leader itself handed over.
 - **The old leader must not come back on its own.** If it starts where it does not reach the others, it would serve too. Where it does reach them, the newer epoch wins and it follows.
 
-The simulator of step 5 has to confirm both, and that nothing else can go wrong.
+The simulator of step 5 confirms that without an arbiter only the leader changes anything, and that after promotions by hand the newest one wins when the nodes reach each other.
 
 ## Knowing what happened, and what is missing
 
@@ -74,6 +74,12 @@ The simulator of step 5 has to confirm both, and that nothing else can go wrong.
 - **Going on from where two logs part.** Each start of the leader begins an epoch. Two logs with the same number, epoch and checksum in an entry are the same up to it, so a node says its last one, and goes back until both agree. What it has after that was never confirmed, and is cut. If its data files already have some of it, it refuses and says so, because that was confirmed: the leader was put back from an old copy of its folder. Do not do that while another node has more.
 - **What a follower does.** It writes the entries, answers, and makes the same changes in its databases when they are confirmed. It goes over them again after a crash, and a page that already has one is left as it is. A database that is damaged there stops alone, and the log keeps what it lacks.
 - **A cluster from a server with old files.** A node joins through the log, which has to go back to the first entry. That of a server that ran for long does not, and neither does that of one that had a log per database. Until step 9 those cannot be joined, and the node that tries says why. `CREATE DATABASE ... FROM` is refused in a cluster, also until then.
+- **Times.** The leader asks each node every 0.2 s. One that is silent for 1.5 s is left behind. The lease is 3 s from when the question was sent, and the promise 4 s from when it came, which leaves room for clocks that run at different speeds. So another node takes over some 4 to 5 seconds after the leader fails.
+- **A new leader waits for its own promise** before it confirms or serves anything, and remembers on its disk that it has to, in case it stops meanwhile. It was the swap that came late, after the node had promised again, that showed this in the simulator.
+- **A node that enters `in_sync`** is written down as needed on the disk of the leader before the arbiter is asked, and the arbiter has to have answered a moment before. Otherwise a leader that starts again could think that it is alone while the other takes over.
+- **Setting the arbiter later.** The leader puts the state there first, and the others only hear of it with that state. Nothing else changes what it has until then.
+- **Epochs** count the changes. A promotion by hand jumps ahead of all that the old leader may have done alone, and includes the number of the node, so that two promotions are never equal.
+- **The simulator** runs the same `decide.blood` as the nodes: `blood build minidb.sim.main -o sim --release && ./sim 1 3000` tries 12,000 runs of 100 seconds in some 90 seconds of this machine. `blood test` tries 240.
 - **Clients of a follower** are refused with `57P03` and told who leads, until step 8.
 - **The arbiter speaks HTTPS**, and there is a client in Blood: the package `http`, with TLS 1.3. Its authors say that it was not audited. So nothing will depend on it alone: requests and answers of the arbiter are also signed with HMAC-SHA256, with a key that both know and a number that is used once. Whoever could break the TLS would read who leads, and could delay or drop messages, but not invent an answer.
 
@@ -98,7 +104,7 @@ Each is a commit, or a few, that could go to production.
 - [x] 2. **One log for the server**, in segments, with the epoch and the time in each record, instead of one per database. A closed segment never changes. Opens the logs of the version before.
 - [x] 3. **Link between nodes**: key, encryption, versions. With it come `sys_events` and `sys_alerts`, which every later step adds to.
 - [x] 4. **Replication** with fixed roles, as without an arbiter: `--token`, `--join`, a commit waits for both disks, and the leader goes on alone when the follower fails.
-- [ ] 5. **Decisions**, with an arbiter and without, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
+- [x] 5. **Decisions**, with an arbiter and without, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
 - [ ] 6. **Arbiter**: a Cloudflare Durable Object in `arbiter/`, run here with `wrangler dev`, and a stand-in inside the lab for the tests. Given to one node, known by all. A follower that fails leaves `in_sync`, and comes back through the log.
 - [ ] 7. **Taking over**: lease, new leader, old leader that returns, handing over on purpose, and promoting by hand.
 - [ ] 8. **Passing connections** to the leader.

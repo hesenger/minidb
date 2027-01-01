@@ -67,6 +67,16 @@ pre { margin: 10px 0 0; max-height: 170px; overflow: auto; font: 13px/1.5 ui-mon
     <pre id="lines"></pre>
   </section>
 </div>
+<section>
+  <h2>Simulator: the decisions of the nodes, with everything failing for a minute</h2>
+  <div class="row">
+    <select id="kind" aria-label="Kind"><option value="arbiter">with an arbiter</option><option value="later">gets an arbiter later</option><option value="without">without an arbiter</option><option value="by-hand">promoted by hand</option></select>
+    <label>Seed <input id="seed" type="number" min="0" value="1" style="width:110px"></label>
+    <button id="simulate">Show</button><button id="another">Another one</button><span id="simsaid"></span>
+  </div>
+  <svg id="lanes" role="img" aria-label="What each node did" style="height:0"></svg>
+  <ol id="steps"></ol>
+</section>
 </main>
 <script>
 const $ = id => document.getElementById(id)
@@ -185,6 +195,48 @@ $('check').onclick = () => post('/do', 'check')
 $('record').onclick = () => post('/record', '')
 $('save').onclick = () => $('name').value ? post('/save', $('name').value) : ($('problem').textContent = 'Give the recording a name.')
 $('drop').onclick = () => post('/save', '')
+
+function lanes(text) {
+  const svg = $('lanes'), W = svg.clientWidth || 1000, NS = 'http://www.w3.org/2000/svg'
+  const put = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text !== undefined) { if (tag === 'text') e.textContent = text; else { const t = document.createElementNS(NS, 'title'); t.textContent = text; e.append(t) } } svg.append(e) }
+  const all = text.trim().split('\n').map(l => { const [at, node, what] = l.split('\t'); return { at: +at, node: +node, what } })
+  const nodes = Math.max(2, ...all.map(e => e.node)), end = 100000, left = 62, high = 30
+  const H = (nodes + 1) * high + 40
+  svg.replaceChildren(); svg.style.height = H + 'px'; svg.setAttribute('viewBox', `0 0 ${W} ${H}`)
+  const x = at => left + at / end * (W - left - 10), y = n => 8 + n * high
+  put('rect', { x: x(0), y: 0, width: x(60000) - x(0), height: H - 30, fill: 'var(--back)' })
+  put('text', { x: 0, y: y(0) + 15 }, 'arbiter')
+  for (let n = 1; n <= nodes; n++) {
+    put('text', { x: 0, y: y(n) + 15 }, 'node ' + n)
+    let state = 'down', since = 0
+    const bar = (to, next) => {
+      if (to > since) put('rect', { x: x(since), y: y(n) + (state === 'serves' ? 2 : 8), width: Math.max(1, x(to) - x(since)), height: state === 'serves' ? 18 : 6, fill: { down: 'var(--bad)', up: 'var(--soft)', serves: 'var(--good)' }[state], opacity: state === 'up' ? .45 : 1 }, `node ${n} ${ { down: 'is down', up: 'is there', serves: 'serves clients' }[state] }, ${since} to ${to} ms`)
+      state = next; since = to
+    }
+    for (const e of all) if (e.node === n) {
+      if (e.what.startsWith('starts')) bar(e.at, 'up')
+      else if (e.what.startsWith('stops')) bar(e.at, 'down')
+      else if (e.what === 'serves clients') bar(e.at, 'serves')
+      else if (e.what === 'serves no one' && state === 'serves') bar(e.at, 'up')
+    }
+    const wrong = all.find(e => e.what.startsWith('WRONG'))
+    bar(wrong ? wrong.at : end, 'up')
+  }
+  for (const e of all) if (e.what.startsWith('accepts')) put('circle', { cx: x(e.at), cy: y(0) + 11, r: 4, fill: 'var(--ink)' }, e.at + ' ms: ' + e.what)
+  for (const e of all) if (e.what.startsWith('WRONG')) put('line', { x1: x(e.at), x2: x(e.at), y1: 0, y2: H - 30, stroke: 'var(--bad)', 'stroke-width': 2 })
+  for (let s = 0; s <= 100; s += 20) put('text', { x: x(s * 1000), y: H - 6, 'text-anchor': s === 100 ? 'end' : 'middle' }, s === 60 ? '60 s, all is well again' : s + ' s')
+  const wrong = all.find(e => e.what.startsWith('WRONG'))
+  $('simsaid').className = wrong ? 'bad' : 'good'
+  $('simsaid').textContent = wrong ? wrong.what : 'Green serves clients, grey is only there, red is down. Never two green at once.'
+  $('steps').replaceChildren(...all.map(e => { const li = make('li'); li.append(make('time', (e.at / 1000).toFixed(2) + ' s'), make('span', (e.node ? 'node ' + e.node + ' ' : '') + e.what, e.what.startsWith('WRONG') ? 'bad' : '')); return li }))
+}
+async function simulate() {
+  const r = await fetch('/simulate?kind=' + $('kind').value + '&seed=' + encodeURIComponent($('seed').value)).catch(() => null), text = r ? await r.text() : 'The lab is not running.'
+  if (r && r.ok) lanes(text); else { $('simsaid').className = 'bad'; $('simsaid').textContent = text }
+}
+$('simulate').onclick = simulate
+$('another').onclick = () => { $('seed').value = Math.floor(Math.random() * 1e6); simulate() }
+if (location.hash.startsWith('#sim-')) { const [, kind, seed] = location.hash.match(/^#sim-(.+)-(\d+)$/) || []; if (kind) { $('kind').value = kind; $('seed').value = seed; simulate() } }
 
 async function refresh() {
   try { show(await (await fetch('/state')).json()) }

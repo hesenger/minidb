@@ -3,6 +3,10 @@
 //
 //	blood build -o minidb && cd lab && go run .
 //
+// The page also shows runs of the simulator of the decisions, which is another program:
+//
+//	blood build minidb.sim.main -o sim
+//
 // Everything a button does is a command, and the same commands make a scenario: a text file in
 // scenarios/, which the page runs and `go test` too.
 package main
@@ -50,6 +54,15 @@ func handler(l *Lab) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(l.view())
 	})
+	mux.HandleFunc("GET /simulate", func(w http.ResponseWriter, r *http.Request) {
+		text, err := l.Simulate(r.Context(), r.FormValue("kind"), r.FormValue("seed"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		io.WriteString(w, text)
+	})
 	post := func(path string, do func(text string) error) {
 		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
 			text, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1000))
@@ -70,6 +83,7 @@ func handler(l *Lab) http.Handler {
 
 func run() error {
 	program := flag.String("minidb", "../minidb", "the server to run")
+	sim := flag.String("sim", "../sim", "the simulator, made with: blood build minidb.sim.main -o sim")
 	port := flag.Int("port", 7070, "where the page is, on this machine only")
 	folder := flag.String("folder", "", "where the nodes keep their files; a temporary one when empty")
 	flag.Parse()
@@ -95,6 +109,7 @@ func run() error {
 		return err
 	}
 	defer l.Close()
+	l.sim = *sim
 	if err := l.Do("start A"); err != nil {
 		return err
 	}

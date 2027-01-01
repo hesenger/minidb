@@ -1,0 +1,455 @@
+/// Tries the decisions of `decide.blood` with everything that can fail: messages that are lost,
+/// late or cut off, nodes that stop, lose what was not on the disk, freeze and have clocks that do
+/// not agree, and an arbiter that is away, late, or does something and its answer is lost. All of
+/// it comes from a seed, so that what went wrong once can be seen again:
+///
+///     blood build minidb.sim.main -o sim && ./sim 1 2000       # many seeds
+///     ./sim --show 7                                           # one, step by step
+///
+/// The log here is a list of numbers, copied and cut by the rules of `cluster.blood`.
+namespace minidb.sim
+
+const STEP: u64 = 10
+/// Everything fails until then, and after it nothing does.
+const STORM: u64 = 60_000
+const CALM: u64 = 40_000
+/// Who the arbiter is among the nodes, which count from 1.
+const ARBITER: u64 = 0
+
+/// What a run has.
+@derive(Copy, Eq)
+pub enum Kind {
+    Arbiter
+    /// The leader gets one at some point.
+    Later
+    Without
+    /// Without one, and someone promotes nodes by hand.
+    ByHand
+}
+
+enum Wire {
+    Say(minidb.decide.Message)
+    /// Entries from `at` on, after the one that is `before`. `session` is of the one that leads.
+    Append { epoch: u64, session: u64, at: u64, before: u64, entries: Vec<u64>, confirmed: u64 }
+    Have { session: u64, count: u64, agrees: bool }
+    Ask(minidb.decide.Request)
+    Answer(minidb.decide.Reply)
+}
+
+struct Letter { from: u64, to: u64, at: u64, what: Wire }
+
+struct Machine {
+    me: u64
+    up: bool
+    node: minidb.decide.Node
+    until: u64
+    frozen: u64
+    /// The disk.
+    saved: minidb.decide.Saved
+    log: Vec<u64>
+    durable: u64
+    /// What is known to be confirmed: it never goes away.
+    confirmed: u64
+    /// Of the one that leads: when it began, and what each node has and lacks.
+    session: u64
+    first: u64
+    has: Vec<u64>
+    next: Vec<u64>
+    sent: u64
+    /// An answer that waits for the disk.
+    owes: Option<(u64, u64, u64)>
+    sync: u64
+    rate: u64
+    offset: u64
+    was_open: bool
+    /// Stops soon after it began to lead, and comes back at once.
+    doom: u64
+}
+
+pub struct Run {
+    pub seed: u64
+    pub kind: Kind
+    now: u64
+    r: std.rand.Rng
+    nodes: Vec<Machine>
+    letters: Vec<Letter>
+    arbiter: Option<minidb.decide.State>
+    arbiter_down: u64
+    /// Until when each pair does not reach each other.
+    cut: Vec<(u64, u64, u64)>
+    loss: u64
+    delay: u64
+    trouble: u64
+    /// The entries that were confirmed, in order. They have to be there for ever.
+    truth: Vec<u64>
+    ids: u64
+    promoted: bool
+    /// Who led at some point or was asked to. Without an arbiter no other ever does.
+    given: Vec<u64>
+    pub wrong: str
+    /// How often a node that did not serve began to, and what there was to lose.
+    pub turns: u64
+    pub confirmed: u64
+    show: bool
+    pub lines: Vec<str>
+}
+
+fn Run.tell(mut w: Run, node: u64, what: str) { if w.show { w.lines.push("${w.now}\t$node\t$what") } }
+
+fn Run.fault(mut w: Run, what: str) {
+    w.tell(0, "WRONG: $what")
+    if w.wrong.is_empty() { w.wrong = "$what, at ${w.now} ms" }
+}
+
+fn Run.chance(mut w: Run, of: u64) -> bool { w.r.below(1000) < of }
+
+fn Run.local(w: Run, i: u64) -> u64 { w.nodes[i].offset + w.now * w.nodes[i].rate / 1000 }
+
+fn short(s: minidb.decide.State) -> str {
+    let names: Vec<str> = []
+    for n in s.in_sync { names.push("$n") }
+    "epoch ${minidb.decide.epoch_text(s.epoch)}, leader ${s.leader}, in sync ${std.text.join(names, " ")}"
+}
+
+pub fn new(seed: u64, kind: Kind, show: bool) -> Run {
+    let r = std.rand.seeded(seed * 4 + match kind { .Arbiter => 0, .Later => 1, .Without => 2, .ByHand => 3 })
+    let count: u64 = if r.below(3) == 0 { 3 } else { 2 }
+    let members: Vec<minidb.decide.Member> = []
+    let all: Vec<u64> = []
+    for i in 1..count + 1 { members.push(minidb.decide.Member { node: i, id: "", address: "" }); all.push(i) }
+    let state = minidb.decide.State { epoch: 1, leader: 1, in_sync: move all, members: move members, arbiter: if kind == .Arbiter { "here" } else { "" } }
+    let nodes: Vec<Machine> = []
+    for i in 1..count + 1 {
+        nodes.push(Machine {
+            me: i, up: false, node: minidb.decide.begin(i, minidb.decide.Saved { state: state.clone(), wary: [], waits: false }, 0), until: r.below(1000), frozen: 0, saved: minidb.decide.Saved { state: state.clone(), wary: [], waits: false },
+            log: [], durable: 0, confirmed: 0, session: 0, first: 0, has: Vec.filled(count + 1, 0u64), next: Vec.filled(count + 1, 0u64), sent: 0, owes: .None, sync: 0,
+            rate: 960 + r.below(81), offset: r.below(1_000_000), was_open: false, doom: 0,
+        })
+    }
+    Run {
+        seed, kind, now: 0, nodes: move nodes, letters: [], arbiter: if kind == .Arbiter { .Some(state.clone()) } else { Option<minidb.decide.State>.None }, arbiter_down: 0, cut: [],
+        loss: r.below(200), delay: 5 + r.below(300), trouble: 1 + r.below(8), truth: [], ids: 0, promoted: false, given: [1], wrong: "", turns: 0, confirmed: 0, show, lines: [], r: move r,
+    }
+}
+
+fn Run.is_calm(w: Run) -> bool { w.now >= STORM }
+
+fn Run.reaches(w: Run, a: u64, b: u64) -> bool {
+    for c in w.cut { if (c.0 == a && c.1 == b) || (c.0 == b && c.1 == a) { if w.now < c.2 { return false } } }
+    true
+}
+
+fn Run.post(mut w: Run, from: u64, to: u64, what: Wire) {
+    if !w.is_calm() && (w.chance(w.loss) || !w.reaches(from, to)) { return }
+    let most = if w.is_calm() { 20 } else { w.delay }
+    let at = w.now + 1 + w.r.below(most)
+    // What goes to the arbiter can take very long, and still be done.
+    if to == ARBITER && !w.is_calm() && w.chance(100) { at += w.r.below(12_000) }
+    w.letters.push(Letter { from, to, at, what: what.clone() })
+}
+
+fn Run.act(mut w: Run, i: u64, actions: Vec<minidb.decide.Action>) {
+    let me = w.nodes[i].me
+    for a in actions {
+        match a {
+            .Save => {
+                let n = w.nodes[i].node.clone()
+                if n.saved.state.epoch != w.nodes[i].saved.state.epoch { w.tell(me, "knows ${short(n.saved.state)}") }
+                w.nodes[i].saved = n.saved.clone()
+            }
+            .Ask(q) => {
+                if q is .Swap { expect, state } { w.tell(me, "asks the arbiter for ${short(state)}") }
+                w.post(me, ARBITER, .Ask(q.clone()))
+            }
+            .Send(to, m) => w.post(me, to, .Say(m.clone()))
+        }
+    }
+}
+
+/// Lets node `i` decide something, and does it.
+fn Run.decide(mut w: Run, i: u64, what: |mut minidb.decide.Node, u64| -> Vec<minidb.decide.Action>) {
+    let now = w.local(i)
+    if !w.nodes[i].up { return }
+    let led = w.nodes[i].node.leads()
+    let actions = what(mut w.nodes[i].node, now)
+    let leads = w.nodes[i].node.leads()
+    if leads && !led { w.begin_to_lead(i) }
+    w.act(i, actions)
+}
+
+fn Run.begin_to_lead(mut w: Run, i: u64) {
+    if w.kind == .Without && !w.given.contains(w.nodes[i].me) { w.fault("node ${w.nodes[i].me} took the place of the leader") }
+    w.nodes[i].session = w.r.next()
+    w.nodes[i].first = w.nodes[i].log.len()
+    for m in 0..w.nodes[i].has.len() { w.nodes[i].has[m] = 0; w.nodes[i].next[m] = w.nodes[i].log.len() }
+    w.nodes[i].owes = .None
+    if !w.is_calm() && w.chance(150) { w.nodes[i].doom = w.now + w.r.below(3000) }
+}
+
+fn Run.start(mut w: Run, i: u64) {
+    let now = w.local(i)
+    let n = minidb.decide.begin(w.nodes[i].me, w.nodes[i].saved, now)
+    let leads = n.leads()
+    w.nodes[i].node = move n
+    w.nodes[i].up = true
+    w.nodes[i].confirmed = 0
+    w.nodes[i].was_open = false
+    w.nodes[i].owes = .None
+    w.tell(w.nodes[i].me, "starts, with ${w.nodes[i].log.len()} entries")
+    if leads { w.begin_to_lead(i) }
+}
+
+fn Run.stop(mut w: Run, i: u64) {
+    let me = w.nodes[i].me
+    w.nodes[i].up = false
+    w.nodes[i].until = w.now + 100 + w.r.below(if w.chance(200) { 15_000 } else { 3000 })
+    let kept = w.nodes[i].durable + w.r.below(w.nodes[i].log.len() - w.nodes[i].durable + 1)
+    w.nodes[i].log.truncate(kept)
+    w.nodes[i].durable = kept
+    // The connections end with it, and the clock may begin again with the machine.
+    w.letters.retain { l => l.to != me && (l.from != me || l.to == ARBITER) }
+    if w.chance(500) { w.nodes[i].offset = w.r.below(1_000_000) }
+    w.tell(me, "stops, and keeps $kept entries")
+}
+
+fn Run.receive(mut w: Run, i: u64, from: u64, what: Wire) {
+    match what {
+        .Say(m) => w.decide(i) { mut n, now => n.hears(from, m, now) }
+        .Answer(r) => w.decide(i) { mut n, now => n.answered(r, now) }
+        .Append { epoch, session, at, before, entries, confirmed } => {
+            let n = w.nodes[i].node.clone()
+            if !w.nodes[i].up || n.saved.state.leader != from || n.saved.state.epoch != epoch { return }
+            let have = w.nodes[i].log.len()
+            if at > have || (at > 0 && w.nodes[i].log[at - 1] != before) {
+                w.post(w.nodes[i].me, from, .Have { session, count: if at > have { have } else { at - 1 }, agrees: false })
+                return
+            }
+            let k: u64 = 0
+            while k < entries.len() && at + k < have && w.nodes[i].log[at + k] == entries[k] { k += 1 }
+            if k < entries.len() {
+                if at + k < have {
+                    if at + k < w.nodes[i].confirmed && !w.promoted { w.fault("node ${w.nodes[i].me} drops entry ${at + k}, which was confirmed") }
+                    w.tell(w.nodes[i].me, "drops the entries from ${at + k} to ${have - 1}")
+                    w.nodes[i].log.truncate(at + k)
+                    w.nodes[i].durable = std.num.min(w.nodes[i].durable, at + k)
+                    w.nodes[i].confirmed = std.num.min(w.nodes[i].confirmed, at + k)
+                }
+                for j in k..entries.len() { w.nodes[i].log.push(entries[j]) }
+            }
+            let upto = at + entries.len()
+            w.nodes[i].owes = .Some((from, session, upto))
+            w.nodes[i].confirmed = std.num.max(w.nodes[i].confirmed, std.num.min(confirmed, upto))
+        }
+        .Have { session, count, agrees } => {
+            if session != w.nodes[i].session { return }
+            if agrees {
+                w.nodes[i].has[from] = std.num.max(w.nodes[i].has[from], count)
+                w.nodes[i].next[from] = std.num.max(w.nodes[i].next[from], count)
+            } else if count < w.nodes[i].next[from] && count >= w.nodes[i].has[from] { w.nodes[i].next[from] = count }
+        }
+        .Ask(_) => {}
+    }
+}
+
+/// The arbiter: only who knows its epoch changes it.
+fn Run.ask_arbiter(mut w: Run, from: u64, q: minidb.decide.Request) {
+    if w.now < w.arbiter_down { return }
+    let there = w.arbiter.clone()
+    let answer: minidb.decide.Reply = match q {
+        .Read => if there is .Some(s) { .Is(s.clone()) } else { .Empty }
+        .Swap { expect, state } => {
+            let epoch = if there is .Some(s) { s.epoch } else { 0 }
+            if epoch == expect {
+                w.tell(ARBITER, "accepts ${short(state)}")
+                w.arbiter = .Some(state.clone())
+                .Done(state.clone())
+            } else if there is .Some(s) { .Is(s.clone()) } else { .Empty }
+        }
+    }
+    w.post(ARBITER, from, .Answer(answer))
+}
+
+/// What the one that leads does besides deciding: copies the log, and confirms.
+fn Run.replicate(mut w: Run, i: u64) {
+    let n = w.nodes[i].node.clone()
+    if !n.leads() { w.nodes[i].was_open = false; return }
+    let me = w.nodes[i].me
+    let all = w.nodes[i].durable
+    for m in n.needs() { all = std.num.min(all, w.nodes[i].has[m]) }
+    while w.nodes[i].confirmed < all && n.confirms(w.local(i)) {
+        let k = w.nodes[i].confirmed
+        if !w.promoted {
+            if k < w.truth.len() { if w.truth[k] != w.nodes[i].log[k] { w.fault("node $me confirms another entry $k") } } else { w.truth.push(w.nodes[i].log[k]) }
+        }
+        w.nodes[i].confirmed += 1
+        w.confirmed += 1
+    }
+    let is_open = n.serves(w.local(i)) && w.nodes[i].confirmed >= w.nodes[i].first
+    if is_open != w.nodes[i].was_open { w.tell(me, if is_open { "serves clients" } else { "serves no one" }); if is_open { w.turns += 1 } }
+    w.nodes[i].was_open = is_open
+    if is_open {
+        if !w.promoted && w.nodes[i].confirmed < w.truth.len() { w.fault("node $me serves without entry ${w.nodes[i].confirmed}, which was confirmed") }
+        if w.chance(100) && w.truth.len() < 3000 { w.ids += 1; w.nodes[i].log.push(w.ids) }
+    }
+    if w.now >= w.nodes[i].sent + 40 {
+        w.nodes[i].sent = w.now
+        for m in n.saved.state.members {
+            if m.node == me { continue }
+            let at = w.nodes[i].next[m.node]
+            let end = std.num.min(w.nodes[i].log.len(), at + 50)
+            let entries: Vec<u64> = []
+            for k in at..end { entries.push(w.nodes[i].log[k]) }
+            w.post(me, m.node, .Append { epoch: n.saved.state.epoch, session: w.nodes[i].session, at, before: if at > 0 { w.nodes[i].log[at - 1] } else { 0 }, entries: move entries, confirmed: w.nodes[i].confirmed })
+            if !n.needs().contains(m.node) && w.nodes[i].has[m.node] >= w.nodes[i].confirmed && w.nodes[i].confirmed >= w.nodes[i].first {
+                let node = m.node
+                w.decide(i) { mut x, now => x.let_in(node, now).1 }
+            }
+        }
+    }
+    let has = w.nodes[i].has.clone()
+    let len = w.nodes[i].log.len()
+    w.decide(i) { mut x, now =>
+        for m in 1..has.len() { if has[m] == len { x.has_all(m) } }
+        []
+    }
+}
+
+fn Run.break_something(mut w: Run) {
+    let count = w.nodes.len()
+    let i = w.r.below(count)
+    match w.r.below(9) {
+        0 | 1 => if w.nodes[i].up { w.stop(i) }
+        2 => { w.nodes[i].frozen = w.now + w.r.below(9000); w.tell(w.nodes[i].me, "freezes") }
+        3 | 4 => {
+            let other = w.r.below(count + 1)
+            w.tell(i + 1, "and ${if other == 0 { "the arbiter" } else { "$other" }} do not reach each other")
+            w.cut.push((i + 1, other, w.now + w.r.below(12_000)))
+        }
+        5 => { w.arbiter_down = w.now + w.r.below(15_000); w.tell(ARBITER, "goes away") }
+        6 => {
+            let to = w.r.below(count) + 1
+            let done = false
+            w.decide(i) { mut n, now => done = n.hand_over(to, now); [] }
+            if done { w.given.push(to); w.tell(i + 1, "hands over to $to") }
+        }
+        7 => if w.kind == .Later { w.set_arbiter(i) }
+        _ => if w.kind == .ByHand && w.chance(300) { w.promote(i) }
+    }
+}
+
+fn Run.set_arbiter(mut w: Run, i: u64) { w.decide(i) { mut n, _ => let _ = n.use_arbiter("here"); [] } }
+
+fn Run.promote(mut w: Run, i: u64) {
+    w.promoted = true
+    w.tell(w.nodes[i].me, "is promoted by hand")
+    w.decide(i) { mut n, now => n.promote(now) }
+}
+
+pub fn Run.step(mut w: Run) {
+    w.now += STEP
+    if !w.is_calm() && w.chance(w.trouble) { w.break_something() }
+    if !w.is_calm() && w.kind == .Later && w.now > 10_000 && w.chance(1) { for i in 0..w.nodes.len() { w.set_arbiter(i) } }
+    if w.now == STORM {
+        w.tell(0, "from now on nothing fails")
+        w.cut = []
+        w.arbiter_down = 0
+        for i in 0..w.nodes.len() { w.nodes[i].frozen = 0; w.nodes[i].until = std.num.min(w.nodes[i].until, w.now + 500) }
+    }
+    if w.now > STORM && w.now % 1000 == 0 && w.kind == .Later { for i in 0..w.nodes.len() { w.set_arbiter(i) } }
+    for i in 0..w.nodes.len() {
+        if w.nodes[i].up && w.nodes[i].doom > 0 && w.now >= w.nodes[i].doom {
+            w.stop(i)
+            w.nodes[i].doom = 0
+            w.nodes[i].until = w.now + 10 + w.r.below(100)
+        }
+        if !w.nodes[i].up && w.now >= w.nodes[i].until { w.start(i) }
+    }
+    let due: Vec<Letter> = []
+    let later: Vec<Letter> = []
+    for l in w.letters {
+        // What comes to one that is frozen waits for it.
+        let is_held = l.to > 0 && w.now < w.nodes[l.to - 1].frozen
+        if l.at <= w.now && !is_held { due.push(l.clone()) } else { later.push(l.clone()) }
+    }
+    w.letters = move later
+    for l in due { if l.to == ARBITER { if l.what is .Ask(q) { w.ask_arbiter(l.from, q) } } else { w.receive(l.to - 1, l.from, l.what) } }
+    let open: u64 = 0
+    for i in 0..w.nodes.len() {
+        if w.now < w.nodes[i].frozen || !w.nodes[i].up { continue }
+        w.decide(i) { mut n, now => n.tick(now) }
+        if w.nodes[i].sync <= w.now {
+            w.nodes[i].sync = w.now + w.r.below(60)
+            w.nodes[i].durable = w.nodes[i].log.len()
+            let owed = w.nodes[i].owes
+            if owed is .Some((to, session, count)) { w.nodes[i].owes = .None; w.post(w.nodes[i].me, to, .Have { session, count, agrees: true }) }
+        }
+        w.replicate(i)
+        if w.nodes[i].was_open { open += 1 }
+    }
+    if open > 1 && !w.promoted { w.fault("two nodes serve") }
+}
+
+/// All of a run. Afterwards `wrong` is empty, or says what was.
+pub fn Run.finish(mut w: Run) {
+    while w.now < STORM + CALM && w.wrong.is_empty() { w.step() }
+    if !w.wrong.is_empty() { return }
+    let open: u64 = 0
+    for m in w.nodes { if m.was_open { open += 1 } }
+    if open != 1 { w.fault("in the end $open nodes serve"); return }
+    for m in w.nodes {
+        let n = m.node.clone()
+        if !m.up { w.fault("node ${m.me} is down in the end"); return }
+        if n.saved.state.in_sync.len() != w.nodes.len() { w.fault("in the end node ${m.me} knows ${short(n.saved.state)}"); return }
+        if w.kind == .Later && n.saved.state.arbiter.is_empty() { w.fault("in the end node ${m.me} knows no arbiter"); return }
+        let shorter = std.num.min(m.log.len(), w.nodes[0].log.len())
+        for k in 0..shorter { if m.log[k] != w.nodes[0].log[k] { w.fault("in the end nodes 1 and ${m.me} have other entries $k"); return } }
+    }
+}
+
+const KINDS: [Kind; 4] = [.Arbiter, .Later, .Without, .ByHand]
+
+fn name(k: Kind) -> str { match k { .Arbiter => "arbiter", .Later => "later", .Without => "without", .ByHand => "by-hand" } }
+
+/// Tries seeds `first` to `last` of every kind. Answers the first that fails, and says how much
+/// happened.
+pub fn many(first: u64, last: u64) -> (str, str) {
+    let out = ""
+    for k in KINDS {
+        let turns: u64 = 0
+        let confirmed: u64 = 0
+        for seed in first..last + 1 {
+            let w = new(seed, k, false)
+            w.finish()
+            if !w.wrong.is_empty() { return ("${name(k)} $seed: ${w.wrong}", out) }
+            turns += w.turns
+            confirmed += w.confirmed
+        }
+        out.push("${name(k)}: ${last + 1 - first} runs, a node began to serve $turns times, $confirmed entries confirmed\n")
+    }
+    ("", out)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let usage = "usage: sim FIRST LAST | sim --show KIND SEED, with KIND arbiter, later, without or by-hand"
+    if args.len() == 3 && args[0] == "--show" {
+        let seed = std.num.parse_u64(args[2]) catch { _ => { std.sys.Stdio.eprintln(usage); return 2 } }
+        for k in KINDS {
+            if name(k) != args[1] { continue }
+            let w = new(seed, k, true)
+            w.finish()
+            let _ = (try std.sys.Stdio.write_out("${std.text.join(w.lines, "\n")}\n")).ok()
+            return if w.wrong.is_empty() { 0 } else { 1 }
+        }
+    } else if args.len() == 2 {
+        let first = std.num.parse_u64(args[0]) catch { _ => 0 }
+        let last = std.num.parse_u64(args[1]) catch { _ => 0 }
+        let (wrong, said) = many(first, last)
+        let _ = (try std.sys.Stdio.write_out(said)).ok()
+        if wrong.is_empty() { return 0 }
+        std.sys.Stdio.eprintln(wrong)
+        return 1
+    }
+    std.sys.Stdio.eprintln(usage)
+    2
+}

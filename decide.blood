@@ -1,0 +1,359 @@
+/// Who leads and whose disk counts. Only decisions: no network, no disk and no clock, so that a
+/// simulator can try them against everything that fails. Who calls gives the time, in
+/// milliseconds of a clock that only goes forward, and does what the answer says, in order.
+///
+/// The arbiter keeps the newest `State` and changes it only for who knows its epoch, so each epoch
+/// has one author. Without an arbiter the leader is the author of every change, and no one takes
+/// its place.
+///
+/// What makes it safe:
+/// - A commit waits for the disks of all in `needs`, and who takes over was one of them.
+/// - A node that answers a leader promises not to take its place for `PROMISE`. The leader only
+///   serves for `LEASE` after it asked, which is less, so both never serve at the same time.
+/// - A change that was sent to the arbiter and got no answer may still happen, even much later.
+///   Until an answer says what the epoch became, the leader needs the nodes of both outcomes.
+namespace minidb.decide
+
+pub const BEAT: u64 = 200
+/// A node that does not answer for this long is left behind.
+pub const AWAY: u64 = 1500
+pub const LEASE: u64 = 3000
+/// More than the lease, because clocks do not run exactly alike.
+pub const PROMISE: u64 = 4000
+/// When to ask the arbiter again after no answer, and how often to look when nothing changes.
+pub const AGAIN: u64 = 1000
+pub const LOOK: u64 = 30_000
+/// How long handing over may keep clients out.
+pub const LEAVING: u64 = 5000
+
+pub struct Member { pub node: u64, pub id: str, pub address: str }
+
+/// What the arbiter keeps. Every change has the next epoch.
+pub struct State { pub epoch: u64, pub leader: u64, pub in_sync: Vec<u64>, pub members: Vec<Member>, pub arbiter: str }
+
+pub enum Message {
+    /// The leader is there. `sent` is the time of its clock, and comes back in the answer.
+    Beat { state: State, sent: u64 }
+    Yes { sent: u64 }
+    /// There is a newer state.
+    No(State)
+    /// From who led until now, and already stopped.
+    Take(State)
+}
+
+pub enum Request { Read, Swap { expect: u64, state: State } }
+
+pub enum Reply {
+    /// What the arbiter has; for a swap, because the epoch was another one.
+    Is(State)
+    /// It has nothing yet.
+    Empty
+    Done(State)
+}
+
+pub enum Action {
+    /// Write `saved` on the disk before doing the rest.
+    Save
+    Ask(Request)
+    Send(u64, Message)
+}
+
+/// What has to survive the end of the process.
+pub struct Saved {
+    pub state: State
+    /// Nodes that may be in sync for the arbiter, because they were proposed.
+    pub wary: Vec<u64>
+    /// The leader before this one may still be serving.
+    pub waits: bool
+}
+
+@derive(Copy)
+struct Heard { node: u64, sent: u64 }
+
+pub struct Node {
+    pub me: u64
+    pub saved: Saved
+    began: u64
+    /// This node takes no place until then.
+    promised: u64
+    /// In the one that leads: since when, and the newest question that each node answered.
+    led: u64
+    heard: Vec<Heard>
+    beat: u64
+    /// Since when there is a change without an answer, and when the last question was sent.
+    asking: Option<u64>
+    asked: u64
+    /// When the arbiter last answered.
+    answered: Option<u64>
+    /// Who takes the place of this one, since when, and whether it has everything.
+    leaving: Option<(u64, u64)>
+    left: bool
+    setting: Option<str>
+}
+
+/// A node that starts with what it had saved.
+pub fn begin(me: u64, saved: Saved, now: u64) -> Node {
+    let n = Node {
+        me, saved: saved.clone(), began: now, promised: 0, led: now, heard: [], beat: 0, asking: .None, asked: 0, answered: .None, leaving: .None, left: false, setting: .None,
+    }
+    // What it promised before is not known any more.
+    if saved.waits || !n.leads() { n.promised = now + PROMISE }
+    n
+}
+
+pub fn Node.leads(n: Node) -> bool { n.me != 0 && n.saved.state.leader == n.me }
+
+fn Node.has_arbiter(n: Node) -> bool { !n.saved.state.arbiter.is_empty() }
+
+/// The other nodes whose disks count for a commit.
+pub fn Node.needs(n: Node) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in n.saved.state.in_sync { if m != n.me { out.push(m) } }
+    for m in n.saved.wary { if !out.contains(m) { out.push(m) } }
+    out
+}
+
+fn Node.sent_to(n: Node, node: u64) -> Option<u64> {
+    for h in n.heard { if h.node == node { return .Some(h.sent) } }
+    .None
+}
+
+fn Node.is_there(n: Node, node: u64, now: u64) -> bool { now < (n.sent_to(node) ?? n.led) + AWAY }
+
+/// Whether what is on the disks of `needs` is confirmed. Before its promise ends, the one that led
+/// before may still be answering, without what only this node has.
+pub fn Node.confirms(n: Node, now: u64) -> bool { n.leads() && now >= n.promised }
+
+/// Whether clients can be answered now.
+pub fn Node.serves(n: Node, now: u64) -> bool {
+    if !n.leads() || now < n.promised || n.leaving is .Some(_) { return false }
+    for m in n.needs() {
+        let .Some(sent) = n.sent_to(m) else { return false }
+        if now >= sent + LEASE { return false }
+    }
+    true
+}
+
+/// Whether the arbiter answered a moment ago.
+pub fn Node.arbiter_is_there(n: Node, now: u64) -> bool { if n.answered is .Some(t) { now < t + LOOK + 3 * AGAIN } else { false } }
+
+/// Takes a newer state. Questions about older ones cannot change anything any more.
+fn Node.adopt(mut n: Node, s: State, now: u64, mut out: Vec<Action>) -> bool {
+    if s.epoch <= n.saved.state.epoch { return false }
+    let led = n.leads()
+    n.saved.state = s.clone()
+    n.saved.wary = []
+    n.asking = .None
+    n.leaving = .None
+    n.left = false
+    if n.leads() {
+        if !led { n.led = now; n.heard = []; n.beat = 0; n.saved.waits = now < n.promised }
+    } else {
+        n.saved.waits = false
+        n.setting = .None
+        // A little time for the other to begin.
+        if led { n.promised = now + PROMISE }
+    }
+    out.push(.Save)
+    if led && !n.leads() { out.push(.Send(s.leader, .Take(s.clone()))) }
+    true
+}
+
+fn Node.ask(mut n: Node, now: u64, r: Request, mut out: Vec<Action>) {
+    n.asked = now
+    out.push(.Ask(r.clone()))
+}
+
+/// Changes the state: with the arbiter it is only asked, and without it the leader decides.
+fn Node.propose(mut n: Node, now: u64, s: State, mut out: Vec<Action>) {
+    if !n.has_arbiter() { let _ = n.adopt(s, now, mut out); return }
+    if n.asking is .Some(_) && now < n.asked + AGAIN { return }
+    if n.asking is .None { n.asking = .Some(now) }
+    n.ask(now, .Swap { expect: n.saved.state.epoch, state: s.clone() }, mut out)
+}
+
+fn same(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a { if !b.contains(x) { return false } }
+    true
+}
+
+/// To be called every few milliseconds.
+pub fn Node.tick(mut n: Node, now: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if n.leads() { n.lead(now, mut out); return out }
+    if n.me == 0 || now < n.promised { return out }
+    if now >= n.beat + AGAIN {
+        // The leader is away, or does not know yet that it is the one.
+        n.beat = now
+        out.push(.Send(n.saved.state.leader, .No(n.saved.state.clone())))
+    }
+    if n.has_arbiter() { n.look(now, mut out) }
+    out
+}
+
+/// Follows no one: takes the place of the leader, if it can, or finds out who leads.
+fn Node.look(mut n: Node, now: u64, mut out: Vec<Action>) {
+    if n.saved.state.in_sync.contains(n.me) {
+        let s = n.saved.state.clone()
+        s.epoch += 1
+        s.leader = n.me
+        s.in_sync = [n.me]
+        n.propose(now, s, mut out)
+    } else if now >= n.asked + 2 * AGAIN { n.ask(now, .Read, mut out) }
+}
+
+fn Node.lead(mut n: Node, now: u64, mut out: Vec<Action>) {
+    if n.saved.waits && now >= n.promised { n.saved.waits = false; out.push(.Save) }
+    if n.leaving is .Some((to, since)) { if now >= since + LEAVING || !n.is_there(to, now) { n.leaving = .None; n.left = false } }
+
+    if n.setting is .Some(arbiter) {
+        // No one else knows of it until it answers, so nothing else can change there.
+        if now >= n.asked + AGAIN { n.ask(now, .Read, mut out) }
+    }
+    let s = n.saved.state.clone()
+    s.epoch += 1
+    let keep: Vec<u64> = [n.me]
+    for m in n.needs() { if n.is_there(m, now) { keep.push(m) } }
+    s.in_sync = keep.clone()
+    if n.leaving is .Some((to, _)) { if n.left { s.leader = to; s.in_sync = [to] } }
+    let differs = s.leader != n.me || !same(keep, n.saved.state.in_sync) || !n.saved.wary.is_empty()
+    if differs || n.asking is .Some(_) { n.propose(now, s, mut out) } else if n.has_arbiter() && now >= n.asked + LOOK { n.ask(now, .Read, mut out) }
+
+    if n.leads() && (n.beat == 0 || now >= n.beat + BEAT) {
+        n.beat = now
+        for m in n.saved.state.members { if m.node != n.me { out.push(.Send(m.node, .Beat { state: n.saved.state.clone(), sent: now })) } }
+    }
+}
+
+/// A message from another node.
+pub fn Node.hears(mut n: Node, from: u64, m: Message, now: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    match m {
+        .Beat { state, sent } => {
+            if state.epoch < n.saved.state.epoch { out.push(.Send(from, .No(n.saved.state.clone()))); return out }
+            let _ = n.adopt(state, now, mut out)
+            if n.saved.state.leader != from { return out }
+            n.promised = now + PROMISE
+            out.push(.Send(from, .Yes { sent }))
+        }
+        .Yes { sent } => {
+            if !n.leads() || sent > now { return out }
+            let at = n.heard.find_index { h => h.node == from }
+            if at is .Some(i) { n.heard[i].sent = std.num.max(n.heard[i].sent, sent) } else { n.heard.push(Heard { node: from, sent }) }
+        }
+        .No(state) => { let _ = n.adopt(state, now, mut out) }
+        .Take(state) => {
+            let _ = n.adopt(state, now, mut out)
+            // It promised to the one that stopped.
+            if n.leads() && state.epoch == n.saved.state.epoch { n.promised = 0; if n.saved.waits { n.saved.waits = false; out.push(.Save) } }
+        }
+    }
+    out
+}
+
+/// An answer of the arbiter.
+pub fn Node.answered(mut n: Node, r: Reply, now: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    n.answered = .Some(now)
+    let setting = n.setting.clone()
+    if setting is .Some(arbiter) { n.set_up(r, arbiter, now, mut out); return out }
+    match r {
+        .Done(s) | .Is(s) => {
+            // A follower that found its leader again has nothing more to ask.
+            if !n.adopt(s, now, mut out) && !n.leads() && now < n.promised { n.asking = .None }
+        }
+        .Empty => {}
+    }
+    out
+}
+
+/// The leader of a cluster without an arbiter puts the state in a new one. The others only know of
+/// it with the state that the arbiter took, so until then nothing can change there.
+fn Node.set_up(mut n: Node, r: Reply, arbiter: str, now: u64, mut out: Vec<Action>) {
+    let s = n.saved.state.clone()
+    s.arbiter = arbiter.clone()
+    match r {
+        .Empty => { s.epoch += 1; n.ask(now, .Swap { expect: 0, state: s }, mut out) }
+        .Is(there) => { s.epoch = std.num.max(s.epoch, there.epoch) + 1; n.ask(now, .Swap { expect: there.epoch, state: s }, mut out) }
+        .Done(there) => {
+            n.setting = .None
+            // Something changed here meanwhile: once more.
+            if !same(there.in_sync, n.saved.state.in_sync) || there.members.len() != n.saved.state.members.len() || there.epoch <= n.saved.state.epoch || !n.saved.wary.is_empty() {
+                n.setting = .Some(arbiter.clone())
+            } else { let _ = n.adopt(there, now, mut out) }
+        }
+    }
+}
+
+/// Uses an arbiter from now on, in the leader of a cluster that has none.
+pub fn Node.use_arbiter(mut n: Node, arbiter: str) -> bool {
+    if !n.leads() || n.has_arbiter() { return false }
+    if n.setting is .Some(_) { return true }
+    n.setting = .Some(arbiter.clone())
+    n.asked = 0
+    true
+}
+
+/// A node has on its disk everything that is confirmed, and every commit from now on waits for it.
+/// Returns false when it cannot be in sync yet; try again later.
+pub fn Node.let_in(mut n: Node, node: u64, now: u64) -> (bool, Vec<Action>) {
+    let out: Vec<Action> = []
+    if !n.leads() || n.asking is .Some(_) || n.leaving is .Some(_) || n.sent_to(node) is .None || !n.is_there(node, now) { return (false, out) }
+    if n.needs().contains(node) { return (true, out) }
+    // With the arbiter away, needing one more node would only make things worse.
+    if n.has_arbiter() {
+        let is_near = if n.answered is .Some(t) { now < t + 3 * AGAIN } else { false }
+        if !is_near { if now >= n.asked + AGAIN { n.ask(now, .Read, mut out) }; return (false, out) }
+    }
+    // It is needed before the arbiter can think that it may lead.
+    n.saved.wary.push(node)
+    out.push(.Save)
+    n.lead(now, mut out)
+    (true, out)
+}
+
+/// Changes who the members are. A node that is needed stays.
+pub fn Node.set_members(mut n: Node, members: Vec<Member>, now: u64) -> (bool, Vec<Action>) {
+    let out: Vec<Action> = []
+    if !n.leads() || n.asking is .Some(_) || n.leaving is .Some(_) { return (false, out) }
+    for m in n.needs() {
+        let at = members.find_index { x => x.node == m }
+        if at is .None { return (false, out) }
+    }
+    let s = n.saved.state.clone()
+    s.epoch += 1
+    s.members = members.clone()
+    n.propose(now, s, mut out)
+    (true, out)
+}
+
+/// Stops serving, to give the place to a node in sync. Then say `has_all` when it does.
+pub fn Node.hand_over(mut n: Node, to: u64, now: u64) -> bool {
+    if !n.leads() || !n.saved.state.in_sync.contains(to) || to == n.me || !n.is_there(to, now) { return false }
+    n.leaving = .Some((to, now))
+    n.left = false
+    true
+}
+
+pub fn Node.has_all(mut n: Node, node: u64) { if n.leaving is .Some((to, _)) { if to == node { n.left = true } } }
+
+/// The epoch after a promotion by hand: it jumps over all that the leader may have made alone. An
+/// epoch has how many promotions there were, who was promoted last, and 28 bits for the changes
+/// since, so two nodes promoted at the same time do not have the same one, and the larger wins.
+fn jump(epoch: u64, me: u64) -> u64 { ((epoch >> 34) + 1) << 34 | (me % 64) << 28 }
+
+/// An epoch for people: how many promotions, and how many changes since.
+pub fn epoch_text(epoch: u64) -> str { if epoch >> 34 > 0 { "${epoch >> 34}.${epoch & 0xfff_ffff}" } else { "$epoch" } }
+
+/// Leads because a person says so, whatever the others have.
+pub fn Node.promote(mut n: Node, now: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let s = n.saved.state.clone()
+    s.epoch = jump(s.epoch, n.me)
+    s.leader = n.me
+    s.in_sync = [n.me]
+    n.promised = std.num.max(n.promised, now + PROMISE)
+    let _ = n.adopt(s, now, mut out)
+    out
+}

@@ -1,0 +1,109 @@
+namespace minidb.decide.tests
+
+fn state(epoch: u64, leader: u64, in_sync: Vec<u64>, arbiter: str) -> minidb.decide.State {
+    let members: Vec<minidb.decide.Member> = []
+    for n in [1u64, 2] { members.push(minidb.decide.Member { node: n, id: "", address: "" }) }
+    minidb.decide.State { epoch, leader, in_sync: in_sync.clone(), members: move members, arbiter: arbiter.clone() }
+}
+
+fn node(me: u64, s: minidb.decide.State, now: u64) -> minidb.decide.Node { minidb.decide.begin(me, minidb.decide.Saved { state: s.clone(), wary: [], waits: false }, now) }
+
+/// The swap among the actions, if there is one.
+fn swap(actions: Vec<minidb.decide.Action>) -> Option<minidb.decide.State> {
+    for a in actions { if a is .Ask(q) { if q is .Swap { state, .. } { return .Some(state.clone()) } } }
+    .None
+}
+
+fn sync_of(s: Option<minidb.decide.State>) -> Vec<u64> { if s is .Some(x) { x.in_sync.clone() } else { [] } }
+
+test "many seeds of everything that fails" {
+    let (wrong, _) = minidb.sim.many(1, 60)
+    if !wrong.is_empty() { dbg(wrong.clone()) }
+    assert wrong.is_empty()
+}
+
+test "a node in sync takes the place of the leader, after its promise" {
+    let b = node(2, state(5, 1, [1, 2], "x"), 0)
+    let _ = b.hears(1, .Beat { state: state(5, 1, [1, 2], "x"), sent: 0 }, 10_000)
+    assert swap(b.tick(10_000 + minidb.decide.PROMISE - 1)) is .None
+    let asked = swap(b.tick(10_000 + minidb.decide.PROMISE))
+    assert sync_of(asked) == [2]
+    let .Some(s) = asked else { return }
+    let _ = b.answered(.Done(s.clone()), 14_100)
+    assert b.serves(14_100) && b.needs() == []
+}
+
+test "without an arbiter, or out of sync, a node never takes a place" {
+    for s in [state(5, 1, [1, 2], ""), state(5, 1, [1], "x")] {
+        let b = node(2, s, 0)
+        for t in 0..1000u64 { assert swap(b.tick(t * 100)) is .None }
+        assert !b.leads()
+    }
+}
+
+test "a place that came late waits for the promise, also after a crash" {
+    let b = node(2, state(5, 1, [1, 2], "x"), 0)
+    let .Some(asked) = swap(b.tick(4000)) else { assert false; return }
+    // No answer, and the leader is back: this node promises again.
+    let _ = b.hears(1, .Beat { state: state(5, 1, [1, 2], "x"), sent: 7 }, 5000)
+    let _ = b.answered(.Done(asked.clone()), 5500)
+    assert b.leads() && !b.serves(5500) && !b.confirms(8999) && b.saved.waits
+    let again = minidb.decide.begin(2, b.saved, 100)
+    assert !again.serves(100) && !again.serves(4000)
+    let _ = again.tick(4200)
+    assert again.serves(4200) && !again.saved.waits
+    // The one before says that it stopped.
+    let _ = b.hears(1, .Take(asked), 5600)
+    assert b.serves(5600) && !b.saved.waits
+}
+
+test "a proposed node is needed until an answer says that it is not" {
+    let a = node(1, state(5, 1, [1], "x"), 0)
+    let _ = a.answered(.Is(state(5, 1, [1], "x")), 100)
+    let _ = a.hears(2, .Yes { sent: 90 }, 100)
+    let (is_in, actions) = a.let_in(2, 100)
+    assert is_in && a.needs() == [2] && a.saved.wary == [2]
+    assert sync_of(swap(actions)) == [1, 2]
+    // It goes away, and the arbiter says nothing: it may have accepted.
+    for t in 2..60u64 { let _ = a.tick(t * 100); assert a.needs() == [2] }
+    assert !a.serves(6000) && !minidb.decide.begin(1, a.saved, 0).serves(0)
+    let _ = a.answered(.Done(state(6, 1, [1], "x")), 6000)
+    assert a.needs() == [] && a.serves(6000)
+}
+
+test "a change while the arbiter is being set is not forgotten" {
+    let a = node(1, state(5, 1, [1, 2], ""), 0)
+    assert a.use_arbiter("x")
+    let _ = a.tick(1000)
+    let .Some(asked) = swap(a.answered(.Empty, 1100)) else { assert false; return }
+    assert asked.arbiter == "x" && asked.in_sync == [1, 2]
+    // The follower is left behind before the answer comes.
+    let _ = a.tick(1600)
+    assert a.needs() == [] && a.saved.state.arbiter == ""
+    asked.epoch = 90
+    let _ = a.answered(.Done(asked.clone()), 1700)
+    assert a.saved.state.arbiter == "" && a.needs() == []
+    let _ = a.tick(2800)
+    let .Some(better) = swap(a.answered(.Is(asked), 2900)) else { assert false; return }
+    assert better.in_sync == [1] && better.epoch == 91
+    let _ = a.answered(.Done(better), 3000)
+    assert a.saved.state.arbiter == "x" && a.serves(3000)
+}
+
+test "handing over and promoting" {
+    let a = node(1, state(5, 1, [1, 2], ""), 0)
+    let b = node(2, state(5, 1, [1, 2], ""), 0)
+    assert !a.hand_over(2, 5000)
+    let _ = a.hears(2, .Yes { sent: 100 }, 100)
+    assert a.serves(100) && a.hand_over(2, 100) && !a.serves(100)
+    let _ = a.tick(200)
+    assert a.leads()
+    a.has_all(2)
+    for x in a.tick(210) { if x is .Send(to, m) { assert to == 2; let _ = b.hears(1, m, 300) } }
+    assert !a.leads() && b.leads() && b.serves(300)
+    // The one before comes back with what it knew, and learns.
+    let old = node(1, state(5, 1, [1, 2], ""), 0)
+    let _ = b.promote(400)
+    for x in b.hears(1, .Beat { state: old.saved.state.clone(), sent: 1 }, 500) { if x is .Send(_, m) { let _ = old.hears(2, m, 600) } }
+    assert !old.leads() && old.saved.state.leader == 2 && minidb.decide.epoch_text(old.saved.state.epoch) == "1.0"
+}
