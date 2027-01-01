@@ -152,7 +152,63 @@ pub fn has_table(db: minidb.store.Db, name: str) -> bool needs { std.sys.Fs } fa
 
 fn open_writable(db: minidb.store.Db, name: str) -> minidb.indexes.Table needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if name == CATALOG_NAME || minidb.status.columns(name) is .Some(_) { fail .Sql("$name is read-only") }
+    if find_table(db, name)? is .None && view_named(db, name, 0)? is .Some(_) { fail .Sql("$name is a view, and only tables can change") }
     open_table(db, name)?
+}
+
+/// The views and what made them, in pieces that fit in a row. The first `CREATE VIEW` makes it.
+const VIEWS: str = "sys_views"
+const PIECE: u64 = 1000
+
+/// The query of a view, as a subquery of `FROM`.
+fn view_named(db: minidb.store.Db, name: str, now: i64) -> Option<minidb.sql.Source> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if name == VIEWS || find_table(db, VIEWS)? is .None { return .None }
+    let rows = select(db, minidb.sql.parse("SELECT text FROM $VIEWS WHERE name = ? ORDER BY piece", [.Text(name.clone())])?)?
+    defer rows.close()
+    let text = ""
+    while rows.next(db)? is .Some(values) { if values[0] is .Text(s) { text.push(s) } }
+    if text.is_empty() { return .None }
+    let .CreateView { view, .. } = minidb.sql.parse(text, [], now)? else { fail minidb.store.Error.Corrupt("the view $name is not one") }
+    .Some(view.clone())
+}
+
+/// Reads a new view as it will be read, and answers whether there were others.
+fn check_view(mut db: minidb.store.Db, name: str, view: minidb.sql.Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    minidb.store.begin(mut db)
+    defer minidb.store.end(mut db)
+    if find_table(db, name)? is .Some(_) || view_named(db, name, 0)? is .Some(_) { fail .Sql("table $name already exists") }
+    let (p, _) = prepared(db, view.parts[0].q)?
+    let titles = if view.titles.is_empty() { p.names.clone() } else { view.titles.clone() }
+    if titles.len() != p.names.len() { fail .Sql("${titles.len()} names for the ${p.names.len()} columns of $name") }
+    for i in 0..titles.len() {
+        if titles[i].is_empty() { fail .Sql("column ${i + 1} of $name has no name") }
+        if titles.slice(0, i).contains(titles[i]) { fail .Sql("column ${titles[i]} appears twice") }
+    }
+    find_table(db, VIEWS)? is .Some(_)
+}
+
+fn create_view(mut db: minidb.store.Db, name: str, view: minidb.sql.Source, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    if name.starts_with("sys_") { fail .Sql("$name is read-only") }
+    let made = check_view(mut db, name, view)?
+    if !made { let _ = exec(mut db, minidb.sql.parse("CREATE TABLE $VIEWS (name TEXT, piece INT, text TEXT, PRIMARY KEY (name, piece))")?, true)? }
+    let marks: Vec<str> = []
+    let values: Vec<minidb.row.Value> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = std.num.min(from + PIECE, text.len())
+        // Not in the middle of a letter.
+        while to < text.len() && text.byte(to) & 0xC0 == 0x80 { to += 1 }
+        marks.push("(?, ?, ?)")
+        for v in [minidb.row.Value.Text(name.clone()), .Int(marks.len().to_i64()), .Text(text[from..to].clone())] { values.push(v.clone()) }
+        from = to
+    }
+    let _ = exec(mut db, minidb.sql.parse("INSERT INTO $VIEWS VALUES ${std.text.join(marks, ", ")}", values)?, true)?
+    0
+}
+
+fn drop_view(mut db: minidb.store.Db, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    if !has_table(db, VIEWS)? || exec(mut db, minidb.sql.parse("DELETE FROM $VIEWS WHERE name = ?", [.Text(name.clone())])?, true)? == 0 { fail .Sql("no view $name") }
+    0
 }
 
 fn column_index(t: minidb.indexes.Table, name: str) -> u64 fails { minidb.store.Error } {
@@ -307,7 +363,16 @@ fn Scan.count_page(mut s: Scan, page: [u8]) -> i64 {
 /// Gives a query its meaning, with the tables that it names.
 fn prepared(db: minidb.store.Db, q: minidb.sql.Query) -> (minidb.plan.Plan, minidb.expr.Binder) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     let tables: Vec<minidb.plan.Known> = []
-    for name in q.reads { tables.push(minidb.plan.Known { name: name.clone(), table: [open_table(db, name)?], view: [] }) }
+    let names = q.reads.clone()
+    let at: u64 = 0
+    while at < names.len() {
+        let name = names[at].clone()
+        at += 1
+        if find_table(db, name)? is .Some(t) { tables.push(minidb.plan.Known { name: move name, table: [t.clone()], view: [] }); continue }
+        let view = view_named(db, name, q.now)? ?? fail minidb.store.Error.Sql("no table $name")
+        for r in view.parts[0].q.reads { if !names.contains(r) { names.push(r.clone()) } }
+        tables.push(minidb.plan.Known { name: move name, table: [], view: [move view] })
+    }
     let b = minidb.expr.binder([], "")
     b.levels = []
     b.tables = .Some(move tables)
@@ -778,6 +843,8 @@ fn advance(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut 
 /// Runs a statement that writes, as one transaction, and answers how many rows it touched.
 /// `system` allows changing the tables that begin with `sys_`.
 pub fn exec(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    if stmt is .CreateView { name, view, text } { return create_view(mut db, name, view, text)? }
+    if stmt is .DropView(name) { return drop_view(mut db, name)? }
     let count = change(mut db, stmt, system)?
     minidb.store.commit(mut db)?
     count
@@ -826,7 +893,7 @@ pub fn change(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = fal
 }
 
 fn create(mut db: minidb.store.Db, name: str, columns: Vec<minidb.sql.Column>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if find_table(db, name)? is .Some(_) { fail .Sql("table $name already exists") }
+    if find_table(db, name)? is .Some(_) || view_named(db, name, 0)? is .Some(_) { fail .Sql("table $name already exists") }
     db.tx.created.push(minidb.tx.NewTable { name: name.clone(), columns: minidb.sql.show_columns(columns) })
     0
 }

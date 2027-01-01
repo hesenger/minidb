@@ -79,6 +79,9 @@ pub struct IndexOf { pub name: str, pub table: str, pub columns: Vec<(str, bool)
 pub enum Stmt {
     Create { table: str, columns: Vec<Column> }
     CreateIndex { index: IndexOf }
+    /// `text` is the whole statement, which is what is kept of it.
+    CreateView { name: str, view: Source, text: str }
+    DropView { name: str }
     DropIndex { name: str, table: str }
     /// Makes the indexes of a table again.
     Reindex { table: str }
@@ -750,6 +753,15 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
             p.at += 1
             return .CreateDatabase { name: move name, from: .Some(from.clone()) }
         }
+        if p.take("view") {
+            let name = p.table()?
+            let titles = p.titles()?
+            if p.take("with") { fail bad("CREATE VIEW .. WITH is not supported") }
+            p.expect("as")?
+            let q = p.select()?
+            if p.highest > 0 { fail bad("a view cannot have parameters") }
+            return .CreateView { name: name.clone(), view: Source { table: "", alias: move name, parts: [Part { q: move q, all: true }], titles: move titles }, text: "" }
+        }
         if !p.take("table") { return .CreateIndex(p.index()?) }
         let table = p.table()?
         p.expect("(")?
@@ -763,6 +775,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
             p.expect("on")?
             return .DropIndex { name: move name, table: p.table()? }
         }
+        if p.take("view") { return .DropView(p.table()?) }
         p.expect("database")?
         return .DropDatabase(p.name()?)
     }
@@ -819,6 +832,7 @@ pub fn parse(text: str, params: Vec<minidb.row.Value> = [], now: i64 = 0) -> Stm
     let p = Parser.new(text, params, false, now)?
     let stmt = p.whole()?
     if p.highest < p.params.len() { fail bad("too many parameters") }
+    if stmt is .CreateView { name, view, .. } { return .CreateView { name: name.clone(), view: view.clone(), text: text.clone() } }
     stmt
 }
 

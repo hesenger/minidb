@@ -141,3 +141,25 @@ func TestQuerySubqueries(t *testing.T) {
 	}
 	expect(t, c, "1", "SELECT 1")
 }
+
+func TestQueryViews(t *testing.T) {
+	c := shop(t)
+	if _, err := c.Exec(ctx, "CREATE VIEW shop.sold AS SELECT customer, SUM(amount) AS total FROM sale GROUP BY customer"); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, c, "Ann|30.55", "SELECT c.name, s.total FROM customer c JOIN shop.sold s ON s.customer = c.id WHERE s.customer = @P0", 1)
+	for q, want := range map[string]string{
+		"CREATE VIEW x AS SELECT id FROM sale WHERE id = $1": "missing parameter 1",
+		"UPDATE sold SET total = 1":                          "sold is a view",
+	} {
+		if _, err := c.Exec(ctx, q); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, and not %q", q, err, want)
+		}
+	}
+	if _, err := c.Exec(ctx, "DROP VIEW sold"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, "SELECT total FROM sold"); err == nil || !strings.Contains(err.Error(), "no table sold") {
+		t.Errorf("a view that is gone: %v", err)
+	}
+}

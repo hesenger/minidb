@@ -143,7 +143,9 @@ fn finish(mut c: Client, dbs: minidb.databases.Databases, mut db: minidb.store.D
 }
 
 fn is_status(stmt: minidb.sql.Stmt) -> bool {
-    if stmt is .Select { query } { query.joins.is_empty() && minidb.status.columns(query.from.table) is .Some(_) } else { false }
+    let .Select(q) = stmt else { return false }
+    for name in q.reads { if minidb.status.columns(name) is .None { return false } }
+    !q.reads.is_empty()
 }
 
 /// Runs one statement and answers its rows and how it ended. `described` sends the columns first.
@@ -156,8 +158,8 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
         fail minidb.databases.Refused { code: "25P02", msg: "the transaction failed; it only accepts ROLLBACK" }
     }
     // These take effect at once, so they cannot be undone with the rest.
-    if c.state == 'T' && stmt is .Create { .. } | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) {
-        fail minidb.databases.Refused { code: "25001", msg: "tables, indexes and databases are created and dropped outside a transaction" }
+    if c.state == 'T' && stmt is .Create { .. } | .CreateView { .. } | .DropView(_) | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) {
+        fail minidb.databases.Refused { code: "25001", msg: "tables, views, indexes and databases are created and dropped outside a transaction" }
     }
     // What is of this node alone is needed most when something is wrong.
     let needs_lease = dbs.is_shared() && !is_status(stmt)
@@ -180,6 +182,8 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
             "SELECT $count"
         }
         .Create { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE TABLE" }
+        .CreateView { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE VIEW" }
+        .DropView(_) => { let _ = save(c, dbs, mut db, stmt)?; "DROP VIEW" }
         .CreateIndex(_) => { let _ = save(c, dbs, mut db, stmt)?; "CREATE INDEX" }
         .DropIndex { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP INDEX" }
         .Reindex(_) => { let _ = save(c, dbs, mut db, stmt)?; "REINDEX" }

@@ -159,3 +159,35 @@ test "a subquery sees what its transaction changed" {
         assert all(db, "SELECT c.id, (SELECT v FROM big WHERE id = c.id) FROM city c") == "1|1;2|2;3|3"
     }
 }
+
+fn outcome(mut db: minidb.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } { try { run(mut db, text)?; "ok" } catch { minidb.store.Error.Sql(m) => m, _ => "other" } }
+
+test "views" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let db = minidb.expr_tests.shop()?
+            defer minidb.store.close(move db)
+            run(mut db, "CREATE TABLE big (id INT PRIMARY KEY, k INT, v INT)")?
+            run(mut db, "INSERT INTO big VALUES ${std.text.join(["($i, ${i / 4}, ${i % 7})" for i in 0..3000], ", ")}")?
+            for c in [
+                ("CREATE VIEW x.sold AS SELECT c.id, c.name, SUM(s.amount) AS total FROM customer c JOIN sale s ON s.customer = c.id GROUP BY c.id, c.name", "ok"), ("CREATE VIEW best (who) AS SELECT name FROM sold WHERE total > 1", "ok"), ("CREATE VIEW part AS SELECT id, k, v FROM big WHERE v < 3", "ok")
+                ("CREATE VIEW long AS SELECT id FROM city WHERE name <> '${"é'' ".repeat(3000)}'", "ok")
+                ("CREATE VIEW sold AS SELECT id FROM city", "table sold already exists"), ("CREATE VIEW city AS SELECT id FROM customer", "table city already exists"), ("CREATE TABLE sold (id INT)", "table sold already exists"), ("CREATE VIEW sys_x AS SELECT id FROM city", "sys_x is read-only")
+                ("CREATE VIEW bad AS SELECT id + 1 FROM city", "column 1 of bad has no name"), ("CREATE VIEW bad AS SELECT id, id FROM city", "column id appears twice"), ("CREATE VIEW bad (a) AS SELECT id, name FROM city", "1 names for the 2 columns of bad"), ("CREATE VIEW bad AS SELECT nothing FROM city", "no column nothing"), ("CREATE VIEW bad AS SELECT id FROM bad", "no table bad"), ("CREATE VIEW bad AS SELECT id FROM city WHERE id = @P0", "missing parameter 1")
+                ("INSERT INTO sold VALUES (1)", "sold is a view, and only tables can change"), ("DELETE FROM part WHERE id = 1", "part is a view, and only tables can change"), ("CREATE INDEX i ON part (id)", "part is a view, and only tables can change"), ("DELETE FROM sys_views", "sys_views is read-only"), ("DROP VIEW city", "no view city")
+            ] { assert "${c.0}: ${outcome(mut db, c.0)}" == "${c.0}: ${c.1}" }
+            assert wrong(db, [
+                ("SELECT * FROM sold ORDER BY id", "1|Ann|30.55;2|Bob|-5.00;4|Dora|0.01"), ("SELECT who FROM any.best b", "Ann"), ("SELECT c.id, s.total FROM customer c LEFT JOIN sold s ON s.id = c.id", "1|30.55;2|-5.00;3|NULL;4|0.01"), ("SELECT id FROM city WHERE id IN (SELECT id FROM sold)", "1;2"), ("SELECT COUNT(*) FROM long", "3")
+                // One row of a view over a large table does not read all of it.
+                ("EXPLAIN SELECT k FROM part WHERE id = 8", "part: a subquery;  big: the primary key by id, about 1 rows"), ("SELECT k FROM part WHERE id = 8", "2"), ("SELECT k FROM part WHERE id = 10", ""), ("EXPLAIN SELECT c.id FROM city c JOIN part p ON p.id = c.id", "c: scan;p: a subquery for 3 keys of c;  big: the primary key by id, about 3 rows")
+            ]) == ""
+        }
+        let again = minidb.store.open("/shop.db")?
+        defer minidb.store.close(move again)
+        assert all(again, "SELECT total FROM sold WHERE id = 1") == "30.55"
+        run(mut again, "DROP VIEW sold")?
+        assert all(again, "SELECT who FROM best") == "error: no table sold"
+        run(mut again, "CREATE TABLE sold (id INT)")?
+        assert all(again, "SELECT COUNT(*) FROM sold") == "0"
+    }
+}

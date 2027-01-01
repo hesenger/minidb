@@ -43,6 +43,8 @@ pub struct Tied { pub all: Plan, pub by: Vec<minidb.sql.Expr> }
 pub fn of(mut b: minidb.expr.Binder, q: minidb.sql.Query, move outer: Vec<minidb.sql.Expr>) -> (Plan, Vec<minidb.sql.Expr>) fails { minidb.store.Error } {
     let level = b.levels.len()
     let place = b.place.clone()
+    // Views over views can be deeper than what a statement says.
+    if level > 64 { fail .Sql("more than 64 queries one inside another") }
     b.levels.push(minidb.expr.Level { scope: [], outer: move outer })
     // A subquery in FROM does not see the tables next to it.
     let from: Vec<From> = [table_of(mut b, q.from, false)?]
