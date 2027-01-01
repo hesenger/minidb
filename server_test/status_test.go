@@ -30,7 +30,7 @@ func TestEventsAndAlerts(t *testing.T) {
 		"SELECT COUNT(*) FROM sys_events":                                                      "5",
 		"SELECT COUNT(*) FROM sys_events WHERE what = 'database created'":                      "2",
 		"SELECT why FROM sys_events WHERE what = 'database created' ORDER BY why DESC LIMIT 1": "shop",
-		"SELECT what, COUNT(*) FROM sys_events GROUP BY what ORDER BY what LIMIT 1":            "alert1",
+		"SELECT what, COUNT(*) FROM sys_events GROUP BY what ORDER BY what LIMIT 1":            "alert 1",
 		"SELECT a.what FROM sys_alerts a JOIN sys_events e ON e.what = a.what":                 "",
 		"SELECT e.node FROM sys_events e WHERE node = 1 LIMIT 1":                               "1",
 		"SELECT COUNT(*) FROM sys_events WHERE at > '2020-01-01T00:00:00.000Z' AND epoch = 0":  "5",

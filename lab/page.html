@@ -19,7 +19,7 @@ h1 { font-size: 20px; margin: 0 }
 h2 { font-size: 14px; margin: 0 0 10px; color: var(--soft); font-weight: 600 }
 section, .node { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px }
 #verdict { padding: 5px 12px; border-radius: 99px; border: 1px solid currentColor; font-weight: 600 }
-#now { color: var(--soft) }
+#now, .soft { color: var(--soft) }
 .good { color: var(--good) } .bad { color: var(--bad) } .hold { color: var(--hold) }
 #nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px }
 .node { border-top: 5px solid var(--mark) }
@@ -51,6 +51,7 @@ pre { margin: 10px 0 0; max-height: 170px; overflow: auto; font: 13px/1.5 ui-mon
 <header><h1>minidb lab</h1><span id="verdict">…</span><span id="now"></span></header>
 <p id="problem" role="alert"></p>
 <div id="nodes"></div>
+<div class="row"><button id="join">Add a node</button><span class="soft" id="joinwhat">It starts empty, joins the cluster and gets everything over the network.</span></div>
 <section>
   <h2>Load: clients that move money between accounts</h2>
   <div class="row" id="loads"></div>
@@ -87,13 +88,17 @@ function card(name) {
   const box = make('article'), top = make('div', undefined, 'top'), state = make('span', '', 'state'), list = make('dl'), alerts = make('ul', undefined, 'alerts'), row = make('div', undefined, 'row')
   top.append(make('span', name, 'name'), state)
   const fields = {}
-  for (const f of ['Address', 'Running for', 'Memory', 'Data on disk', 'Log on disk']) { fields[f] = make('dd'); list.append(make('dt', f), fields[f]) }
+  for (const f of ['Address', 'Role', 'Copy', 'Running for', 'Memory', 'Data on disk', 'Log on disk']) { fields[f] = make('dd'); list.append(make('dt', f), fields[f]) }
   const buttons = {}
   for (const [verb, label] of [['start', 'Start'], ['pause', 'Pause'], ['resume', 'Resume'], ['kill', 'Kill']]) {
     const b = buttons[verb] = make('button', label, verb)
     b.onclick = () => post('/do', verb + ' ' + name)
     row.append(b)
   }
+  const check = buttons.check = make('button', 'Check its disk')
+  check.title = 'Opens a copy of what this node has on its disk, without the others, and looks for every confirmed transfer'
+  check.onclick = () => post('/do', 'check ' + name)
+  row.append(check)
   box.append(top, list, alerts, row)
   $('nodes').append(box)
   return { box, state, fields, buttons, alerts }
@@ -143,7 +148,10 @@ function show(s) {
     c.box.className = 'node ' + n.state
     c.state.textContent = n.state
     const on = n.state !== 'stopped'
-    const values = { 'Address': n.address, 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
+    const copy = { 'in sync': ['good', 'in sync: commits wait for it'], 'catching up': ['hold', 'catching up, ' + n.behind + ' behind'], 'away': ['bad', 'away, ' + n.behind + ' behind'] }[n.copy] || ['', '–']
+    if (n.role === 'leader') copy[1] = 'the one that clients use'
+    c.fields.Copy.className = copy[0]
+    const values = { 'Address': n.address, 'Role': n.role || (n.number ? 'unknown, no leader to ask' : 'alone, no cluster'), 'Copy': copy[1], 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
     for (const f in values) c.fields[f].textContent = values[f]
     c.alerts.replaceChildren(...(on && n.alerts || []).map(a => make('li', '⚠ ' + a)))
     c.buttons.start.disabled = on
@@ -151,6 +159,7 @@ function show(s) {
     c.buttons.resume.disabled = n.state !== 'paused'
     c.buttons.kill.disabled = !on
   }
+  $('join').disabled = (s.nodes || []).length > 3 || !s.nodes || s.nodes[0].state !== 'running'
   for (const b of $('loads').children) b.className = +b.dataset.n === s.load.clients ? 'on' : ''
   const rate = s.points.length ? s.points[s.points.length - 1].rate : 0
   $('numbers').replaceChildren(...[
@@ -170,6 +179,7 @@ function show(s) {
   $('lines').textContent = s.recording ? ['● recording', ...(s.lines || [])].join('\n') : ''
 }
 
+$('join').onclick = () => post('/do', 'join ' + 'BCD'[cards.size - 1])
 $('play').onclick = () => post('/play', $('scenario').value)
 $('check').onclick = () => post('/do', 'check')
 $('record').onclick = () => post('/record', '')

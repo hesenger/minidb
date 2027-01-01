@@ -422,15 +422,46 @@ pub fn Log.set_epoch(l: Log, epoch: u64) { Shared.with_mutex(l.state) { mut s =>
 /// How much to keep for nodes that are away.
 pub fn Log.keep(l: Log, bytes: u64) { Shared.with_mutex(l.state) { mut s => s.keep = bytes } }
 
-/// A node that receives the log from now on, or no longer `counts`, or has more.
-pub fn Log.follower(l: Log, node: u64, has: u64, counts: bool) {
+/// The nodes that receive the log, and whether each counts. What they have is not known yet.
+pub fn Log.set_followers(l: Log, nodes: Vec<(u64, bool)>) {
     l.sure.reach(Shared.with_mutex(l.state) { mut s =>
-        let at = s.followers.find_index { f => f.node == node }
-        if at is .Some(i) { s.followers[i] = Follower { node, has: std.num.max(has, s.followers[i].has), counts } } else { s.followers.push(Follower { node, has, counts }) }
+        s.followers = []
+        for n in nodes { s.followers.push(Follower { node: n.0, has: 0, counts: n.1 }) }
         s.confirm()
         s.confirmed
     })
 }
+
+/// A node that receives the log from now on, and what it has.
+pub fn Log.follower(l: Log, node: u64, has: u64, counts: bool) {
+    l.sure.reach(Shared.with_mutex(l.state) { mut s =>
+        s.followers.retain { f => f.node != node }
+        s.followers.push(Follower { node, has, counts })
+        s.confirm()
+        s.confirmed
+    })
+}
+
+/// A node has the entries up to `has` on its disk.
+pub fn Log.got(l: Log, node: u64, has: u64) {
+    l.sure.reach(Shared.with_mutex(l.state) { mut s =>
+        for i in 0..s.followers.len() { if s.followers[i].node == node { s.followers[i].has = has } }
+        s.confirm()
+        s.confirmed
+    })
+}
+
+/// From now on entries are confirmed without waiting for this node.
+pub fn Log.stop_counting(l: Log, node: u64) {
+    l.sure.reach(Shared.with_mutex(l.state) { mut s =>
+        for i in 0..s.followers.len() { if s.followers[i].node == node { s.followers[i].counts = false } }
+        s.confirm()
+        s.confirmed
+    })
+}
+
+/// The first entry in it, or the next one when it has none.
+pub fn Log.first(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => if s.segments.is_empty() { s.last + 1 } else { s.segments[0].first } } }
 
 /// Lets a follower count, unless it lacks something already confirmed.
 pub fn Log.let_count(l: Log, node: u64) -> bool {
@@ -474,6 +505,14 @@ pub fn Log.epoch_at(l: Log, lsn: u64) -> Option<(u64, u64)> {
         while i > 0 && s.epochs[i].first > lsn { i -= 1 }
         .Some((s.epochs[i].epoch, s.epochs[i].first))
     }
+}
+
+/// The checksum of entry `lsn`, which also covers its time, or 0 when it is not here.
+pub fn Log.mark(l: Log, lsn: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if lsn == 0 || l.epoch_at(lsn) is .None { return 0 }
+    let feed = feed_from(lsn)
+    let .Some(batch) = l.read(mut feed, false)? else { return 0 }
+    std.bytes.load_u32_le(batch.bytes.view_of(), 0).to_u64()
 }
 
 /// The last entry of an epoch not after `epoch`, or 0.
@@ -528,11 +567,13 @@ pub fn Log.trim(l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
 fn State.is_first_free(s: State) -> bool {
     if s.segments.len() < 2 { return false }
     let next = s.segments[1].first
+    // The last entry always stays: its epoch says from where another node can go on.
+    if next > s.last { return false }
     let needed = std.num.min(s.confirmed + 1, s.floor)
     for n in s.pending.values() { needed = std.num.min(needed, n) }
     if next > needed { return false }
     let has = next
-    for f in s.followers { has = std.num.min(has, f.has + 1) }
+    for f in s.followers { has = std.num.min(has, f.has) }
     next <= has || s.total() > s.keep
 }
 
@@ -590,6 +631,9 @@ pub struct Entry { pub kind: u64, pub lsn: u64, pub name: str, pub rest: std.byt
 
 /// Reads from entry `first` on: the changes of one database, or everything when `name` is empty.
 pub fn read_from(name: str, first: u64) -> Reader { Reader { feed: feed_from(first), name: name.clone(), batch: std.bytes.Bytes.new(), at: 0 } }
+
+/// The last entry of all that it went through.
+pub fn Reader.last(r: Reader) -> u64 { r.feed.next - 1 }
 
 /// The next entry, or `.None` after the last. Later there may be more.
 pub fn Log.next(l: Log, mut r: Reader) -> Option<Entry> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {

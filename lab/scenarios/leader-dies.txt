@@ -1,0 +1,21 @@
+# The node that leads dies under load. Nothing takes over yet, but the disk of the other has every
+# confirmed transfer, and both go on when it is back.
+start A
+join B
+expect B in-sync within 10s
+load 8
+expect commits within 5s
+wait 1s
+kill A
+check B
+start A
+expect commits within 10s
+expect B in-sync within 10s
+wait 300ms
+kill A
+kill B
+start A
+start B
+expect B in-sync within 10s
+expect commits within 5s
+check B

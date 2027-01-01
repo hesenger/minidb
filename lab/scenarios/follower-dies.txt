@@ -1,0 +1,23 @@
+# A second node joins while there is load, dies, and comes back. Commits wait for it only while it
+# is there, and then its disk has every one of them.
+start A
+load 8
+expect commits within 5s
+join B
+expect B in-sync within 10s
+wait 500ms
+check B
+kill B
+expect B behind within 10s
+expect commits within 5s
+wait 500ms
+start B
+expect B in-sync within 10s
+wait 300ms
+check B
+pause B
+expect B behind within 10s
+expect commits within 5s
+resume B
+expect B in-sync within 10s
+check B

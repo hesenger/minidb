@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Event is something that happened, for the timeline.
@@ -105,9 +107,111 @@ func (l *Lab) node(name string) (*Node, error) {
 	return nil, fmt.Errorf("no node %q", name)
 }
 
-func (l *Lab) dsn(client int) string {
-	nodes := l.all()
-	return "postgres://lab@" + nodes[client%len(nodes)].addr() + "/main?sslmode=disable"
+// dsn is where clients connect: the node that leads, which is always the first.
+func (l *Lab) dsn(int) string { return l.all()[0].dsn() }
+
+// member is a row of sys_nodes.
+type member struct {
+	Node   int
+	Role   string
+	State  string
+	Behind int64
+}
+
+// members asks the leader who is in the cluster. No answer is no members.
+func (l *Lab) members(ctx context.Context) map[int]member {
+	out := map[int]member{}
+	first := l.all()[0]
+	if first.state() != "running" || first.number() == 0 {
+		return out
+	}
+	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	c, err := pgx.Connect(ctx, first.dsn())
+	if err != nil {
+		return out
+	}
+	defer c.Close(ctx)
+	rows, err := c.Query(ctx, "SELECT node, role, state, behind FROM sys_nodes")
+	if err != nil {
+		return out
+	}
+	all, err := pgx.CollectRows(rows, pgx.RowToStructByPos[member])
+	if err != nil {
+		return map[int]member{}
+	}
+	for _, m := range all {
+		out[m.Node] = m
+	}
+	return out
+}
+
+// join starts a node of the cluster that the first one leads, making it the first time.
+func (l *Lab) join(name string) error {
+	first := l.all()[0]
+	if strings.EqualFold(name, first.Name) {
+		return errors.New("the first node cannot join itself")
+	}
+	n, err := l.node(name)
+	if err != nil {
+		if !nodeName.MatchString(name) {
+			return errors.New("a node is B, C or D")
+		}
+		if n, err = l.addNode(name); err != nil {
+			return err
+		}
+	}
+	token, err := first.Token()
+	if err != nil {
+		return err
+	}
+	return n.Start(token)
+}
+
+var nodeName = regexp.MustCompile(`^[B-D]$`)
+
+// compare opens what a node has on its disk, as it would be if the machine stopped now, as a
+// server of its own, and looks for every confirmed transfer in it.
+func (l *Lab) compare(name string) error {
+	n, err := l.node(name)
+	if err != nil {
+		return err
+	}
+	clients := l.bank.size()
+	if err := l.bank.Set(0); err != nil {
+		return err
+	}
+	defer l.bank.Set(clients)
+	frozen := n.state() == "running"
+	if frozen {
+		if err := n.Pause(); err != nil {
+			return err
+		}
+	}
+	folder, err := os.MkdirTemp(l.folder, "copy")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(folder)
+	err = os.CopyFS(filepath.Join(folder, name), os.DirFS(n.folder))
+	if frozen {
+		err = errors.Join(err, n.Resume())
+	}
+	if err != nil {
+		return err
+	}
+	twin, err := newNode(name, folder, n.program)
+	if err != nil {
+		return err
+	}
+	if err := twin.leadAlone(); err != nil {
+		return err
+	}
+	if err := twin.Start(""); err != nil {
+		return err
+	}
+	defer twin.Kill()
+	return l.bank.auditAt(twin.dsn())
 }
 
 func (l *Lab) now() float64 { return time.Since(l.began).Seconds() }
@@ -132,11 +236,15 @@ func (l *Lab) watch(ctx context.Context) {
 		case <-time.After(500 * time.Millisecond):
 		}
 		var views []NodeView
+		members := l.members(ctx)
 		for _, n := range l.all() {
 			for _, text := range n.news() {
 				l.tell("node", "%s says %s", n.Name, text)
 			}
 			v := n.view()
+			if m, ok := members[v.Number]; ok {
+				v.Role, v.Copy, v.Behind = m.Role, m.State, m.Behind
+			}
 			if was[v.Name] == "running" && v.State == "stopped" && !v.killed {
 				l.tell("wrong", "%s ended by itself: %s", v.Name, v.Said)
 			}
@@ -235,7 +343,7 @@ func (l *Lab) do(words []string) error {
 		}
 		switch verb {
 		case "start":
-			if err := n.Start(); err != nil {
+			if err := n.Start(""); err != nil {
 				return err
 			}
 			l.tell("up", "%s started", n.Name)
@@ -253,6 +361,12 @@ func (l *Lab) do(words []string) error {
 			return n.Resume()
 		}
 		return nil
+	case verb == "join" && len(words) == 2:
+		if err := l.join(words[1]); err != nil {
+			return err
+		}
+		l.tell("up", "%s started, to join", words[1])
+		return nil
 	case verb == "load" && len(words) == 2:
 		clients, err := strconv.Atoi(words[1])
 		if err != nil {
@@ -262,6 +376,12 @@ func (l *Lab) do(words []string) error {
 			return err
 		}
 		l.tell("load", "%d clients", clients)
+		return nil
+	case verb == "check" && len(words) == 2:
+		if err := l.compare(words[1]); err != nil {
+			return err
+		}
+		l.tell("good", "%s alone has everything confirmed: %d transfers", words[1], l.bank.count())
 		return nil
 	case verb == "check" && len(words) == 1:
 		err := l.bank.Audit()
@@ -285,8 +405,8 @@ func (l *Lab) do(words []string) error {
 	return errors.New("unknown command")
 }
 
-// expect waits for something to become true: `commits within 5s`, `A running within 3s`. Or makes
-// sure that it does not: `no commits for 2s`.
+// expect waits for something to become true: `commits within 5s`, `A running within 3s`, `B in-sync
+// within 10s` or `B behind within 10s`. Or makes sure that it does not: `no commits for 2s`.
 func (l *Lab) expect(words []string) error {
 	if len(words) == 4 && words[0] == "no" && words[1] == "commits" && words[2] == "for" {
 		d, err := time.ParseDuration(words[3])
@@ -318,10 +438,17 @@ func (l *Lab) expect(words []string) error {
 		if err != nil {
 			return err
 		}
-		if !slices.Contains([]string{"running", "paused", "stopped"}, what[1]) {
+		switch what[1] {
+		case "running", "paused", "stopped":
+			is = func() bool { return n.state() == what[1] }
+		case "in-sync", "behind":
+			is = func() bool {
+				m, ok := l.members(context.Background())[n.number()]
+				return ok && (m.State == "in sync") == (what[1] == "in-sync")
+			}
+		default:
 			return fmt.Errorf("unknown state %s", what[1])
 		}
-		is = func() bool { return n.state() == what[1] }
 	default:
 		return errors.New("unknown expectation")
 	}
@@ -398,9 +525,13 @@ func (l *Lab) Record() {
 	defer l.mu.Unlock()
 	l.recording, l.lines, l.lastLine = true, nil, time.Now()
 	// A scenario begins with nothing running, so it first repeats what there is.
-	for _, n := range l.nodes {
+	for i, n := range l.nodes {
 		if s := n.state(); s != "stopped" {
-			l.lines = append(l.lines, "start "+n.Name)
+			verb := "start "
+			if i > 0 {
+				verb = "join "
+			}
+			l.lines = append(l.lines, verb+n.Name)
 			if s == "paused" {
 				l.lines = append(l.lines, "pause "+n.Name)
 			}

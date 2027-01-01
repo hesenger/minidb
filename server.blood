@@ -373,29 +373,52 @@ fn look_after(dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock
     }
 }
 
+/// The work between nodes, each part in its own thread until the process ends.
+const PARTS: u64 = 5
+
+fn work(part: u64, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    match part {
+        0 => cluster.begin(dbs)
+        1 => cluster.watch(dbs)
+        2 => cluster.serve(dbs)
+        3 => cluster.follow(dbs)
+        _ => cluster.repeat(dbs)
+    }
+}
+
 /// Serves the databases in `folder` on `127.0.0.1:port` until the process ends. Killing it is
 /// safe: opening a database replays its log. `memory` is for the pages of all of them.
-pub fn serve(folder: str, port: u16, memory: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
-    let dbs = minidb.databases.open(folder, memory)?
+pub fn serve(folder: str, port: u16, memory: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
+    let cluster = minidb.cluster.open(folder)?
+    defer cluster.close()
+    let role = cluster.role()
+    let dbs = minidb.databases.open(folder, memory, role)?
     defer dbs.close()
+    if role == .Alone { dbs.ready()? } else { cluster.start(dbs)? }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     let clients = std.sync.Atomic.new(0u64)
     // On a terminal only errors are shown.
     if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
-    std.tasks.for_n_unordered(THREADS, THREADS) { i =>
-        if i == 0 { look_after(dbs); return }
-        while true {
-            let sock = std.sys.Net.accept(listener) catch {
-                // Out of descriptors, for example: wait for a client to leave.
-                e => {
-                    std.sys.Stdio.eprintln("accept: ${e.kind}")
-                    std.tasks.sleep(std.time.millis(200)) catch { _ => return }
-                    continue
-                }
-            }
-            attend(sock, dbs, clients)
-            std.sys.Net.close_quiet(move sock)
+    // Two groups, because one cannot have this many threads.
+    std.tasks.for_n_unordered(2, 2) { group =>
+        if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, cluster, dbs) } } else {
+            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else { receive_clients(listener, dbs, clients) } }
         }
     }
     std.sys.Net.close_quiet(move listener)
+}
+
+fn receive_clients(listener: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while true {
+        let sock = std.sys.Net.accept(listener) catch {
+            // Out of descriptors, for example: wait for a client to leave.
+            e => {
+                std.sys.Stdio.eprintln("accept: ${e.kind}")
+                std.tasks.sleep(std.time.millis(200)) catch { _ => return }
+                continue
+            }
+        }
+        attend(sock, dbs, clients)
+        std.sys.Net.close_quiet(move sock)
+    }
 }

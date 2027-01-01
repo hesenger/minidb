@@ -250,7 +250,7 @@ func (b *Bank) Audit() error {
 	if err := b.Set(0); err != nil {
 		return err
 	}
-	err := b.audit()
+	err := b.auditAt(b.dsn(0))
 	if clients > 0 {
 		if again := b.Set(clients); err == nil {
 			err = again
@@ -259,13 +259,18 @@ func (b *Bank) Audit() error {
 	return err
 }
 
-func (b *Bank) audit() error {
+// auditAt compares everything in one server. It may have just started.
+func (b *Bank) auditAt(dsn string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if err := b.make(ctx); err != nil {
 		return err
 	}
-	c, err := pgx.Connect(ctx, b.dsn(0))
+	c, err := pgx.Connect(ctx, dsn)
+	for err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "57P03") {
+		time.Sleep(50 * time.Millisecond)
+		c, err = pgx.Connect(ctx, dsn)
+	}
 	if err != nil {
 		return err
 	}

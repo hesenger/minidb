@@ -1,0 +1,662 @@
+/// The nodes that keep the same databases: who they are, and the work of each one.
+///
+/// What a node knows of its cluster is in `cluster.txt` in its folder, which also has the key and
+/// so can only be read by its owner. Without that file a server is alone.
+///
+/// The one that leads sends its log to the others, and a commit answers when it is on the disks
+/// of all that are in sync. There is no arbiter yet, so the roles are fixed: when a follower
+/// fails the leader goes on without it, and a follower never leads.
+namespace minidb.cluster
+
+/// The port between nodes, unless another is given.
+pub const PORT: u64 = 7433
+/// What the log keeps for nodes that are away, in megabytes.
+const KEEP: u64 = 10_240
+/// The most other nodes connected at once, and room to turn others away.
+const LINKS: u64 = 8
+/// How long a node may take to answer, and how long it may be away before commits go on without it,
+/// in milliseconds.
+const ANSWER: u64 = 3000
+const AWAY: u64 = 1500
+/// Nothing new to say for this long, and the leader says that it is there.
+const BEAT: u64 = 200
+
+/// Messages. A follower says `FOLLOW` with its last entry, the epoch of it, the first of that
+/// epoch, the newest epoch it knows and the checksum of that last entry. The leader answers `BACK` with an entry to try instead, or
+/// `GO` with the one to go on after. Then each `APPEND`, with the last confirmed entry and new
+/// records, is answered with `HAVE` and the last entry on the disk.
+const JOIN: u64 = 16
+const PLAN: u64 = 17
+const LEADER_IS: u64 = 18
+const FOLLOW: u64 = 19
+const BACK: u64 = 20
+const GO: u64 = 21
+const APPEND: u64 = 22
+const HAVE: u64 = 23
+
+struct Member { node: u64, id: str, address: str, in_sync: bool }
+
+/// What `cluster.txt` says. The part from `epoch` on is the same in every node.
+struct Plan {
+    cluster: str
+    key: str
+    /// This node. It has no number until the leader gives it one.
+    node: u64
+    id: str
+    address: str
+    epoch: u64
+    leader: u64
+    keep: u64
+    members: Vec<Member>
+}
+
+struct State {
+    plan: Option<Plan>
+    /// Grows with each change, to tell the followers.
+    version: u64
+    /// For each connected node, which connection is the good one; for the others, since when not.
+    sessions: Map<u64, u64>
+    away: Map<u64, u64>
+    next: u64
+    /// Where to look for the leader, when it is not where the plan says.
+    hint: str
+}
+
+pub linear struct Cluster {
+    priv folder: str
+    priv state: Mutex<State>
+    /// Held while `in_sync` changes here and in the log, so that both always say the same.
+    priv turn: minidb.queue.Queue
+}
+
+fn file_of(folder: str) -> str { "$folder/cluster.txt" }
+
+fn shared_text(p: Plan) -> str {
+    let out = "epoch ${p.epoch}\nleader ${p.leader}\nkeep ${p.keep}\n"
+    for m in p.members { out.push("member ${m.node} ${m.id} ${m.address} ${if m.in_sync { "in-sync" } else { "behind" }}\n") }
+    out
+}
+
+fn number(s: str) -> u64 fails { minidb.store.Error } { std.num.parse_u64(s) catch { _ => fail minidb.store.Error.Corrupt("cluster.txt has \"$s\" where a number goes") } }
+
+/// Reads the lines over what `p` has.
+fn Plan.read(mut p: Plan, text: str) fails { minidb.store.Error } {
+    p.members = []
+    for line in text.split("\n") {
+        let w = line.trim().split(" ")
+        if w[0].is_empty() { continue }
+        if w.len() == 5 && w[0] == "member" { p.members.push(Member { node: number(w[1])?, id: w[2].clone(), address: w[3].clone(), in_sync: w[4] == "in-sync" }); continue }
+        if w.len() != 2 { fail .Corrupt("cluster.txt has a line that makes no sense: ${w[0]}") }
+        match w[0] {
+            "format" => if w[1] != "1" { fail .Sql("cluster.txt is of a later version") }
+            "cluster" => p.cluster = w[1].clone()
+            "key" => p.key = w[1].clone()
+            "node" => p.node = number(w[1])?
+            "id" => p.id = w[1].clone()
+            "address" => p.address = w[1].clone()
+            "epoch" => p.epoch = number(w[1])?
+            "leader" => p.leader = number(w[1])?
+            "keep" => p.keep = number(w[1])?
+            _ => fail .Corrupt("cluster.txt has an unknown line: ${w[0]}")
+        }
+    }
+}
+
+fn load(folder: str) -> Option<Plan> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if !std.sys.Fs.exists(file_of(folder))? { return .None }
+    let p = Plan { cluster: "", key: "", node: 0, id: "", address: "", epoch: 0, leader: 0, keep: KEEP, members: [] }
+    p.read(std.bytes.Bytes.from_vec(std.sys.Fs.read(file_of(folder))?).to_str() ?? "")?
+    if p.cluster.is_empty() || p.key.len() != 64 { fail .Corrupt("cluster.txt lacks the cluster or its key") }
+    .Some(move p)
+}
+
+fn Plan.save(p: Plan, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "format 1\ncluster ${p.cluster}\nkey ${p.key}\nnode ${p.node}\nid ${p.id}\naddress ${p.address}\n${shared_text(p)}"
+    let fresh = "${file_of(folder)}.new"
+    if std.sys.Fs.exists(fresh)? { std.sys.Fs.remove(fresh)? }
+    {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .ReadWriteCreate, 0o600)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.write_at(file, 0, std.bytes.of_str(text).view_of())?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.rename(fresh, file_of(folder))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+}
+
+fn Plan.at(p: Plan, node: u64) -> Option<u64> { p.members.find_index { m => m.node == node } }
+
+fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { minidb.store.Error } {
+    let b = std.sys.Random.bytes(bytes) catch { _ => fail minidb.store.Error.Sql("this machine gives no random numbers") }
+    std.text.to_hex(b)
+}
+
+/// An address to listen on, by default port 7433 of the only address this machine has in a network.
+fn own_address(given: str) -> str needs { std.sys.Net } fails { std.sys.IoError, minidb.store.Error } {
+    if !given.is_empty() {
+        let a = std.sys.SocketAddr.parse(given) catch { _ => fail minidb.store.Error.Sql("\"$given\" is not an address such as 10.0.0.1:$PORT") }
+        return a.text()
+    }
+    let found: Vec<str> = []
+    for ip in std.sys.Net.local_addrs()? { let text = "$ip"; if !text.starts_with("127.") { found.push(move text) } }
+    if found.len() != 1 { fail .Sql("say where the other nodes reach this one, such as --token 10.0.0.1:$PORT; this machine has ${if found.is_empty() { "no address in a network" } else { std.text.join(found, ", ") }}") }
+    "${found[0]}:$PORT"
+}
+
+/// What another node needs to join: where this one is, the cluster and its key. The first time it
+/// makes the cluster, with this node alone in it. A server that is running notices by itself.
+pub fn token(folder: str, address: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, minidb.store.Error } {
+    if !std.sys.Fs.exists(folder)? { fail .Sql("there is no folder $folder") }
+    let known = load(folder)?
+    if known is .Some(p) {
+        if !address.is_empty() && own_address(address)? != p.address { fail .Sql("this node is already at ${p.address}") }
+        return "${p.address}/${p.cluster}/${p.key}"
+    }
+    let here = own_address(address)?
+    let id = random_hex(8)?
+    let p = Plan {
+        cluster: random_hex(8)?, key: random_hex(32)?, node: 1, id: id.clone(), address: here.clone(), epoch: 1, leader: 1, keep: KEEP,
+        members: [Member { node: 1, id: move id, address: here.clone(), in_sync: true }],
+    }
+    p.save(folder)?
+    "${p.address}/${p.cluster}/${p.key}"
+}
+
+/// Prepares the folder of a new node. One that is already in that cluster stays as it is, and one
+/// that has anything else is refused and not touched.
+pub fn join(folder: str, token: str, address: str) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, minidb.store.Error } {
+    let parts = token.trim().split("/")
+    if parts.len() != 3 || parts[1].len() != 16 || parts[2].len() != 64 { fail .Sql("that is not a token; ask for one with: minidb FOLDER --token") }
+    let leader = std.sys.SocketAddr.parse(parts[0]) catch { _ => fail minidb.store.Error.Sql("that is not a token; ask for one with: minidb FOLDER --token") }
+    if std.sys.Fs.exists(folder)? {
+        if load(folder)? is .Some(p) {
+            if p.cluster != parts[1] { fail .Sql("$folder belongs to another cluster, and was not touched") }
+            return
+        }
+        if !std.sys.Fs.list(folder)?.is_empty() { fail .Sql("$folder is not empty, and was not touched; a new node begins without files and gets them from the others") }
+    }
+    let here = if !address.is_empty() { own_address(address)? } else if parts[0].starts_with("127.") { "127.0.0.1:${free_port()?}" } else { nearest(leader)? }
+    std.sys.Fs.make_dir_all(folder)?
+    let p = Plan {
+        cluster: parts[1].clone(), key: parts[2].clone(), node: 0, id: random_hex(8)?, address: move here, epoch: 0, leader: 1, keep: KEEP,
+        members: [Member { node: 1, id: "?", address: parts[0].clone(), in_sync: true }],
+    }
+    p.save(folder)?
+}
+
+/// For two nodes on one machine, which is only good for tests.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    std.sys.Net.local_port(l)?
+}
+
+/// The address of this machine that looks most like the one of the leader, and its port.
+fn nearest(leader: std.sys.SocketAddr) -> str needs { std.sys.Net } fails { std.sys.IoError, minidb.store.Error } {
+    let text = leader.text()
+    let best = ""
+    let most: u64 = 0
+    for ip in std.sys.Net.local_addrs()? {
+        let mine = "$ip"
+        if mine.starts_with("127.") { continue }
+        let same: u64 = 1
+        while same <= mine.len() && same <= text.len() && mine[0..same] == text[0..same] { same += 1 }
+        if same > most { most = same; best = move mine }
+    }
+    if best.is_empty() { fail .Sql("say where the other nodes reach this one with --address, such as 10.0.0.2:$PORT") }
+    "$best:${leader.port()}"
+}
+
+pub fn open(folder: str) -> Cluster needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let plan = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
+    Cluster {
+        folder: folder.clone(), turn: minidb.queue.new(),
+        state: Mutex.new(State { plan: move plan, version: 1, sessions: Map.new(), away: Map.new(), next: 1, hint: "" }),
+    }
+}
+
+pub fn Cluster.close(move c: Cluster) {
+    let Cluster { state, .. } = move c
+    let _ = Mutex.into_inner(move state)
+}
+
+fn Cluster.plan(c: Cluster) -> Option<Plan> { c.state.with { mut s => s.plan.clone() } }
+
+pub fn Cluster.role(c: Cluster) -> minidb.databases.Role {
+    c.state.with { mut s => if s.plan is .Some(p) { if p.node == p.leader { .Leads } else { .Follows } } else { .Alone } }
+}
+
+/// Changes the plan: first on the disk, and only then for this node.
+fn Cluster.change(c: Cluster, dbs: minidb.databases.Databases, edit: |mut Plan| -> bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed = c.state.with { mut s =>
+        let now = s.plan.clone()
+        if now is .Some(p) {
+            if !edit(mut p) { return false }
+            p.save(c.folder)?
+            dbs.status.set_node(p.node, p.epoch)
+            s.plan = .Some(p.clone())
+            s.version += 1
+            true
+        } else { false }
+    }
+    changed
+}
+
+/// Starts as what the plan says. The one that leads begins an epoch, so that what it makes is never
+/// taken for what it made before a crash.
+pub fn Cluster.start(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(p) = c.plan() else { return }
+    dbs.status.set_node(p.node, p.epoch)
+    dbs.log.keep(p.keep * 1_048_576)
+    if p.node != p.leader { dbs.close_to_clients("this node is joining the cluster"); return }
+    let _ = c.change(dbs) { mut q => q.epoch += 1; true }?
+    dbs.log.set_epoch(p.epoch + 1)
+    let now = std.perf.now_ns()
+    let others: Vec<(u64, bool)> = []
+    for m in p.members {
+        if m.node == p.node { continue }
+        others.push((m.node, m.in_sync))
+        c.state.with { mut s => s.away.insert(m.node, now) }
+    }
+    dbs.log.set_followers(others)
+}
+
+fn nap(ms: u64) -> bool needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms.to_i64())) catch { _ => return false }; true }
+
+/// Waits until this server is in a cluster, which can happen while it works alone.
+fn Cluster.wait_plan(c: Cluster, dbs: minidb.databases.Databases) -> Option<Plan> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while true {
+        if c.plan() is .Some(p) { return .Some(move p) }
+        if !nap(300) { return .None }
+    }
+    .None
+}
+
+/// Notices that someone asked for a token.
+fn Cluster.look_for_plan(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } {
+    if c.plan() is .Some(_) { return }
+    let found = try { load(c.folder)? } catch {
+        minidb.store.Error.Sql(m) | minidb.store.Error.Corrupt(m) => { dbs.status.alert("cluster", .Some(move m)); return }
+        _ => return
+    }
+    if found is .Some(p) {
+        dbs.status.alert("cluster", .None)
+        dbs.share_with_others()
+        dbs.log.keep(p.keep * 1_048_576)
+        dbs.log.set_epoch(p.epoch)
+        dbs.status.set_node(p.node, p.epoch)
+        dbs.status.note("cluster made", "this is node ${p.node}, at ${p.address}")
+        c.state.with { mut s => s.plan = .Some(p.clone()) }
+    }
+}
+
+/// In the one that leads: waits until all that its log has is confirmed, and opens to clients.
+pub fn Cluster.begin(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } {
+    if c.role() != .Leads { return }
+    let problem = try { 
+        dbs.log.settle(dbs.log.last())?
+        // The databases may be far behind the log, if it was written by another.
+        let reader = minidb.wal.read_from("", dbs.log.first())
+        dbs.follow(mut reader)?
+        dbs.ready()?
+        ""
+     } catch {
+        std.sys.IoError { path, kind } => "$path: $kind"
+        minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => move m
+        _ => "a write failed"
+    }
+    if problem.is_empty() { return }
+    dbs.status.alert("start", .Some(problem.clone()))
+    dbs.close_to_clients("this node could not start: $problem")
+}
+
+/// Watches over the cluster until the process ends: who is away, and what there is to say.
+pub fn Cluster.watch(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while nap(if c.role() == .Alone { 400 } else { 100 }) {
+        c.look_for_plan(dbs)
+        let .Some(p) = c.plan() else { continue }
+        if p.node == p.leader { c.watch_followers(dbs, p) }
+        c.tell(dbs, p)
+    }
+}
+
+fn Cluster.watch_followers(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
+    for m in p.members {
+        if m.node == p.node || !m.in_sync { continue }
+        let since = c.state.with { mut s => if s.sessions.contains(m.node) { Option<u64>.None } else { (try s.away.get(m.node)).ok() } }
+        if since is .Some(t) { if std.perf.now_ns() > t + AWAY * 1_000_000 { c.leave_behind(dbs, m.node, "it does not answer") } }
+    }
+}
+
+/// Goes on without a follower. It is written down before the first commit that it lacks.
+fn Cluster.leave_behind(c: Cluster, dbs: minidb.databases.Databases, node: u64, why: str) needs { std.sys.Fs, std.sys.Clock } {
+    let ticket = c.turn.enter()
+    defer c.turn.leave(ticket)
+    let done = c.change(dbs) { mut p => if p.at(node) is .Some(i) { let was = p.members[i].in_sync; p.members[i].in_sync = false; was } else { false } } catch {
+        // Without that commits keep waiting, which is safe.
+        e => { dbs.status.alert("cluster", .Some("cannot write ${e.path}: ${e.kind}")); return }
+    }
+    if !done { return }
+    dbs.log.stop_counting(node)
+    dbs.status.note("out of sync", "node $node: $why; commits go on without it after entry ${dbs.log.confirmed()}")
+}
+
+/// Keeps the alerts and `sys_nodes` as things are.
+fn Cluster.tell(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
+    let leads = p.node == p.leader
+    dbs.status.alert("arbiter", .Some("there is none, so no node takes over by itself when the leader fails"))
+    let rows: Vec<Vec<minidb.row.Value>> = []
+    let copies: u64 = 0
+    for m in p.members {
+        let is_leader = m.node == p.leader
+        let connected = is_leader || c.state.with { mut s => s.sessions.contains(m.node) }
+        if m.in_sync { copies += 1 }
+        let state = if !leads { if m.node == p.node { "here" } else { "unknown" } } else if !connected { "away" } else if m.in_sync { "in sync" } else { "catching up" }
+        let behind: minidb.row.Value = if leads { .Int(if is_leader { 0 } else { (dbs.log.last() - std.num.min(dbs.log.last(), dbs.log.has(m.node))).to_i64() }) } else { .Null }
+        rows.push([.Int(m.node.to_i64()), .Text(m.address.clone()), .Text(if is_leader { "leader" } else { "follower" }), .Text(state), move behind])
+        if leads && !is_leader { dbs.status.alert("node ${m.node}", if m.in_sync { .None } else if connected { .Some("it is catching up; commits do not wait for it") } else { .Some("it is away; commits go on without it") }) }
+    }
+    dbs.status.set_nodes(move rows)
+    if !leads { return }
+    dbs.status.alert("copies", if copies < 2 { .Some("the data is only on this node") } else { .None })
+    let (_, size) = dbs.log.size()
+    let limit = p.keep * 1_048_576
+    dbs.status.alert("log limit", if size > limit / 10 * 8 { .Some("it has ${size / 1_048_576} MB of ${p.keep}; past that, a node that is away cannot come back from it") } else { .None })
+}
+
+/// Listens for the other nodes, as soon as it can.
+fn listen(dbs: minidb.databases.Databases, address: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while true {
+        try {
+            let a = std.sys.SocketAddr.parse(address) catch { _ => fail std.sys.io(.Invalid, address) }
+            return .Some(std.sys.Net.listen(a, std.sys.ListenOptions {})?)
+        } catch { e => dbs.status.alert("address", .Some("cannot listen at $address for the other nodes: ${e.kind}")) }
+        if !nap(1000) { return .None }
+    }
+    .None
+}
+
+/// Receives the other nodes, until the process ends.
+pub fn Cluster.serve(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(p) = c.wait_plan(dbs) else { return }
+    let .Some(listener) = listen(dbs, p.address) else { return }
+    dbs.status.alert("address", .None)
+    std.tasks.for_n_unordered(LINKS, LINKS) { _ =>
+        while true {
+            let sock = std.sys.Net.accept(listener) catch { _ => if nap(200) { continue } else { return } }
+            c.attend(dbs, move sock)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+fn hello(p: Plan) -> minidb.link.Hello {
+    minidb.link.Hello { cluster: p.cluster.clone(), node: p.node, program: minidb.status.VERSION.clone(), lowest: minidb.link.LOWEST, highest: minidb.link.HIGHEST }
+}
+
+fn key_of(p: Plan) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(p.key) catch { _ => 0 }
+    b.view_of().to_vec()
+}
+
+/// What a message of a few numbers has in place `i`, or 0.
+fn number_at(m: minidb.link.Message, i: u64) -> u64 { if m.body.len() >= 8 * i + 8 { std.bytes.load_u64_le(m.body.view_of(), 8 * i) } else { 0 } }
+
+fn numbers(of: Vec<u64>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for n in of { b.push_u64_le(n) }
+    b
+}
+
+fn why(e: minidb.link.Error) -> str { match e { .Gone(m) => m.clone(), .Timeout => "it did not answer in time", .Refused(m) => m.clone() } }
+
+/// One connection from another node.
+fn Cluster.attend(c: Cluster, dbs: minidb.databases.Databases, move sock: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(p) = c.plan() else { std.sys.Net.close_quiet(move sock); return }
+    let l = minidb.link.answer(move sock, key_of(p).view_of(), hello(p), 5) catch {
+        minidb.link.Error.Refused(m) => { c.note_refused(dbs, m); return }
+        _ => return
+    }
+    defer l.close()
+    if p.node != p.leader {
+        let at = if p.at(p.leader) is .Some(i) { p.members[i].address.clone() } else { "" }
+        l.send(LEADER_IS, std.bytes.of_str(at).view_of(), ANSWER) catch { _ => {} }
+        return
+    }
+    let node = l.peer.node
+    try {
+        if node == 0 { node = c.admit(dbs, mut l)? }
+        let .Some(q) = c.plan() else { return }
+        if q.at(node) is .None { l.refuse("node $node is not in the cluster any more"); c.note_refused(dbs, "node $node is not in the cluster any more"); return }
+        c.feed(dbs, mut l, node)?
+    } catch {
+        minidb.link.Error.Refused(m) => { l.refuse(m); c.note_refused(dbs, "node $node: $m") }
+        minidb.link.Error.Gone(_) | minidb.link.Error.Timeout => {}
+        std.sys.IoError { path, kind } => dbs.status.note("node stopped following", "node $node: $path: $kind")
+        minidb.store.Error.Corrupt(m) => { l.refuse(m); c.note_refused(dbs, "node $node: $m") }
+        _ => {}
+    }
+}
+
+/// Writes down who was turned away, but not more than one every few seconds.
+fn Cluster.note_refused(c: Cluster, dbs: minidb.databases.Databases, why: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.perf.now_ns()
+    let is_due = c.state.with { mut s =>
+        let last = (try s.away.get(0)).ok() ?? 0
+        if last > 0 && now < last + 5_000_000_000 { false } else { s.away.insert(0, now); true }
+    }
+    if is_due { dbs.status.note("node refused", why) }
+}
+
+/// Gives a number to a node that joins. One that asks again gets the same.
+fn Cluster.admit(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError } {
+    let m = l.receive(ANSWER)?
+    let .Some((id, at)) = minidb.link.text_at(m.body.view_of(), 0) else { fail minidb.link.Error.Refused("its request to join makes no sense") }
+    let .Some((address, _)) = minidb.link.text_at(m.body.view_of(), at) else { fail minidb.link.Error.Refused("its request to join makes no sense") }
+    if m.kind != JOIN || id.len() != 16 || id.contains(" ") || address.contains(" ") || address.contains("\n") || id.contains("\n") { fail minidb.link.Error.Refused("its request to join makes no sense") }
+    let is_new = c.change(dbs) { mut p =>
+        let known = p.members.find_index { m => m.id == id }
+        if known is .Some(_) { return false }
+        let node: u64 = 1
+        for m in p.members { node = std.num.max(node, m.node + 1) }
+        p.members.push(Member { node, id: id.clone(), address: address.clone(), in_sync: false })
+        true
+    }?
+    let .Some(p) = c.plan() else { return 0 }
+    let i = p.members.find_index { m => m.id == id } ?? return 0
+    if is_new { dbs.status.note("node joined", "node ${p.members[i].node}, at $address") }
+    p.members[i].node
+}
+
+fn Cluster.send_plan(c: Cluster, mut l: minidb.link.Link, node: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { minidb.link.Error } {
+    let (version, text) = c.state.with { mut s => (s.version, if s.plan is .Some(p) { shared_text(p) } else { "" }) }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(node)
+    b.push_str(text)
+    l.send(PLAN, b.view_of(), ANSWER)?
+    version
+}
+
+/// Where a node whose last entry is `last`, of an epoch that began there with `start`, goes on. Two
+/// logs with the same entry of the same epoch are the same up to it. `mark` is for a leader that
+/// was put back from an old copy of its folder, and then used an epoch again.
+fn agree(log: minidb.wal.Log, last: u64, epoch: u64, start: u64, mark: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if last > log.last() { return log.last() }
+    let .Some((mine, _)) = log.epoch_at(last) else { return 0 }
+    if mine == epoch { if log.mark(last)? == mark { last } else { std.num.max(start, 1) - 1 } } else if mine > epoch { std.num.min(log.end_of(epoch), last - 1) } else { std.num.max(start, 1) - 1 }
+}
+
+/// Sends the log to a follower while the connection lasts.
+fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, node: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+    let told = c.send_plan(mut l, node)?
+    let from: u64 = 0
+    while true {
+        let m = l.receive(ANSWER)?
+        if m.kind != FOLLOW { fail minidb.link.Error.Refused("it did not say what it has") }
+        let last = number_at(m, 0)
+        let mine = c.state.with { mut s => if s.plan is .Some(p) { p.epoch } else { 0 } }
+        if number_at(m, 3) > mine { fail .Corrupt("it knows epoch ${number_at(m, 3)}, and this leader is of epoch $mine") }
+        from = agree(dbs.log, last, number_at(m, 1), number_at(m, 2), number_at(m, 4))?
+        if from == last { break }
+        l.send(BACK, numbers([from]).view_of(), ANSWER)?
+    }
+    if from + 1 < dbs.log.first() { fail .Corrupt("the log begins at entry ${dbs.log.first()} and the node has up to $from; it needs a full copy, which this version cannot make") }
+    // It had them, and does not any more.
+    if from < dbs.log.confirmed() { c.leave_behind(dbs, node, "it only has up to entry $from") }
+
+    let me = c.state.with { mut s =>
+        s.next += 1
+        s.sessions.insert(node, s.next)
+        let _ = s.away.remove(node)
+        s.next
+    }
+    defer c.state.with { mut s =>
+        if session_in(s, node) == me { let _ = s.sessions.remove(node); s.away.insert(node, std.perf.now_ns()) }
+    }
+    {
+        let ticket = c.turn.enter()
+        defer c.turn.leave(ticket)
+        dbs.log.follower(node, from, c.is_in_sync(node))
+    }
+    l.send(GO, numbers([from]).view_of(), ANSWER)?
+    dbs.status.note("following", "node $node, from entry ${from + 1}")
+    let feed = minidb.wal.feed_from(from + 1)
+    while c.session(node) == me {
+        let batch = dbs.log.read(mut feed, false)?
+        if batch is .None {
+            if !c.is_in_sync(node) { c.let_in(dbs, node)? }
+            dbs.log.wait_news(feed.next - 1, BEAT)
+            batch = dbs.log.read(mut feed, false)?
+        }
+        if c.version() != told { told = c.send_plan(mut l, node)? }
+        let body = numbers([dbs.log.confirmed()])
+        if batch is .Some(b) { body.push_bytes(b.bytes.view_of()) }
+        l.send(APPEND, body.view_of(), ANSWER)?
+        let m = l.receive(ANSWER)?
+        if m.kind != HAVE || number_at(m, 0) >= feed.next { fail minidb.link.Error.Refused("it says that it has entries that were not sent") }
+        dbs.log.got(node, number_at(m, 0))
+    }
+}
+
+fn Cluster.version(c: Cluster) -> u64 { c.state.with { mut s => s.version } }
+
+fn session_in(s: State, node: u64) -> u64 { (try s.sessions.get(node)).ok() ?? 0 }
+
+fn Cluster.session(c: Cluster, node: u64) -> u64 { c.state.with { mut s => session_in(s, node) } }
+
+fn Cluster.is_in_sync(c: Cluster, node: u64) -> bool {
+    c.state.with { mut s => if s.plan is .Some(p) { if p.at(node) is .Some(i) { p.members[i].in_sync } else { false } } else { false } }
+}
+
+/// Lets a follower that has everything count: commits wait for it, and only then is it said.
+fn Cluster.let_in(c: Cluster, dbs: minidb.databases.Databases, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ticket = c.turn.enter()
+    defer c.turn.leave(ticket)
+    if !dbs.log.let_count(node) { return }
+    errdefer dbs.log.stop_counting(node)
+    let _ = c.change(dbs) { mut p => if p.at(node) is .Some(i) { p.members[i].in_sync = true; true } else { false } }?
+    dbs.status.note("in sync", "node $node; commits wait for it from now on")
+}
+
+/// In a node that follows: receives the log of the leader, until the process ends.
+pub fn Cluster.follow(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let failures: u64 = 0
+    while nap(if failures == 0 { 50 } else { 300 }) {
+        let .Some(p) = c.plan() else { let _ = nap(300); continue }
+        if p.node == p.leader { let _ = nap(300); continue }
+        let hint = c.state.with { mut s => std.mem.replace(mut s.hint, "") }
+        let at = if !hint.is_empty() { move hint } else if p.at(p.leader) is .Some(i) { p.members[i].address.clone() } else { p.members[0].address.clone() }
+        let problem = try { c.follow_at(dbs, p, at)?; "" } catch {
+            minidb.link.Error.Gone(m) => "the leader, at $at, is away: $m"
+            minidb.link.Error.Timeout => "the leader, at $at, does not answer"
+            minidb.link.Error.Refused(m) => "the leader, at $at, turned this node away: $m"
+            std.sys.IoError { path, kind } => "$path: $kind"
+            minidb.store.Error.Corrupt(m) => move m
+            _ => "the log cannot be written; start the server again"
+        }
+        failures += 1
+        if problem.is_empty() { failures = 0 } else if failures > 2 { dbs.status.alert("leader", .Some(move problem)) }
+    }
+}
+
+fn Cluster.follow_at(c: Cluster, dbs: minidb.databases.Databases, p: Plan, at: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+    let to = std.sys.SocketAddr.parse(at) catch { _ => fail minidb.link.Error.Gone("it has no address") }
+    let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
+    let l = minidb.link.call(move sock, key_of(p).view_of(), hello(p), 5)?
+    defer l.close()
+    if p.node == 0 {
+        let b = std.bytes.Bytes.new()
+        minidb.link.push_text(mut b, p.id)
+        minidb.link.push_text(mut b, p.address)
+        l.send(JOIN, b.view_of(), ANSWER)?
+    }
+    let last = dbs.log.last()
+    let is_new = true
+    while true {
+        let m = l.receive(ANSWER)?
+        match m.kind {
+            LEADER_IS => { let text = m.body.to_str() ?? ""; c.state.with { mut s => s.hint = text.clone() }; return }
+            PLAN => {
+                let text = std.bytes.Bytes.from_vec(m.body.view_range(8, m.body.len()).to_vec()).to_str() ?? ""
+                let was: (u64, u64) = c.state.with { mut s => if s.plan is .Some(q) { (q.node, q.epoch) } else { (0, 0) } }
+                let fresh = p.clone()
+                fresh.read(text)?
+                fresh.node = number_at(m, 0)
+                if fresh.epoch < was.1 { fail minidb.link.Error.Refused("it is of epoch ${fresh.epoch}, and this node knows ${was.1}") }
+                let _ = c.change(dbs) { mut q => q = fresh.clone(); true }?
+                if was.0 == 0 { dbs.status.note("joined", "this is node ${fresh.node}, at ${fresh.address}") }
+                let i = fresh.at(fresh.leader)
+                let where = if i is .Some(n) { fresh.members[n].address.clone() } else { at.clone() }
+                dbs.close_to_clients("this node follows node ${fresh.leader}, which is at $where")
+                // The first plan of each connection.
+                if is_new { is_new = false; c.say_last(dbs, mut l, last)? }
+            }
+            BACK => { last = number_at(m, 0); c.say_last(dbs, mut l, last)? }
+            GO => {
+                if last < dbs.log.last() {
+                    dbs.status.note("entries dropped", "${last + 1} to ${dbs.log.last()}, which were never confirmed")
+                    let kept = dbs.saved_up_to()?
+                    if kept > last { fail .Corrupt("the databases here have entry $kept, and the leader only up to $last") }
+                    dbs.log.cut(last)?
+                }
+                dbs.status.alert("leader", .None)
+            }
+            APPEND => {
+                if m.body.len() > 8 { dbs.log.flush(dbs.log.take(m.body.view_range(8, m.body.len()))?)? }
+                l.send(HAVE, numbers([dbs.log.durable()]).view_of(), ANSWER)?
+                dbs.log.confirm_to(number_at(m, 0))
+            }
+            _ => fail minidb.link.Error.Refused("it sent something unknown")
+        }
+    }
+}
+
+fn Cluster.say_last(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, last: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+    let .Some((epoch, start)) = dbs.log.epoch_at(last) else { fail .Corrupt("this node does not have entry $last any more, where the logs agree; it needs a full copy, which this version cannot make") }
+    let known = c.state.with { mut s => if s.plan is .Some(p) { p.epoch } else { 0 } }
+    l.send(FOLLOW, numbers([last, epoch, start, known, dbs.log.mark(last)?]).view_of(), ANSWER)?
+}
+
+/// In a node that follows: does in the databases what is confirmed, until the process ends.
+pub fn Cluster.repeat(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while c.role() != .Follows { if !nap(300) { return } }
+    let reader = minidb.wal.read_from("", dbs.log.first())
+    while nap(0) {
+        let problem = try { dbs.follow(mut reader)?; "" } catch {
+            std.sys.IoError { path, kind } => "$path: $kind"
+            minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => move m
+            _ => "a write failed; start the server again"
+        }
+        dbs.status.alert("following", if problem.is_empty() { .None } else { .Some("the databases of this node stopped: $problem") })
+        if !problem.is_empty() {
+            if !nap(1000) { return }
+            reader = minidb.wal.read_from("", dbs.log.first())
+            continue
+        }
+        dbs.log.wait_confirmed(reader.last(), 500)
+    }
+}

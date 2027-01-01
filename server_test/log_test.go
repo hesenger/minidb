@@ -45,7 +45,7 @@ func values(t *testing.T, c *pgx.Conn, q string) string {
 		if err != nil {
 			t.Fatal(q, err)
 		}
-		out = append(out, strings.Trim(fmt.Sprint(v...), "[]"))
+		out = append(out, strings.Trim(fmt.Sprintln(v...), "\n"))
 	}
 	if rows.Err() != nil {
 		t.Fatal(q, rows.Err())

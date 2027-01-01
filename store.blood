@@ -248,6 +248,27 @@ fn take_old_log(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
 }
 
+/// Makes again the commit of entry `lsn`, in a node that follows. One that is already there does
+/// nothing.
+pub fn follow(mut db: Db, lsn: u64, changes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    {
+        let ticket = Shared.with(db.turn) { q => q.enter() }
+        defer Shared.with(db.turn) { q => q.leave(ticket) }
+        check_usable(db)?
+        if minidb.store.lsn(db) >= lsn { return }
+        errdefer break_off(db)
+        redo_all(mut db, lsn, changes)?
+    }
+    if is_trim_due(db) { trim(mut db)? }
+}
+
+/// The last commit in the file of a database that is not open.
+pub fn saved_in(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.bytes.load_u64_le(std.sys.Fs.read_exact_at(file, 0, 24)?.view_of(), 12)
+}
+
 /// Makes again the commits that the log has and the data file does not.
 pub fn catch_up(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if lsn(db) > db.log.last() { fail .Corrupt("${db.path} is not from this server; bring it in with CREATE DATABASE ... FROM") }
@@ -256,6 +277,13 @@ pub fn catch_up(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error 
     if log.pending(db.name) is .None { return }
     repeat(mut db, log)?
     save_all(mut db)?
+}
+
+/// The same with a handle that others will also use.
+pub fn catch_up_shared(db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let mine = share(db)?
+    defer close(move mine)
+    catch_up(mut mine)?
 }
 
 /// Makes again what a log has of this database.

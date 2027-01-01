@@ -7,12 +7,14 @@
 /// Alerts are about now, so they are only in memory. They go to the error output when they appear
 /// and when they end, and both are also decisions worth a line.
 ///
-/// Clients read them as the tables `sys_events` and `sys_alerts`, in any database.
+/// Clients read them as the tables `sys_events` and `sys_alerts`, in any database. In a cluster
+/// `sys_nodes` has the nodes, as the leader sees them.
 namespace minidb.status
 
 pub const VERSION: str = "0.2.0"
 pub const EVENTS: str = "sys_events"
 pub const ALERTS: str = "sys_alerts"
+pub const NODES: str = "sys_nodes"
 const LIMIT: u64 = 1_048_576
 
 struct Alert { what: str, since: str, why: str }
@@ -23,6 +25,7 @@ struct State {
     node: u64
     epoch: u64
     alerts: Vec<Alert>
+    nodes: Vec<Vec<minidb.row.Value>>
     /// Lines for the error output.
     unsaid: Vec<str>
 }
@@ -31,7 +34,7 @@ pub linear struct Status { priv state: Shared<Mutex<State>> }
 
 /// The status of the server of a folder, or of none when it is empty.
 pub fn new(folder: str) -> Status {
-    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], unsaid: [] }) }
+    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], nodes: [], unsaid: [] }) }
 }
 
 pub fn Status.share(s: Status) -> Status { Status { state: s.state.share() } }
@@ -51,6 +54,15 @@ fn now() -> str needs { std.sys.Clock } {
 
 /// One line, whatever is in it.
 fn plain(text: str) -> str { text.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+/// Who this node is, for what it writes from now on.
+pub fn Status.set_node(s: Status, node: u64, epoch: u64) { Shared.with_mutex(s.state) { mut t => t.node = node; t.epoch = epoch } }
+
+/// The rows of `sys_nodes`.
+pub fn Status.set_nodes(s: Status, move nodes: Vec<Vec<minidb.row.Value>>) {
+    let rows = move nodes
+    Shared.with_mutex(s.state) { mut t => t.nodes = rows.clone() }
+}
 
 /// Writes down something that happened. A disk that does not take it stops nothing, but it is said.
 pub fn Status.note(s: Status, what: str, why: str) needs { std.sys.Fs, std.sys.Clock } {
@@ -77,6 +89,13 @@ fn append(folder: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError }
     if size + bytes.len() >= LIMIT { std.sys.Fs.rename(path, "$folder/events.1.txt")? }
 }
 
+/// A reason that only has other numbers is the same one.
+fn without_numbers(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if c < '0' || c > '9' { out.push_char(c) } }
+    out
+}
+
 /// Says that `what` is wrong, and why, or with `.None` that it no longer is.
 pub fn Status.alert(s: Status, what: str, why: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
     Shared.with_mutex(s.state) { mut t =>
@@ -87,7 +106,14 @@ pub fn Status.alert(s: Status, what: str, why: Option<str>) needs { std.sys.Fs, 
                 t.unsaid.push("alert ended: $what")
                 t.note("alert ended", what)
             }
-            (.Some(i), .Some(text)) => t.alerts[i].why = text.clone()
+            (.Some(i), .Some(text)) => {
+                let is_other = without_numbers(t.alerts[i].why) != without_numbers(text)
+                t.alerts[i].why = text.clone()
+                if is_other {
+                    t.unsaid.push("alert: $what: $text")
+                    t.note("alert", "$what: $text")
+                }
+            }
             (.None, .Some(text)) => {
                 t.alerts.push(Alert { what: what.clone(), since: now(), why: text.clone() })
                 t.unsaid.push("alert: $what: $text")
@@ -105,10 +131,11 @@ fn text(name: str) -> minidb.sql.Column { minidb.sql.Column { name: name.clone()
 
 fn number(name: str) -> minidb.sql.Column { minidb.sql.Column { name: name.clone(), kind: .Int } }
 
-/// The columns of one of the two tables, or `.None` when it is another.
+/// The columns of one of these tables, or `.None` when it is another.
 pub fn columns(table: str) -> Option<Vec<minidb.sql.Column>> {
     if table == EVENTS { return .Some([text("at"), number("node"), number("epoch"), text("what"), text("why")]) }
     if table == ALERTS { return .Some([text("since"), text("what"), text("why")]) }
+    if table == NODES { return .Some([number("node"), text("address"), text("role"), text("state"), number("behind")]) }
     .None
 }
 
@@ -118,6 +145,8 @@ pub fn Status.rows(s: Status, table: str) -> Vec<Vec<u8>> needs { std.sys.Fs } f
     Shared.with_mutex(s.state) { mut t =>
         if table == ALERTS {
             for a in t.alerts { out.push(minidb.row.encode([.Text(a.since.clone()), .Text(a.what.clone()), .Text(a.why.clone())])) }
+        } else if table == NODES {
+            for n in t.nodes { out.push(minidb.row.encode(n)) }
         } else if !t.folder.is_empty() {
             for name in ["events.1.txt", "events.txt"] { read("${t.folder}/$name", mut out)? }
         }

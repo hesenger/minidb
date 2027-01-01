@@ -60,6 +60,33 @@ func newNode(name, folder, program string) (*Node, error) {
 
 func (n *Node) addr() string { return "127.0.0.1:" + strconv.Itoa(n.port) }
 
+func (n *Node) dsn() string { return "postgres://lab@" + n.addr() + "/main?sslmode=disable" }
+
+// leadAlone makes the files of a node those of a cluster with no one else.
+func (n *Node) leadAlone() error {
+	file := filepath.Join(n.folder, "cluster.txt")
+	text, err := os.ReadFile(file)
+	if err != nil {
+		// It was never in one.
+		return nil
+	}
+	number := strconv.Itoa(n.number())
+	var out strings.Builder
+	for line := range strings.Lines(string(text)) {
+		switch word, _, _ := strings.Cut(line, " "); word {
+		case "member":
+		case "leader":
+			out.WriteString("leader " + number + "\n")
+		case "address":
+			out.WriteString("address 127.0.0.1:0\n")
+		default:
+			out.WriteString(line)
+		}
+	}
+	out.WriteString("member " + number + " x 127.0.0.1:1 in-sync\n")
+	return os.WriteFile(file, []byte(out.String()), 0o600)
+}
+
 func (n *Node) state() string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -72,14 +99,46 @@ func (n *Node) state() string {
 	return "running"
 }
 
-// Start runs the server and waits until it listens.
-func (n *Node) Start() error {
+// Token is what another node needs to join this one. The first time it makes the cluster.
+func (n *Node) Token() (string, error) {
+	args := []string{n.folder, "--token"}
+	if n.number() == 0 {
+		port, err := freePort()
+		if err != nil {
+			return "", err
+		}
+		args = append(args, "127.0.0.1:"+strconv.Itoa(port))
+	}
+	out, err := exec.Command(n.program, args...).CombinedOutput()
+	if err != nil {
+		return "", errors.New(strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// number is which node of the cluster this is, or 0 when it is not in one yet.
+func (n *Node) number() int {
+	text, _ := os.ReadFile(filepath.Join(n.folder, "cluster.txt"))
+	for line := range strings.Lines(string(text)) {
+		if word, ok := strings.CutPrefix(line, "node "); ok {
+			i, _ := strconv.Atoi(strings.TrimSpace(word))
+			return i
+		}
+	}
+	return 0
+}
+
+// Start runs the server and waits until it listens. A token makes it join a cluster.
+func (n *Node) Start(token string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.cmd != nil {
 		return fmt.Errorf("%s is already running", n.Name)
 	}
 	cmd := exec.Command(n.program, n.folder, strconv.Itoa(n.port))
+	if token != "" {
+		cmd.Env = append(os.Environ(), "MINIDB_JOIN="+token)
+	}
 	errs, err := cmd.StderrPipe()
 	if err != nil {
 		return err
@@ -236,11 +295,16 @@ type NodeView struct {
 	Said    string  `json:"said"`
 	// Alerts is what the server says is wrong or missing.
 	Alerts []string `json:"alerts"`
+	// Number, Role, Copy and Behind are its place in the cluster, as the leader sees it.
+	Number int    `json:"number"`
+	Role   string `json:"role"`
+	Copy   string `json:"copy"`
+	Behind int64  `json:"behind"`
 	killed bool
 }
 
 func (n *Node) view() NodeView {
-	v := NodeView{Name: n.Name, State: n.state(), Address: n.addr(), Program: filepath.Base(n.program)}
+	v := NodeView{Name: n.Name, State: n.state(), Address: n.addr(), Program: filepath.Base(n.program), Number: n.number()}
 	n.mu.Lock()
 	v.Said, v.killed = n.said, n.killed
 	for _, what := range slices.Sorted(maps.Keys(n.alerts)) {

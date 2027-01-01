@@ -1,0 +1,102 @@
+namespace minidb.databases.tests
+
+fn io(e: minidb.store.Error) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: match e { .Corrupt(m) | .Sql(m) => m.clone(), _ => "minidb" } } }
+
+/// Runs statements in one database.
+fn say(d: minidb.databases.Databases, name: str, texts: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+    let p = d.enter(name)?
+    defer d.leave(p)
+    let db = d.handle(p)?
+    defer minidb.store.close(move db)
+    for t in texts {
+        let rest = if t.len() > 1 { t[1..t.len()].clone() } else { "" }
+        if t.starts_with("+") { d.create(p, mut db, rest, .None)? } else if t.starts_with("-") { d.drop(p, mut db, rest)? } else { let _ = minidb.exec(mut db, minidb.sql.parse(t)?)? }
+    }
+}
+
+/// The leader: databases that come, go and come again with other things in them.
+fn lead() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+    let d = minidb.databases.open("/a", 1_048_576, .Alone)?
+    defer d.close()
+    d.ready()?
+    say(d, "main", ["+x", "+gone", "CREATE TABLE m (id INT PRIMARY KEY)", "INSERT INTO m VALUES (1)"])?
+    say(d, "x", ["CREATE TABLE t (id INT)", "INSERT INTO t VALUES (1), (2)"])?
+    say(d, "main", ["-x", "-gone", "+x"])?
+    say(d, "x", ["CREATE TABLE u (id INT)", "INSERT INTO u VALUES (3)"])?
+    say(d, "main", ["INSERT INTO m VALUES (2)"])?
+}
+
+/// The follower takes what it lacks, up to `most` records at each time, and does it.
+fn follow(most: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    let from = minidb.wal.open("/a/log")?
+    defer from.close()
+    let d = minidb.databases.open("/b", 1_048_576, .Follows)?
+    defer d.close()
+    let reader = minidb.wal.read_from("", d.log.first())
+    while d.log.last() < from.last() {
+        let feed = minidb.wal.feed_from(d.log.last() + 1)
+        let .Some(batch) = from.read(mut feed, true)? else { return }
+        let end: u64 = 0
+        for _ in 0..most { if end < batch.bytes.len() { end += 40 + std.bytes.load_u64_le(batch.bytes.view_of(), end + 32) } }
+        d.log.flush(d.log.take(batch.bytes.view_range(0, end))?)?
+        d.log.confirm_to(d.log.durable())
+        d.follow(mut reader)?
+    }
+    d.log.confirm_to(d.log.durable())
+    d.follow(mut reader)?
+}
+
+/// What the follower has when it leads.
+fn found() -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        follow(100)?
+        let d = minidb.databases.open("/b", 1_048_576, .Leads)?
+        defer d.close()
+        d.log.set_followers([])
+        let reader = minidb.wal.read_from("", d.log.first())
+        d.follow(mut reader)?
+        d.ready()?
+        "${ids(d, "main", "m")?} ${ids(d, "x", "u")?} ${ids(d, "main", "sys_databases")?} ${std.sys.Fs.exists("/b/gone.db")?}"
+    } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
+}
+
+fn ids(d: minidb.databases.Databases, name: str, table: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+    let p = d.enter(name)?
+    defer d.leave(p)
+    let db = d.handle(p)?
+    defer minidb.store.close(move db)
+    let rows = minidb.select(db, minidb.sql.parse("SELECT COUNT(*) FROM $table")?)?
+    defer rows.close()
+    let out = ""
+    while rows.next(db)? is .Some(values) { out.push("${table}:${if values[0] is .Int(n) { n } else { -1 }}") }
+    out
+}
+
+const WHOLE: str = "m:2 u:1 sys_databases:1 false"
+
+test "a follower makes the same databases" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        lead()?
+        follow(3)?
+        assert found() == WHOLE
+        // Going over it again changes nothing.
+        assert found() == WHOLE
+    }
+}
+
+/// Power loss at any point of that, and then it goes on.
+priv layer FollowCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        try { lead()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, minidb.databases.Refused { msg, .. } => fail std.sys.IoError { path: move msg, kind: .Invalid }, e => fail io(e) }
+    }
+    fn run() fails { std.sys.IoError } { try { follow(2)? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) } }
+    fn verify() -> bool fails { std.sys.IoError } { found() == WHOLE }
+}
+
+test "a follower that loses power at any moment goes on from there" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, FollowCut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+    assert sweep.edges() > 30
+}

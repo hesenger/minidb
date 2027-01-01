@@ -39,6 +39,19 @@ Every database has two more tables to read:
 
 There are no backups yet, so there is always one alert that says so.
 
+## Two machines
+
+A second server can keep a copy of everything. A commit then answers when it is on both disks.
+
+```sh
+./minidb data --token                    # on the first, also while it runs: shows a token
+MINIDB_JOIN=TOKEN ./minidb data          # on the second, in an empty folder
+```
+
+The token is a secret: it has the key that the nodes use to know each other and to encrypt what they send. From then on `./minidb data` is enough on both. Clients use the first one. When the second fails, the first goes on alone after some seconds and says so, and the second catches up when it is back.
+
+This is not finished: when the first one fails, the second does not take its place yet. `sys_nodes` has the nodes as the first one sees them. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
+
 ## SQL
 
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
@@ -54,7 +67,7 @@ Not there yet: indexes, `ALTER TABLE`, users.
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
 - `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
-- `link.blood`: the encrypted connection between two nodes of a cluster, which nothing uses yet
+- `cluster.blood`, `link.blood`: the nodes that keep the same databases, and the encrypted connection between them
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
@@ -89,9 +102,9 @@ All data in the tests is made up when they run.
 cd lab && go run .    # http://127.0.0.1:7070
 ```
 
-A page to watch real servers on this machine and make them fail: kill, pause, start, more or fewer clients. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
+A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
 
-The way to several nodes is in [CLUSTER.md](CLUSTER.md).
+It also opens what a node has on its disk as if the others were gone, and looks for every confirmed transfer in it.
 
 ## License
 

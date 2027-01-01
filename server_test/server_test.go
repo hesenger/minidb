@@ -35,9 +35,9 @@ type server struct {
 	said         *said
 }
 
-func start(t *testing.T, folder string) *server {
+func start(t *testing.T, folder string, args ...string) *server {
 	t.Helper()
-	cmd := exec.Command("../minidb", folder, "0")
+	cmd := exec.Command("../minidb", append([]string{folder, "0"}, args...)...)
 	errs, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
