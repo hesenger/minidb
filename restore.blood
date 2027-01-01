@@ -70,7 +70,7 @@ fn Source.pieces(s: Source, history: str) -> Vec<minidb.backup.Piece> needs { st
 /// A piece of the log as it was written, with everything its name says.
 fn Source.piece(s: Source, history: str, p: minidb.backup.Piece) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let name = "$history/log/${p.name()}"
-    let bytes = minidb.backup.fetch(s.place, s.key, name)?
+    let bytes = minidb.backup.fetch(s.place, s.key, name, minidb.backup.LARGEST)?
     let now = p.before
     let at: u64 = 0
     while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
@@ -195,8 +195,8 @@ fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str
             let _ = std.sys.Fs.read_at(file, at, len, mut here)?
             done += len
             if here.len() == len && minidb.seal.hex(s.key.sum(here.view_of())) == d.parts[i] { continue }
-            let part = minidb.backup.fetch(s.place, s.key, name)?
-            if part.len() != len { fail minidb.vault.Error.Damaged("$name does not have the size that it should") }
+            let part = minidb.backup.fetch(s.place, s.key, name, minidb.backup.PART)?
+            if part.len() != len || minidb.seal.hex(s.key.sum(part.view_of())) != d.parts[i] { fail minidb.vault.Error.Damaged("$name does not have what its name says") }
             let _ = std.sys.Fs.write_at(file, at, part.view_of())?
             if clock() > said + QUIET { said = clock(); std.sys.Stdio.eprintln("${done / 1_048_576} of ${total / 1_048_576} MB") }
         }
@@ -347,6 +347,8 @@ fn finish(folder: str, place: str) -> str needs { std.sys.Fs, std.sys.Clock } fa
             log.begin(entry + 1)?
         }
         for e in std.sys.Fs.list(data)? { if e.name.ends_with(".db") || e.name.ends_with(".idx") { std.sys.Fs.rename("$data/${e.name}", "$folder/${e.name}")? } }
+        // What happened while restoring, such as the indexes that were made and how long it took.
+        if std.sys.Fs.exists("$data/events.txt")? { std.sys.Fs.rename("$data/events.txt", "$folder/events.txt")? }
         sync_folder(folder)?
         std.sys.Fs.rename("$data/log", "$folder/log")?
         sync_folder(folder)?

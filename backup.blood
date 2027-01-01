@@ -22,6 +22,10 @@ const FORMAT: u64 = 1
 /// Pages in each file of a full backup, and bytes of the log in each piece, unless one entry has more.
 pub const PART: u64 = 8 * 1_048_576
 const PIECE: u64 = 16 * 1_048_576
+/// How large the other files can be when they are read: a piece with an entry of a large transaction,
+/// and what a full backup has.
+pub const LARGEST: u64 = 4 * 1_073_741_824
+const LIST: u64 = 256 * 1_048_576
 /// How long until the log goes again, in seconds, when there is less than a piece of it.
 const EVERY: u64 = 60
 /// When there is a new full backup: after so many seconds, or when the log since the last one is
@@ -193,12 +197,12 @@ pub fn read_full(name: str, text: str) -> Option<Full> {
     .Some(f)
 }
 
-/// A file as it was before it was sealed.
-pub fn fetch(place: minidb.vault.Place, key: minidb.seal.Key, name: str) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+/// A file as it was before it was sealed, with `most` bytes at most.
+pub fn fetch(place: minidb.vault.Place, key: minidb.seal.Key, name: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     // Once more, in case it was only damaged on the way.
     for _ in 0..2 {
         let .Some(sealed) = place.get(name)? else { fail minidb.vault.Error.Damaged("$name is missing") }
-        if key.open(name, sealed.view_of()) is .Some(plain) { return plain.clone() }
+        if key.open(name, sealed.view_of(), most) is .Some(plain) { return plain.clone() }
     }
     fail minidb.vault.Error.Damaged("$name is damaged")
 }
@@ -206,7 +210,7 @@ pub fn fetch(place: minidb.vault.Place, key: minidb.seal.Key, name: str) -> std.
 /// Reads a full backup, which has to be as it was written.
 pub fn get_full(place: minidb.vault.Place, key: minidb.seal.Key, history: str, name: str) -> Full needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let path = "$history/full/$name"
-    let plain = fetch(place, key, path)?
+    let plain = fetch(place, key, path, LIST)?
     read_full(name, plain.to_str() ?? "") ?? fail minidb.vault.Error.Damaged("$path is of a version that this one does not know")
 }
 

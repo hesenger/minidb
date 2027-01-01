@@ -260,6 +260,9 @@ pub fn Databases.end_alone(d: Databases) needs { std.sys.Fs, std.sys.Clock } fai
     let known = d.listed()?
     d.registry.with { mut r => r.known = known.clone() }
     for name in known { if !std.sys.Fs.exists(d.path(name))? { fail .Corrupt("the file of database $name is missing") } }
+    // The ones that the log did not touch are opened too. That makes their indexes now, and not when the
+    // first client comes.
+    for name in known { d.registry.with { mut r => if !r.names.contains(name) { let _ = d.take_slot(mut r, name)? } } }
     d.save()
     for name in d.log.unsaved() { if name == MAIN || known.contains(name) { fail .Corrupt("database $name could not be saved") } }
     for e in std.sys.Fs.list(d.folder)? {
@@ -450,7 +453,7 @@ fn Databases.start(d: Databases, mut r: Registry, slot: u64, name: str) needs { 
         e => { d.status.alert(what, .Some("it could not be opened")); fail e }
     }
     d.status.alert(what, .None)
-    let why = d.slots[slot].with { mut held => if held is .Some(db) { db.rebuilt.clone() } else { "" } }
+    let why = d.slots[slot].with { mut held => if held is .Some(db) { if db.rebuilt.is_empty() { "" } else { "${db.rebuilt}, in ${db.rebuilt_in} ms" } } else { "" } }
     if !why.is_empty() { d.status.note("indexes made again", "$name: $why") }
 }
 

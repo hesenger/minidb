@@ -5,6 +5,7 @@
 //	go run . compare_sqlite [SECONDS] [SEED]  # random queries
 //	go run . shop [SCALE]                     # reports on a small shop with made-up data
 //	go run . indexes [ROWS]                   # what an index gives and costs, 500000 rows by default
+//	go run . backup [MEGABYTES]               # what the backups cost to commits, their size, and a restore
 //	go run . cluster [MEGABYTES]              # two nodes: commits, joining, and how long changes stop them
 //	go run . compare_pages NEW_FOLDER         # pages of 4, 8 and 16 KB
 //
@@ -274,6 +275,7 @@ const usage = `usage: go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sq
        go run . [-minidb PROGRAM] shop [SCALE]
        go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sqlite] indexes [ROWS]
        go run . [-minidb PROGRAM] [-seconds N] cluster [MEGABYTES]
+       go run . [-minidb PROGRAM] [-seconds N] backup [MEGABYTES]
        go run . compare_pages NEW_FOLDER
 `
 
@@ -325,6 +327,14 @@ func main() {
 		}
 		// With less the log still has everything, and the node would join without a copy.
 		cluster(*program, max(megabytes, 120))
+	case command == "backup" && flag.NArg() <= 2:
+		megabytes := 300
+		if flag.NArg() == 2 {
+			var err error
+			megabytes, err = strconv.Atoi(flag.Arg(1))
+			check(err)
+		}
+		backup(*program, max(megabytes, 10))
 	case command == "compare_pages" && flag.NArg() == 2:
 		comparePages(flag.Arg(1))
 	case command == "":

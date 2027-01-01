@@ -75,6 +75,8 @@ pub linear struct Db {
     priv index: Option<std.os.Fd>
     /// Why the index file was made again when opening, or empty.
     pub rebuilt: str
+    /// How long that took, in milliseconds.
+    pub rebuilt_in: u64
     priv log: minidb.wal.Log
     pub status: minidb.status.Status
     /// The pages of the databases of a server are together.
@@ -210,7 +212,7 @@ fn handle(
     move common: Shared<Mutex<Common>>, move turn: Shared<minidb.queue.Queue>, move locks: minidb.locks.Locks,
 ) -> Db {
     Db {
-        path: path.clone(), name: name.clone(), data: move data, index: move index, rebuilt: "", log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
+        path: path.clone(), name: name.clone(), data: move data, index: move index, rebuilt: "", rebuilt_in: 0, log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
         tx: minidb.tx.new(), at: minidb.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None, tables_of: Map.new(),
     }
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -124,6 +125,9 @@ func TestRestoreGivesTheNextFull(t *testing.T) {
 	}
 	alerts(t, s.on(t, "main"), "backup")
 	happened(t, from, "\trestored\t")
+	if !regexp.MustCompile(`\tindexes made again\tx: .*, in \d+ ms\n`).MatchString(events(t, from)) {
+		t.Errorf("nothing about the indexes:\n%s", events(t, from))
+	}
 	before := histories(t, place)
 	if out, err := exec.Command("../minidb", from, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
 		t.Fatalf("%s", out)

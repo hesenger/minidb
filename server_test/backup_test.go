@@ -22,6 +22,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // This file reads the backups without minidb, as the comments in seal.blood and backup.blood say
@@ -57,13 +59,32 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const magic = "minidb backup 1\n"
-	key, _ := hkdf.Expand(sha256.New, []byte(k.seal), "file "+name, 32)
+	const magic, header = "minidb backup 2\n", 41
+	if len(sealed) < header+16 || string(sealed[:len(magic)]) != magic {
+		t.Fatalf("%s is not of a backup", name)
+	}
+	key, _ := hkdf.Expand(sha256.New, []byte(k.seal), "file "+name+" "+hex.EncodeToString(sealed[:header]), 32)
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
-	plain, err := gcm.Open(nil, make([]byte, 12), sealed[len(magic):], []byte(magic))
-	if err != nil || string(sealed[:len(magic)]) != magic {
+	plain, err := gcm.Open(nil, make([]byte, 12), sealed[header:], sealed[:header])
+	if err != nil {
 		t.Fatalf("%s does not open: %v", name, err)
+	}
+	if k.sum(plain) != string(sealed[25:header]) {
+		t.Fatalf("%s has another checksum", name)
+	}
+	if sealed[16] == 1 {
+		d, err := zstd.NewReader(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if plain, err = d.DecodeAll(plain, nil); err != nil {
+			t.Fatalf("%s does not unpack: %v", name, err)
+		}
+	}
+	if uint64(len(plain)) != binary.LittleEndian.Uint64(sealed[17:]) {
+		t.Fatalf("%s has another size", name)
 	}
 	return plain
 }

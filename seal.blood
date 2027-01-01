@@ -1,19 +1,28 @@
 /// The key of the backups, and what it does: no one without it can read, make or change a file of a
 /// backup, nor put one in the place of another.
 ///
-/// Each file is sealed with AES-256-GCM and a key of its own, which comes out of the key of the
-/// backups and the whole name of the file. The name has a checksum of what is in the file, that only
-/// who has the key can make. So a name never has two contents, no number has to be remembered, and a
-/// file that was cut, changed or renamed does not open.
+/// Each file is packed, because what is encrypted does not get smaller any more, and then sealed with
+/// AES-256-GCM and a key of its own. That key comes out of the key of the backups, the whole name of the
+/// file, and its first bytes, which have a checksum of what is sealed that only who has the key can
+/// make. So a key never seals two things, also when another version packs the same in another way, no
+/// number has to be remembered, and a file that was cut, changed or renamed does not open.
+///
+/// The first bytes: `"minidb backup 2\n"[how u8][size u64][checksum of what is sealed 16]`. `how` is 0
+/// for as it is and 1 for zstd, and `size` is what comes out. The first version had only its name, and
+/// sealed everything as it is.
 ///
 /// The log goes in pieces, and each entry has a mark that comes from its bytes and the mark of the one
 /// before. So the mark at the end of a piece says everything that happened until there, however it was
 /// cut in pieces, and two logs that once differed never have the same mark again.
 namespace minidb.seal
 
-const MAGIC: str = "minidb backup 1\n"
-/// How much longer a sealed file is.
-pub const MORE: u64 = 32
+const FIRST: str = "minidb backup 1\n"
+const MAGIC: str = "minidb backup 2\n"
+const HEADER: u64 = 41
+/// How much longer a sealed file is, at most.
+pub const MORE: u64 = HEADER + 16
+const AS_IT_IS: u8 = 0
+const ZSTD: u8 = 1
 
 /// What the log says up to an entry.
 @derive(Copy, Eq)
@@ -65,25 +74,49 @@ pub fn Key.next(k: Key, mark: [u8; 16], record: [u8]) -> [u8; 16] {
     short(m.finish())
 }
 
-fn Key.of_file(k: Key, name: str) -> Vec<u8> {
-    std.crypto.hkdf_sha256_expand(k.seal.view_of(), std.bytes.of_str("file $name").view_of(), 32) catch { _ => Vec.filled(32, 0u8) }
+fn Key.of_file(k: Key, what: str) -> Vec<u8> {
+    std.crypto.hkdf_sha256_expand(k.seal.view_of(), std.bytes.of_str(what).view_of(), 32) catch { _ => Vec.filled(32, 0u8) }
 }
 
 const NO_NUMBER: [u8; 12] = [0; 12]
 
+/// The same in fewer bytes, or empty when it would not be smaller, or would not come back the same.
+fn packed(plain: [u8]) -> Vec<u8> {
+    let small = std.compress.zstd.compress(plain)
+    if small.len() >= plain.len { return [] }
+    // A mistake here would only be seen when the backup is needed.
+    let again = std.compress.zstd.decompress(small.view_of(), plain.len) catch { _ => return [] }
+    if again.view_of() == plain { small } else { [] }
+}
+
 /// What goes to the file `name`.
 pub fn Key.close(k: Key, name: str, plain: [u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(plain.len + MORE)
+    let small = packed(plain)
+    let body = if small.is_empty() { plain } else { small.view_of() }
+    let out = std.bytes.Bytes.with_capacity(body.len + MORE)
     out.push_str(MAGIC)
+    out.push_byte(if small.is_empty() { AS_IT_IS } else { ZSTD })
+    out.push_u64_le(plain.len)
+    out.push_bytes(k.sum(body))
+    let header = out.view_of().to_vec()
     // It only fails with many gigabytes.
-    std.crypto.aes_gcm_seal(k.of_file(name).view_of(), NO_NUMBER, std.bytes.of_str(MAGIC).view_of(), plain, mut out) catch { _ => out.clear() }
+    std.crypto.aes_gcm_seal(k.of_file("file $name ${std.text.to_hex(header.clone())}").view_of(), NO_NUMBER, header.view_of(), body, mut out) catch { _ => out.clear() }
     out
 }
 
-/// What is in the file `name`, or nothing when it is not as it was written.
-pub fn Key.open(k: Key, name: str, sealed: [u8]) -> Option<std.bytes.Bytes> {
-    if sealed.len < MORE || sealed[0..MAGIC.len()] != std.bytes.of_str(MAGIC).view_of() { return .None }
+/// What is in the file `name`, or nothing when it is not as it was written, or has more than `most`.
+pub fn Key.open(k: Key, name: str, sealed: [u8], most: u64) -> Option<std.bytes.Bytes> {
     let out = std.bytes.Bytes.with_capacity(sealed.len)
-    std.crypto.aes_gcm_open(k.of_file(name).view_of(), NO_NUMBER, std.bytes.of_str(MAGIC).view_of(), sealed[MAGIC.len()..sealed.len], mut out) catch { _ => return .None }
-    .Some(move out)
+    if sealed.len >= FIRST.len() + 16 && sealed[0..FIRST.len()] == std.bytes.of_str(FIRST).view_of() {
+        std.crypto.aes_gcm_open(k.of_file("file $name").view_of(), NO_NUMBER, sealed[0..FIRST.len()], sealed[FIRST.len()..sealed.len], mut out) catch { _ => return .None }
+        return if out.len() <= most { .Some(move out) } else { .None }
+    }
+    if sealed.len < MORE || sealed[0..MAGIC.len()] != std.bytes.of_str(MAGIC).view_of() { return .None }
+    let header = sealed[0..HEADER]
+    std.crypto.aes_gcm_open(k.of_file("file $name ${std.text.to_hex(header.to_vec())}").view_of(), NO_NUMBER, header, sealed[HEADER..sealed.len], mut out) catch { _ => return .None }
+    // From here on it is what someone with the key wrote. It still takes no more room than it may.
+    let size = std.bytes.load_u64_le(header, 17)
+    if size > most { return .None }
+    if header[16] == ZSTD { out = std.bytes.Bytes.from_vec(std.compress.zstd.decompress(out.view_of(), size) catch { _ => return .None }) } else if header[16] != AS_IT_IS { return .None }
+    if out.len() == size { .Some(move out) } else { .None }
 }

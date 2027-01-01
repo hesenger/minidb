@@ -8,21 +8,50 @@ test "a sealed file opens only whole, with its name and its key" {
     let text = std.bytes.of_str("what is in it, which is not short")
     let sealed = k.close("h/data/1/a", text.view_of())
     assert sealed.len() == text.len() + minidb.seal.MORE
-    assert k.open("h/data/1/a", sealed.view_of()) is .Some(p) && p.view_of() == text.view_of()
-    assert k.open("h/data/1/b", sealed.view_of()) is .None
-    assert k.open("g/data/1/a", sealed.view_of()) is .None
-    assert other.open("h/data/1/a", sealed.view_of()) is .None
+    assert k.open("h/data/1/a", sealed.view_of(), 1000) is .Some(p) && p.view_of() == text.view_of()
+    assert k.open("h/data/1/b", sealed.view_of(), 1000) is .None
+    assert k.open("g/data/1/a", sealed.view_of(), 1000) is .None
+    assert other.open("h/data/1/a", sealed.view_of(), 1000) is .None
     assert k.id != other.id && !KEY.contains(k.id)
     let opened: u64 = 0
     for i in 0..sealed.len() {
-        if k.open("h/data/1/a", sealed.view_range(0, i)) is .Some(_) { opened += 1 }
+        if k.open("h/data/1/a", sealed.view_range(0, i), 1000) is .Some(_) { opened += 1 }
         let changed = std.bytes.Bytes.from_vec(sealed.view_range(0, i).to_vec())
         changed.push_byte(sealed.byte(i) ^ 1)
         changed.push_bytes(sealed.view_range(i + 1, sealed.len()))
-        if k.open("h/data/1/a", changed.view_of()) is .Some(_) { opened += 1 }
+        if k.open("h/data/1/a", changed.view_of(), 1000) is .Some(_) { opened += 1 }
     }
     assert opened == 0
     for bad in ["", "abc", KEY[0..62].clone(), "${KEY}00", "x${KEY[1..64]}"] { assert minidb.seal.key_of(bad) is .None }
+}
+
+fn of(seed: u64, size: u64, kinds: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(size)
+    let x = seed * 2 + 1
+    while out.len() < size {
+        x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+        // Some that repeats, as pages do, and some that does not.
+        if kinds > 0 && (x >> 12) % kinds > 0 { out.push_str("aaaaaaaa 1234 something of some bytes") } else { out.push_u32_le(x.to_u32()) }
+    }
+    out.truncate(size)
+    out
+}
+
+test "what is packed comes back the same, and never larger than it may be" {
+    let .Some(k) = minidb.seal.key_of(KEY) else { assert false; return }
+    let wrong: u64 = 0
+    for size in [0u64, 1, 15, 4096, 131_071, 131_072, 131_073, 1_000_000, 9_000_000] {
+        for kinds in [0u64, 2, 9] {
+            let plain = of(size + kinds, size, kinds)
+            let sealed = k.close("a", plain.view_of())
+            if sealed.len() > size + minidb.seal.MORE { wrong += 1 }
+            if kinds == 9 && size > 4000 && sealed.len() > size / 3 { wrong += 1 }
+            let same = if k.open("a", sealed.view_of(), size) is .Some(p) { p.view_of() == plain.view_of() } else { false }
+            if !same { wrong += 1 }
+            if size > 0 { if k.open("a", sealed.view_of(), size - 1) is .Some(_) { wrong += 1 } }
+        }
+    }
+    assert wrong == 0
 }
 
 test "the marks tell the order, and not how the log was cut" {
