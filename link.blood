@@ -1,0 +1,227 @@
+/// A connection between two nodes of a cluster, where each proves that it has the shared key and
+/// everything after that is encrypted.
+///
+/// Each side sends 16 bytes that say what this is and 32 random ones. Two keys come out of those
+/// and the shared key, one for each direction, so what was recorded from another connection is
+/// of no use in this one. Whoever lacks the shared key cannot make, read or change a message.
+///
+/// Who copies the key can read what was recorded before, too: the key is as secret as the data.
+///
+/// Message: `[size u32]` and the sealed `[kind u8][body]`. The number of the message is part of the
+/// seal, so none can be lost, repeated or moved. The first one each way is the hello.
+namespace minidb.link
+
+const START: str = "minidb link 1\n\0\0"
+const NONCE: u64 = 32
+const TAG: u64 = 16
+/// The versions of the messages this program understands.
+pub const LOWEST: u64 = 1
+pub const HIGHEST: u64 = 1
+/// The largest message from someone who proved nothing yet, and from a node.
+const SMALL: u64 = 4096
+const LARGE: u64 = 268_435_456
+
+/// Kinds of message. The body of a refusal is the reason.
+const HELLO: u64 = 1
+const REFUSED: u64 = 2
+/// The first one free for what uses the link.
+pub const OTHERS: u64 = 16
+
+pub enum Error {
+    /// The other side left, or the network failed.
+    Gone(str)
+    Timeout
+    /// It is not a node of this cluster, or cannot work with this one.
+    Refused(str)
+}
+
+/// What each side says of itself. Later versions may add fields at the end.
+pub struct Hello { pub cluster: str, pub node: u64, pub program: str, pub lowest: u64, pub highest: u64 }
+
+pub linear struct Link {
+    priv sock: std.os.Fd
+    priv poller: std.sys.Poller
+    priv writing: bool
+    priv input: std.bytes.Bytes
+    priv send_key: [u8; 32]
+    priv open_key: [u8; 32]
+    priv sent: u64
+    priv opened: u64
+    /// Who is on the other side, and the version both understand.
+    pub peer: Hello
+    pub version: u64
+}
+
+pub struct Message { pub kind: u64, pub body: std.bytes.Bytes }
+
+fn failed(e: std.sys.IoError) -> Error { .Gone("${e.kind}") }
+
+/// Who calls. `seconds` is for all of it. Takes the socket, also when it fails.
+pub fn call(move sock: std.os.Fd, key: [u8], me: Hello, seconds: u64) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    meet(move sock, key, me, seconds, true)?
+}
+
+/// Who is called.
+pub fn answer(move sock: std.os.Fd, key: [u8], me: Hello, seconds: u64) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    meet(move sock, key, me, seconds, false)?
+}
+
+fn meet(move sock: std.os.Fd, key: [u8], me: Hello, seconds: u64, calls: bool) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let until = in_time(seconds * 1000)
+    let poller = std.sys.Poll.open() catch { e => { std.sys.Net.close_quiet(move sock); fail failed(e) } }
+    let l = Link {
+        sock: move sock, poller: move poller, writing: false, input: std.bytes.Bytes.new(), send_key: [0; 32], open_key: [0; 32], sent: 0, opened: 0,
+        peer: Hello { cluster: "", node: 0, program: "", lowest: 0, highest: 0 }, version: 0,
+    }
+    errdefer l.close()
+    try {
+        std.sys.Net.set_nonblocking(l.sock, true)?
+        std.sys.Poll.register(mut l.poller, l.sock.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch { e => fail failed(e) }
+    let mine = std.sys.Random.bytes(NONCE) catch { _ => fail Error.Gone("no random numbers") }
+    let first = std.bytes.Bytes.new()
+    first.push_str(START)
+    first.push_bytes(mine.view_of())
+    l.write(first.view_of(), until)?
+    while l.input.len() < START.len() + NONCE {
+        l.fill(until)?
+        let seen = std.num.min(l.input.len(), START.len())
+        if l.input.view_range(0, seen) != std.bytes.of_str(START).view_of()[0..seen] { fail .Refused("it is not a node that this version understands") }
+    }
+    let theirs = l.input.view_range(START.len(), START.len() + NONCE).to_vec()
+    l.input.consume(START.len() + NONCE)
+    let salt = std.bytes.Bytes.new()
+    salt.push_bytes(if calls { mine.view_of() } else { theirs.view_of() })
+    salt.push_bytes(if calls { theirs.view_of() } else { mine.view_of() })
+    let root = std.crypto.hkdf_sha256_extract(salt.view_of(), key)
+    let keys = std.crypto.hkdf_sha256_expand(root, std.bytes.of_str("minidb link 1").view_of(), 64) catch { _ => fail Error.Gone("no keys") }
+    l.send_key = key_at(keys, if calls { 0 } else { 32 })
+    l.open_key = key_at(keys, if calls { 32 } else { 0 })
+
+    let hello = std.bytes.Bytes.new()
+    hello.push_u32_le(me.lowest.to_u32())
+    hello.push_u32_le(me.highest.to_u32())
+    hello.push_u64_le(me.node)
+    push_text(mut hello, me.cluster)
+    push_text(mut hello, me.program)
+    l.send_by(HELLO, hello.view_of(), until)?
+    let m = l.receive_by(SMALL, until)?
+    if m.kind != HELLO { fail .Refused("it did not say who it is") }
+    l.peer = read_hello(m.body.view_of()) ?? fail Error.Refused("its hello makes no sense")
+    l.version = std.num.min(me.highest, l.peer.highest)
+    let wrong = if l.peer.cluster != me.cluster { "it is of another cluster" }
+        else if l.peer.node == me.node { "it has the number of this node, ${me.node}" }
+        else if l.version < std.num.max(me.lowest, l.peer.lowest) { "versions ${l.peer.lowest} to ${l.peer.highest} of the messages, and this node understands ${me.lowest} to ${me.highest}" }
+        else { "" }
+    if !wrong.is_empty() { fail .Refused(wrong) }
+    l
+}
+
+fn key_at(keys: Vec<u8>, from: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = keys[from + i] }
+    out
+}
+
+pub fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+/// The text at `at`, and where what follows it begins.
+pub fn text_at(b: [u8], at: u64) -> Option<(str, u64)> {
+    if at + 4 > b.len { return .None }
+    let end = at + 4 + std.bytes.load_u32_le(b, at).to_u64()
+    if end > b.len { return .None }
+    let text = std.bytes.Bytes.from_vec(b[at + 4..end].to_vec()).to_str() ?? return .None
+    .Some((move text, end))
+}
+
+fn read_hello(b: [u8]) -> Option<Hello> {
+    if b.len < 16 { return .None }
+    let .Some((cluster, at)) = text_at(b, 16) else { return .None }
+    let .Some((program, _)) = text_at(b, at) else { return .None }
+    .Some(Hello { cluster, program, node: std.bytes.load_u64_le(b, 8), lowest: std.bytes.load_u32_le(b, 0).to_u64(), highest: std.bytes.load_u32_le(b, 4).to_u64() })
+}
+
+pub fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { sock, poller, .. } = move l
+    std.sys.Poll.close(mut poller) catch { _ => {} }
+    std.sys.Net.close_quiet(move sock)
+}
+
+/// A moment so many milliseconds from now.
+fn in_time(ms: u64) -> u64 { std.perf.now_ns() + ms * 1_000_000 }
+
+/// Waits until the socket can be read, or written.
+fn Link.wait(mut l: Link, writing: bool, until: u64) needs { std.sys.Poll } fails { Error } {
+    try {
+        if l.writing != writing {
+            std.sys.Poll.modify(mut l.poller, l.sock.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(if writing { .Writable } else { .Readable }))?
+            l.writing = writing
+        }
+        let now = std.perf.now_ns()
+        if now >= until { fail Error.Timeout }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut l.poller, mut events, .Some(until - now))?
+    } catch { std.sys.IoError { path, kind } => fail failed(std.sys.IoError { path, kind }), Error.Timeout => fail Error.Timeout, Error.Gone(m) => fail Error.Gone(move m), Error.Refused(m) => fail Error.Refused(move m) }
+}
+
+/// Reads what has arrived, waiting for at least one byte.
+fn Link.fill(mut l: Link, until: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        let n: Option<u64> = try { .Some(std.sys.Net.recv_upto(l.sock, mut l.input, 1_048_576)?) } catch { e => if e.kind is .WouldBlock { .None } else { fail failed(e) } }
+        if n is .Some(got) { if got == 0 { fail .Gone("it closed the connection") }; return }
+        l.wait(false, until)?
+    }
+}
+
+fn Link.write(mut l: Link, bytes: [u8], until: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let n: Option<u64> = try { .Some(std.sys.Net.send_vectored2(l.sock, bytes[at..], "")?) } catch { e => if e.kind is .WouldBlock { .None } else { fail failed(e) } }
+        if n is .Some(went) { at += went } else { l.wait(true, until)? }
+    }
+}
+
+fn number(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8u64 { out[4 + i] = (n >> (8 * i) & 255).to_u8() }
+    out
+}
+
+/// Sends a message, or fails after `ms` milliseconds. After a failure the link is of no use.
+pub fn Link.send(mut l: Link, kind: u64, body: [u8], ms: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } { l.send_by(kind, body, in_time(ms))? }
+
+fn Link.send_by(mut l: Link, kind: u64, body: [u8], until: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(body.len + 5 + TAG)
+    out.push_u32_le((body.len + 1 + TAG).to_u32())
+    let head = out.view_of().to_vec()
+    std.crypto.chacha20_poly1305_seal_spans(l.send_key, number(l.sent), head.view_of(), [kind.to_u8()], body, "", mut out) catch { _ => fail Error.Gone("a message too large") }
+    l.sent += 1
+    l.write(out.view_of(), until)?
+}
+
+/// Waits for the next message, or fails after `ms` milliseconds. After a `Timeout` it can be
+/// called again.
+pub fn Link.receive(mut l: Link, ms: u64) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } { l.receive_by(LARGE, in_time(ms))? }
+
+fn Link.receive_by(mut l: Link, most: u64, until: u64) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    while l.input.len() < 4 { l.fill(until)? }
+    let size = std.bytes.load_u32_le(l.input.view_of(), 0).to_u64()
+    if size < 1 + TAG || size > most { fail .Refused("it does not have the key of this cluster") }
+    while l.input.len() < 4 + size { l.fill(until)? }
+    let plain = std.bytes.Bytes.with_capacity(size)
+    std.crypto.chacha20_poly1305_open(l.open_key, number(l.opened), l.input.view_range(0, 4), l.input.view_range(4, 4 + size), mut plain) catch { _ => fail Error.Refused("it does not have the key of this cluster") }
+    l.opened += 1
+    l.input.consume(4 + size)
+    let kind = plain.byte(0).to_u64()
+    let body = std.bytes.Bytes.from_vec(plain.view_range(1, plain.len()).to_vec())
+    if kind == REFUSED { fail .Refused(body.to_str() ?? "it gave no reason") }
+    Message { kind, body: move body }
+}
+
+/// Tells the other side why it cannot stay.
+pub fn Link.refuse(mut l: Link, why: str) needs { std.sys.Net, std.sys.Poll } {
+    l.send(REFUSED, std.bytes.of_str(why).view_of(), 1000) catch { _ => {} }
+}

@@ -54,6 +54,7 @@ Not there yet: indexes, `ALTER TABLE`, users.
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
 - `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
+- `link.blood`: the encrypted connection between two nodes of a cluster, which nothing uses yet
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other

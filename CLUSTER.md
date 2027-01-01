@@ -67,6 +67,7 @@ The simulator of step 5 has to confirm both, and that nothing else can go wrong.
 - **A failed write** to the log stops every write until the server starts again. Reads go on in the databases that are open.
 - **Moving from a log per database** happens when the server first opens the folder. `log/` only gets its first segment when all the databases are saved, so a crash in the middle starts over. From then on the version before refuses the files, instead of missing commits. To be able to go back, copy the folder first, with the server stopped.
 - **`sys_events` and `sys_alerts`** are in every database. The first is `events.txt` in the folder, plain lines that can also be read with the server stopped; at 1 MB it becomes `events.1.txt`. It also has when each alert began and ended. An alert about the log comes at 256 MB until there are members that keep it.
+- **The link** seals each message with ChaCha20-Poly1305, with keys made by HKDF from the shared key and a random number of each side. There is no certificate to renew. Who copies the key can also read traffic recorded before, so the key is as secret as the data.
 - **The arbiter speaks HTTPS**, and there is a client in Blood: the package `http`, with TLS 1.3. Its authors say that it was not audited. So nothing will depend on it alone: requests and answers of the arbiter are also signed with HMAC-SHA256, with a key that both know and a number that is used once. Whoever could break the TLS would read who leads, and could delay or drop messages, but not invent an answer.
 
 ## Updating without stopping
@@ -88,8 +89,8 @@ Each is a commit, or a few, that could go to production.
 
 - [x] 1. **Lab.** `lab/`, a Go program that runs real servers on this machine and serves a page to watch them: start, kill, pause and resume a node, run a load, see a timeline, and check all the time that no confirmed transfer is lost and that the total never changes. Scenarios are text files, recorded from the page or written by hand, that also run under `go test`. It starts with one node and grows with each step.
 - [x] 2. **One log for the server**, in segments, with the epoch and the time in each record, instead of one per database. A closed segment never changes. Opens the logs of the version before.
-- [ ] 3. **Link between nodes**: key, encryption, versions, and the token. With it come `sys_events` and `sys_alerts`, which every later step adds to.
-- [ ] 4. **Replication** with fixed roles, as without an arbiter: `--join`, a commit waits for both disks, and the leader goes on alone when the follower fails.
+- [x] 3. **Link between nodes**: key, encryption, versions. With it come `sys_events` and `sys_alerts`, which every later step adds to.
+- [ ] 4. **Replication** with fixed roles, as without an arbiter: `--token`, `--join`, a commit waits for both disks, and the leader goes on alone when the follower fails.
 - [ ] 5. **Decisions**, with an arbiter and without, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
 - [ ] 6. **Arbiter**: a Cloudflare Durable Object in `arbiter/`, run here with `wrangler dev`, and a stand-in inside the lab for the tests. Given to one node, known by all. A follower that fails leaves `in_sync`, and comes back through the log.
 - [ ] 7. **Taking over**: lease, new leader, old leader that returns, handing over on purpose, and promoting by hand.

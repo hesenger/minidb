@@ -1,0 +1,133 @@
+namespace minidb.link.tests
+
+fn hello(cluster: str, node: u64, lowest: u64, highest: u64) -> minidb.link.Hello { minidb.link.Hello { cluster: cluster.clone(), node, program: "test", lowest, highest } }
+
+fn reason(e: minidb.link.Error) -> str { match e { .Gone(m) => "gone: $m", .Timeout => "timeout", .Refused(m) => "refused: $m" } }
+
+/// What each side says when node 1, called, and another one meet.
+fn meeting(key: str, other: minidb.link.Hello) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let called = fork {
+            try {
+                let sock = std.sys.Net.accept(listener) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
+                let l = minidb.link.answer(move sock, std.bytes.of_str("the key").view_of(), hello("c", 1, 2, 3), 5)?
+                defer l.close()
+                "node ${l.peer.node} ${l.peer.program} version ${l.version}"
+            } catch { e => reason(e) }
+        }
+        let mine = try {
+            let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
+            let l = minidb.link.call(move sock, std.bytes.of_str(key).view_of(), other, 5)?
+            defer l.close()
+            "node ${l.peer.node} ${l.peer.program} version ${l.version}"
+        } catch { e => reason(e) }
+        (called.join_ok(), move mine)
+    }
+}
+
+test "nodes meet only with the same key, cluster and a version in common" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        assert meeting("the key", hello("c", 2, 3, 9))? == ("node 2 test version 3", "node 1 test version 3")
+        assert meeting("the key", hello("c", 2, 1, 2))? == ("node 2 test version 2", "node 1 test version 2")
+        let (called, mine) = meeting("the kez", hello("c", 2, 2, 3))?
+        assert called == "refused: it does not have the key of this cluster"
+        assert mine == "refused: it does not have the key of this cluster" || mine.starts_with("gone")
+        let (called, mine) = meeting("the key", hello("d", 2, 2, 3))?
+        assert called == "refused: it is of another cluster" && mine == called
+        let (called, _) = meeting("the key", hello("c", 1, 2, 3))?
+        assert called == "refused: it has the number of this node, 1"
+        let (called, mine) = meeting("the key", hello("c", 2, 4, 5))?
+        assert called == "refused: versions 4 to 5 of the messages, and this node understands 2 to 3"
+        assert mine == "refused: versions 2 to 3 of the messages, and this node understands 4 to 5"
+    }
+}
+
+test "messages arrive whole and in order, in both directions" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let key = std.bytes.of_str("the key")
+        scope {
+            // Answers each message with the same, one more in the kind.
+            let echo = fork {
+                try {
+                    let sock = std.sys.Net.accept(listener) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
+                    let l = minidb.link.answer(move sock, key.view_of(), hello("c", 1, 1, 1), 5)?
+                    defer l.close()
+                    while true {
+                        let m = l.receive(5000)?
+                        if m.kind == 99 { std.tasks.sleep(std.time.millis(150)) catch { _ => {} } }
+                        if m.kind == 100 { l.refuse("enough"); break }
+                        l.send(m.kind + 1, m.body.view_of(), 5000)?
+                    }
+                    "done"
+                } catch { e => reason(e) }
+            }
+            let said = try {
+                let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
+                let l = minidb.link.call(move sock, key.view_of(), hello("c", 2, 1, 1), 5)?
+                defer l.close()
+                let wrong: u64 = 0
+                // The last one does not fit in any buffer of the network.
+                for size in [0u64, 1, 15, 4096, 70_000, 20_000_000] {
+                    let body = Vec.filled(size, (size % 251).to_u8())
+                    l.send(20, body.view_of(), 5000)?
+                    let m = l.receive(5000)?
+                    if m.kind != 21 || m.body.view_of() != body.view_of() { wrong += 1 }
+                }
+                // Several on the way at once.
+                for i in 0..50u64 { l.send(30 + i, std.bytes.of_str("$i").view_of(), 5000)? }
+                for i in 0..50u64 { let m = l.receive(5000)?; if m.kind != 31 + i || (m.body.to_str() ?? "") != "$i" { wrong += 1 } }
+                // A wait that ends early loses nothing.
+                l.send(99, std.bytes.of_str("late").view_of(), 5000)?
+                let early = try { let _ = l.receive(20)?; "no" } catch { e => reason(e) }
+                let late = l.receive(5000)?
+                l.send(100, std.bytes.of_str("").view_of(), 5000)?
+                let end = try { let _ = l.receive(5000)?; "no" } catch { e => reason(e) }
+                "$wrong wrong, $early, ${late.body.to_str() ?? ""}, $end"
+            } catch { e => reason(e) }
+            assert said == "0 wrong, timeout, late, refused: enough"
+            assert echo.join_ok() == "done"
+        }
+    }
+}
+
+/// What node 1 says of someone who sends these bytes instead of calling.
+fn stranger(bytes: [u8], seconds: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let called = fork {
+            try {
+                let sock = std.sys.Net.accept(listener) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
+                let l = minidb.link.answer(move sock, std.bytes.of_str("the key").view_of(), hello("c", 1, 1, 1), seconds)?
+                l.close()
+                "met"
+            } catch { e => reason(e) }
+        }
+        let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return called.join_ok() }
+        std.sys.Net.send(sock, bytes) catch { _ => {} }
+        let said = called.join_ok()
+        std.sys.Net.close_quiet(move sock)
+        said
+    }
+}
+
+test "strangers are turned away, also the ones who say nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        assert stranger(std.bytes.of_str("GET / HTTP/1.1").view_of(), 5)? == "refused: it is not a node that this version understands"
+        assert stranger(std.bytes.of_str("").view_of(), 1)? == "timeout"
+        assert stranger(std.bytes.of_str("minidb link").view_of(), 1)? == "timeout"
+        // The beginning is right, and then it announces a message of 100 MB.
+        let b = std.bytes.Bytes.new()
+        b.push_str("minidb link 1\n\0\0")
+        b.push_bytes(Vec.filled(32, 7u8).view_of())
+        b.push_u32_le(100_000_000)
+        assert stranger(b.view_of(), 5)? == "refused: it does not have the key of this cluster"
+    }
+}
