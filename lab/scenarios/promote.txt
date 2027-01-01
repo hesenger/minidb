@@ -1,0 +1,14 @@
+# Without an arbiter nobody takes the place of a leader that died, until a person says so.
+start A
+join B
+expect B in-sync within 10s
+load 8
+expect commits within 5s
+kill A
+expect no commits for 6s
+promote B
+expect commits within 10s
+start A
+expect A in-sync within 10s
+expect commits within 5s
+check A

@@ -27,7 +27,9 @@ type Bank struct {
 	// dsn says where client n connects now.
 	dsn func(n int) string
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// turn changes when everything begins again.
+	turn    int
 	clients []context.CancelFunc
 	running sync.WaitGroup
 	made    bool
@@ -71,6 +73,17 @@ func (b *Bank) make(ctx context.Context) error {
 	b.made = true
 	b.mu.Unlock()
 	return nil
+}
+
+// Forget begins again, for servers without anything.
+func (b *Bank) Forget() error {
+	err := b.Set(0)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.turn++
+	b.made, b.next, b.confirmed = false, 0, map[int]bool{}
+	b.failed, b.lastError, b.took = 0, "", nil
+	return err
 }
 
 // Set changes how many clients make transfers.
@@ -214,6 +227,19 @@ func add(ctx context.Context, tx pgx.Tx, id, by int) error {
 
 // Glance is the cheap check made all the time, while transfers go on.
 func (b *Bank) Glance(ctx context.Context) error {
+	b.mu.Lock()
+	turn := b.turn
+	b.mu.Unlock()
+	err := b.glance(ctx)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if turn != b.turn {
+		return nil
+	}
+	return err
+}
+
+func (b *Bank) glance(ctx context.Context) error {
 	b.mu.Lock()
 	made, before := b.made, len(b.confirmed)
 	b.mu.Unlock()

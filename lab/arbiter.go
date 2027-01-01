@@ -4,13 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
-	"os/exec"
-	"strings"
 	"sync"
 
 	"minidb/arbiter/standin"
@@ -60,6 +57,7 @@ func (a *Arbiter) close() {
 	if a.server != nil {
 		a.server.Close()
 	}
+	a.server, a.mode = nil, ""
 }
 
 // ArbiterView is what the page shows of it.
@@ -83,7 +81,8 @@ func (a *Arbiter) view() ArbiterView {
 // node that leads.
 func (l *Lab) arbitrate(mode string) error {
 	isNew := l.arbiter.view().Mode == ""
-	if isNew && l.all()[0].number() == 0 {
+	leader := l.leader()
+	if isNew && leader.number() == 0 {
 		return errors.New("a server alone needs no arbiter; add a node first")
 	}
 	if err := l.arbiter.set(mode); err != nil {
@@ -92,10 +91,5 @@ func (l *Lab) arbitrate(mode string) error {
 	if !isNew {
 		return nil
 	}
-	first := l.all()[0]
-	out, err := exec.Command(first.program, first.folder, "--arbiter", l.arbiter.given).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
-	}
-	return nil
+	return leader.order("--arbiter", l.arbiter.given)
 }

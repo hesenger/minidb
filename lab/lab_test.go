@@ -173,3 +173,27 @@ func TestSimulator(t *testing.T) {
 		}
 	}
 }
+
+// A scenario that the page runs begins with nothing, whatever there was before.
+func TestPlay(t *testing.T) {
+	l := testLab(t)
+	l.scenarios = "scenarios"
+	if err := l.Run("start A\njoin B\nexpect B in-sync within 10s\nload 2\nexpect commits within 5s\nhand-over B\nexpect B leads within 5s\nkill A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Play("hand-over"); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(60 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		v := l.view()
+		if v.Playing == "" {
+			if last := v.Events[len(v.Events)-1]; last.Text != "scenario hand-over passed" || v.Broken != "" {
+				t.Errorf("%v %s", last, v.Broken)
+			}
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("it does not end")
+		}
+	}
+}

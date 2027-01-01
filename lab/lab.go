@@ -44,8 +44,10 @@ type Lab struct {
 	// one makes the commands wait for each other.
 	one sync.Mutex
 
-	mu     sync.Mutex
-	nodes  []*Node
+	mu    sync.Mutex
+	nodes []*Node
+	// runs is how many times everything began again.
+	runs   int
 	events []Event
 	points []Point
 	load   LoadView
@@ -88,12 +90,12 @@ func (l *Lab) Close() {
 }
 
 func (l *Lab) addNode(name string) (*Node, error) {
-	n, err := newNode(name, l.folder, l.program)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n, err := newNode(name, filepath.Join(l.folder, strconv.Itoa(l.runs)), l.program)
 	if err != nil {
 		return nil, err
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.nodes = append(l.nodes, n)
 	return n, nil
 }
@@ -113,8 +115,48 @@ func (l *Lab) node(name string) (*Node, error) {
 	return nil, fmt.Errorf("no node %q", name)
 }
 
-// dsn is where clients connect: the node that leads, which is always the first.
-func (l *Lab) dsn(int) string { return l.all()[0].dsn() }
+// leader is the node that leads, as the newest epoch that any of them wrote down says, or the
+// first one. It may be down.
+func (l *Lab) leader() *Node {
+	all := l.all()
+	number, newest := 0, 0
+	for _, n := range all {
+		if epoch := n.knows("epoch"); epoch > newest {
+			newest, number = epoch, n.knows("leader")
+		}
+	}
+	for _, n := range all {
+		if number > 0 && n.number() == number {
+			return n
+		}
+	}
+	return all[0]
+}
+
+// dsn is where clients connect: the node that leads.
+func (l *Lab) dsn(int) string { return l.leader().dsn() }
+
+// forget stops everything and begins again with one node that never ran. The files of before stay
+// until the lab ends.
+func (l *Lab) forget() error {
+	l.bank.Set(0)
+	for _, n := range l.all() {
+		if n.state() != "stopped" {
+			if err := n.Kill(); err != nil {
+				return err
+			}
+		}
+	}
+	l.arbiter.close()
+	l.mu.Lock()
+	l.nodes = nil
+	l.runs++
+	l.mu.Unlock()
+	if _, err := l.addNode("A"); err != nil {
+		return err
+	}
+	return l.bank.Forget()
+}
 
 // member is a row of sys_nodes.
 type member struct {
@@ -127,13 +169,13 @@ type member struct {
 // members asks the leader who is in the cluster. No answer is no members.
 func (l *Lab) members(ctx context.Context) map[int]member {
 	out := map[int]member{}
-	first := l.all()[0]
-	if first.state() != "running" || first.number() == 0 {
+	leader := l.leader()
+	if leader.state() != "running" || leader.number() == 0 {
 		return out
 	}
 	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
-	c, err := pgx.Connect(ctx, first.dsn())
+	c, err := pgx.Connect(ctx, leader.dsn())
 	if err != nil {
 		return out
 	}
@@ -152,10 +194,9 @@ func (l *Lab) members(ctx context.Context) map[int]member {
 	return out
 }
 
-// join starts a node of the cluster that the first one leads, making it the first time.
+// join starts a new node in the cluster, making it the first time.
 func (l *Lab) join(name string) error {
-	first := l.all()[0]
-	if strings.EqualFold(name, first.Name) {
+	if strings.EqualFold(name, "A") {
 		return errors.New("the first node cannot join itself")
 	}
 	n, err := l.node(name)
@@ -167,7 +208,7 @@ func (l *Lab) join(name string) error {
 			return err
 		}
 	}
-	token, err := first.Token()
+	token, err := l.leader().Token()
 	if err != nil {
 		return err
 	}
@@ -373,6 +414,28 @@ func (l *Lab) do(words []string) error {
 		}
 		l.tell("up", "%s started, to join", words[1])
 		return nil
+	case verb == "hand-over" && len(words) == 2:
+		n, err := l.node(words[1])
+		if err != nil {
+			return err
+		}
+		from := l.leader()
+		if err := from.order("--hand-over", strconv.Itoa(n.number())); err != nil {
+			return err
+		}
+		l.tell("up", "%s leads, handed over by %s", n.Name, from.Name)
+		return nil
+	case verb == "promote" && len(words) == 2:
+		n, err := l.node(words[1])
+		if err != nil {
+			return err
+		}
+		if err := n.order("--promote", "--sure"); err != nil {
+			return err
+		}
+		l.arbiter.close()
+		l.tell("up", "%s promoted by hand", n.Name)
+		return nil
 	case verb == "arbiter" && len(words) == 2:
 		if err := l.arbitrate(words[1]); err != nil {
 			return err
@@ -425,7 +488,7 @@ func (l *Lab) do(words []string) error {
 }
 
 // expect waits for something to become true: `commits within 5s`, `A running within 3s`, `B in-sync
-// within 10s`, `B behind within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`.
+// within 10s`, `B behind within 10s`, `B leads within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`.
 func (l *Lab) expect(words []string) error {
 	if len(words) == 4 && words[0] == "no" && words[1] == "commits" && words[2] == "for" {
 		d, err := time.ParseDuration(words[3])
@@ -467,6 +530,8 @@ func (l *Lab) expect(words []string) error {
 				m, ok := l.members(context.Background())[n.number()]
 				return ok && (m.State == "in sync") == (what[1] == "in-sync")
 			}
+		case "leads":
+			is = func() bool { return l.members(context.Background())[n.number()].Role == "leader" }
 		default:
 			return fmt.Errorf("unknown state %s", what[1])
 		}
@@ -522,17 +587,14 @@ func (l *Lab) Play(name string) error {
 	l.mu.Unlock()
 	go func() {
 		l.tell("load", "scenario %s", name)
-		// It begins with everything stopped, as in a test.
-		if l.arbiter.view().Mode != "" {
-			l.arbiter.set("works")
+		// It begins with nothing, as in a test.
+		l.one.Lock()
+		err := l.forget()
+		l.one.Unlock()
+		if err == nil {
+			err = l.Run(string(text))
 		}
-		l.bank.Set(0)
-		for _, n := range l.all() {
-			if n.state() != "stopped" {
-				n.Kill()
-			}
-		}
-		if err := l.Run(string(text)); err == nil {
+		if err == nil {
 			l.tell("good", "scenario %s passed", name)
 		} else {
 			l.tell("wrong", "scenario %s failed: %v", name, err)

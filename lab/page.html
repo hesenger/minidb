@@ -25,6 +25,7 @@ section, .node { background: var(--card); border: 1px solid var(--line); border-
 .node { border-top: 5px solid var(--mark) }
 .node.running { --mark: var(--good) } .node.paused { --mark: var(--hold) } .node.stopped { --mark: var(--bad) }
 .node.stopped dl { opacity: .55 }
+.crown { color: var(--ink); font-size: 14px; font-weight: 600; margin-left: 10px }
 .top { display: flex; align-items: baseline; justify-content: space-between }
 .name { font-size: 26px; font-weight: 700 }
 .state { color: var(--mark); font-weight: 600 }
@@ -51,7 +52,7 @@ pre { margin: 10px 0 0; max-height: 170px; overflow: auto; font: 13px/1.5 ui-mon
 <header><h1>minidb lab</h1><span id="verdict">…</span><span id="now"></span></header>
 <p id="problem" role="alert"></p>
 <div id="nodes"></div>
-<article class="node" id="arbiter"><div class="top"><span><b>Arbiter</b> <span class="soft">outside both machines; decides who is in sync, and is only asked when that changes</span></span><span class="state" id="arbiterstate"></span></div>
+<article class="node" id="arbiter"><div class="top"><span><b>Arbiter</b> <span class="soft">outside both machines; decides who leads and who is in sync, and is only asked when that changes</span></span><span class="state" id="arbiterstate"></span></div>
 <div id="arbiterhas" class="soft"></div>
 <div class="row" style="margin-top:10px"><button data-mode="works">Give one to the cluster</button><button data-mode="away">Take it away</button><button data-mode="deaf">Lose its answers</button></div></article>
 <div class="row"><button id="join">Add a node</button><span class="soft" id="joinwhat">It starts empty, joins the cluster and gets everything over the network.</span></div>
@@ -99,7 +100,9 @@ async function post(path, text) {
 const cards = new Map()
 function card(name) {
   const box = make('article'), top = make('div', undefined, 'top'), state = make('span', '', 'state'), list = make('dl'), alerts = make('ul', undefined, 'alerts'), row = make('div', undefined, 'row')
-  top.append(make('span', name, 'name'), state)
+  const title = make('span', name, 'name'), crown = make('span', '', 'crown')
+  title.append(crown)
+  top.append(title, state)
   const fields = {}
   for (const f of ['Address', 'Role', 'Copy', 'Running for', 'Memory', 'Data on disk', 'Log on disk']) { fields[f] = make('dd'); list.append(make('dt', f), fields[f]) }
   const buttons = {}
@@ -111,10 +114,16 @@ function card(name) {
   const check = buttons.check = make('button', 'Check its disk')
   check.title = 'Opens a copy of what this node has on its disk, without the others, and looks for every confirmed transfer'
   check.onclick = () => post('/do', 'check ' + name)
+  for (const [verb, label, title] of [['hand-over', 'Hand over to it', 'The leader stops taking commits, waits until this node has everything, and gives it the lead'], ['promote', 'Promote by hand', 'For when the leader is lost and there is no arbiter: this node leads, whatever the other confirmed alone']]) {
+    const b = buttons[verb] = make('button', label)
+    b.title = title
+    b.onclick = () => post('/do', verb + ' ' + name)
+    row.append(b)
+  }
   row.append(check)
   box.append(top, list, alerts, row)
   $('nodes').append(box)
-  return { box, state, fields, buttons, alerts }
+  return { box, state, crown, fields, buttons, alerts }
 }
 
 for (const n of [0, 1, 4, 8, 16]) {
@@ -155,6 +164,9 @@ function show(s) {
   v.className = s.broken ? 'bad' : started ? 'good' : ''
   v.textContent = s.broken ? 'DATA IS WRONG: ' + s.broken : started ? 'No confirmed transfer lost' : 'No transfers yet'
   $('now').textContent = s.playing ? 'running scenario ' + s.playing : started && s.checked ? 'checked ' + Math.max(0, s.now - s.checked).toFixed(0) + ' s ago' : ''
+  const there = new Set((s.nodes || []).map(n => n.name))
+  for (const [name, c] of cards) if (!there.has(name)) { c.box.remove(); cards.delete(name) }
+  const led = (s.nodes || []).some(n => n.role === 'leader')
   for (const n of s.nodes || []) {
     if (!cards.has(n.name)) cards.set(n.name, card(n.name))
     const c = cards.get(n.name)
@@ -164,9 +176,13 @@ function show(s) {
     const copy = { 'in sync': ['good', 'in sync: commits wait for it'], 'catching up': ['hold', 'catching up, ' + n.behind + ' behind'], 'away': ['bad', 'away, ' + n.behind + ' behind'] }[n.copy] || ['', '–']
     if (n.role === 'leader') copy[1] = 'the one that clients use'
     c.fields.Copy.className = copy[0]
-    const values = { 'Address': n.address, 'Role': n.role || (n.number ? 'unknown, no leader to ask' : 'alone, no cluster'), 'Copy': copy[1], 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
+    const values = { 'Address': n.address, 'Role': n.role || (n.number ? 'no one leads now' : 'alone, no cluster'), 'Copy': copy[1], 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
     for (const f in values) c.fields[f].textContent = values[f]
     c.alerts.replaceChildren(...(on && n.alerts || []).map(a => make('li', '⚠ ' + a)))
+    c.crown.textContent = n.role === 'leader' ? '★ leads' : ''
+    c.buttons['hand-over'].hidden = n.role !== 'follower'
+    c.buttons['hand-over'].disabled = n.copy !== 'in sync'
+    c.buttons.promote.hidden = led || !n.number || n.state !== 'running' || !!s.arbiter.mode
     c.buttons.start.disabled = on
     c.buttons.pause.disabled = n.state !== 'running'
     c.buttons.resume.disabled = n.state !== 'paused'
@@ -177,14 +193,14 @@ function show(s) {
   $('arbiter').className = 'node ' + ({ works: 'running', away: 'stopped', deaf: 'paused' }[a.mode] || '')
   $('arbiterstate').textContent = { works: 'works', away: 'away', deaf: 'its answers get lost' }[a.mode] || 'there is none'
   const members = lines.filter(l => l.startsWith('member ')).map(l => l.split(' ')), who = n => names[n] || 'node ' + n
-  $('arbiterhas').textContent = !a.mode ? 'Without one, every commit is still copied, and the leader goes on alone when the other fails. No other node can take its place.'
+  $('arbiterhas').textContent = !a.mode ? 'Without one, every commit is still copied, and the leader goes on alone when the other fails. No other node takes its place by itself.'
     : !a.has ? 'It has nothing yet.'
     : `Epoch ${lines[0].split(' ')[1]}: ${who(lines[1].split(' ')[1])} leads. In sync: ${members.filter(m => m[4] === 'in-sync').map(m => who(m[1])).join(', ')}.` + (members.some(m => m[4] !== 'in-sync') ? ` Behind: ${members.filter(m => m[4] !== 'in-sync').map(m => who(m[1])).join(', ')}.` : '')
   for (const b of $('arbiter').querySelectorAll('button')) {
     if (b.dataset.mode === 'works') b.textContent = a.mode ? 'Make it work' : 'Give one to the cluster'
     b.disabled = a.mode ? a.mode === b.dataset.mode : b.dataset.mode !== 'works' || (s.nodes || []).length < 2
   }
-  $('join').disabled = (s.nodes || []).length > 3 || !s.nodes || s.nodes[0].state !== 'running'
+  $('join').disabled = (s.nodes || []).length > 3 || !s.nodes || !led && s.nodes.length > 1 || s.nodes[0].state !== 'running' && !led
   for (const b of $('loads').children) b.className = +b.dataset.n === s.load.clients ? 'on' : ''
   const rate = s.points.length ? s.points[s.points.length - 1].rate : 0
   $('numbers').replaceChildren(...[

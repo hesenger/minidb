@@ -33,7 +33,7 @@ func freeAddress(t *testing.T) string {
 
 // command runs minidb until it ends by itself.
 func command(args ...string) (string, error) {
-	c, stop := context.WithTimeout(ctx, 5*time.Second)
+	c, stop := context.WithTimeout(ctx, 15*time.Second)
 	defer stop()
 	out, err := exec.CommandContext(c, "../minidb", args...).CombinedOutput()
 	return strings.TrimSpace(string(out)), err
@@ -482,6 +482,11 @@ func TestDamagedDatabaseInTheFollower(t *testing.T) {
 	file := filepath.Join(b.folder, "x.db")
 	eventuallyExists(t, filepath.Join(b.folder, "y.db"))
 	b.kill()
+	// Killed in the middle of a checkpoint, it would repair the file.
+	b = restart(t, b)
+	inSync(t, a)
+	b.kill()
+	os.Remove(file + ".pages")
 	good, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
@@ -623,4 +628,8 @@ func TestSameNumbersOtherEntries(t *testing.T) {
 	if got := values(t, alone(t, b.folder).on(t, "main"), "SELECT id FROM t ORDER BY id"); got != "3;4;5" {
 		t.Errorf("the follower has %q", got)
 	}
+}
+
+func contextFor(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, d)
 }

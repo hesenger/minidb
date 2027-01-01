@@ -67,6 +67,10 @@ struct State {
     latest: Map<str, u64>
     /// Whether this node decides what is confirmed. If not, the leader says it.
     leads: bool
+    /// Whether it makes the entries, and takes none from another.
+    makes: bool
+    /// Whether commits wait before they begin, so that another node can have everything.
+    held: bool
     followers: Vec<Follower>
     /// The first entry that a node that follows did not look at yet.
     floor: u64
@@ -109,7 +113,7 @@ pub fn open(folder: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, mi
     let lock = std.sys.Fs.open("$folder/lock", .ReadWriteCreate)?
     let state = State {
         waiting: std.bytes.Bytes.new(), last: 0, written: 0, durable: 0, confirmed: 0, epoch: 0, epochs: [], segments: [], since: 0,
-        pending: Map.new(), latest: Map.new(), leads: true, followers: [], floor: std.u64.MAX, keep: std.u64.MAX, broken: false,
+        pending: Map.new(), latest: Map.new(), leads: true, makes: false, held: false, followers: [], floor: std.u64.MAX, keep: std.u64.MAX, broken: false,
     }
     let files = Files { folder: folder.clone(), lock: move lock, file: .None, size: 0 }
     errdefer files.close()
@@ -148,6 +152,7 @@ fn Files.find(mut f: Files, mut s: State) needs { std.sys.Fs } fails { std.sys.I
         let first = firsts[i]
         let path = segment_path(f.folder, first)
         let is_last = i + 1 == firsts.len()
+        if is_last { f.keep_open(std.sys.Fs.open(path, .ReadWrite)?)? }
         let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
         if i > 0 && first != s.last + 1 { fail .Corrupt("the log lacks what comes before $path") }
         s.last = first - 1
@@ -167,23 +172,28 @@ fn Files.find(mut f: Files, mut s: State) needs { std.sys.Fs } fails { std.sys.I
         // Only the last one can have been cut by a crash, and no one was told of what is lost.
         if size < b.len && !is_last { fail .Corrupt("$path is damaged at byte $size") }
         s.segments.push(Segment { first, size: std.num.max(size, SEGMENT_HEADER) })
-        if is_last { f.take_last(path, first, size)? }
+        if is_last { f.take_last(first, size)? }
     }
     s.written = s.last
     s.durable = s.last
 }
 
-/// Opens the last segment to go on after `size`.
-fn Files.take_last(mut f: Files, path: str, first: u64, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = std.sys.Fs.open(path, .ReadWrite)?
-    errdefer std.sys.Fs.close_quiet(move file)
+/// Takes the segment that is written from now on. It is locked through the same descriptor that
+/// writes, so no write of a process that ended, and that the system has not finished, comes later.
+fn Files.keep_open(mut f: Files, move file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match std.mem.replace(mut f.file, .Some(move file)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
+    if f.file is .Some(fd) { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
+}
+
+/// Goes on in the last segment after `size`.
+fn Files.take_last(mut f: Files, first: u64, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(file) = f.file else { return }
     if size < std.sys.Fs.size(file)? {
         std.sys.Fs.truncate(file, size)?
         std.sys.Fs.sync(file, .Stable)?
     }
     if size == 0 { write_header(file, first)? }
     f.size = std.num.max(size, SEGMENT_HEADER)
-    match std.mem.replace(mut f.file, .Some(move file)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
 }
 
 fn write_header(file: std.os.Fd, first: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -197,12 +207,10 @@ fn write_header(file: std.os.Fd, first: u64) needs { std.sys.Fs } fails { std.sy
 
 /// Starts a segment for the entries from `first` on.
 fn Files.add_segment(mut f: Files, first: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = std.sys.Fs.open(segment_path(f.folder, first), .ReadWriteCreate)?
-    errdefer std.sys.Fs.close_quiet(move file)
-    write_header(file, first)?
+    f.keep_open(std.sys.Fs.open(segment_path(f.folder, first), .ReadWriteCreate)?)?
+    if f.file is .Some(file) { write_header(file, first)? }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.folder))?
     f.size = SEGMENT_HEADER
-    match std.mem.replace(mut f.file, .Some(move file)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
 }
 
 /// The record at `at` of a segment, or `.None` at the end or at one cut by a crash.
@@ -352,6 +360,7 @@ pub fn Log.take(l: Log, records: [u8]) -> u64 fails { minidb.store.Error } {
     Shared.with_mutex(l.state) { mut s =>
         let at: u64 = 0
         while at < records.len {
+            if s.makes { fail .Corrupt("this node leads now") }
             let .Some(r) = record_at(records, at) else { fail .Corrupt("the leader sent a damaged entry after ${s.last}") }
             if r.lsn != s.last + 1 { fail .Corrupt("the leader sent entry ${r.lsn} after ${s.last}") }
             s.waiting.push_bytes(records[at..r.next])
@@ -406,18 +415,30 @@ fn Files.write(mut f: Files, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.I
 
 fn Files.sync(f: Files) needs { std.sys.Fs } fails { std.sys.IoError } { if f.file is .Some(file) { std.sys.Fs.sync(file, .Stable)? } }
 
-/// In a cluster. The entries that are not known to be confirmed wait until they are: for the other
-/// nodes, when this one leads, or for the leader to say so.
-pub fn Log.doubt(l: Log, leads: bool) {
+/// In a cluster. The entries that are not known to be confirmed wait until they are: until `lead`,
+/// or for the leader to say so.
+pub fn Log.doubt(l: Log) {
     Shared.with_mutex(l.state) { mut s =>
         s.confirmed = 0
-        s.leads = leads
-        if !leads { s.floor = 0 }
+        s.leads = false
+        s.floor = 0
     }
 }
 
-/// Changes who makes the entries from now on.
-pub fn Log.set_epoch(l: Log, epoch: u64) { Shared.with_mutex(l.state) { mut s => s.epoch = epoch } }
+/// From now on what all the nodes that count have is confirmed.
+pub fn Log.lead(l: Log) { l.sure.reach(Shared.with_mutex(l.state) { mut s => s.leads = true; s.confirm(); s.confirmed }) }
+
+/// This node makes the entries from now on, and none that another sent before gets in.
+pub fn Log.make(l: Log, epoch: u64) { Shared.with_mutex(l.state) { mut s => s.epoch = epoch; s.makes = true } }
+
+/// Another node makes the entries: nothing here is confirmed any more.
+pub fn Log.stop_leading(l: Log) { Shared.with_mutex(l.state) { mut s => s.leads = false } }
+
+/// Keeps commits from beginning, or lets them.
+pub fn Log.hold(l: Log, on: bool) { Shared.with_mutex(l.state) { mut s => s.held = on } }
+
+/// Waits while commits cannot begin.
+pub fn Log.wait_turn(l: Log) { while Shared.with_mutex(l.state, { mut s => s.held }) { l.sure.wait(std.u64.MAX, 5) { => 0 } } }
 
 /// How much to keep for nodes that are away.
 pub fn Log.keep(l: Log, bytes: u64) { Shared.with_mutex(l.state) { mut s => s.keep = bytes } }

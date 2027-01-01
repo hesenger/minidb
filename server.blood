@@ -140,6 +140,10 @@ fn finish(mut c: Client, dbs: minidb.databases.Databases, mut db: minidb.store.D
     }
 }
 
+fn is_status(stmt: minidb.sql.Stmt) -> bool {
+    if stmt is .Select { query } { query.joins.is_empty() && minidb.status.columns(query.from.table) is .Some(_) } else { false }
+}
+
 /// Runs one statement and answers its rows and how it ended. `described` sends the columns first.
 fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, p: Portal, described: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Gone } {
@@ -153,11 +157,16 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
     if c.state == 'T' && stmt is .Create { .. } | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) {
         fail minidb.databases.Refused { code: "25001", msg: "tables, indexes and databases are created and dropped outside a transaction" }
     }
+    // What is of this node alone is needed most when something is wrong.
+    let needs_lease = dbs.is_shared() && !is_status(stmt)
+    if needs_lease { dbs.wait_to_answer()? }
     let tag = match stmt {
         .Select { .. } | .CheckIndexes | .Explain { .. } => {
             let count: u64 = 0
             minidb.store.begin(mut db)
             defer minidb.store.end(mut db)
+            // What was true when it began stays a good answer, however long it takes.
+            if needs_lease && !dbs.answers() { fail minidb.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
             if described { minidb.wire.push_columns(mut c.output, minidb.answer_columns(db, stmt)?, p.formats) }
             let rows = minidb.select(db, stmt)?
             defer rows.close()
@@ -378,30 +387,56 @@ fn look_after(dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock
 }
 
 /// The work between nodes, each part in its own thread until the process ends.
-const PARTS: u64 = 6
+const PARTS: u64 = 5
 
-fn work(part: u64, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, http.Client } {
+fn work(part: u64, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } {
     match part {
-        0 => cluster.begin(dbs)
-        1 => cluster.watch(dbs)
-        2 => cluster.serve(dbs)
-        3 => cluster.follow(dbs)
-        4 => cluster.consult(dbs)
+        0 => cluster.watch(dbs)
+        1 => cluster.serve(dbs)
+        2 => cluster.follow(dbs)
+        3 => cluster.consult(dbs)
         _ => cluster.repeat(dbs)
+    }
+}
+
+/// How long what another process has is waited for, in milliseconds. When a program is started again
+/// in its own place, macOS may end a write of before a moment later, and only then lets go of it.
+const SOON: u64 = 3000
+
+fn open(folder: str, memory: u64, role: minidb.databases.Role) -> minidb.databases.Databases needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
+    let until = minidb.databases.clock() + SOON
+    loop {
+        try { return minidb.databases.open(folder, memory, role)? } catch {
+            std.sys.IoError { path, kind } => if !(kind is .WouldBlock) || minidb.databases.clock() > until { fail std.sys.IoError { path, kind } }
+            e => fail e
+        }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => {} }
+    }
+}
+
+fn listen(port: u16) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let until = minidb.databases.clock() + SOON
+    loop {
+        try { return std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})? } catch { e => if minidb.databases.clock() > until { fail e } }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => {} }
     }
 }
 
 /// Serves the databases in `folder` on `127.0.0.1:port` until the process ends. Killing it is
 /// safe: opening a database replays its log. `memory` is for the pages of all of them.
-pub fn serve(folder: str, port: u16, memory: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { std.sys.IoError, minidb.store.Error } {
+/// `environment` is to start again with.
+pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error } {
     let cluster = minidb.cluster.open(folder)?
     defer cluster.close()
     let role = cluster.role()
-    let dbs = minidb.databases.open(folder, memory, role)?
+    let dbs = open(folder, memory, role)?
     defer dbs.close()
     if role == .Alone { dbs.ready()? } else { cluster.start(dbs)? }
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    let listener = listen(port)?
     let clients = std.sync.Atomic.new(0u64)
+    // When it loses the lead it starts again, in the same place.
+    cluster.starts_again_with([folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "${memory / 1_048_576}"], environment)
     // On a terminal only errors are shown.
     if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
     // Two groups, because one cannot have this many threads.

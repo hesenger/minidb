@@ -12,6 +12,8 @@ const UPGRADING: u64 = minidb.store.COPYING + 1
 const GAP: u64 = 1 << 32
 /// A log longer than this is being kept by a database that cannot be saved.
 const LONG: u64 = 16 * minidb.wal.SEGMENT
+/// How long a statement waits until this node can answer, in milliseconds.
+const PATIENCE: u64 = 5000
 const SLOTS: u64 = minidb.server.THREADS + 1
 
 /// What the server cannot do now, with its Postgres code.
@@ -51,6 +53,10 @@ pub linear struct Databases {
     /// Whether other nodes have the same databases, and whether this one only repeats their log.
     priv shared: std.sync.Atomic<bool>
     priv follows: std.sync.Atomic<bool>
+    /// Until when clients can be answered, in milliseconds of `clock` and of the clock on the wall.
+    /// The first stops while a machine is suspended, and the second can be set.
+    priv until: std.sync.Atomic<u64>
+    priv until_wall: std.sync.Atomic<u64>
 }
 
 /// Where a client works.
@@ -74,12 +80,13 @@ pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.F
     let d = Databases {
         folder: folder.clone(), log: move log, status: minidb.status.new(folder), pages: minidb.pool.new(memory), slots: move slots, admin: minidb.queue.new(), saving: minidb.queue.new(), closed: Mutex.new("the server is starting"), 
         shared: std.sync.Atomic.new(role != .Alone), follows: std.sync.Atomic.new(role != .Alone),
+        until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64),
         registry: Mutex.new(Registry { known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
     }
     errdefer d.close()
     if d.log.is_new() { if role == .Follows { d.log.begin(1)? } else { d.upgrade()? } }
     // What the other nodes may not have waits until it is known.
-    if role != .Alone { d.log.doubt(role == .Leads) }
+    if role != .Alone { d.log.doubt() }
     d.registry.with { mut r => d.start(mut r, 0, MAIN)? }
     d
 }
@@ -93,10 +100,44 @@ pub fn Databases.ready(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails {
     let known = d.listed()?
     d.registry.with { mut r => r.known = known.clone() }
     d.recover()
-    d.status.note("started", "version ${minidb.status.VERSION}, ${known.len() + 1} databases, log at entry ${d.log.last()}")
+    d.status.note(if d.shared.load(.Acquire) { "serving" } else { "started" }, "version ${minidb.status.VERSION}, ${known.len() + 1} databases, log at entry ${d.log.last()}")
     d.look_after()
     d.close_to_clients("")
 }
+
+/// Milliseconds of a clock that only goes forward.
+pub fn clock() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+pub fn wall() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
+
+/// Until when clients can be answered: another node may take the place of this one after that. 0 is
+/// not at all, and the largest number is always.
+pub fn Databases.lease(d: Databases, until: u64) needs { std.sys.Clock } {
+    let now = clock()
+    d.until_wall.store(wall() + if until > now && until < std.u64.MAX { until - now } else { 0 }, .Release)
+    d.until.store(until, .Release)
+}
+
+/// Whether what a statement began to read now is the newest there is.
+pub fn Databases.answers(d: Databases) -> bool needs { std.sys.Clock } {
+    let until = d.until.load(.Acquire)
+    until == std.u64.MAX || clock() < until && wall() < d.until_wall.load(.Acquire)
+}
+
+/// Whether this server is in a cluster.
+pub fn Databases.is_shared(d: Databases) -> bool { d.shared.load(.Acquire) }
+
+/// Waits a little until this node can answer clients.
+pub fn Databases.wait_to_answer(d: Databases) needs { std.sys.Clock, std.tasks.Tasks } fails { Refused } {
+    let began = clock()
+    while !d.answers() {
+        if clock() >= began + PATIENCE { fail Refused { code: "57P03", msg: "this node does not know whether it still leads, because the others do not answer" } }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => return }
+    }
+}
+
+/// Whether clients were let in.
+pub fn Databases.are_ready(d: Databases) -> bool { d.closed.with { mut c => c.is_empty() } }
 
 /// Lets no client in from now on, and tells them why. Empty lets them in.
 pub fn Databases.close_to_clients(d: Databases, why: str) { d.closed.with { mut c => c = why.clone() } }
@@ -402,6 +443,13 @@ pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, nam
     let taken = name == MAIN || d.registry.with { mut r => r.known.contains(name) }
     if taken { fail Refused { code: "42P04", msg: "database $name already exists" } }
     let path = d.path(name)
+    // Of a database that was dropped while the leadership changed, when this node never heard of it.
+    if std.sys.Fs.exists(path)? && d.shared.load(.Acquire) {
+        d.registry.with { mut r => d.stop_named(mut r, name) }
+        let aside = "${d.folder}/$name.left-${d.log.last()}"
+        std.sys.Fs.rename(path, aside)?
+        d.status.note("file set aside", "$path was not in sys_databases, and is now $aside")
+    }
     if std.sys.Fs.exists(path)? || std.sys.Fs.exists("${path}.log")? {
         fail Refused { code: "58P02", msg: "$path or its log exists and is not in sys_databases; move it away first" }
     }

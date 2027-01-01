@@ -27,9 +27,10 @@ test "an entry is confirmed when every node that counts has it" {
         let b = minidb.wal.open("/b")?
         defer b.close()
         for l in [1u64, 2] { if l == 1 { a.begin(1)? } else { b.begin(1)? } }
-        a.doubt(true)
-        b.doubt(false)
-        a.set_epoch(1)
+        a.doubt()
+        a.lead()
+        b.doubt()
+        a.make(1)
         a.follower(2, 0, true)
         a.follower(3, 0, false)
         let _ = put(a, "x")?
@@ -63,6 +64,10 @@ test "an entry is confirmed when every node that counts has it" {
         c.begin(3)?
         let msg = try { send(a, c)?; let feed = minidb.wal.feed_from(1); let batch = a.read(mut feed, false)?; if batch is .Some(x) { let _ = c.take(x.bytes.view_of())? }; "" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
         assert msg == "the leader sent entry 1 after 4"
+        // Nor do entries of another get into the log of the one that leads.
+        let end = a.last()
+        let late = try { let feed = minidb.wal.feed_from(1); let batch = b.read(mut feed, false)?; if batch is .Some(x) { let _ = a.take(x.bytes.view_of())? }; "" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        assert late == "this node leads now" && a.last() == end
     }
 }
 
@@ -73,10 +78,10 @@ test "what another leader did not get is cut, but never what was confirmed" {
             let a = minidb.wal.open("/a")?
             defer a.close()
             a.begin(1)?
-            a.doubt(false)
-            a.set_epoch(1)
+            a.doubt()
+            a.make(1)
             for t in ["a", "b"] { let _ = put(a, t)? }
-            a.set_epoch(3)
+            a.make(3)
             let _ = put(a, "c")?
             a.confirm_to(2)
             // Two segments more.
@@ -87,7 +92,7 @@ test "what another leader did not get is cut, but never what was confirmed" {
             assert msg == "entry 2 is confirmed, and the leader does not have it"
             a.cut(2)?
             assert (a.last(), a.durable(), a.confirmed()) == (2, 2, 2)
-            a.set_epoch(4)
+            a.make(4)
             let _ = put(a, "n")?
             a.confirm_to(3)
             assert said(a)? == "1a 2b 3n"
@@ -117,7 +122,7 @@ test "the log waits for a node that is away, up to a limit" {
         assert msg == "the log no longer has entry 3"
         // What was not looked at yet stays, whoever has it.
         a.drop_follower(2)
-        a.doubt(false)
+        a.doubt()
         a.confirm_to(6)
         a.trim()?
         assert a.epoch_at(3) is .None && a.epoch_at(5) is .Some(_)

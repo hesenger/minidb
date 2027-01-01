@@ -44,6 +44,8 @@ struct Machine {
     node: minidb.decide.Node
     until: u64
     frozen: u64
+    /// Since when its clock is stopped too, as in a machine that sleeps.
+    asleep: u64
     /// The disk.
     saved: minidb.decide.Saved
     log: Vec<u64>
@@ -121,9 +123,9 @@ pub fn new(seed: u64, kind: Kind, show: bool) -> Run {
     let nodes: Vec<Machine> = []
     for i in 1..count + 1 {
         nodes.push(Machine {
-            me: i, up: false, node: minidb.decide.begin(i, minidb.decide.Saved { state: state.clone(), wary: [], waits: false }, 0), until: r.below(1000), frozen: 0, saved: minidb.decide.Saved { state: state.clone(), wary: [], waits: false },
+            me: i, up: false, node: minidb.decide.begin(i, minidb.decide.Saved { state: state.clone(), wary: [], waits: false }, 0), until: r.below(1000), frozen: 0, asleep: 0, saved: minidb.decide.Saved { state: state.clone(), wary: [], waits: false },
             log: [], durable: 0, confirmed: 0, session: 0, first: 0, has: Vec.filled(count + 1, 0u64), next: Vec.filled(count + 1, 0u64), sent: 0, owes: .None, sync: 0,
-            rate: 960 + r.below(81), offset: r.below(1_000_000), was_open: false, doom: 0,
+            rate: 960 + r.below(81), offset: 1_000_000 + r.below(1_000_000), was_open: false, doom: 0,
         })
     }
     Run {
@@ -208,7 +210,7 @@ fn Run.stop(mut w: Run, i: u64) {
     w.nodes[i].durable = kept
     // The connections end with it, and the clock may begin again with the machine.
     w.letters.retain { l => l.to != me && (l.from != me || l.to == ARBITER) }
-    if w.chance(500) { w.nodes[i].offset = w.r.below(1_000_000) }
+    if w.chance(500) { w.nodes[i].offset = 1_000_000 + w.r.below(1_000_000) }
     w.tell(me, "stops, and keeps $kept entries")
 }
 
@@ -319,7 +321,11 @@ fn Run.break_something(mut w: Run) {
     let i = w.r.below(count)
     match w.r.below(9) {
         0 | 1 => if w.nodes[i].up { w.stop(i) }
-        2 => { w.nodes[i].frozen = w.now + w.r.below(9000); w.tell(w.nodes[i].me, "freezes") }
+        2 => { 
+            w.nodes[i].frozen = w.now + w.r.below(9000)
+            if w.nodes[i].asleep == 0 && w.chance(500) { w.nodes[i].asleep = w.now }
+            w.tell(w.nodes[i].me, if w.nodes[i].asleep > 0 { "sleeps" } else { "freezes" })
+        }
         3 | 4 => {
             let other = w.r.below(count + 1)
             w.tell(i + 1, "and ${if other == 0 { "the arbiter" } else { "$other" }} do not reach each other")
@@ -363,6 +369,12 @@ pub fn Run.step(mut w: Run) {
             w.nodes[i].until = w.now + 10 + w.r.below(100)
         }
         if !w.nodes[i].up && w.now >= w.nodes[i].until { w.start(i) }
+    }
+    for i in 0..w.nodes.len() {
+        if w.nodes[i].asleep == 0 || w.now < w.nodes[i].frozen { continue }
+        w.nodes[i].offset -= (w.now - w.nodes[i].asleep) * w.nodes[i].rate / 1000
+        w.nodes[i].asleep = 0
+        w.decide(i) { mut n, now => n.woke(now); [] }
     }
     let due: Vec<Letter> = []
     let later: Vec<Letter> = []

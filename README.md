@@ -50,9 +50,11 @@ MINIDB_JOIN=TOKEN ./minidb data          # on the second, in an empty folder
 
 The token is a secret: it has the key that the nodes use to know each other and to encrypt what they send. From then on `./minidb data` is enough on both. Clients use the first one. When the second fails, the first goes on alone after some seconds and says so, and the second catches up when it is back.
 
-An arbiter, a small service outside both machines, is what will let the second take the place of the first. It is in [arbiter/](arbiter/README.md), and is given to the first: `./minidb data --arbiter https://ADDRESS#KEY`. With one, the first only goes on alone after the arbiter wrote that down.
+An arbiter, a small service outside both machines, is what will let the second take the place of the first. It is in [arbiter/](arbiter/README.md), and is given to the first: `./minidb data --arbiter https://ADDRESS#KEY`. With one, the first only goes on alone after the arbiter wrote that down, and when it fails the second takes its place some 4 to 5 seconds later.
 
-This is not finished: when the first one fails, the second does not take its place yet. `sys_nodes` has the nodes as the first one sees them. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
+`./minidb data --hand-over` gives the lead to the other node, for an update, and takes a fraction of a second. Without an arbiter, or when it is lost, `./minidb data2 --promote` makes a node lead; it first says what may be lost.
+
+This is not finished: clients have to connect to the node that leads, and the other one refuses them with `57P03`. `sys_nodes` has the nodes as the leader sees them. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
 
 ## SQL
 
@@ -128,7 +130,7 @@ blood build minidb.sim.main -o sim --release   # for the simulator in the page
 cd lab && go run .                              # http://127.0.0.1:7070
 ```
 
-A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients, an arbiter that goes away or whose answers get lost. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
+A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients, an arbiter that goes away or whose answers get lost, handing over and promoting. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
 
 It also opens what a node has on its disk as if the others were gone, and looks for every confirmed transfer in it. Below, a run of the simulator for any seed.
 

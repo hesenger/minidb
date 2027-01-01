@@ -16,7 +16,7 @@ const NONCE: u64 = 32
 const TAG: u64 = 16
 /// The versions of the messages this program understands.
 pub const LOWEST: u64 = 1
-pub const HIGHEST: u64 = 2
+pub const HIGHEST: u64 = 3
 /// The largest message from someone who proved nothing yet, and from a node.
 const SMALL: u64 = 4096
 const LARGE: u64 = 268_435_456

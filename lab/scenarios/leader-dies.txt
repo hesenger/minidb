@@ -1,4 +1,4 @@
-# The node that leads dies under load. Nothing takes over yet, but the disk of the other has every
+# The node that leads dies under load. Without an arbiter nothing takes over by itself, but the disk of the other has every
 # confirmed transfer, and both go on when it is back.
 start A
 join B

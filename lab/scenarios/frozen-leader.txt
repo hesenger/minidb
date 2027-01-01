@@ -1,0 +1,15 @@
+# The leader freezes, and when it goes on it still thinks that it leads. It may answer no one.
+start A
+join B
+expect B in-sync within 10s
+arbiter works
+expect arbiter ready within 10s
+load 8
+expect commits within 5s
+pause A
+expect B leads within 10s
+expect commits within 5s
+resume A
+expect A in-sync within 10s
+expect commits within 5s
+check A

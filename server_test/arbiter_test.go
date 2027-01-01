@@ -32,13 +32,18 @@ const arbiterKey = "a-key-of-tests-which-is-long-enough"
 func withArbiter(t *testing.T) (a, b *server, arbiter *standin.Arbiter) {
 	t.Helper()
 	arbiter = standin.New(arbiterKey)
+	url := serveArbiter(t, arbiter)
+	a, b = pair(t)
+	give(t, a, url)
+	knows(t, a, url)
+	knows(t, b, url)
+	return a, b, arbiter
+}
+
+func serveArbiter(t *testing.T, arbiter *standin.Arbiter) string {
 	s := httptest.NewServer(arbiter)
 	t.Cleanup(s.Close)
-	a, b = pair(t)
-	give(t, a, s.URL)
-	knows(t, a, s.URL)
-	knows(t, b, s.URL)
-	return a, b, arbiter
+	return s.URL
 }
 
 func give(t *testing.T, a *server, url string) {
@@ -164,16 +169,23 @@ func TestFollowerFailsWithArbiter(t *testing.T) {
 	b.kill()
 	done = later(t, c, "INSERT INTO t VALUES (3)")
 	time.Sleep(4 * time.Second)
-	wants(t, a.on(t, "main"), "SELECT COUNT(*) FROM t", 2)
+	// For all it knows, another node may lead.
+	answersNot := func() {
+		t.Helper()
+		if _, err := a.on(t, "main").Exec(ctx, "SELECT COUNT(*) FROM t"); code(err) != "57P03" {
+			t.Errorf("it answered: %v", err)
+		}
+	}
+	answersNot()
 	// It does what it is asked, and no one knows: still not enough.
 	arbiter.Set(standin.Deaf)
 	has(t, arbiter, "behind")
 	time.Sleep(time.Second)
-	wants(t, a.on(t, "main"), "SELECT COUNT(*) FROM t", 2)
+	answersNot()
 	alerts(t, a.on(t, "main"), "arbiter;backup")
 	arbiter.Set(standin.Forged)
 	time.Sleep(2500 * time.Millisecond)
-	wants(t, a.on(t, "main"), "SELECT COUNT(*) FROM t", 2)
+	answersNot()
 	arbiter.Set(standin.Works)
 	done("INSERT 0 1")
 	alerts(t, c, "backup;copies;node 2")

@@ -144,6 +144,7 @@ pub fn open_in(path: str, name: str, log: minidb.wal.Log, status: minidb.status.
     let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), minidb.snaps.new(0), move common, Shared.new(minidb.queue.new()), minidb.locks.new())
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
+    if db.index is .Some(fd) { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
     check_page_size(db.data)?
     restore_pages(db)?
     let has_old_log = std.sys.Fs.exists("${path}.log")?
@@ -215,6 +216,9 @@ fn handle(
 fn restore_pages(db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "${db.path}.pages"
     if !std.sys.Fs.exists(path)? { return }
+    let beside = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move beside)
+    std.sys.Fs.lock(beside, .ExclusiveNonBlocking)?
     let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
     if bytes.len() < 12 { return }
     let size = std.bytes.load_u64_le(bytes.view_of(), 4)
@@ -589,6 +593,7 @@ pub fn commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.Io
 /// Puts the changes in the pages, in the order of the log, and answers the number of the commit.
 /// The next commit builds on it, but no one sees it and a crash would undo it.
 pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+    db.log.wait_turn()
     let ticket = Shared.with(db.turn) { q => q.enter() }
     defer Shared.with(db.turn) { q => q.leave(ticket) }
     check_usable(db)?
@@ -734,6 +739,7 @@ fn write_pages(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error }
     pages.put_u32_le(0, std.hash.crc32c(pages.view_range(4, pages.len())))
     let beside = std.sys.Fs.open("${db.path}.pages", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move beside)
+    std.sys.Fs.lock(beside, .ExclusiveNonBlocking)?
     let _ = std.sys.Fs.write_at(beside, 0, pages.view_of())?
     std.sys.Fs.sync(beside, .Stable)?
     sync_name(db)?

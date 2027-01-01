@@ -1,0 +1,24 @@
+# The leader dies under load. The other one waits until no one can be answered by it any more, and
+# takes its place. Nothing confirmed is lost, and the first comes back as a follower. Then again.
+start A
+join B
+expect B in-sync within 10s
+arbiter works
+expect arbiter ready within 10s
+load 8
+expect commits within 5s
+kill A
+expect B leads within 10s
+expect commits within 5s
+check B
+start A
+expect A in-sync within 10s
+expect commits within 5s
+wait 300ms
+check A
+kill B
+expect A leads within 10s
+expect commits within 5s
+start B
+expect B in-sync within 10s
+check B

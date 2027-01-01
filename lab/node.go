@@ -116,16 +116,28 @@ func (n *Node) Token() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// number is which node of the cluster this is, or 0 when it is not in one yet.
-func (n *Node) number() int {
+// knows is a number in what this node has written down about its cluster, or 0 when there is none.
+func (n *Node) knows(what string) int {
 	text, _ := os.ReadFile(filepath.Join(n.folder, "cluster.txt"))
 	for line := range strings.Lines(string(text)) {
-		if word, ok := strings.CutPrefix(line, "node "); ok {
+		if word, ok := strings.CutPrefix(line, what+" "); ok {
 			i, _ := strconv.Atoi(strings.TrimSpace(word))
 			return i
 		}
 	}
 	return 0
+}
+
+// number is which node of the cluster this is, or 0 when it is not in one yet.
+func (n *Node) number() int { return n.knows("node") }
+
+// order runs the program to tell the server of this folder to do something.
+func (n *Node) order(args ...string) error {
+	out, err := exec.Command(n.program, append([]string{n.folder}, args...)...).CombinedOutput()
+	if err != nil {
+		return errors.New(strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // Start runs the server and waits until it listens. A token makes it join a cluster.

@@ -97,7 +97,11 @@ test "handing over and promoting" {
     let _ = a.hears(2, .Yes { sent: 100 }, 100)
     assert a.serves(100) && a.hand_over(2, 100) && !a.serves(100)
     let _ = a.tick(200)
+    // It had everything, and may have died since.
+    a.has_all(2)
+    let _ = a.tick(205)
     assert a.leads()
+    let _ = a.hears(2, .Yes { sent: 150 }, 207)
     a.has_all(2)
     for x in a.tick(210) { if x is .Send(to, m) { assert to == 2; let _ = b.hears(1, m, 300) } }
     assert !a.leads() && b.leads() && b.serves(300)
@@ -106,4 +110,17 @@ test "handing over and promoting" {
     let _ = b.promote(400)
     for x in b.hears(1, .Beat { state: old.saved.state.clone(), sent: 1 }, 500) { if x is .Send(_, m) { let _ = old.hears(2, m, 600) } }
     assert !old.leads() && old.saved.state.leader == 2 && minidb.decide.epoch_text(old.saved.state.epoch) == "1.0"
+}
+
+test "a leader that slept believes nothing that was said before" {
+    let a = node(1, state(5, 1, [1, 2], "x"), 0)
+    let _ = a.hears(2, .Yes { sent: 100 }, 110)
+    assert a.serves(120)
+    a.woke(130)
+    assert !a.serves(130)
+    // This one was on its way.
+    let _ = a.hears(2, .Yes { sent: 120 }, 140)
+    assert !a.serves(140)
+    let _ = a.hears(2, .Yes { sent: 150 }, 160)
+    assert a.serves(160)
 }

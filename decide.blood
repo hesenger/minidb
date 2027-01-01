@@ -124,15 +124,27 @@ fn Node.is_there(n: Node, node: u64, now: u64) -> bool { now < (n.sent_to(node) 
 /// before may still be answering, without what only this node has.
 pub fn Node.confirms(n: Node, now: u64) -> bool { n.leads() && now >= n.promised }
 
-/// Whether clients can be answered now.
-pub fn Node.serves(n: Node, now: u64) -> bool {
-    if !n.leads() || now < n.promised || n.leaving is .Some(_) { return false }
+/// This machine slept, and its clock with it: what the others said before is of no use, because they
+/// counted the time.
+pub fn Node.woke(mut n: Node, now: u64) { if n.leads() { n.led = now; n.heard = [] } }
+
+/// Until when clients can be answered, or 0 when they cannot be now. Alone it is forever.
+pub fn Node.serves_until(n: Node, now: u64) -> u64 {
+    if !n.leads() || now < n.promised || n.leaving is .Some(_) { return 0 }
+    let until = std.u64.MAX
     for m in n.needs() {
-        let .Some(sent) = n.sent_to(m) else { return false }
-        if now >= sent + LEASE { return false }
+        let .Some(sent) = n.sent_to(m) else { return 0 }
+        until = std.num.min(until, sent + LEASE)
     }
-    true
+    if now < until { until } else { 0 }
 }
+
+pub fn Node.serves(n: Node, now: u64) -> bool { n.serves_until(now) > 0 }
+
+pub fn Node.is_leaving(n: Node) -> bool { n.leaving is .Some(_) }
+
+/// Who is taking the place of this one.
+pub fn Node.heir(n: Node) -> u64 { if n.leaving is .Some((to, _)) { to } else { 0 } }
 
 /// Which arbiter the questions are for: the one of the cluster, or the one it is about to have.
 pub fn Node.asks(n: Node) -> str { if n.setting is .Some(a) { a.clone() } else { n.saved.state.arbiter.clone() } }
@@ -241,7 +253,7 @@ pub fn Node.hears(mut n: Node, from: u64, m: Message, now: u64) -> Vec<Action> {
             out.push(.Send(from, .Yes { sent }))
         }
         .Yes { sent } => {
-            if !n.leads() || sent > now { return out }
+            if !n.leads() || sent > now || sent < n.led { return out }
             let at = n.heard.find_index { h => h.node == from }
             if at is .Some(i) { n.heard[i].sent = std.num.max(n.heard[i].sent, sent) } else { n.heard.push(Heard { node: from, sent }) }
         }
@@ -339,7 +351,10 @@ pub fn Node.hand_over(mut n: Node, to: u64, now: u64) -> bool {
     true
 }
 
-pub fn Node.has_all(mut n: Node, node: u64) { if n.leaving is .Some((to, _)) { if to == node { n.left = true } } }
+/// Only counts when it also answered since this one began to leave, because it could be dead.
+pub fn Node.has_all(mut n: Node, node: u64) {
+    if n.leaving is .Some((to, since)) { if to == node && (n.sent_to(to) ?? 0) > since { n.left = true } }
+}
 
 /// The epoch after a promotion by hand: it jumps over all that the leader may have made alone. An
 /// epoch has how many promotions there were, who was promoted last, and 28 bits for the changes
@@ -349,13 +364,16 @@ fn jump(epoch: u64, me: u64) -> u64 { ((epoch >> 34) + 1) << 34 | (me % 64) << 2
 /// An epoch for people: how many promotions, and how many changes since.
 pub fn epoch_text(epoch: u64) -> str { if epoch >> 34 > 0 { "${epoch >> 34}.${epoch & 0xfff_ffff}" } else { "$epoch" } }
 
-/// Leads because a person says so, whatever the others have.
+/// Leads because a person says so, whatever the others have. The arbiter did not accept it, so the
+/// cluster is without one until it is given again.
 pub fn Node.promote(mut n: Node, now: u64) -> Vec<Action> {
     let out: Vec<Action> = []
     let s = n.saved.state.clone()
     s.epoch = jump(s.epoch, n.me)
     s.leader = n.me
     s.in_sync = [n.me]
+    s.arbiter = ""
+    n.setting = .None
     n.promised = std.num.max(n.promised, now + PROMISE)
     let _ = n.adopt(s, now, mut out)
     out
