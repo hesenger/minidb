@@ -1,0 +1,54 @@
+# Cluster
+
+The plan for running minidb on two or more nodes, and how far it is. Nothing here works until its step is checked.
+
+## Goal
+
+Two machines, each with the application and minidb, and a tiny arbiter outside both. Losing one machine loses no confirmed commit, and the other goes on. A node can leave, be updated and come back while the cluster serves.
+
+## How it works
+
+- **One leader.** The others receive its log. An application talks to the node on its own machine; a node that does not lead passes the whole connection, reads too, to the one that does.
+- **State.** The arbiter keeps one small object: `epoch`, `leader`, `members`, `in_sync`, `format`. It changes only by compare and swap on the epoch, so of two nodes that try, one wins. It holds no data of the databases.
+- **Commit.** A commit is confirmed when it is on the disk of every node in `in_sync`. The arbiter takes no part, and can be away while nothing changes.
+- **A follower fails.** The leader first takes it out of `in_sync` in the arbiter, and only then confirms commits without it.
+- **The leader fails.** A node in `in_sync` waits until the leader's lease is over and then swaps itself in, with a new epoch. A node out of `in_sync` never does, because it may lack commits.
+- **Lease.** The leader answers clients, reads included, only while every other node in `in_sync` confirmed it a moment ago, or while it is alone there. A node that confirms a leader promises not to replace it for that long. Clocks only measure durations.
+- **Old leader.** Nodes refuse messages of an older epoch. A leader that lost its place ends its clients, drops what was not confirmed and follows the new one.
+- **Uncertain swap.** When the arbiter does not answer, the swap may have happened. The node reads the object again before it does anything that depends on it.
+- **Uncertain commit.** When a connection ends during `COMMIT`, the client cannot know whether it happened, as in any database.
+- **Joining and coming back.** From the log, when the leader still has it. If not, the leader sends each data file over the network while it works: the file only changes at a checkpoint, and a page that is about to be overwritten before it was sent is kept aside. Then the log since that checkpoint. Only then does the node enter `in_sync`.
+- **Link.** Nodes prove that they know a shared key, and everything between them is encrypted.
+
+With one node left there is one copy, until the other is back.
+
+A server without a cluster needs no arbiter and no configuration, and runs the same code as a cluster of one.
+
+## Updating without stopping
+
+1. Take a follower out (`drain`), replace the program, start it, and wait for `in_sync`.
+2. Hand the leadership to it. Clients reconnect.
+3. Do the same to the node that led before.
+
+So that this is always possible, every step below obeys:
+
+- The program opens the files of the version before it, also after a `kill -9`, and a test does that with the binary of the last commit.
+- Nodes say their versions when they connect. Versions next to each other work together.
+- A new format of the log or of the messages is only used when every member understands it, which is what `format` in the state says.
+- The commit says whether the version before can open the files again.
+
+## Steps
+
+Each is a commit, or a few, that could go to production.
+
+- [ ] 1. **Lab.** `lab/`, a Go program that runs real servers on this machine and serves a page to watch them: start, kill, pause and resume a node, run a load, see a timeline, and check all the time that no confirmed transfer is lost and that the total never changes. Scenarios are text files, recorded from the page or written by hand, that also run under `go test`. It starts with one node and grows with each step.
+- [ ] 2. **One log for the server**, in segments, with the epoch in each record, instead of one per database. Opens the logs of the version before.
+- [ ] 3. **Link between nodes**: key, encryption, versions.
+- [ ] 4. **Replication** with fixed roles: a commit waits for both disks.
+- [ ] 5. **Decisions**, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
+- [ ] 6. **Arbiter**: a Cloudflare Durable Object in `arbiter/`, run here with `wrangler dev`, and a stand-in inside the lab for the tests. A follower that fails leaves `in_sync`, and comes back through the log.
+- [ ] 7. **Taking over**: lease, new leader, old leader that returns, and handing over on purpose.
+- [ ] 8. **Passing connections** to the leader.
+- [ ] 9. **Nodes that come and go**, with the copy over the network.
+- [ ] 10. **Updating without stopping**, as a scenario of the lab that goes from one version to the next under load.
+- [ ] 11. **Measuring** commits, takeover and joining, and a long random run of everything.
