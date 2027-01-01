@@ -16,6 +16,8 @@ const MAX_MESSAGE: u64 = 67_108_864
 const BATCH: u64 = 65_536
 /// A client that stops reading keeps old pages in memory, so it is dropped after this long.
 const SEND_TIMEOUT_S: i64 = 30
+/// How long a client waits for a node that leads, in milliseconds.
+const PATIENCE: u64 = 5000
 
 const SSL_REQUEST: u32 = 80_877_103
 const GSS_REQUEST: u32 = 80_877_104
@@ -341,14 +343,29 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
     }
 }
 
-fn attend(sock: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+enum Passed { Done, Here, Refused(str) }
+
+/// Passes a client to the node that leads, when this one does not. Nobody may lead for a moment.
+fn pass(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases) -> Passed needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let until = minidb.databases.clock() + PATIENCE
+    while !dbs.are_ready() {
+        let .Some(why) = cluster.pass(sock) else { return .Done }
+        if minidb.databases.clock() > until { return .Refused(why) }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => return .Refused(why) }
+    }
+    .Here
+}
+
+fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new(), state: 'I' }
     let n = clients.fetch_add(1, .AcqRel)
     defer { let _ = clients.fetch_sub(1, .AcqRel) }
+    let passed = if n < MAX_CLIENTS { pass(sock, cluster, dbs) } else { Passed.Here }
+    if passed is .Done { return }
     let last: Option<(str, str)> = try {
         if greet(sock, mut c)? is .Some(name) {
-            if n >= MAX_CLIENTS { .Some(("53300", "too many clients; the limit is $MAX_CLIENTS")) } else {
+            if n >= MAX_CLIENTS { .Some(("53300", "too many clients; the limit is $MAX_CLIENTS")) } else if passed is .Refused(why) { .Some(("57P03", why.clone())) } else {
                 let place = dbs.enter(name)?
                 defer dbs.leave(place)
                 let db = dbs.handle(place)?
@@ -442,13 +459,13 @@ pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) n
     // Two groups, because one cannot have this many threads.
     std.tasks.for_n_unordered(2, 2) { group =>
         if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, cluster, dbs) } } else {
-            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else { receive_clients(listener, dbs, clients) } }
+            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else { receive_clients(listener, cluster, dbs, clients) } }
         }
     }
     std.sys.Net.close_quiet(move listener)
 }
 
-fn receive_clients(listener: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn receive_clients(listener: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while true {
         let sock = std.sys.Net.accept(listener) catch {
             // Out of descriptors, for example: wait for a client to leave.
@@ -458,7 +475,7 @@ fn receive_clients(listener: std.os.Fd, dbs: minidb.databases.Databases, clients
                 continue
             }
         }
-        attend(sock, dbs, clients)
+        attend(sock, cluster, dbs, clients)
         std.sys.Net.close_quiet(move sock)
     }
 }

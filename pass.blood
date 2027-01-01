@@ -1,0 +1,147 @@
+/// Passing the connection of a client through a link, to the node that leads.
+///
+/// The node that the client called sends every byte as it comes and looks at none of them, and the
+/// one that leads does the same with a connection to its own server. So what a client can do, and
+/// how many there can be, is decided in one place.
+///
+/// Both directions go on at the same time, in one thread. Each keeps only a little that was not sent
+/// yet, and then stops reading, so that whoever sends too fast waits as in a direct connection.
+namespace minidb.link
+
+/// The first message of a connection that is only for a client, and its answer.
+pub const PASS: u64 = 25
+/// The version of the messages that has it.
+pub const PASSES: u64 = 4
+/// Bytes of the client or for it. With none it only says that this side is there.
+const BYTES: u64 = 26
+/// There is no more.
+const END: u64 = 27
+
+/// How much of a direction may wait to be sent, and how much goes in a message.
+const FULL: u64 = 262_144
+const PIECE: u64 = 65_536
+/// How often a side says that it is there, in milliseconds, and how long it may say nothing. A
+/// machine that lost its power closes no connection, and a transaction of its client would keep its
+/// locks for ever.
+const SIGN: u64 = 1000
+const SILENCE: u64 = 4000
+/// How long a client may take nothing of what waits for it, as in a direct connection.
+const STUCK: u64 = 30_000
+/// How long the other side may take to hear the end.
+const LAST: u64 = 2000
+
+const THE_LINK: u64 = 1
+const THE_CLIENT: u64 = 2
+
+/// What waits to be sent to one side, which of its events are asked for, and whether it is watched.
+struct Side { out: std.bytes.Bytes, at: u64, reads: bool, writes: bool }
+
+fn Side.waiting(s: Side) -> u64 { s.out.len() - s.at }
+
+/// Sends what goes at once, and says whether anything went.
+fn push_out(fd: std.os.Fd, mut s: Side) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let went = false
+    while s.waiting() > 0 {
+        let n = std.sys.Net.send_vectored2(fd, s.out.view_range(s.at, s.out.len()), "") catch { e => if e.kind is .WouldBlock { break } else { fail e } }
+        s.at += n
+        went = true
+    }
+    if s.at == s.out.len() { s.out.clear(); s.at = 0 } else if s.at >= FULL { s.out.consume(s.at); s.at = 0 }
+    went
+}
+
+/// Asks for the events that matter now.
+fn watch(mut p: std.sys.Poller, fd: i32, token: u64, mut s: Side, reads: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let writes = s.waiting() > 0
+    if reads == s.reads && writes == s.writes { return }
+    let was = s.reads || s.writes
+    if !reads && !writes { std.sys.Poll.deregister(mut p, fd)? } else {
+        let wanted = if reads { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+        if reads && writes { wanted = wanted.with(.Writable) }
+        if was { std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: token }, wanted)? } else { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: token }, wanted)? }
+    }
+    s.reads = reads
+    s.writes = writes
+}
+
+/// Passes everything between the link and `client` until one of them ends. The caller closes both.
+pub fn Link.pass(mut l: Link, client: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    try {
+        std.sys.Net.set_nonblocking(client, true)?
+        l.pass_all(client)?
+    } catch { _ => {} }
+}
+
+fn Link.pass_all(mut l: Link, client: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, Error } {
+    let to_link = Side { out: std.bytes.Bytes.new(), at: 0, reads: !l.writing, writes: l.writing }
+    let to_client = Side { out: std.bytes.Bytes.new(), at: 0, reads: false, writes: false }
+    let link_fd = l.sock.borrow().raw_fd()
+    let client_fd = client.borrow().raw_fd()
+    let input = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let now = std.perf.now_ns() / 1_000_000
+    let sent = now
+    let heard = now
+    let took = now
+    // The client sent its last byte, and the other side its last message.
+    let client_ended = false
+    let link_ended = false
+    let is_deaf = false
+    // When this side said that it ended.
+    let said: Option<u64> = .None
+    // Each may have something to read from before.
+    let try_link = true
+    let try_client = true
+    while true {
+        now = std.perf.now_ns() / 1_000_000
+        // From the link to the client.
+        let has_room = to_client.waiting() < FULL
+        if has_room && !link_ended {
+            while to_client.waiting() < FULL && !link_ended && l.has_message()? {
+                let m = l.receive_by(LARGE, 0)?
+                heard = now
+                match m.kind {
+                    BYTES => if said is .None { to_client.out.push_bytes(m.body.view_of()) }
+                    END => link_ended = true
+                    _ => fail .Refused("it sent something unknown")
+                }
+            }
+            if try_link && !link_ended && to_client.waiting() < FULL {
+                let n: Option<u64> = try { .Some(std.sys.Net.recv_upto(l.sock, mut l.input, FULL)?) } catch { e => if e.kind is .WouldBlock { .None } else { fail e } }
+                if n is .Some(0) { link_ended = true }
+                if n is .Some(_) { heard = now; if !link_ended { continue } }
+                try_link = false
+            }
+        }
+            // One that closed may still have sent something before, such as why.
+        if !is_deaf { if push_out(client, mut to_client) catch { _ => { is_deaf = true; true } } { took = now } }
+        if is_deaf { to_client.out.clear(); to_client.at = 0 }
+        if to_client.waiting() == 0 { took = now } else if now > took + STUCK { return }
+        if link_ended && to_client.waiting() == 0 { return }
+
+        // From the client to the link.
+        if try_client && !client_ended && !link_ended && to_link.waiting() < FULL {
+            let n: Option<u64> = try { .Some(std.sys.Net.recv_upto(client, mut input, PIECE)?) } catch { e => if e.kind is .WouldBlock { .None } else { .Some(0) } }
+            if n is .Some(0) { client_ended = true }
+            if n is .None { try_client = false }
+            if !input.is_empty() { l.seal(BYTES, input.view_of(), mut to_link.out)?; input.clear(); sent = now }
+        }
+        if client_ended && said is .None && !link_ended { l.seal(END, [], mut to_link.out)?; said = .Some(now) }
+        if now >= sent + SIGN && to_link.waiting() == 0 && said is .None { l.seal(BYTES, [], mut to_link.out)?; sent = now }
+        let _ = push_out(l.sock, mut to_link)?
+        if said is .Some(t) { if now > t + LAST && to_link.waiting() == 0 || now > t + 10 * LAST { return } }
+
+        let reads_link = !link_ended && to_client.waiting() < FULL
+        // While it does not read, it cannot know whether the other is there.
+        if !reads_link { heard = now } else if now > heard + SILENCE { return }
+        let reads_client = !client_ended && !link_ended && to_link.waiting() < FULL
+        if try_client && reads_client { continue }
+        watch(mut l.poller, link_fd, THE_LINK, mut to_link, reads_link)?
+        watch(mut l.poller, client_fd, THE_CLIENT, mut to_client, reads_client)?
+        let _ = std.sys.Poll.wait(mut l.poller, mut events, .Some(200_000_000))?
+        for e in events {
+            if !(e.readable || e.hangup || e.error) { continue }
+            if e.token.raw == THE_LINK { try_link = true } else { try_client = true }
+        }
+    }
+}

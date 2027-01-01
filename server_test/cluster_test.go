@@ -179,12 +179,8 @@ func TestTwoNodes(t *testing.T) {
 	exec1(t, a, "main", "DROP DATABASE y", "CREATE DATABASE y")
 	exec1(t, a, "y", "CREATE TABLE u (id INT PRIMARY KEY)", "INSERT INTO u VALUES (4)")
 
-	_, err := pgx.Connect(ctx, b.dsnOf("main"))
-	if err == nil || !strings.Contains(err.Error(), "57P03") || !strings.Contains(err.Error(), strings.Split(token, "/")[0]) {
-		t.Errorf("a client in the node that follows got %v", err)
-	}
 	c := a.on(t, "main")
-	_, err = c.Exec(ctx, "CREATE DATABASE z FROM '/nowhere'")
+	_, err := c.Exec(ctx, "CREATE DATABASE z FROM '/nowhere'")
 	if code(err) != "0A000" {
 		t.Errorf("a database from a file in a cluster: %v", err)
 	}

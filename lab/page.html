@@ -104,7 +104,7 @@ function card(name) {
   title.append(crown)
   top.append(title, state)
   const fields = {}
-  for (const f of ['Address', 'Role', 'Copy', 'Running for', 'Memory', 'Data on disk', 'Log on disk']) { fields[f] = make('dd'); list.append(make('dt', f), fields[f]) }
+  for (const f of ['Address', 'Role', 'Copy', 'Clients', 'Running for', 'Memory', 'Data on disk', 'Log on disk']) { fields[f] = make('dd'); list.append(make('dt', f), fields[f]) }
   const buttons = {}
   for (const [verb, label] of [['start', 'Start'], ['pause', 'Pause'], ['resume', 'Resume'], ['kill', 'Kill']]) {
     const b = buttons[verb] = make('button', label, verb)
@@ -174,9 +174,9 @@ function show(s) {
     c.state.textContent = n.state
     const on = n.state !== 'stopped'
     const copy = { 'in sync': ['good', 'in sync: commits wait for it'], 'catching up': ['hold', 'catching up, ' + n.behind + ' behind'], 'away': ['bad', 'away, ' + n.behind + ' behind'] }[n.copy] || ['', '–']
-    if (n.role === 'leader') copy[1] = 'the one that clients use'
+    if (n.role === 'leader') copy[1] = 'the one that answers clients'
     c.fields.Copy.className = copy[0]
-    const values = { 'Address': n.address, 'Role': n.role || (n.number ? 'no one leads now' : 'alone, no cluster'), 'Copy': copy[1], 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
+    const values = { 'Address': n.address, 'Role': n.role || (n.number ? 'no one leads now' : 'alone, no cluster'), 'Copy': copy[1], 'Clients': !on ? '–' : n.role === 'follower' && n.clients ? n.clients + ', passed to the leader' : n.clients, 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
     for (const f in values) c.fields[f].textContent = values[f]
     c.alerts.replaceChildren(...(on && n.alerts || []).map(a => make('li', '⚠ ' + a)))
     c.crown.textContent = n.role === 'leader' ? '★ leads' : ''

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -31,6 +32,8 @@ type Bank struct {
 	// turn changes when everything begins again.
 	turn    int
 	clients []context.CancelFunc
+	// at is how many clients each address has.
+	at      map[string]int
 	running sync.WaitGroup
 	made    bool
 	next    int
@@ -41,7 +44,9 @@ type Bank struct {
 	took      []time.Duration
 }
 
-func newBank(dsn func(int) string) *Bank { return &Bank{dsn: dsn, confirmed: map[int]bool{}} }
+func newBank(dsn func(int) string) *Bank {
+	return &Bank{dsn: dsn, confirmed: map[int]bool{}, at: map[string]int{}}
+}
 
 // make creates the accounts, once.
 func (b *Bank) make(ctx context.Context) error {
@@ -129,12 +134,25 @@ func (b *Bank) count() int {
 	return len(b.confirmed)
 }
 
+func (b *Bank) connectedTo(address string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.at[address]
+}
+
 // work is one client: it goes on until it is told to stop, and connects again after an error.
 func (b *Bank) work(stop context.Context, n int) {
 	var c *pgx.Conn
+	address := ""
+	count := func(by int) {
+		b.mu.Lock()
+		b.at[address] += by
+		b.mu.Unlock()
+	}
 	defer func() {
 		if c != nil {
 			c.Close(context.Background())
+			count(-1)
 		}
 	}()
 	for stop.Err() == nil {
@@ -147,6 +165,8 @@ func (b *Bank) work(stop context.Context, n int) {
 					c = nil
 					return err
 				}
+				address = fmt.Sprintf("%s:%d", c.Config().Host, c.Config().Port)
+				count(1)
 			}
 			return b.transfer(ctx, c)
 		}()
@@ -158,6 +178,7 @@ func (b *Bank) work(stop context.Context, n int) {
 			b.mu.Unlock()
 			if c != nil && c.IsClosed() {
 				c = nil
+				count(-1)
 			}
 			select {
 			case <-stop.Done():
@@ -365,12 +386,13 @@ type LoadView struct {
 	Half      float64 `json:"half"`
 	Most      float64 `json:"most"`
 	Fresh     int     `json:"fresh"`
+	at        map[string]int
 }
 
 func (b *Bank) view() LoadView {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	v := LoadView{Clients: len(b.clients), Confirmed: len(b.confirmed), Failed: b.failed, LastError: b.lastError, Fresh: len(b.took)}
+	v := LoadView{Clients: len(b.clients), Confirmed: len(b.confirmed), Failed: b.failed, LastError: b.lastError, Fresh: len(b.took), at: maps.Clone(b.at)}
 	if len(b.took) > 0 {
 		slices.Sort(b.took)
 		v.Half = float64(b.took[len(b.took)/2].Microseconds()) / 1000

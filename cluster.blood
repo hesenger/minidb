@@ -21,8 +21,11 @@ const ORDER: u64 = 12_000
 const JUMP: i64 = 300
 /// What the log keeps for nodes that are away, in megabytes.
 const KEEP: u64 = 10_240
-/// The most other nodes connected at once, and room to turn others away.
+/// Threads for the connections of other nodes: some for the nodes, and the others for the clients
+/// that they pass, in groups because one cannot have so many.
 const LINKS: u64 = 8
+const PASSED: u64 = 64
+const GROUPS: u64 = 2
 /// For how long the arbiter does not answer before it is said, in milliseconds.
 const SILENCE: u64 = 5000
 /// How long a node may take to answer, in milliseconds.
@@ -103,6 +106,8 @@ struct State {
     environment: std.sys.EnvMap
     /// Until when commits wait for a node that is almost there.
     letting: u64
+    /// How many clients are passed to the server of this node now.
+    passed: u64
     /// The version of the messages of each node that was connected.
     speaks: Map<u64, u64>
     /// How far the clock on the wall is from the other one. It jumps when the machine sleeps.
@@ -325,7 +330,7 @@ pub fn open(folder: str) -> Cluster needs { std.sys.Fs } fails { std.sys.IoError
     let plan = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
     Cluster {
         folder: folder.clone(),
-        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "", deposed: false, confirms: false, args: [], environment: std.sys.EnvMap.empty(), letting: 0, speaks: Map.new(), apart: 0 }),
+        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "", deposed: false, confirms: false, args: [], environment: std.sys.EnvMap.empty(), letting: 0, passed: 0, speaks: Map.new(), apart: 0 }),
     }
 }
 
@@ -662,10 +667,12 @@ pub fn Cluster.serve(c: Cluster, dbs: minidb.databases.Databases) needs { std.sy
     let .Some(p) = c.wait_plan(dbs) else { return }
     let .Some(listener) = listen(dbs, p.address) else { return }
     dbs.status.alert("address", .None)
-    std.tasks.for_n_unordered(LINKS, LINKS) { _ =>
-        while true {
-            let sock = std.sys.Net.accept(listener) catch { _ => if nap(200) { continue } else { return } }
-            c.attend(dbs, move sock)
+    std.tasks.for_n_unordered(GROUPS, GROUPS) { _ =>
+        std.tasks.for_n_unordered((LINKS + PASSED) / GROUPS, (LINKS + PASSED) / GROUPS) { _ =>
+            while true {
+                let sock = std.sys.Net.accept(listener) catch { _ => if nap(200) { continue } else { return } }
+                c.attend(dbs, move sock)
+            }
         }
     }
     std.sys.Net.close_quiet(move listener)
@@ -703,7 +710,9 @@ fn Cluster.attend(c: Cluster, dbs: minidb.databases.Databases, move sock: std.os
     defer l.close()
     if l.peer.node != 0 && l.version >= STATES {
         if p.address_of(l.peer.node).is_empty() { l.refuse("node ${l.peer.node} is not in the cluster any more"); c.note_refused(dbs, "node ${l.peer.node} is not in the cluster any more"); return }
-        let problem = try { c.hear_state(dbs, mut l)?; "" } catch {
+        let first = l.receive(ANSWER) catch { _ => return }
+        if first.kind == minidb.link.PASS { c.take_client(dbs, mut l); return }
+        let problem = try { c.hear_state(dbs, l.peer.node, first)?; "" } catch {
             minidb.link.Error.Refused(m) => move m
             _ => return
         }
@@ -730,6 +739,43 @@ fn Cluster.attend(c: Cluster, dbs: minidb.databases.Databases, move sock: std.os
     }
 }
 
+/// In the one that leads: gives a client that another node passes to the server of this one.
+fn Cluster.take_client(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link) needs { std.sys.Net, std.sys.Poll } {
+    // It must not be passed on again.
+    if c.role() != .Leads || c.is_deposed() || !dbs.are_ready() { l.refuse("it does not take clients now"); return }
+    let port = c.state.with { mut s =>
+        if s.passed >= PASSED || s.args.len() < 2 { return 0 }
+        s.passed += 1
+        std.num.parse_u64(s.args[1]) catch { _ => 0 }
+    }
+    if port == 0 { l.refuse("it has too many clients"); return }
+    defer c.state.with { mut s => s.passed -= 1 }
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => { l.refuse("its server does not answer"); return } }
+    defer std.sys.Net.close_quiet(move sock)
+    l.send(minidb.link.PASS, [], ANSWER) catch { _ => return }
+    l.pass(sock)
+}
+
+/// In a node that follows: passes a client to the one that leads, until one of them leaves. Without
+/// a leader that takes it, the client was not touched, and the answer says why.
+pub fn Cluster.pass(c: Cluster, client: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(p) = c.plan() else { return .Some("this node is in no cluster") }
+    if p.node == 0 { return .Some("this node is joining the cluster") }
+    if p.leads() { return .Some("this node leads and does not take clients yet") }
+    let who = "node ${p.saved.state.leader}, at ${p.address_of(p.saved.state.leader)}, leads, and"
+    try {
+        let to = std.sys.SocketAddr.parse(p.address_of(p.saved.state.leader)) catch { _ => fail minidb.link.Error.Gone("it has no address") }
+        let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
+        let l = minidb.link.call(move sock, key_of(p).view_of(), hello(p), 2)?
+        defer l.close()
+        if l.version < minidb.link.PASSES { return .Some("$who its program is too old to take clients from here") }
+        l.send(minidb.link.PASS, [], ANSWER)?
+        if l.receive(ANSWER)?.kind != minidb.link.PASS { return .Some("$who did not take the client") }
+        l.pass(client)
+        .None
+    } catch { e => .Some("$who does not take the client: ${why(e)}") }
+}
+
 /// Says what this node knows, and whether it led until then.
 fn Cluster.say_state(c: Cluster, mut l: minidb.link.Link, p: Plan) needs { std.sys.Net, std.sys.Poll } fails { minidb.link.Error } {
     let b = numbers([if p.stopped > 0 && p.stopped == p.saved.state.epoch && !p.leads() { 1 } else { 0 }])
@@ -738,10 +784,9 @@ fn Cluster.say_state(c: Cluster, mut l: minidb.link.Link, p: Plan) needs { std.s
 }
 
 /// Takes what the other node knows, if it is newer.
-fn Cluster.hear_state(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { minidb.link.Error } {
-    let m = l.receive(ANSWER)?
+fn Cluster.hear_state(c: Cluster, dbs: minidb.databases.Databases, from: u64, m: minidb.link.Message) needs { std.sys.Fs, std.sys.Clock } fails { minidb.link.Error } {
     if m.kind != STATE || m.body.len() < 8 { fail .Refused("it did not say what it knows") }
-    c.take_state(dbs, l.peer.node, number_at(m, 0) == 1, std.bytes.Bytes.from_vec(m.body.view_range(8, m.body.len()).to_vec()).to_str() ?? "")?
+    c.take_state(dbs, from, number_at(m, 0) == 1, std.bytes.Bytes.from_vec(m.body.view_range(8, m.body.len()).to_vec()).to_str() ?? "")?
 }
 
 fn Cluster.take_state(c: Cluster, dbs: minidb.databases.Databases, from: u64, stopped: bool, text: str) needs { std.sys.Fs, std.sys.Clock } fails { minidb.link.Error } {

@@ -1,0 +1,28 @@
+# Clients connect to either node. The one that follows passes them to the one that leads, and the
+# other way around after the lead moves. Without the leader they wait, and go on with the next one.
+start A
+join B
+expect B in-sync within 10s
+arbiter works
+expect arbiter ready within 10s
+load 8
+expect B has-clients within 5s
+expect A has-clients within 5s
+expect commits within 5s
+kill B
+expect commits within 5s
+start B
+expect B in-sync within 10s
+hand-over B
+expect commits within 3s
+expect A in-sync within 10s
+load 0
+load 8
+expect A has-clients within 5s
+kill B
+expect A leads within 10s
+expect commits within 5s
+start B
+expect B in-sync within 10s
+check A
+check B

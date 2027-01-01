@@ -16,7 +16,7 @@ const NONCE: u64 = 32
 const TAG: u64 = 16
 /// The versions of the messages this program understands.
 pub const LOWEST: u64 = 1
-pub const HIGHEST: u64 = 3
+pub const HIGHEST: u64 = 4
 /// The largest message from someone who proved nothing yet, and from a node.
 const SMALL: u64 = 4096
 const LARGE: u64 = 268_435_456
@@ -195,11 +195,26 @@ pub fn Link.send(mut l: Link, kind: u64, body: [u8], ms: u64) needs { std.sys.Ne
 
 fn Link.send_by(mut l: Link, kind: u64, body: [u8], until: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let out = std.bytes.Bytes.with_capacity(body.len + 5 + TAG)
-    out.push_u32_le((body.len + 1 + TAG).to_u32())
-    let head = out.view_of().to_vec()
+    l.seal(kind, body, mut out)?
+    l.write(out.view_of(), until)?
+}
+
+/// Puts a sealed message at the end of `out`. They have to be sent in the order they were made.
+fn Link.seal(mut l: Link, kind: u64, body: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let size = std.bytes.Bytes.new()
+    size.push_u32_le((body.len + 1 + TAG).to_u32())
+    let head = size.view_of().to_vec()
+    out.push_bytes(head.view_of())
     std.crypto.chacha20_poly1305_seal_spans(l.send_key, number(l.sent), head.view_of(), [kind.to_u8()], body, "", mut out) catch { _ => fail Error.Gone("a message too large") }
     l.sent += 1
-    l.write(out.view_of(), until)?
+}
+
+/// Whether a whole message is here already.
+fn Link.has_message(l: Link) -> bool fails { Error } {
+    if l.input.len() < 4 { return false }
+    let size = std.bytes.load_u32_le(l.input.view_of(), 0).to_u64()
+    if size < 1 + TAG || size > LARGE { fail .Refused("it does not have the key of this cluster") }
+    l.input.len() >= 4 + size
 }
 
 /// Waits for the next message, or fails after `ms` milliseconds. After a `Timeout` it can be

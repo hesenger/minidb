@@ -48,13 +48,13 @@ A second server can keep a copy of everything. A commit then answers when it is 
 MINIDB_JOIN=TOKEN ./minidb data          # on the second, in an empty folder
 ```
 
-The token is a secret: it has the key that the nodes use to know each other and to encrypt what they send. From then on `./minidb data` is enough on both. Clients use the first one. When the second fails, the first goes on alone after some seconds and says so, and the second catches up when it is back.
+The token is a secret: it has the key that the nodes use to know each other and to encrypt what they send. From then on `./minidb data` is enough on both. Clients connect to either, each application to the one on its own machine: the one that does not lead passes them on. When the second fails, the first goes on alone after some seconds and says so, and the second catches up when it is back.
 
 An arbiter, a small service outside both machines, is what will let the second take the place of the first. It is in [arbiter/](arbiter/README.md), and is given to the first: `./minidb data --arbiter https://ADDRESS#KEY`. With one, the first only goes on alone after the arbiter wrote that down, and when it fails the second takes its place some 4 to 5 seconds later.
 
 `./minidb data --hand-over` gives the lead to the other node, for an update, and takes a fraction of a second. Without an arbiter, or when it is lost, `./minidb data2 --promote` makes a node lead; it first says what may be lost.
 
-This is not finished: clients have to connect to the node that leads, and the other one refuses them with `57P03`. `sys_nodes` has the nodes as the leader sees them. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
+This is not finished. `sys_nodes` has the nodes as the leader sees them. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
 
 ## SQL
 

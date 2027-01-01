@@ -178,9 +178,7 @@ func TestTakingOver(t *testing.T) {
 	a = startWith(t, "../minidb", old)
 	leadsNow(t, b, secondLeads)
 	happened(t, a.folder, "node 2 leads")
-	if _, err := pgx.Connect(ctx, a.dsnOf("main")); code(err) != "57P03" {
-		t.Errorf("the one that led takes clients: %v", err)
-	}
+	nodes(t, a, secondLeads)
 	r.goesOn()
 	r.end()
 	exec1(t, b, "main", "CREATE DATABASE later", "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1)")
@@ -547,9 +545,8 @@ func TestPromoting(t *testing.T) {
 	exec1(t, a, "main", "INSERT INTO t VALUES (7)")
 	b = restart(t, b)
 	happened(t, b.folder, "when it was alone, and the leader has them only up to")
-	if c := connected(b); c != nil {
-		t.Error("the old one serves")
-	}
+	// It answers with what the leader has, and not with its own.
+	wants(t, b.on(t, "main"), "SELECT SUM(id) FROM t", 7)
 	nodes(t, a, "1 leader in sync;2 follower away")
 	b.kill()
 	wants(t, alone(t, b.folder).on(t, "main"), "SELECT COUNT(*) FROM t", 2)

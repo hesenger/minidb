@@ -88,7 +88,8 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 - **Setting the arbiter later.** The leader puts the state there first, and the others only hear of it with that state. Nothing else changes what it has until then.
 - **Epochs** count the changes. A promotion by hand jumps ahead of all that the old leader may have done alone, and includes the number of the node, so that two promotions are never equal.
 - **The simulator** runs the same `decide.blood` as the nodes: `blood build minidb.sim.main -o sim --release && ./sim 1 3000` tries 12,000 runs of 100 seconds in some 90 seconds of this machine. `blood test` tries 240.
-- **Clients of a follower** are refused with `57P03` and told who leads, until step 8. The lab connects them to whoever leads.
+- **Clients of a follower.** Their bytes go through the link, encrypted and not looked at, to the server of the node that leads. So an application always uses `127.0.0.1`, and the limit of clients is that of the leader, whichever node they called. A statement takes some 0.06 ms more, besides the network. Without a leader, a new client waits up to 5 seconds for one and is then refused with `57P03`, and told which node should lead. When the leader changes, those connected through it are cut off, as its own are. A passed client is never passed again.
+- **A connection that says nothing** is not a client that left. Each side of a passed one says every second that it is there, and ends it after 4 seconds without a word. So a machine that lost its power leaves no transaction open on the leader.
 - **Giving the arbiter** leaves `arbiter.txt` in the folder, also with the server stopped. The server removes it when the arbiter has the state and the cluster has the arbiter. Another arbiter in place of a lost one needs promoting by hand first.
 - **Questions to the arbiter** go one at a time and wait 2 seconds. With nothing to change each node asks every 30 seconds, only to know that it could. After 5 seconds without an answer there is an alert. There is another when the arbiter knows less than the node, as if it had been put back from a copy: then it accepts nothing, which is safe, and a node that fails stops the commits.
 - **Trust.** The certificate has to be good for the system, or for the authority in the file that `SSL_CERT_FILE` names. Without HTTPS only `127.0.0.1` is accepted, for the tests.
@@ -119,7 +120,7 @@ Each is a commit, or a few, that could go to production.
 - [x] 5. **Decisions**, with an arbiter and without, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
 - [x] 6. **Arbiter**: a Cloudflare Durable Object in `arbiter/`, run here with `wrangler dev`, and a stand-in inside the lab for the tests. Given to one node, known by all. A follower that fails leaves `in_sync`, and comes back through the log.
 - [x] 7. **Taking over**: lease, new leader, old leader that returns, handing over on purpose, and promoting by hand.
-- [ ] 8. **Passing connections** to the leader.
+- [x] 8. **Passing connections** to the leader.
 - [ ] 9. **Nodes that come and go**, with the copy over the network.
 - [ ] 10. **Updating without stopping**, as a scenario of the lab that goes from one version to the next under load.
 - [ ] 11. **Measuring** commits, takeover and joining, and a long random run of everything.

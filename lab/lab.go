@@ -133,8 +133,20 @@ func (l *Lab) leader() *Node {
 	return all[0]
 }
 
-// dsn is where clients connect: the node that leads.
-func (l *Lab) dsn(int) string { return l.leader().dsn() }
+// dsn is where client n connects: to any node that runs, each to another one. The ones that do not
+// lead pass their clients on.
+func (l *Lab) dsn(n int) string {
+	var there []*Node
+	for _, node := range l.all() {
+		if node.state() == "running" && (node.number() > 0 || node == l.leader()) {
+			there = append(there, node)
+		}
+	}
+	if len(there) == 0 {
+		return l.leader().dsn()
+	}
+	return there[n%len(there)].dsn()
+}
 
 // forget stops everything and begins again with one node that never ran. The files of before stay
 // until the lab ends.
@@ -299,6 +311,9 @@ func (l *Lab) watch(ctx context.Context) {
 			views = append(views, v)
 		}
 		load := l.bank.view()
+		for i := range views {
+			views[i].Clients = load.at[views[i].Address]
+		}
 		now := time.Now()
 		rate := float64(load.Fresh) / now.Sub(last).Seconds()
 		last = now
@@ -488,7 +503,8 @@ func (l *Lab) do(words []string) error {
 }
 
 // expect waits for something to become true: `commits within 5s`, `A running within 3s`, `B in-sync
-// within 10s`, `B behind within 10s`, `B leads within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`.
+// within 10s`, `B behind within 10s`, `B leads within 10s`, `B has-clients within
+// 5s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`.
 func (l *Lab) expect(words []string) error {
 	if len(words) == 4 && words[0] == "no" && words[1] == "commits" && words[2] == "for" {
 		d, err := time.ParseDuration(words[3])
@@ -530,6 +546,8 @@ func (l *Lab) expect(words []string) error {
 				m, ok := l.members(context.Background())[n.number()]
 				return ok && (m.State == "in sync") == (what[1] == "in-sync")
 			}
+		case "has-clients":
+			is = func() bool { return l.bank.connectedTo(n.addr()) > 0 }
 		case "leads":
 			is = func() bool { return l.members(context.Background())[n.number()].Role == "leader" }
 		default:

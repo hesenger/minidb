@@ -90,10 +90,18 @@ func (s *server) says(t *testing.T, what string) {
 	t.Errorf("the server did not say %q, but %q", what, text)
 }
 
+// throughFollower makes fresh answer a node that only passes its clients on.
+var throughFollower bool
+
 // fresh is a server with an empty database x.
 func fresh(t *testing.T) *server {
 	t.Helper()
-	s := start(t, t.TempDir())
+	var s *server
+	if throughFollower {
+		_, s = pair(t)
+	} else {
+		s = start(t, t.TempDir())
+	}
 	c := s.on(t, "main")
 	if _, err := c.Exec(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)

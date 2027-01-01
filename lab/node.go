@@ -312,7 +312,9 @@ type NodeView struct {
 	Role   string `json:"role"`
 	Copy   string `json:"copy"`
 	Behind int64  `json:"behind"`
-	killed bool
+	// Clients is how many of the load are connected to it.
+	Clients int `json:"clients"`
+	killed  bool
 }
 
 func (n *Node) view() NodeView {
