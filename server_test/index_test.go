@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -211,8 +212,7 @@ func TestIndexFileInDoubt(t *testing.T) {
 		for i := from; i < from+200; i++ {
 			exec1(t, s, "main", fmt.Sprintf("INSERT INTO t VALUES (%d, %d)", i, i%7))
 		}
-		s.cmd.Process.Signal(os.Interrupt)
-		s.cmd.Wait()
+		s.end(t, syscall.SIGTERM)
 	}
 	exec1(t, s, "main", "CREATE TABLE t (id INT PRIMARY KEY, a INT)", "CREATE INDEX by_a ON t (a)")
 	insert(0)
@@ -252,8 +252,7 @@ func TestIndexFileInDoubt(t *testing.T) {
 		if got := strings.Count(events(t, folder), "indexes made again"); got != i+1 {
 			t.Errorf("%d events of %d", got, i+1)
 		}
-		s.cmd.Process.Signal(os.Interrupt)
-		s.cmd.Wait()
+		s.end(t, syscall.SIGTERM)
 	}
 }
 

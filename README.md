@@ -26,6 +26,8 @@ psql "host=127.0.0.1 port=5433 dbname=main"
 
 There is no password and no encryption: any program on the same machine can connect. The server only listens on `127.0.0.1`.
 
+To stop it, `kill PID`, which sends SIGTERM. It ends at once, and starts again with all that it confirmed. Ctrl-C also works in a terminal, but a script that starts it with `&` makes it ignore SIGINT, as the shell does with any program.
+
 ## Databases
 
 `main` always exists, and its table `sys_databases` lists the others. The connection chooses the database by name.
