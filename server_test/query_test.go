@@ -99,10 +99,10 @@ func TestExpressions(t *testing.T) {
 func TestQueryNotSupported(t *testing.T) {
 	c := shop(t)
 	for q, want := range map[string]string{
-		"SELECT id FROM sale WHERE customer IN (SELECT id FROM customer)": "subqueries are not supported",
-		"SELECT id FROM sale UNION SELECT id FROM customer":               "UNION is not supported",
-		"SELECT COUNT(DISTINCT customer) FROM sale":                       "count with DISTINCT is not supported",
-		"SELECT FORMAT(at, 'ddd') FROM sale":                              "FORMAT does not support the pattern ddd",
+		"SELECT id FROM sale EXCEPT SELECT id FROM customer":      "EXCEPT is not supported",
+		"SELECT id FROM customer c OUTER APPLY (SELECT 1 AS a) t": "OUTER APPLY is not supported",
+		"SELECT COUNT(DISTINCT customer) FROM sale":               "count with DISTINCT is not supported",
+		"SELECT FORMAT(at, 'ddd') FROM sale":                      "FORMAT does not support the pattern ddd",
 	} {
 		if _, err := c.Prepare(ctx, "", q); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, and not %q", q, err, want)
@@ -114,4 +114,30 @@ func TestQueryNotSupported(t *testing.T) {
 			CONCAT(YEAR(MAX(s.at)), '-', RIGHT('0' + CAST(MONTH(MAX(s.at)) AS VARCHAR(2)), 2))
 		FROM shop.customer c LEFT JOIN shop.sale s ON s.customer = c.id AND s.at >= @P0 AND s.at < DATEADD(dd, 1, @P1)
 		GROUP BY c.id, c.name HAVING COUNT(s.id) > 0 ORDER BY SUM(s.amount) DESC`, "2026-01-01", "2026-02-28", 5)
+}
+
+func TestQuerySubqueries(t *testing.T) {
+	c := shop(t)
+	day := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	expect(t, c, "1", "SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id AND s.at < @P0) AND c.id IN (SELECT customer FROM sale WHERE amount > @P1)", day, 1)
+	expect(t, c, "Ann|30.55", "WITH sold AS (SELECT customer, SUM(amount) AS total FROM sale GROUP BY customer) SELECT c.name, s.total FROM customer c JOIN sold s ON s.customer = c.id WHERE s.total > @P0", 0)
+	// The transaction sees what it changed, and the others do not.
+	tx, err := c.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM sale WHERE customer = 1"); err != nil {
+		t.Fatal(err)
+	}
+	const q = "SELECT id FROM customer c WHERE NOT EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id) AND id < 3"
+	expect(t, c, "1", q)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, c, "", q)
+	// It fails in the middle and the connection goes on.
+	if _, err := c.Exec(ctx, "SELECT (SELECT id FROM sale s WHERE s.customer = c.id) FROM customer c"); err == nil || !strings.Contains(err.Error(), "more than one row") {
+		t.Errorf("two rows as a value: %v", err)
+	}
+	expect(t, c, "1", "SELECT 1")
 }

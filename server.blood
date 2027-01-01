@@ -322,6 +322,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
             minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
             minidb.store.Error.Deadlock => .Some(("40P01", "two transactions wait for each other, and this one was undone"))
             minidb.store.Error.LockTimeout => .Some(("55P03", "another transaction kept the row or key locked for longer than lock_timeout"))
+            minidb.store.Error.Unanswered { .. } => .Some(("XX000", "a subquery was not worked out"))
             minidb.store.Error.Poisoned => .Some(("58030", "a write failed; to recover, restart the server"))
             minidb.databases.Refused { code, msg } => .Some((move code, move msg))
             std.sys.IoError { path, kind } => .Some(("58030", "$path: $kind"))
@@ -384,7 +385,7 @@ fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.database
         minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
         minidb.store.Error.Sql(msg) => .Some(("58030", move msg))
         minidb.store.Error.Duplicate(msg) => .Some(("58030", move msg))
-        minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Poisoned => .Some(("58030", "a write failed"))
+        minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Poisoned | minidb.store.Error.Unanswered { .. } => .Some(("58030", "a write failed"))
         minidb.wire.Fault.Protocol(msg) => .Some(("08P01", move msg))
         minidb.wire.Fault.Unsupported(msg) => .Some(("0A000", move msg))
     }

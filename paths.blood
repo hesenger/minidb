@@ -274,3 +274,9 @@ pub fn Path.fill(mut p: Path, db: minidb.store.Db) -> bool needs { std.sys.Fs } 
     }
     true
 }
+
+/// How many rows the table of the first path has, more or less.
+pub fn entries(db: minidb.store.Db, paths: Vec<Path>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if paths.is_empty() { return 0 }
+    minidb.tree.guess(db, paths[0].index.root, [], [])?.entries.to_u64()
+}

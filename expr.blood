@@ -4,32 +4,59 @@ namespace minidb.expr
 
 /// Gives expressions their meaning, one after another.
 pub struct Binder {
-    pub scope: Vec<minidb.filter.Source>
+    /// The query being read, and before it the ones it is inside of.
+    pub levels: Vec<Level>
     /// The type that the statement gives to each parameter.
     pub params: Vec<Option<minidb.sql.Type>>
     /// Where totals cannot be, for the error, or empty.
     pub place: str
+    /// The tables that the statement reads, and its subqueries so far. Without the first, it is not
+    /// a `SELECT`, and cannot have subqueries.
+    pub tables: Option<Vec<minidb.plan.Known>>
+    pub subs: Vec<minidb.plan.Sub>
 }
 
-pub fn binder(scope: Vec<minidb.filter.Source>, place: str) -> Binder { Binder { scope: scope.clone(), params: [], place: place.clone() } }
+pub struct Level {
+    pub scope: Vec<minidb.filter.Source>
+    /// What it reads of the level before, as expressions there.
+    pub outer: Vec<minidb.sql.Expr>
+}
 
-fn make(move what: minidb.sql.What, move args: Vec<minidb.sql.Expr>, kind: minidb.sql.Type = .Int) -> minidb.sql.Expr {
+pub fn binder(scope: Vec<minidb.filter.Source>, place: str) -> Binder {
+    Binder { levels: [Level { scope: scope.clone(), outer: [] }], params: [], place: place.clone(), tables: .None, subs: [] }
+}
+
+/// The column `c` as the query of this level sees it. The names of the query come before the ones outside.
+fn Binder.name(mut b: Binder, c: minidb.sql.ColumnRef, level: u64) -> minidb.sql.Expr fails { minidb.store.Error } {
+    if minidb.filter.find(b.levels[level].scope, c)? is .Some(at) { return make(.Column(at), [], minidb.filter.column_at(b.levels[level].scope, at).kind) }
+    for s in b.levels[level].scope { if s.alias == c.table { fail minidb.filter.no_column(c) } }
+    if level == 0 { fail minidb.filter.no_column(c) }
+    let e = b.name(c, level - 1)?
+    let kind = e.kind
+    let found = b.levels[level].outer.find_index { o => o == e }
+    if found is .Some(at) { return make(.Outer(at), [], kind) }
+    b.levels[level].outer.push(move e)
+    make(.Outer(b.levels[level].outer.len() - 1), [], kind)
+}
+
+pub fn make(move what: minidb.sql.What, move args: Vec<minidb.sql.Expr>, kind: minidb.sql.Type = .Int) -> minidb.sql.Expr {
     minidb.sql.Expr { what: move what, args: move args, kind }
 }
 
-fn constant(move v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.sql.Expr { make(.Value(move v), [], kind) }
+pub fn constant(move v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.sql.Expr { make(.Value(move v), [], kind) }
 
 pub fn is_condition(e: minidb.sql.Expr) -> bool {
+    if e.what is .Answer { how, .. } { return how != .Value }
     e.what is .And | .Or | .Not | .Compare(_) | .IsNull | .In | .Like | .Known(_) | .Cell { .. } | .Among { .. }
 }
 
 fn is_null(e: minidb.sql.Expr) -> bool { if e.what is .Value(v) { v is .Null } else { false } }
 
 /// The word `NULL`, which has no type. A `NULL` that was worked out has one.
-fn is_plain_null(source: minidb.sql.Expr) -> bool { source.what == .Value(.Null) }
+pub fn is_plain_null(source: minidb.sql.Expr) -> bool { source.what == .Value(.Null) }
 
 /// Of two types, the one that SQL Server converts the other to.
-fn stronger(a: minidb.sql.Type, b: minidb.sql.Type) -> minidb.sql.Type {
+pub fn stronger(a: minidb.sql.Type, b: minidb.sql.Type) -> minidb.sql.Type {
     if a is .Decimal { precision: p, scale: s } {
         if b is .Decimal { precision: q, scale: t } {
             let scale = std.num.max(s, t)
@@ -42,7 +69,7 @@ fn stronger(a: minidb.sql.Type, b: minidb.sql.Type) -> minidb.sql.Type {
 fn rank(kind: minidb.sql.Type) -> u64 { match kind { .Text => 0, .Int => 1, .Decimal { .. } => 2, .Date => 3, .DateTime => 4 } }
 
 /// The type of a value that came without one.
-fn type_of(v: minidb.row.Value) -> minidb.sql.Type {
+pub fn type_of(v: minidb.row.Value) -> minidb.sql.Type {
     match v {
         .Null | .Int(_) => .Int
         .Text(_) => .Text
@@ -67,10 +94,8 @@ pub fn Binder.condition(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fa
 
 fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
     let out = match e.what {
-        .Name(c) => {
-            let at = minidb.filter.resolve(b.scope, c)?
-            make(.Column(at), [], minidb.filter.column_at(b.scope, at).kind)
-        }
+        .Name(c) => b.name(c, b.levels.len() - 1)?
+        .Subquery { how, of } => minidb.plan.subquery(mut b, how, of[0], e.args)?
         .Value(v) => constant(v.clone(), type_of(v))
         .Param { .. } => b.param(e, .Text)?
         .Add | .Subtract | .Multiply | .Divide | .Modulo => {
@@ -128,7 +153,7 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
 }
 
 /// What a parameter is worth where a value of type `kind` goes.
-fn Binder.param(mut b: Binder, e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
+pub fn Binder.param(mut b: Binder, e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
     let .Param { n, v } = e.what else { return b.value(e)? }
     b.seen(n, kind)
     // Rounding it here would go unnoticed.
@@ -233,7 +258,7 @@ fn Binder.cases(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { mi
 }
 
 /// `e` as a value of type `kind`.
-fn converted(move e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr {
+pub fn converted(move e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr {
     if e.kind == kind { return e }
     folded(make(.Convert { size: 0, fixed: false }, [move e], kind))
 }
@@ -365,10 +390,64 @@ fn folded(move e: minidb.sql.Expr) -> minidb.sql.Expr {
     out
 }
 
+/// Whether some part of it is like this.
+pub fn has(e: minidb.sql.Expr, what: fn(minidb.sql.What) -> bool) -> bool {
+    if what(e.what) { return true }
+    for a in e.args { if has(a, what) { return true } }
+    false
+}
+
+/// Whether it needs what a subquery gives, and whether it reads the row outside.
+pub fn asks(e: minidb.sql.Expr) -> bool { has(e, { w => w is .Answer { .. } }) }
+pub fn is_tied(e: minidb.sql.Expr) -> bool { has(e, { w => w is .Outer(_) }) }
+
+/// Some value of a type.
+pub fn sample(kind: minidb.sql.Type) -> minidb.row.Value { if kind is .Text { .Text("") } else { value_of(0, kind) } }
+
+/// What a cell of a column of this type is worth.
+fn value_of(cell: i64, kind: minidb.sql.Type) -> minidb.row.Value {
+    match kind {
+        .Int | .Text => .Int(cell)
+        .Date => .Date(cell)
+        .DateTime => .DateTime(cell)
+        .Decimal { scale, .. } => .Decimal { units: cell, scale }
+    }
+}
+
+/// `e` with these expressions in the place of what it reads of the row outside and of its columns.
+/// An empty list leaves them as they are.
+pub fn replaced(e: minidb.sql.Expr, outer: Vec<minidb.sql.Expr>, columns: Vec<minidb.sql.Expr>) -> minidb.sql.Expr {
+    if e.what is .Outer(at) { if !outer.is_empty() { let v = outer[at].clone(); v.kind = e.kind; return v } }
+    if e.what is .Column(at) { if !columns.is_empty() { return columns[at].clone() } }
+    if e.args.is_empty() { return e.clone() }
+    let args = [replaced(a, outer, columns) for a in e.args]
+    match e.what {
+        .Cell { op, cell } => if !(args[0].what is .Column(_)) { return folded(make(.Compare(op), [args[0].clone(), constant(value_of(cell, e.args[0].kind), e.args[0].kind)])) }
+        .Among { cells, unknown } => if !(args[0].what is .Column(_)) {
+            for c in cells { args.push(constant(value_of(c, e.args[0].kind), e.args[0].kind)) }
+            if unknown { args.push(constant(.Null, e.args[0].kind)) }
+            return folded(make(.In, move args))
+        }
+        .Compare(op) => {
+            let back = args[0].what is .Value(_) && !(args[1].what is .Value(_))
+            return folded(if back { against(mirrored(op), args[1].clone(), args[0].clone()) } else { against(op, args[0].clone(), args[1].clone()) })
+        }
+        .And | .Or => return settled(make(e.what.clone(), move args))
+        _ => {}
+    }
+    folded(make(e.what.clone(), move args, e.kind))
+}
+
 /// Every column it reads.
 pub fn columns(e: minidb.sql.Expr, mut out: Vec<u64>) {
     if e.what is .Column(at) { out.push(at) }
     for a in e.args { columns(a, mut out) }
+}
+
+/// Moves its columns `by` places on.
+pub fn move_on(mut e: minidb.sql.Expr, by: u64) {
+    if e.what is .Column(at) { e.what = .Column(at + by) }
+    for i in 0..e.args.len() { move_on(mut e.args[i], by) }
 }
 
 /// Moves its columns `by` places back.
@@ -404,6 +483,8 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
     match e.what {
         .Column(at) => row.value(at)?
         .Value(v) => v.clone()
+        .Outer(at) => row.outer[at].clone()
+        .Answer { n, .. } => answered(e, n, row)?
         .Add | .Subtract | .Multiply | .Divide | .Modulo => {
             let a = value(e.args[0], row)?
             let b = value(e.args[1], row)?
@@ -452,11 +533,20 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
     }
 }
 
+/// What subquery `n` gave for this row. For a condition, 1 is true and 0 is false.
+fn answered(e: minidb.sql.Expr, n: u64, row: minidb.cells.Row) -> minidb.row.Value fails { minidb.store.Error } {
+    if row.answer(n) is .Some(v) { return v.clone() }
+    let args: Vec<minidb.row.Value> = []
+    for a in e.args { args.push(value(a, row)?) }
+    fail .Unanswered { n, args: move args }
+}
+
 /// Whether the condition `e` is true in this row. `.None` is unknown, which any comparison with
 /// `NULL` gives.
 pub fn truth(e: minidb.sql.Expr, row: minidb.cells.Row) -> Option<bool> fails { minidb.store.Error } {
     match e.what {
         .Known(t) => t
+        .Answer { n, .. } => match answered(e, n, row)? { .Int(x) => .Some(x == 1), _ => .None }
         .Cell { op, cell } => {
             let .Column(at) = e.args[0].what else { fail not_ready() }
             if row.is_null(at) { .None } else { .Some(holds(op, row.cell(at).cmp(cell))) }

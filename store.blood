@@ -42,6 +42,9 @@ pub enum Error {
     LockTimeout
     /// A write failed midway. Reopen the database to recover.
     Poisoned
+    /// An expression needs what subquery `n` gives for these values. Who evaluates it works that out
+    /// and tries again, so this never leaves a statement.
+    Unanswered { n: u64, args: Vec<minidb.row.Value> }
 }
 
 /// A page changed by the commit in progress. A `fresh` one has no version before.

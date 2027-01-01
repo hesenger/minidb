@@ -86,7 +86,8 @@ This is not finished: two real machines, Linux and an arbiter published at Cloud
 - `CREATE [UNIQUE] INDEX name ON table (a, b DESC)`, `DROP INDEX name ON table`, `REINDEX table`, and the table `sys_indexes`. A unique index takes one row with `NULL`, as in SQL Server. `INCLUDE (c)` is accepted and has no use yet, and an index of only some rows (`WHERE`) is an error. While an index is made, the commits to its database wait and the reads go on. `CHECK INDEXES` compares each one with its table
 - A statement reads by an index when its conditions set the first columns, with `=`, `IN` or `IS NULL`, and maybe a range on the next one, and that gives a small part of the table. Joins do when few rows look for a match, and `ORDER BY` with `LIMIT` when an index has that order, except by a text. `EXPLAIN SELECT ..` answers a line for each table: a scan, or which index
 - `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
-- `SELECT`, also without `FROM`, with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`
+- `SELECT`, also without `FROM`, with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`, `UNION [ALL]`, and `WITH a AS (..)` that does not read itself
+- Subqueries in `SELECT`: as a value, in `IN`, `EXISTS` and `FROM`, and also reading the row outside, except in `FROM`. One runs only when a row needs it, and what it gave is remembered for the next rows with the same values. When it only compares for equality with the row outside, it uses an index for the first different values, and after some of them, or without an index, it runs once for all the rows and is kept in a hash. Any other runs for each different value outside. `EXPLAIN` says which. The rows of one in `FROM` are held in memory, only with the columns in use, after the conditions from outside that mean the same inside
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `INSERT` and `SET` there are only plain values
 - `CASE`, `IIF`, `COALESCE`, `ISNULL`, `NULLIF`, `CAST`, `CONVERT` with the styles 103, 108 and 112, `ABS`
 - Texts: `+`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LEN`, `REPLACE`, `TRIM`, `LTRIM`, `RTRIM`, `UPPER`, `LOWER`, `CHARINDEX`, `CHAR`, `REPLICATE`, `TRANSLATE`
@@ -103,7 +104,7 @@ What is not supported is an error that says its name, and is never ignored. Wher
 - Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
 - Capitals and accents count when texts are compared, searched and sorted
 
-Not there yet: subqueries, `UNION`, `WITH`, `APPLY`, windows, `ALTER TABLE`, users.
+Not there yet: `APPLY`, `EXCEPT`, windows, subqueries in `UPDATE` and `DELETE`, `ALTER TABLE`, users.
 
 ## Speed
 

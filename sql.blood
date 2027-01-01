@@ -25,16 +25,32 @@ pub struct ColumnRef { pub table: str, pub name: str }
 
 pub struct Assign { pub column: str, pub value: minidb.row.Value }
 
-pub struct Source { pub table: str, pub alias: str }
+@derive(Eq)
+pub struct Source {
+    pub table: str
+    pub alias: str
+    /// Instead of a table: a subquery, or several with `UNION` between them.
+    pub parts: Vec<Part> = []
+    /// Names for its columns, when they were given apart.
+    pub titles: Vec<str> = []
+}
+
+/// `all` is whether `UNION ALL` comes before it, which keeps the repeated rows.
+@derive(Eq)
+pub struct Part { pub q: Query, pub all: bool }
 
 /// `[LEFT] JOIN source ON ..`
+@derive(Eq)
 pub struct Join { pub source: Source, pub left: bool, pub on: Expr }
 
 /// One answered column and its title.
+@derive(Eq)
 pub struct Output { pub item: Expr, pub name: str }
 
+@derive(Eq)
 pub struct Order { pub by: Expr, pub descending: bool }
 
+@derive(Eq)
 pub struct Query {
     pub distinct: bool
     /// Empty means `*`.
@@ -48,7 +64,13 @@ pub struct Query {
     pub order: Vec<Order>
     /// `TOP` or `LIMIT`.
     pub limit: Option<Expr>
+    /// Only in the query of a statement: the tables that it names anywhere, and what `GETDATE()` gives.
+    pub reads: Vec<str> = []
+    pub now: i64 = 0
 }
+
+/// A query with a name, from `WITH`.
+struct Named { name: str, q: Query, titles: Vec<str> }
 
 /// What `CREATE INDEX` says: each column and whether it descends. The ones of `INCLUDE` are kept
 /// as they were written and have no use.
@@ -120,12 +142,18 @@ struct Parser {
     slots: Vec<Slot>
     /// What `GETDATE()` gives, the same in all of the statement.
     now: i64
-    /// Levels of the expression being read.
+    /// Levels of the expression being read, and queries inside queries.
     depth: u64
+    inside: u64
+    /// Every table named so far.
+    reads: Vec<str>
+    /// What `WITH` defined, and the name it is defining now.
+    named: Vec<Named>
+    naming: str
 }
 
 fn Parser.new(text: str, params: Vec<minidb.row.Value>, preparing: bool, now: i64 = 0) -> Parser fails { minidb.store.Error } {
-    Parser { tokens: tokenize(text)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0 }
+    Parser { tokens: tokenize(text)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "" }
 }
 
 fn bad(msg: str) -> minidb.store.Error { .Sql(msg.clone()) }
@@ -481,14 +509,95 @@ fn Parser.output(mut p: Parser) -> Output fails { minidb.store.Error } {
 fn Parser.ends_select(p: Parser) -> bool {
     match p.peek() {
         .End => true
-        .Symbol(s) => s == ";"
-        .Word(s) => match std.text.ascii_lower_str(s) { "where" | "order" | "option" | "union" | "except" | "intersect" | "for" => true, _ => false }
+        .Symbol(s) => s == ";" || s == ")"
+        .Word(s) => match std.text.ascii_lower_str(s) { "where" | "group" | "having" | "order" | "option" | "union" | "except" | "intersect" | "for" => true, _ => false }
         _ => false
     }
 }
 
-/// What follows `SELECT`.
+/// As SQL Server.
+const MAX_INSIDE: u64 = 32
+
+/// What follows `SELECT`, with what `UNION` adds to it.
 fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
+    p.inside += 1
+    if p.inside > MAX_INSIDE { fail bad("more than $MAX_INSIDE queries one inside another") }
+    let q = p.one_select()?
+    if p.peek() is .Word(s) {
+        if std.text.eq_ignore_ascii_case(s, "union") {
+            let parts: Vec<Part> = [Part { q: move q, all: true }]
+            while p.take("union") {
+                let all = p.take("all")
+                p.expect("select")?
+                parts.push(Part { q: p.one_select()?, all })
+            }
+            q = everything_of(Source { table: "", alias: "", parts: move parts })
+        }
+    }
+    if p.take("order") {
+        p.expect("by")?
+        while true {
+            let by = p.expr()?
+            let descending = p.take("desc")
+            if !descending { let _ = p.take("asc") }
+            q.order.push(Order { by: move by, descending })
+            if !p.take(",") { break }
+        }
+    }
+    if q.limit is .None && p.take("limit") { q.limit = .Some(p.expr()?) }
+    p.options()?
+    if p.take("union") { fail bad("ORDER BY and LIMIT go after the last UNION") }
+    for word in ["except", "intersect", "for", "offset"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    p.inside -= 1
+    q
+}
+
+fn everything_of(move from: Source) -> Query {
+    Query { distinct: false, outputs: [], from: move from, joins: [], conds: .None, group: [], having: .None, order: [], limit: .None }
+}
+
+/// The query between parentheses, when one comes.
+fn Parser.subquery(mut p: Parser) -> Option<Query> fails { minidb.store.Error } {
+    if p.peek() != .Symbol("(") { return .None }
+    let .Word(s) = p.tokens[p.at + 1] else { return .None }
+    if !std.text.eq_ignore_ascii_case(s, "select") { return .None }
+    p.at += 2
+    let q = p.query()?
+    p.expect(")")?
+    .Some(move q)
+}
+
+/// The names of columns between parentheses, or nothing.
+fn Parser.titles(mut p: Parser) -> Vec<str> fails { minidb.store.Error } {
+    if !p.take("(") { return [] }
+    let names = p.names()?
+    p.expect(")")?
+    names
+}
+
+/// `SELECT ..` or `WITH a AS (SELECT ..), .. SELECT ..`.
+fn Parser.select(mut p: Parser) -> Query fails { minidb.store.Error } {
+    if p.take("with") {
+        while true {
+            let name = p.name()?
+            let titles = p.titles()?
+            p.expect("as")?
+            p.naming = name.clone()
+            let q = p.subquery()? ?? fail p.fail_at("(SELECT")
+            p.naming = ""
+            p.named.push(Named { name: move name, q: move q, titles: move titles })
+            if !p.take(",") { break }
+        }
+    }
+    p.expect("select")?
+    let q = p.query()?
+    q.reads = p.reads.clone()
+    q.now = p.now
+    q
+}
+
+/// One `SELECT`, until its `HAVING`.
+fn Parser.one_select(mut p: Parser) -> Query fails { minidb.store.Error } {
     let distinct = p.take("distinct")
     if !distinct { let _ = p.take("all") }
     let limit: Option<Expr> = .None
@@ -519,20 +628,7 @@ fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
         group = p.exprs()?
     }
     let having: Option<Expr> = if p.take("having") { .Some(p.expr()?) } else { .None }
-    let order: Vec<Order> = []
-    if p.take("order") {
-        p.expect("by")?
-        while true {
-            let by = p.expr()?
-            let descending = p.take("desc")
-            if !descending { let _ = p.take("asc") }
-            order.push(Order { by: move by, descending })
-            if !p.take(",") { break }
-        }
-    }
-    if limit is .None && p.take("limit") { limit = .Some(p.expr()?) }
-    p.options()?
-    Query { distinct, outputs: move outputs, from: move from, joins: move joins, conds: move conds, group: move group, having: move having, order: move order, limit: move limit }
+    Query { distinct, outputs: move outputs, from: move from, joins: move joins, conds: move conds, group: move group, having: move having, order: [], limit: move limit }
 }
 
 fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { minidb.store.Error } {
@@ -548,9 +644,15 @@ fn Parser.table(mut p: Parser) -> str fails { minidb.store.Error } {
     if p.take(".") { p.name()? } else { name }
 }
 
-/// `table [[AS] alias] [WITH (hint, ..)]`.
+/// `table [[AS] alias] [WITH (hint, ..)]`, or `(SELECT ..) [AS] alias [(names)]`.
 fn Parser.source(mut p: Parser) -> Source fails { minidb.store.Error } {
-    if p.peek() == .Symbol("(") { fail bad("a subquery in FROM is not supported") }
+    if p.subquery()? is .Some(q) {
+        let _ = p.take("as")
+        if !p.at_name() { fail p.fail_at("a name for the subquery") }
+        let alias = p.name()?
+        return Source { table: "", alias: move alias, parts: [Part { q: q.clone(), all: true }], titles: p.titles()? }
+    }
+    let plain = p.tokens[p.at + 1] != .Symbol(".")
     let table = p.table()?
     if p.peek() == .Symbol("(") { fail bad("the function $table in FROM is not supported") }
     let alias = if p.take("as") || p.at_name() { p.name()? } else { table.clone() }
@@ -559,6 +661,14 @@ fn Parser.source(mut p: Parser) -> Source fails { minidb.store.Error } {
         while true { p.hint()?; if !p.take(",") { break } }
         p.expect(")")?
     }
+    if plain {
+        // The last one with that name.
+        let found: Option<u64> = .None
+        for i in 0..p.named.len() { if p.named[i].name == table { found = .Some(i) } }
+        if found is .Some(i) { return Source { table: "", alias: move alias, parts: [Part { q: p.named[i].q.clone(), all: true }], titles: p.named[i].titles.clone() } }
+        if table == p.naming { fail bad("WITH $table, which reads itself, is not supported") }
+    }
+    if !p.reads.contains(table) { p.reads.push(table.clone()) }
     Source { table: move table, alias: move alias }
 }
 
@@ -677,11 +787,9 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
         return .Reindex(p.table()?)
     }
     if p.take("check") { p.expect("indexes")?; return .CheckIndexes }
-    for word in ["with", "exec", "execute", "declare", "if"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
-    if p.take("explain") { p.expect("select")?; return .Explain(p.query()?) }
-    if p.take("select") {
-        return .Select(p.query()?)
-    }
+    for word in ["exec", "execute", "declare", "if"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    if p.take("explain") { return .Explain(p.select()?) }
+    if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "select") || std.text.eq_ignore_ascii_case(s, "with") { return .Select(p.select()?) } }
     if p.take("update") {
         let table = p.table()?
         p.expect("set")?
@@ -728,8 +836,9 @@ pub fn is_blank(text: str) -> bool fails { minidb.store.Error } {
 }
 
 fn Parser.whole(mut p: Parser) -> Stmt fails { minidb.store.Error } {
+    while p.take(";") {}
     let stmt = p.statement()?
-    for word in ["union", "except", "intersect", "for", "offset", "over"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    for word in ["over"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     while p.take(";") {}
     if p.peek() != .End { fail p.fail_at("end of statement") }
     stmt

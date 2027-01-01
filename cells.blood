@@ -23,7 +23,12 @@ struct Place { table: u64, cell: u64, kind: minidb.sql.Type }
 
 /// One row of each table. Columns are numbered across the tables, in order, and then come the
 /// computed ones, which only have a value for this row.
-pub struct Row { priv places: Vec<Place>, priv batches: Vec<Batch>, pub at: Vec<u64>, priv computed: Vec<minidb.row.Value> }
+pub struct Row { priv places: Vec<Place>, priv batches: Vec<Batch>, pub at: Vec<u64>, priv computed: Vec<minidb.row.Value>
+    /// In a subquery, what it reads of the row outside.
+    pub outer: Vec<minidb.row.Value>
+    /// What subqueries gave for this row, by their numbers.
+    pub answers: Vec<(u64, minidb.row.Value)>
+}
 
 /// A row of one table, which only has the `needed` columns; the others read as `NULL`.
 pub fn new(columns: Vec<minidb.sql.Column>, needed: Vec<bool>) -> Row {
@@ -41,7 +46,7 @@ pub fn new(columns: Vec<minidb.sql.Column>, needed: Vec<bool>) -> Row {
     // Nothing after the last used column needs reading.
     steps.truncate(used)
     let batch = Batch { steps: move steps, width, len: 0, cells: [], nulls: [], text: std.bytes.Bytes.new() }
-    Row { places: move places, batches: [move batch], at: [NONE], computed: [] }
+    Row { places: move places, batches: [move batch], at: [NONE], computed: [], outer: [], answers: [] }
 }
 
 /// Puts the tables of `other` after the ones here.
@@ -61,6 +66,11 @@ pub fn Row.compute(mut r: Row, kind: minidb.sql.Type) -> u64 {
 
 /// Gives a computed column its value, which is of its type.
 pub fn Row.set(mut r: Row, column: u64, move v: minidb.row.Value) { r.computed[r.places[column].cell] = move v }
+
+pub fn Row.answer(r: Row, n: u64) -> Option<minidb.row.Value> {
+    for a in r.answers { if a.0 == n { return .Some(a.1.clone()) } }
+    .None
+}
 
 /// Rows held of a table.
 pub fn Row.count(r: Row, table: u64) -> u64 { r.batches[table].len }

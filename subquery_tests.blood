@@ -1,0 +1,159 @@
+/// The expected results are worked out by hand, over the shop of `minidb.expr_tests`.
+namespace minidb.subquery_tests
+
+fn all(db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = []) -> str needs { std.sys.Fs } { minidb.expr_tests.all(db, text, params) }
+
+/// The ones that answer something else.
+fn wrong(db: minidb.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for c in cases { let got = all(db, c.0); if got != c.1 { out.push("${c.0}: $got and not ${c.1}") } }
+    std.text.join(out, "\n")
+}
+
+fn run(mut db: minidb.store.Db, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } { let _ = minidb.exec(mut db, minidb.sql.parse(text)?)? }
+
+test "a subquery as a value" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.expr_tests.shop()?
+        defer minidb.store.close(move db)
+        assert wrong(db, [
+            ("SELECT (SELECT MAX(id) FROM city)", "3"), ("SELECT id FROM sale WHERE amount = (SELECT MAX(amount) FROM sale)", "5")
+            // None is NULL, and more than one is an error, but only where a row needs it.
+            ("SELECT (SELECT id FROM city WHERE id = 9)", "NULL"), ("SELECT (SELECT id FROM city)", "error: the subquery gave more than one row where only one value goes")
+            ("SELECT IIF(id > 0, 'x', (SELECT name FROM city)) FROM city WHERE id = 1", "x"), ("SELECT id FROM city WHERE id = 1 OR id = (SELECT MIN(id) FROM sale WHERE 1 / (id - id) = 1)", "error: division by zero")
+            ("SELECT id FROM city WHERE id > 0 OR (SELECT id FROM sale) = 1", "1;2;3"), ("SELECT COALESCE(name, (SELECT name FROM customer)) FROM city WHERE id = 1", "Lisbon")
+            ("SELECT (SELECT id, name FROM city)", "error: a subquery here answers one column, not 2")
+            // Of the row outside.
+            ("SELECT c.id, (SELECT COUNT(*) FROM sale s WHERE s.customer = c.id), (SELECT SUM(amount) FROM sale s WHERE s.customer = c.id) FROM customer c", "1|2|30.55;2|1|-5.00;3|0|NULL;4|1|0.01")
+            ("SELECT c.id, (SELECT name FROM city WHERE id = c.city) FROM customer c", "1|Lisbon;2|Porto;3|NULL;4|Lisbon")
+            ("SELECT c.id, (SELECT s.id FROM sale s WHERE s.customer = c.id) FROM customer c WHERE c.id > 1", "2|3;3|NULL;4|4"), ("SELECT (SELECT s.id FROM sale s WHERE s.customer = c.id) FROM customer c", "error: the subquery gave more than one row where only one value goes")
+            ("SELECT c.id, (SELECT TOP 1 s.id FROM sale s WHERE s.customer = c.id ORDER BY s.amount DESC) FROM customer c", "1|2;2|3;3|NULL;4|4"), ("SELECT c.id, (SELECT TOP 1 s.id FROM sale s WHERE s.customer = c.id ORDER BY s.at) FROM customer c WHERE id < 3", "1|1;2|3")
+            // With more than an equality.
+            ("SELECT a.id, (SELECT COUNT(*) FROM sale b WHERE b.amount < a.amount) FROM sale a", "1|2;2|3;3|0;4|1;5|4"), ("SELECT a.id, (SELECT TOP 1 b.id FROM sale b WHERE b.customer = a.customer AND b.amount > a.amount ORDER BY b.amount) FROM sale a", "1|2;2|NULL;3|NULL;4|NULL;5|NULL")
+            // What is around the total is for no rows too.
+            ("SELECT c.id, (SELECT ISNULL(SUM(s.units), -1) + c.id FROM sale s WHERE s.customer = c.id) FROM customer c", "1|4;2|4;3|2;4|4"), ("SELECT c.id, (SELECT ISNULL(SUM(s.units), -1) FROM sale s WHERE s.customer = c.id) FROM customer c", "1|3;2|2;3|-1;4|0")
+            ("SELECT c.id, (SELECT COUNT(*) FROM sale s WHERE s.customer = c.id HAVING COUNT(*) > 1) FROM customer c", "1|2;2|NULL;3|NULL;4|NULL"), ("SELECT c.id, (SELECT MAX(s.amount) FROM sale s WHERE s.customer = c.id GROUP BY s.customer) FROM customer c", "1|20.55;2|-5.00;3|NULL;4|0.01")
+            // In other places, and one inside another.
+            ("SELECT (SELECT name FROM city WHERE id = c.city) AS place, COUNT(*) FROM customer c GROUP BY c.city ORDER BY place", "NULL|1;Lisbon|2;Porto|1"), ("SELECT city FROM customer GROUP BY city HAVING COUNT(*) = (SELECT MIN(id) + 1 FROM sale)", "1")
+            ("SELECT id FROM customer c ORDER BY (SELECT SUM(amount) FROM sale WHERE customer = c.id) DESC", "1;4;2;3"), ("SELECT c.id, s.id FROM customer c LEFT JOIN sale s ON s.customer = c.id AND s.amount = (SELECT MAX(amount) FROM sale WHERE customer = c.id)", "1|2;2|3;3|NULL;4|4")
+            ("SELECT c.id FROM customer c WHERE c.id = (SELECT MIN(s.customer) FROM sale s WHERE s.amount > (SELECT AVG(t.amount) FROM sale t WHERE t.customer = s.customer AND t.customer = c.id))", "1")
+            ("SELECT SUM((SELECT COUNT(*) FROM sale WHERE customer = c.id)) FROM customer c", "4"), ("SELECT id FROM city WHERE id BETWEEN (SELECT MIN(id) FROM sale) AND (SELECT COUNT(*) FROM customer WHERE city = 1)", "1;2")
+            // The closest name is the one.
+            ("SELECT (SELECT name FROM city WHERE id = 2) FROM customer c WHERE id = 1", "Porto"), ("SELECT (SELECT c.nothing FROM city c) FROM customer c", "error: no column c.nothing"), ("SELECT id FROM city WHERE id = (SELECT 1 FROM sale x WHERE y.id = 1)", "error: no column y.id")
+            ("SELECT (SELECT SUM(s.amount) FROM sale s WHERE s.customer = c.id) FROM customer c GROUP BY c.city", "error: column id must be in GROUP BY")
+            ("SELECT id FROM city WHERE id = (SELECT 1 FROM nowhere)", "error: no table nowhere")
+        ]) == ""
+        assert all(db, "SELECT id FROM sale WHERE customer = (SELECT id FROM customer WHERE name = @P0) AND amount > @P1", [.Text("Ann"), .Int(15)]) == "2"
+        for text in ["DELETE FROM city WHERE id = (SELECT 1)", "UPDATE city SET id = 2 WHERE EXISTS (SELECT 1)"] {
+            let failed = try { run(mut db, text)?; "" } catch { minidb.store.Error.Sql(m) => m, _ => "other" }
+            assert failed == "subqueries are only supported in SELECT"
+        }
+    }
+}
+
+// https://learn.microsoft.com/sql/t-sql/language-elements/in-transact-sql
+test "exists and in" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.expr_tests.shop()?
+        defer minidb.store.close(move db)
+        assert wrong(db, [
+            ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id)", "1;2;4"), ("SELECT id FROM customer c WHERE NOT EXISTS (SELECT * FROM sale s WHERE s.customer = c.id)", "3")
+            ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id AND s.amount > 15)", "1"), ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id AND s.amount > c.credit)", "4")
+            ("SELECT id FROM city WHERE EXISTS (SELECT 1 FROM sale WHERE id = 9)", ""), ("SELECT id FROM city WHERE EXISTS (SELECT NULL)", "1;2;3"), ("SELECT id FROM city WHERE EXISTS (SELECT COUNT(*) FROM sale WHERE id = 9)", "1;2;3"), ("SELECT id FROM city WHERE EXISTS (SELECT TOP 0 1 FROM sale)", "")
+            ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s JOIN city t ON t.id = s.units WHERE s.customer = c.id)", "1;2"), ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s JOIN city t ON t.id = s.units AND s.customer = c.id)", "1;2")
+            // A NULL in what is compared is equal to nothing, here too.
+            ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM customer d WHERE d.city = c.city AND d.id <> c.id)", "1;4"), ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM customer d WHERE d.city = c.city)", "1;2;4")
+            ("SELECT id, IIF(EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id), 'yes', 'no') FROM customer c", "1|yes;2|yes;3|no;4|yes")
+            ("SELECT id FROM sale WHERE customer IN (SELECT id FROM customer)", "1;2;3;4"), ("SELECT id FROM sale WHERE customer NOT IN (SELECT id FROM customer)", "5")
+            // With a NULL among them, nothing is surely out.
+            ("SELECT id FROM city WHERE id IN (SELECT city FROM customer)", "1;2"), ("SELECT id FROM city WHERE id NOT IN (SELECT city FROM customer)", ""), ("SELECT id FROM city WHERE id NOT IN (SELECT city FROM customer WHERE city IS NOT NULL)", "3")
+            ("SELECT id FROM customer WHERE city IN (SELECT id FROM city)", "1;2;4"), ("SELECT id FROM customer WHERE city NOT IN (SELECT id FROM city WHERE id = 1)", "2")
+            // Of no rows, not even a NULL is in.
+            ("SELECT id FROM customer WHERE city NOT IN (SELECT id FROM city WHERE id = 9)", "1;2;3;4"), ("SELECT id FROM customer WHERE city IN (SELECT id FROM city WHERE id = 9)", ""), ("SELECT id FROM customer WHERE (city IN (SELECT id FROM city WHERE id = 1)) IS NULL", "error: expected a value, found a condition")
+            // Of other types.
+            ("SELECT id FROM city WHERE id IN (SELECT rate FROM sale)", "2"), ("SELECT id FROM sale WHERE rate IN (SELECT id FROM city)", "5"), ("SELECT id FROM city WHERE name IN (SELECT 'Porto ' FROM sale)", "2"), ("SELECT id FROM city WHERE '2' IN (SELECT units FROM sale)", "1;2;3")
+            ("SELECT id FROM customer WHERE since IN (SELECT at FROM sale)", ""), ("SELECT id FROM city WHERE id IN (SELECT at FROM sale)", "error: cannot convert 1 to DATETIME")
+            // Of the row outside.
+            ("SELECT c.id FROM customer c WHERE 3 IN (SELECT s.units FROM sale s WHERE s.customer = c.id)", "1"), ("SELECT c.id FROM customer c WHERE 2 NOT IN (SELECT s.units FROM sale s WHERE s.customer = c.id)", "3;4")
+            ("SELECT c.id FROM customer c WHERE c.id IN (SELECT COUNT(*) + 1 FROM sale s WHERE s.customer = c.id)", "2"), ("SELECT c.id FROM customer c WHERE 0 IN (SELECT COUNT(*) FROM sale s WHERE s.customer = c.id)", "3")
+            ("SELECT id FROM city WHERE id IN (SELECT TOP 2 id FROM sale ORDER BY amount DESC)", "2"), ("SELECT id FROM city WHERE id + 1 IN (SELECT units FROM sale UNION SELECT 4)", "1;2;3"), ("SELECT id FROM city WHERE id IN (SELECT id, name FROM city)", "error: a subquery here answers one column, not 2")
+        ]) == ""
+    }
+}
+
+test "subqueries in from, union and with" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.expr_tests.shop()?
+        defer minidb.store.close(move db)
+        assert wrong(db, [
+            ("SELECT t.twice FROM (SELECT id * 2 AS twice, name FROM city) AS t WHERE t.twice > 2", "4;6"), ("SELECT * FROM (SELECT id, name FROM city WHERE id < 3) t (a, b) ORDER BY b DESC", "2|Porto;1|Lisbon"), ("SELECT a FROM (SELECT id, name FROM city) t (a)", "error: 1 names for the 2 columns of t")
+            ("SELECT c.name, t.sold FROM customer c JOIN (SELECT customer, SUM(amount) AS sold FROM sale GROUP BY customer) t ON t.customer = c.id", "Ann|30.55;Bob|-5.00;Dora|0.01"), ("SELECT c.name, t.sold FROM customer c LEFT JOIN (SELECT customer, SUM(amount) AS sold FROM sale GROUP BY customer) t ON t.customer = c.id AND t.sold > 0", "Ann|30.55;Bob|NULL;Cid|NULL;Dora|0.01")
+            ("SELECT SUM(t.n) FROM (SELECT COUNT(*) AS n FROM sale GROUP BY customer) t WHERE t.n > 1", "2"), ("SELECT id FROM (SELECT TOP 2 id, amount FROM sale ORDER BY amount DESC) t WHERE amount < 50", "2"), ("SELECT id FROM (SELECT DISTINCT customer AS id FROM sale) t WHERE id > 1 ORDER BY id DESC", "9;4;2")
+            ("SELECT t.id, u.id FROM (SELECT id FROM city) t JOIN (SELECT id FROM sale WHERE id > 1) u ON u.id = t.id", "2|2;3|3"), ("SELECT n FROM (SELECT COUNT(*) AS n FROM city WHERE id > 9) t", "0"), ("SELECT COUNT(*) FROM (SELECT id FROM city WHERE id > 9) t", "0"), ("SELECT COUNT(*) FROM (SELECT id FROM city) t", "3")
+            // A condition from outside never changes the groups, nor which rows are the first.
+            ("SELECT customer, n FROM (SELECT customer, COUNT(*) AS n, MAX(id) AS last FROM sale GROUP BY customer) t WHERE customer = 1", "1|2"), ("SELECT customer, n FROM (SELECT customer, COUNT(*) AS n, MAX(id) AS last FROM sale GROUP BY customer) t WHERE last > 4", "9|1"), ("SELECT n FROM (SELECT COUNT(*) AS n FROM sale) t WHERE n = 1", "")
+            // Nothing outside is seen from the tables next to it, but it is from a subquery.
+            ("SELECT 1 FROM city c JOIN (SELECT id FROM sale WHERE customer = c.id) t ON t.id = c.id", "error: no column c.id"), ("SELECT c.id, (SELECT SUM(t.x) FROM (SELECT amount AS x FROM sale WHERE customer = c.id) t) FROM customer c", "1|30.55;2|-5.00;3|NULL;4|0.01")
+            ("SELECT c.id FROM customer c WHERE EXISTS (SELECT 1 FROM (SELECT customer, SUM(amount) AS x FROM sale GROUP BY customer) t WHERE t.customer = c.id AND t.x > 0)", "1;4")
+            ("SELECT id FROM (SELECT id, (SELECT COUNT(*) FROM sale s WHERE s.customer = c.id) AS n FROM customer c) t WHERE n = 1", "2;4"), ("SELECT id FROM (SELECT c.id FROM customer c WHERE c.id IN (SELECT customer FROM sale)) t WHERE id > 1", "2;4")
+
+            ("SELECT id FROM city UNION ALL SELECT city FROM customer", "1;2;3;1;2;NULL;1"), ("SELECT id FROM city UNION SELECT city FROM customer ORDER BY id", "NULL;1;2;3"), ("SELECT id AS n FROM city UNION ALL SELECT id FROM sale ORDER BY n DESC LIMIT 3", "5;4;3")
+            // From left to right: what comes after the last UNION can repeat.
+            ("SELECT 1 AS a UNION ALL SELECT 1 UNION SELECT 2", "1;2"), ("SELECT 1 AS a UNION SELECT 1 UNION ALL SELECT 1", "1;1"), ("SELECT 1 AS a UNION SELECT 1.5 UNION SELECT NULL ORDER BY a", "NULL;1.0;1.5"), ("SELECT id, name FROM city WHERE id = 1 UNION SELECT id, name + ' ' FROM city WHERE id = 1", "1|Lisbon")
+            ("SELECT 1 UNION SELECT 1, 2", "error: UNION of 1 columns with 2"), ("SELECT 1 UNION SELECT 'x'", "error: cannot convert x to INT"), ("SELECT id FROM city ORDER BY id UNION SELECT 1", "error: ORDER BY and LIMIT go after the last UNION")
+            ("SELECT TOP 1 x FROM (SELECT id AS x FROM city UNION ALL SELECT id + 10 FROM sale) t WHERE x > 3 ORDER BY x DESC", "15"), ("SELECT x, COUNT(*) FROM (SELECT city AS x FROM customer UNION ALL SELECT customer FROM sale) t GROUP BY x HAVING COUNT(*) > 1", "1|4;2|2")
+
+            ("WITH t AS (SELECT customer, SUM(amount) AS sold FROM sale GROUP BY customer) SELECT c.id, t.sold FROM customer c JOIN t ON t.customer = c.id WHERE t.sold > 0", "1|30.55;4|0.01"), (";WITH a (x) AS (SELECT id FROM city), b AS (SELECT x + 1 AS y FROM a) SELECT a.x, b.y FROM a JOIN b ON b.y = a.x", "2|2;3|3")
+            ("WITH city AS (SELECT id FROM x.city WHERE id > 1) SELECT id FROM city", "2;3"), ("WITH a AS (SELECT id FROM city UNION ALL SELECT id FROM a) SELECT id FROM a", "error: WITH a, which reads itself, is not supported"), ("WITH a AS (SELECT 1 AS b) SELECT id FROM city WHERE id IN (SELECT b FROM a)", "1")
+        ]) == ""
+        assert all(db, "WITH a AS (SELECT id FROM sale WHERE amount > @P1) SELECT id FROM a WHERE id < @P0", [.Int(5), .Int(5)]) == "1;2"
+        let kinds = [minidb.sql.show_type(k) for k in minidb.param_kinds(db, minidb.sql.prepare("SELECT id FROM (SELECT id FROM sale WHERE amount > @P1) t WHERE id IN (SELECT units FROM sale WHERE at < @P0)")?)?]
+        assert std.text.join(kinds, ";") == "DATETIME;DECIMAL(10,2)"
+        // Many levels, but not without end.
+        let deep = "SELECT id FROM city"
+        for i in 0..31 { deep = "SELECT id FROM ($deep) t" }
+        assert all(db, deep) == "1;2;3"
+        assert all(db, "SELECT id FROM ($deep) t") == "error: more than 32 queries one inside another"
+        deep = "SELECT 1"
+        for i in 0..31 { deep = "SELECT id FROM city a$i WHERE id = (SELECT MIN(x$i.id) FROM city x$i WHERE x$i.id = a$i.id AND EXISTS ($deep))"; if i == 14 { break } }
+        assert all(db, deep) == "1;2;3"
+    }
+}
+
+test "explain says when a subquery runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.expr_tests.shop()?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE big (id INT PRIMARY KEY, k INT, v INT)")?
+        run(mut db, "INSERT INTO big VALUES ${std.text.join(["($i, ${i / 4}, ${i % 7})" for i in 0..3000], ", ")}")?
+        assert wrong(db, [
+            ("EXPLAIN SELECT id FROM city WHERE id IN (SELECT city FROM customer)", "city: scan;IN: once;  customer: scan")
+            ("EXPLAIN SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id)", "c: scan;EXISTS: once for all of them, in a hash by 1 column;  s: scan")
+            ("EXPLAIN SELECT (SELECT b.v FROM big b WHERE b.id = c.id) FROM city c", "c: scan;subquery: for each different value outside by its index, and after many of them once for all of them, in a hash by 1 column;  b: the primary key by id, about 1 rows")
+            ("EXPLAIN SELECT (SELECT COUNT(*) FROM sale b WHERE b.id < c.id) FROM city c", "c: scan;subquery: for each different value outside;  b: scan")
+            // Conditions from outside reach the index inside, and so do the keys of a join.
+            ("EXPLAIN SELECT v FROM (SELECT id, v FROM big WHERE v > 0) t WHERE id = 7", "t: a subquery;  big: the primary key by id, about 1 rows"), ("SELECT v FROM (SELECT id, k, v FROM big WHERE v >= 0) t WHERE id = 8", "1")
+            ("EXPLAIN SELECT c.id, t.v FROM city c JOIN (SELECT id, v FROM big) t ON t.id = c.id", "c: scan;t: a subquery for 3 keys of c;  big: the primary key by id, about 3 rows"), ("SELECT c.id, t.v FROM city c LEFT JOIN (SELECT id + 1 AS id, v FROM big) t ON t.id = c.id", "1|0;2|1;3|2")
+            ("SELECT id FROM big WHERE id = (SELECT MAX(units) FROM sale)", "7"), ("EXPLAIN SELECT id FROM big WHERE id = (SELECT MAX(units) FROM sale)", "big: the primary key by id, about 1 rows;subquery: once;  sale: scan")
+            // More values than the index is used for, so both ways answer.
+            ("SELECT SUM((SELECT b.v FROM big b WHERE b.id = a.id)), SUM(a.v) FROM big a", "8994|8994"), ("SELECT SUM((SELECT COUNT(*) FROM big b WHERE b.k = a.id)) FROM big a", "3000"), ("SELECT COUNT(*) FROM big a WHERE EXISTS (SELECT 1 FROM big b WHERE b.id = a.id + 1000)", "2000")
+            ("SELECT COUNT(*) FROM big a WHERE a.v NOT IN (SELECT b.v FROM big b WHERE b.id = a.id + 1)", "3000"), ("SELECT COUNT(*) FROM big a WHERE a.v NOT IN (SELECT b.v FROM big b WHERE b.id = a.id + 7)", "7")
+        ]) == ""
+    }
+}
+
+test "a subquery sees what its transaction changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.expr_tests.shop()?
+        defer minidb.store.close(move db)
+        run(mut db, "CREATE TABLE big (id INT PRIMARY KEY, v INT)")?
+        run(mut db, "INSERT INTO big VALUES ${std.text.join(["($i, $i)" for i in 0..3000], ", ")}")?
+        for text in ["UPDATE big SET v = 50 WHERE id = 1", "DELETE FROM big WHERE id = 2", "INSERT INTO big VALUES (5000, 7)"] { let _ = minidb.change(mut db, minidb.sql.parse(text)?)? }
+        assert wrong(db, [
+            ("SELECT c.id, (SELECT v FROM big WHERE id = c.id) FROM city c", "1|50;2|NULL;3|3"), ("SELECT id FROM city c WHERE EXISTS (SELECT 1 FROM big WHERE id = c.id)", "1;3"), ("SELECT (SELECT v FROM big WHERE id = c.id + 4999) FROM city c", "7;NULL;NULL")
+            ("SELECT id FROM city WHERE id NOT IN (SELECT id FROM big)", "2"), ("SELECT t.v FROM city c JOIN (SELECT id, v FROM big) t ON t.id = c.id", "50;3")
+        ]) == ""
+        minidb.store.rollback(mut db)
+        assert all(db, "SELECT c.id, (SELECT v FROM big WHERE id = c.id) FROM city c") == "1|1;2|2;3|3"
+    }
+}
