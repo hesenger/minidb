@@ -310,17 +310,23 @@ pub fn Node.use_arbiter(mut n: Node, arbiter: str) -> bool {
     true
 }
 
+/// Whether a node that has everything could be in sync now.
+pub fn Node.can_let_in(mut n: Node, node: u64, now: u64, mut out: Vec<Action>) -> bool {
+    if !n.leads() || n.asking is .Some(_) || n.leaving is .Some(_) || n.sent_to(node) is .None || !n.is_there(node, now) { return false }
+    // With the arbiter away, needing one more node would only make things worse.
+    if n.has_arbiter() {
+        let is_near = if n.answered is .Some(t) { now < t + 3 * AGAIN } else { false }
+        if !is_near { if now >= n.asked + AGAIN { n.ask(now, .Read, mut out) }; return false }
+    }
+    true
+}
+
 /// A node has on its disk everything that is confirmed, and every commit from now on waits for it.
 /// Returns false when it cannot be in sync yet; try again later.
 pub fn Node.let_in(mut n: Node, node: u64, now: u64) -> (bool, Vec<Action>) {
     let out: Vec<Action> = []
-    if !n.leads() || n.asking is .Some(_) || n.leaving is .Some(_) || n.sent_to(node) is .None || !n.is_there(node, now) { return (false, out) }
     if n.needs().contains(node) { return (true, out) }
-    // With the arbiter away, needing one more node would only make things worse.
-    if n.has_arbiter() {
-        let is_near = if n.answered is .Some(t) { now < t + 3 * AGAIN } else { false }
-        if !is_near { if now >= n.asked + AGAIN { n.ask(now, .Read, mut out) }; return (false, out) }
-    }
+    if !n.can_let_in(node, now, mut out) { return (false, out) }
     // It is needed before the arbiter can think that it may lead.
     n.saved.wary.push(node)
     out.push(.Save)

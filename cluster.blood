@@ -27,6 +27,12 @@ const LINKS: u64 = 8
 const SILENCE: u64 = 5000
 /// How long a node may take to answer, in milliseconds.
 const ANSWER: u64 = 3000
+/// How long commits may wait, at most, so that a node that is almost there gets what it lacks, and
+/// how long until they may again. In milliseconds.
+const WAIT: u64 = 500
+const REST: u64 = 2000
+/// Less than this to send, in bytes, is almost there.
+const LITTLE: u64 = 262_144
 /// Nothing new to say for this long, and the leader says that it is there.
 const BEAT: u64 = 200
 
@@ -95,6 +101,8 @@ struct State {
     /// Arguments to start the program again.
     args: Vec<str>
     environment: std.sys.EnvMap
+    /// Until when commits wait for a node that is almost there.
+    letting: u64
     /// The version of the messages of each node that was connected.
     speaks: Map<u64, u64>
     /// How far the clock on the wall is from the other one. It jumps when the machine sleeps.
@@ -317,7 +325,7 @@ pub fn open(folder: str) -> Cluster needs { std.sys.Fs } fails { std.sys.IoError
     let plan = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
     Cluster {
         folder: folder.clone(),
-        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "", deposed: false, confirms: false, args: [], environment: std.sys.EnvMap.empty(), speaks: Map.new(), apart: 0 }),
+        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "", deposed: false, confirms: false, args: [], environment: std.sys.EnvMap.empty(), letting: 0, speaks: Map.new(), apart: 0 }),
     }
 }
 
@@ -384,7 +392,7 @@ fn Cluster.think(c: Cluster, dbs: minidb.databases.Databases, sees: |mut minidb.
             s.confirms = !s.confirms
             if s.confirms { dbs.log.lead() } else { dbs.log.stop_leading() }
         }
-        dbs.log.hold(n.is_leaving())
+        dbs.log.hold(n.is_leaving() || clock() < s.letting)
         dbs.lease(n.serves_until(clock()))
         if n.leads() {
             let needs = n.needs()
@@ -831,6 +839,7 @@ fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.
     l.send(GO, numbers([from]).view_of(), ANSWER)?
     dbs.status.note("following", "node $node, from entry ${from + 1}")
     let feed = minidb.wal.feed_from(from + 1)
+    let rests: u64 = 0
     while c.session(node) == me && !c.is_deposed() {
         let batch = dbs.log.read(mut feed, false)?
         if batch is .None {
@@ -849,6 +858,12 @@ fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.
         dbs.log.got(node, number_at(m, 0))
         // Answers come in order, so this one is to what was just sent.
         let _ = c.think(dbs) { mut n, now => n.hears(node, .Yes { sent }, now) }?
+        // With commits that never stop, and a disk farther than one takes, it would be a little behind
+        // for ever.
+        if body.len() > 8 && body.len() < LITTLE && clock() >= rests && !c.is_needed(node) {
+            rests = clock() + REST
+            c.make_room(dbs, node)?
+        }
     }
 }
 
@@ -865,6 +880,17 @@ fn Cluster.has_arbiter(c: Cluster) -> bool { c.state.with { mut s => if s.mind i
 /// Whether commits wait for a node.
 fn Cluster.is_needed(c: Cluster, node: u64) -> bool { c.state.with { mut s => if s.mind is .Some(n) { n.needs().contains(node) } else { false } } }
 
+/// Keeps commits waiting for a moment, if a node could be in sync after it.
+fn Cluster.make_room(c: Cluster, dbs: minidb.databases.Databases, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let can = false
+    let _ = c.think(dbs) { mut n, now =>
+        let out: Vec<minidb.decide.Action> = []
+        can = n.can_let_in(node, now, mut out)
+        out
+    }?
+    if can { c.state.with { mut s => s.letting = clock() + WAIT; dbs.log.hold(true) } }
+}
+
 /// Lets a follower that has everything count: commits wait for it, and only then is it said.
 fn Cluster.let_in(c: Cluster, dbs: minidb.databases.Databases, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     errdefer dbs.log.stop_counting(node)
@@ -874,6 +900,7 @@ fn Cluster.let_in(c: Cluster, dbs: minidb.databases.Databases, node: u64) needs 
         let (_, out) = n.let_in(node, now)
         out
     }?
+    c.state.with { mut s => s.letting = 0; dbs.log.hold(if s.mind is .Some(n) { n.is_leaving() } else { false }) }
 }
 
 /// In a node that follows: receives the log of the leader, until the process ends.

@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -281,18 +280,20 @@ func TestLeaderThatFroze(t *testing.T) {
 // line passes what comes to another address, while it is not cut.
 type line struct {
 	net.Listener
+	// slow is how long everything takes to arrive.
+	slow  time.Duration
 	lock  sync.Mutex
 	cut   bool
 	conns []net.Conn
 }
 
-func newLine(t *testing.T, to string) *line {
+func newLine(t *testing.T, to string, slow time.Duration) *line {
 	t.Helper()
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := &line{Listener: l}
+	out := &line{Listener: l, slow: slow}
 	t.Cleanup(func() { l.Close(); out.set(true) })
 	go func() {
 		for {
@@ -309,13 +310,38 @@ func newLine(t *testing.T, to string) *line {
 				}
 			} else {
 				out.conns = append(out.conns, c, d)
-				go func() { io.Copy(c, d); c.Close() }()
-				go func() { io.Copy(d, c); d.Close() }()
+				go out.carry(c, d)
+				go out.carry(d, c)
 			}
 			out.lock.Unlock()
 		}
 	}()
 	return out
+}
+
+// carry passes what comes from one to the other, each piece some time after it came.
+func (l *line) carry(to, from net.Conn) {
+	type piece struct {
+		at    time.Time
+		bytes []byte
+	}
+	way := make(chan piece, 10_000)
+	go func() {
+		defer close(way)
+		for {
+			b := make([]byte, 64*1024)
+			n, err := from.Read(b)
+			if err != nil {
+				return
+			}
+			way <- piece{time.Now().Add(l.slow), b[:n]}
+		}
+	}()
+	for p := range way {
+		time.Sleep(time.Until(p.at))
+		to.Write(p.bytes)
+	}
+	to.Close()
 }
 
 func (l *line) set(cut bool) {
@@ -330,22 +356,23 @@ func (l *line) set(cut bool) {
 	}
 }
 
-// Both live and do not reach each other. Whoever the arbiter hears first goes on, and only that.
-func TestNodesThatDoNotReachEachOther(t *testing.T) {
-	t.Parallel()
-	a, b, arbiter := withArbiter(t)
+// throughLines starts both again, and everything between them goes through lines.
+func throughLines(t *testing.T, a, b *server, slow time.Duration) (*server, *server, []*line) {
+	t.Helper()
 	a.kill()
 	b.kill()
 	address := regexp.MustCompile(`(?m)^address (.*)$`)
-	lines := map[string]*line{}
+	at := map[string]*line{}
+	var all []*line
 	for _, s := range []*server{a, b} {
-		at := address.FindStringSubmatch(planOf(t, s.folder))[1]
-		lines[at] = newLine(t, at)
+		here := address.FindStringSubmatch(planOf(t, s.folder))[1]
+		at[here] = newLine(t, here, slow)
+		all = append(all, at[here])
 	}
 	for _, s := range []*server{a, b} {
 		plan := planOf(t, s.folder)
-		for at, l := range lines {
-			plan = regexp.MustCompile(`(?m)^(member \d+ \S+ )`+regexp.QuoteMeta(at)).ReplaceAllString(plan, "${1}"+l.Addr().String())
+		for here, l := range at {
+			plan = regexp.MustCompile(`(?m)^(member \d+ \S+ )`+regexp.QuoteMeta(here)).ReplaceAllString(plan, "${1}"+l.Addr().String())
 		}
 		if err := os.WriteFile(filepath.Join(s.folder, "cluster.txt"), []byte(plan), 0o600); err != nil {
 			t.Fatal(err)
@@ -353,6 +380,51 @@ func TestNodesThatDoNotReachEachOther(t *testing.T) {
 	}
 	a, b = restart(t, a), restart(t, b)
 	inSync(t, a)
+	return a, b, all
+}
+
+// The other disk is farther than a commit takes here, and commits never stop: it is always a little
+// behind, and gets in all the same.
+func TestFollowerThatIsFar(t *testing.T) {
+	t.Parallel()
+	a, b := pair(t)
+	exec1(t, a, "main", "CREATE DATABASE x")
+	exec1(t, a, "x", "CREATE TABLE t (id INT PRIMARY KEY)")
+	a, b, _ = throughLines(t, a, b, 30*time.Millisecond)
+	b.kill()
+	happened(t, a.folder, "node 2 does not answer")
+	stop := make(chan struct{})
+	var all sync.WaitGroup
+	p := a.pool(t, 8)
+	for w := range 8 {
+		all.Go(func() {
+			for n := w; ; n += 8 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := p.Exec(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d)", n)); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	time.Sleep(500 * time.Millisecond)
+	restart(t, b)
+	began := time.Now()
+	inSync(t, a)
+	t.Logf("in sync after %v, with %s rows", time.Since(began), values(t, a.on(t, "x"), "SELECT COUNT(*) FROM t"))
+	close(stop)
+	all.Wait()
+}
+
+// Both live and do not reach each other. Whoever the arbiter hears first goes on, and only that.
+func TestNodesThatDoNotReachEachOther(t *testing.T) {
+	t.Parallel()
+	a, b, arbiter := withArbiter(t)
+	a, b, lines := throughLines(t, a, b, 0)
 	r := watched(t, a, b)
 	set := func(cut bool) {
 		for _, l := range lines {
