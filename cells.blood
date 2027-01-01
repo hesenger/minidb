@@ -194,8 +194,7 @@ pub fn Row.values(r: Row) -> Vec<minidb.row.Value> fails { minidb.store.Error } 
 pub fn Row.compare(r: Row, column: u64, v: minidb.row.Value) -> Option<Ordering> fails { minidb.store.Error } {
     if r.is_null(column) { return .None }
     if v is .Text(s) {
-        let b: [u8] = s
-        return .Some(std.bytes.cmp(r.text(column), b))
+        return .Some(std.bytes.cmp(minidb.row.unpadded(r.text(column)), minidb.row.unpadded(s)))
     }
     minidb.row.compare(r.value(column)?, v)
 }
@@ -212,7 +211,7 @@ fn Row.alike(r: Row, a: u64, b: u64) -> bool {
 /// Whether two columns that are not null are equal.
 pub fn Row.same(r: Row, a: u64, b: u64) -> bool fails { minidb.store.Error } {
     if r.alike(a, b) { return r.cell(a) == r.cell(b) }
-    if r.places[a].kind is .Text { return std.bytes.eq(r.text(a), r.text(b)) }
+    if r.places[a].kind is .Text { return std.bytes.eq(minidb.row.unpadded(r.text(a)), minidb.row.unpadded(r.text(b))) }
     minidb.row.compare(r.value(a)?, r.value(b)?) == .Some(.Equal)
 }
 
@@ -223,7 +222,7 @@ pub fn Row.hash(r: Row, columns: Vec<u64>) -> Option<u64> {
     for c in columns {
         if r.is_null(c) { return .None }
         let x = match r.places[c].kind {
-            .Text => minidb.keys.hash(r.text(c))
+            .Text => minidb.keys.hash(minidb.row.unpadded(r.text(c)))
             .Decimal { scale, .. } => {
                 // `5.00` as `5`.
                 let units = r.cell(c)
@@ -275,7 +274,7 @@ pub fn Row.push_order(r: Row, column: u64, descending: bool, mut key: std.bytes.
     key.push_byte(1u8 ^ flip)
     if r.places[column].kind is .Text {
         // A zero inside a text is followed by 255, and two zeros end it.
-        for b in r.text(column) {
+        for b in minidb.row.unpadded(r.text(column)) {
             key.push_byte(b ^ flip)
             if b == 0 { key.push_byte(255u8 ^ flip) }
         }

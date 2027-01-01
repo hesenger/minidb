@@ -194,11 +194,19 @@ fn compare_numbers(a: i64, a_scale: u64, b: i64, b_scale: u64) -> Ordering {
     if a_whole == b_whole { a_part.cmp(b_part) } else { a_whole.cmp(b_whole) }
 }
 
+/// A text as it is compared: the spaces at its end count for nothing, as in SQL Server.
+/// https://learn.microsoft.com/sql/t-sql/language-elements/string-comparison-assignment
+pub fn unpadded(s: [u8]) -> [u8] {
+    let end = s.len
+    while end > 0 && s[end - 1] == ' ' { end -= 1 }
+    s[0..end]
+}
+
 /// `.None` when either side is `NULL`.
 pub fn compare(a: Value, b: Value) -> Option<Ordering> {
     match (a, b) {
         (.Int(x), .Int(y)) => .Some(x.cmp(y))
-        (.Text(x), .Text(y)) => .Some(x.cmp(y))
+        (.Text(x), .Text(y)) => .Some(std.bytes.cmp(unpadded(x), unpadded(y)))
         (.Date(x), .Date(y)) => .Some(x.cmp(y))
         (.DateTime(x), .DateTime(y)) => .Some(x.cmp(y))
         (.Date(x), .DateTime(y)) => .Some((x * minidb.dates.DAY).cmp(y))
@@ -225,6 +233,6 @@ pub fn push_key(mut key: std.bytes.Bytes, v: Value) {
         }
         .Date(days) => { key.push_byte(2); key.push_u64_le(days.to_u64()) }
         .DateTime(t) => { key.push_byte(4); key.push_u64_le(t.to_u64()) }
-        .Text(s) => { key.push_byte(3); key.push_u64_le(s.len()); key.push_str(s) }
+        .Text(s) => { let plain = unpadded(s); key.push_byte(3); key.push_u64_le(plain.len); key.push_bytes(plain) }
     }
 }

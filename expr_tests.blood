@@ -149,3 +149,31 @@ test "an expression can be long but not endless" {
         }
     }
 }
+
+// https://learn.microsoft.com/sql/t-sql/language-elements/string-comparison-assignment
+// https://learn.microsoft.com/sql/t-sql/language-elements/like-transact-sql
+test "spaces at the end count for nothing in a comparison" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer minidb.store.close(move db)
+        let _ = minidb.exec(mut db, minidb.sql.parse("INSERT INTO city VALUES (4, 'Porto  ', 'n'), (5, ' Porto', ''), (6, 'Porto x', '  ')")?)?
+        assert all(db, "SELECT id FROM city WHERE name = 'Porto '") == "2;4"
+        assert all(db, "SELECT id FROM city WHERE name <> 'Porto'") == "1;3;5;6"
+        assert all(db, "SELECT id FROM city WHERE name IN ('Porto   ', 'Braga')") == "2;3;4"
+        assert all(db, "SELECT id FROM city WHERE name <= 'Porto' AND name >= 'Porto '") == "2;4"
+        assert all(db, "SELECT a.id, b.id FROM city a JOIN city b ON a.name = b.name AND a.id < b.id") == "2|4"
+        assert all(db, "SELECT COUNT(*) FROM city GROUP BY name ORDER BY COUNT(*) DESC LIMIT 1") == "2"
+        assert all(db, "SELECT id FROM city ORDER BY name, id DESC") == "5;3;1;4;2;6"
+        assert all(db, "SELECT id FROM city WHERE region = ''") == "5;6"
+        // But every character of a pattern does.
+        for c in [
+            ("'Porto%'", "2;4;6"), ("'Porto'", "2;4"), ("'Porto '", "4"), ("'%Porto'", "2;4;5"), ("'%o%t%'", "2;4;5;6"), ("'_orto'", "2;4"), ("'%[x-z]'", "6"), ("'[^P]%'", "1;3;5")
+            ("'[BL]%'", "1;3"), ("'%'", "1;2;3;4;5;6"), ("''", ""), ("NULL", ""), ("'Lis' + '%'", "1"), ("'[a'", "error: unclosed [ in the pattern [a")
+        ] { assert "${c.0}: ${all(db, "SELECT id FROM city WHERE name LIKE ${c.0}")}" == "${c.0}: ${c.1}" }
+        assert all(db, "SELECT id FROM city WHERE name NOT LIKE '%o%'") == "3"
+        assert all(db, "SELECT id FROM city WHERE region NOT LIKE 'S'") == "2;4;5;6"
+        assert all(db, "SELECT id FROM city WHERE id LIKE '[2-4]'") == "2;3;4"
+        assert all(db, "SELECT id FROM city WHERE 'é' LIKE '_' AND 'aéb' LIKE 'a[é]b' AND id = 1") == "1"
+        assert all(db, "SELECT id FROM city WHERE name LIKE 'a' ESCAPE '!'") == "error: ESCAPE is not supported"
+    }
+}

@@ -20,7 +20,7 @@ fn make(move what: minidb.sql.What, move args: Vec<minidb.sql.Expr>, kind: minid
 fn constant(move v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.sql.Expr { make(.Value(move v), [], kind) }
 
 pub fn is_condition(e: minidb.sql.Expr) -> bool {
-    e.what is .And | .Or | .Not | .Compare(_) | .IsNull | .In | .Known(_) | .Cell { .. } | .Among { .. }
+    e.what is .And | .Or | .Not | .Compare(_) | .IsNull | .In | .Like | .Known(_) | .Cell { .. } | .Among { .. }
 }
 
 fn is_null(e: minidb.sql.Expr) -> bool { if e.what is .Value(v) { v is .Null } else { false } }
@@ -72,6 +72,7 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
         .Param { .. } => b.param(e, .Text)?
         .Add | .Subtract | .Multiply | .Divide | .Modulo => {
             let args = b.alike(e.args)?
+            if e.what is .Add && args[0].kind is .Text && args[1].kind is .Text { return folded(make(.Append, move args, .Text)) }
             for a in args { if !minidb.numbers.is_number(a.kind) { fail .Sql("arithmetic needs numbers, not ${minidb.sql.show_type(a.kind)}") } }
             make(e.what.clone(), args.clone(), minidb.numbers.kind_of(e.what, args[0], args[1]))
         }
@@ -90,6 +91,7 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
         .IsNull => make(.IsNull, [b.value(e.args[0])?])
         .Compare(op) => b.compared(op, e.args[0], e.args[1])?
         .In => b.among(e)?
+        .Like => make(.Like, [converted(b.param(e.args[0], .Text)?, .Text), converted(b.param(e.args[1], .Text)?, .Text)])
         _ => fail .Sql("this expression is not ready to be read")
     }
     folded(move out)
@@ -315,6 +317,10 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
             .Decimal { units, scale } => .Decimal { units: -units, scale }
             _ => fail not_ready()
         }
+        .Append => match (value(e.args[0], row)?, value(e.args[1], row)?) {
+            (.Text(a), .Text(b)) => .Text("$a$b")
+            _ => .Null
+        }
         .Convert => minidb.convert.to(value(e.args[0], row)?, e.kind)?
         _ => fail not_ready()
     }
@@ -346,6 +352,10 @@ pub fn truth(e: minidb.sql.Expr, row: minidb.cells.Row) -> Option<bool> fails { 
                 }
             }
             if unknown { .None } else { .Some(false) }
+        }
+        .Like => match (value(e.args[0], row)?, value(e.args[1], row)?) {
+            (.Text(s), .Text(pattern)) => .Some(minidb.texts.like(s, pattern)?)
+            _ => .None
         }
         .Not => if truth(e.args[0], row)? is .Some(x) { .Some(!x) } else { .None }
         .And | .Or => {

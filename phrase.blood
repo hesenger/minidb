@@ -23,10 +23,14 @@ pub enum What {
     IsNull
     /// Whether the first argument is among the others.
     In
+    /// Whether a text is as a pattern says.
+    Like
 
     // And these are only made by `minidb.expr`.
     /// To the type of the expression.
     Convert
+    /// A text after another, which `+` also means.
+    Append
     /// By its place in the joined row.
     Column { at: u64 }
     /// `.None` is unknown.
@@ -108,7 +112,12 @@ fn Parser.comparison(mut p: Parser) -> Expr fails { minidb.store.Error } {
         let above = expr(.Compare(.Ge), [a.clone(), move low])
         return negate(negated, expr(.And, [move above, expr(.Compare(.Le), [move a, move high])]))
     }
-    if negated { fail p.fail_at("IN or BETWEEN") }
+    if p.take("like") {
+        let args: Vec<Expr> = [move a, p.sum()?]
+        if p.take("escape") { fail bad("ESCAPE is not supported") }
+        return negate(negated, expr(.Like, move args))
+    }
+    if negated { fail p.fail_at("IN, BETWEEN or LIKE") }
     if p.op() is .Some(op) { return expr(.Compare(op), [move a, p.sum()?]) }
     a
 }
