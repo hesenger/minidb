@@ -546,9 +546,7 @@ fn talk(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.da
 /// Attends a client of SQL Server, from its first byte.
 pub fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    let n = clients.fetch_add(1, .AcqRel)
-    defer { let _ = clients.fetch_sub(1, .AcqRel) }
-    let passed = if n < MAX_CLIENTS { minidb.server.pass(sock, cluster, dbs, true) } else { minidb.server.Passed.Here }
+    let passed = minidb.server.pass(sock, cluster, dbs, true)
     if passed is .Done { return }
     let s = Session {
         input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), packet: 4096, count: 0, database: "", number: 0, open: 0, transaction: 0, transactions: 0,
@@ -556,6 +554,8 @@ pub fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.data
     }
     let last: Option<Told> = try {
         let login = greet(sock, mut s)?
+        let n = clients.fetch_add(1, .AcqRel)
+        defer { let _ = clients.fetch_sub(1, .AcqRel) }
         if n >= MAX_CLIENTS { fail Fault.Refused { number: 17_809, msg: "too many clients; the limit is $MAX_CLIENTS" } }
         if passed is .Refused(why) { fail Fault.Refused { number: NOT_AVAILABLE, msg: why.clone() } }
         s.database = if login.database.is_empty() { minidb.databases.MAIN.clone() } else { std.text.ascii_lower_str(login.database) }

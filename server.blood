@@ -383,12 +383,13 @@ pub fn pass(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databa
 fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new(), state: 'I', number: 0 }
-    let n = clients.fetch_add(1, .AcqRel)
-    defer { let _ = clients.fetch_sub(1, .AcqRel) }
-    let passed = if n < MAX_CLIENTS { pass(sock, cluster, dbs, false) } else { Passed.Here }
+    let passed = pass(sock, cluster, dbs, false)
     if passed is .Done { return }
     let last: Option<(str, str)> = try {
         if greet(sock, mut c, dbs)? is .Some(name) {
+            // Only now: many clients first ask for encryption and then connect again without it.
+            let n = clients.fetch_add(1, .AcqRel)
+            defer { let _ = clients.fetch_sub(1, .AcqRel) }
             if n >= MAX_CLIENTS { .Some(("53300", "too many clients; the limit is $MAX_CLIENTS")) } else if passed is .Refused(why) { .Some(("57P03", why.clone())) } else {
                 let place = dbs.enter(name)?
                 defer dbs.leave(place)
