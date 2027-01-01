@@ -109,7 +109,7 @@ func TestQueryNotSupported(t *testing.T) {
 		}
 	}
 	expect(t, c, "3|<nil>", "SELECT @P0 + 1 AS n, CAST(NULL AS DATETIME) AS at", 2)
-	expect(t, c, "1|Ann|30.55|2026-02;2|Bob|-5|2026-02", `
+	expect(t, c, "1|Ann|30.55|2026-02;2|Bob|-5.00|2026-02", `
 		SELECT TOP (@P2) c.id, c.name Customer, SUM(ISNULL(s.amount, 0)) AS [Sold],
 			CONCAT(YEAR(MAX(s.at)), '-', RIGHT('0' + CAST(MONTH(MAX(s.at)) AS VARCHAR(2)), 2))
 		FROM shop.customer c LEFT JOIN shop.sale s ON s.customer = c.id AND s.at >= @P0 AND s.at < DATEADD(dd, 1, @P1)
