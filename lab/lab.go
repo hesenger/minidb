@@ -38,6 +38,10 @@ type Lab struct {
 	sim   string
 	began time.Time
 	bank  *Bank
+	// olderCommit is the one that `version older` runs. What starts is the program of new nodes.
+	olderCommit, starts string
+	// newest is the version of the program of the lab.
+	newest string
 	// arbiter is the one of the cluster, when it has one.
 	arbiter Arbiter
 
@@ -66,7 +70,12 @@ type Lab struct {
 }
 
 func newLab(folder, program, scenarios string) (*Lab, error) {
-	l := &Lab{folder: folder, program: program, sim: filepath.Join(filepath.Dir(program), "sim"), scenarios: scenarios, began: time.Now()}
+	l := &Lab{folder: folder, program: program, sim: filepath.Join(filepath.Dir(program), "sim"), scenarios: scenarios, olderCommit: olderCommit, starts: program, began: time.Now()}
+	said, err := exec.Command(program, "--version").Output()
+	if err != nil {
+		return nil, err
+	}
+	l.newest = strings.TrimSpace(string(said))
 	if _, err := l.addNode("A"); err != nil {
 		return nil, err
 	}
@@ -92,7 +101,7 @@ func (l *Lab) Close() {
 func (l *Lab) addNode(name string) (*Node, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	n, err := newNode(name, filepath.Join(l.folder, strconv.Itoa(l.runs)), l.program)
+	n, err := newNode(name, filepath.Join(l.folder, strconv.Itoa(l.runs)), l.starts)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +170,7 @@ func (l *Lab) forget() error {
 	}
 	l.arbiter.close()
 	l.mu.Lock()
-	l.nodes = nil
+	l.nodes, l.starts = nil, l.program
 	l.runs++
 	l.mu.Unlock()
 	if _, err := l.addNode("A"); err != nil {
@@ -225,6 +234,60 @@ func (l *Lab) join(name string) error {
 		return err
 	}
 	return n.Start(token)
+}
+
+// version says which program the nodes run that were not started yet: the older or this one.
+func (l *Lab) version(which string) error {
+	program := l.program
+	switch which {
+	case "older":
+		var err error
+		if program, err = buildOlder(filepath.Dir(l.program), l.olderCommit); err != nil {
+			return err
+		}
+	case "this":
+	default:
+		return errors.New("a version is older or this")
+	}
+	l.mu.Lock()
+	l.starts = program
+	l.mu.Unlock()
+	for _, n := range l.all() {
+		if n.state() == "stopped" {
+			if err := n.install(program); err != nil {
+				return err
+			}
+		}
+	}
+	l.tell("up", "new nodes run the %s version", which)
+	return nil
+}
+
+// update is what a person does to give a node that follows a new program.
+func (l *Lab) update(n *Node) error {
+	leader := l.leader()
+	if n.number() > 0 && n == leader && len(l.all()) > 1 {
+		return errors.New("it leads; hand over first")
+	}
+	if n != leader {
+		// A leader of an older version does not know how to leave it out first, and notices later.
+		if err := leader.order("--drain", strconv.Itoa(n.number())); err != nil && !strings.HasPrefix(err.Error(), "usage:") {
+			return err
+		}
+	}
+	if n.state() != "stopped" {
+		if err := n.Kill(); err != nil {
+			return err
+		}
+	}
+	if err := n.install(l.program); err != nil {
+		return err
+	}
+	if err := n.Start(""); err != nil {
+		return err
+	}
+	l.tell("up", "%s updated", n.Name)
+	return nil
 }
 
 // putAway stops a node that is not in the cluster any more. Another can take its name.
@@ -487,6 +550,18 @@ func (l *Lab) do(words []string) error {
 		}
 		l.tell("up", "%s leads, handed over by %s", n.Name, from.Name)
 		return nil
+	case verb == "version" && len(words) == 2:
+		return l.version(words[1])
+	case (verb == "update" || verb == "install") && len(words) == 2:
+		n, err := l.node(words[1])
+		if err != nil {
+			return err
+		}
+		if verb == "install" {
+			l.tell("up", "%s has the new program, for when it starts again", n.Name)
+			return n.install(l.program)
+		}
+		return l.update(n)
 	case (verb == "drain" || verb == "remove") && len(words) == 2:
 		n, err := l.node(words[1])
 		if err != nil {
@@ -575,7 +650,8 @@ func (l *Lab) do(words []string) error {
 
 // expect waits for something to become true: `commits within 5s`, `A running within 3s`, `B in-sync
 // within 10s`, `B behind within 10s`, `B leads within 10s`, `B has-clients within
-// 5s`, `B got-a-copy within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`.
+// 5s`, `B got-a-copy within 10s`, `B updated within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`. And
+// `stops under 2s` looks back: since the load changed, commits never stopped for that long.
 func (l *Lab) expect(words []string) error {
 	if len(words) == 4 && words[0] == "no" && words[1] == "commits" && words[2] == "for" {
 		d, err := time.ParseDuration(words[3])
@@ -586,6 +662,18 @@ func (l *Lab) expect(words []string) error {
 		time.Sleep(d)
 		if n := l.bank.count() - before; n > 0 {
 			return fmt.Errorf("%d commits", n)
+		}
+		return nil
+	}
+	if len(words) == 3 && words[0] == "stops" && words[1] == "under" {
+		d, err := time.ParseDuration(words[2])
+		if err != nil {
+			return err
+		}
+		if longest := l.bank.longestStop(); longest >= d {
+			return fmt.Errorf("no transfer was confirmed for %s", longest.Round(time.Millisecond))
+		} else {
+			l.tell("good", "never more than %s without a confirmed transfer", longest.Round(time.Millisecond))
 		}
 		return nil
 	}
@@ -621,6 +709,11 @@ func (l *Lab) expect(words []string) error {
 			is = func() bool {
 				text, _ := os.ReadFile(filepath.Join(n.folder, "events.txt"))
 				return strings.Contains(string(text), "\tcopied\t")
+			}
+		case "updated":
+			is = func() bool {
+				v := n.view()
+				return v.State == "running" && v.Program == l.newest
 			}
 		case "has-clients":
 			is = func() bool { return l.bank.connectedTo(n.addr()) > 0 }
@@ -789,6 +882,8 @@ type View struct {
 	Lines     []string    `json:"lines"`
 	Playing   string      `json:"playing"`
 	Scenarios []string    `json:"scenarios"`
+	// Version is the one of the program of the lab, which an update gives.
+	Version string `json:"version"`
 }
 
 func (l *Lab) view() View {
@@ -797,6 +892,6 @@ func (l *Lab) view() View {
 	defer l.mu.Unlock()
 	return View{
 		Now: l.now(), Nodes: slices.Clone(l.views), Arbiter: l.arbiter.view(), Load: l.load, Points: slices.Clone(l.points), Events: slices.Clone(l.events),
-		Broken: l.broken, Checked: l.checked, Recording: l.recording, Lines: slices.Clone(l.lines), Playing: l.playing, Scenarios: names,
+		Broken: l.broken, Checked: l.checked, Recording: l.recording, Lines: slices.Clone(l.lines), Playing: l.playing, Scenarios: names, Version: l.newest,
 	}
 }

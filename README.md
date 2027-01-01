@@ -74,7 +74,7 @@ What to expect:
 | The arbiter is away and a node is dead | The one left answers nothing until one of them is back, not even reads, so that there are never two leaders |
 | The lead changes | Clients are cut off and have to connect again |
 | A node joins, or was away for too long | It gets a copy of everything, and commits do not wait for it |
-| An update | The node that follows goes first, after `--drain`, then `--hand-over`, then the other |
+| An update | The node that follows goes first, after `--drain`. Then the program of the leader is replaced, and after `--hand-over` it starts again with it. Commits stop for a fraction of a second. The steps are in [CLUSTER.md](CLUSTER.md#updating-without-stopping) |
 
 `sys_nodes` has the nodes as the leader sees them.
 

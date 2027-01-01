@@ -101,9 +101,11 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 
 ## Updating without stopping
 
-1. Take a follower out (`drain`), replace the program, start it, and wait for `in_sync`.
-2. Hand the leadership to it. Clients reconnect.
-3. Do the same to the node that led before.
+1. In the folder of the one that leads, `minidb FOLDER --drain NODE`. Stop the other, replace its program, start it, and wait until `sys_nodes` says `in sync`.
+2. Replace the program of the one that leads, while it runs. Move the new file over the old one, and do not write into it.
+3. `minidb FOLDER --hand-over`. Clients reconnect, and the one that led starts again by itself, with the new program. Whoever wants it to lead again hands over once more.
+
+`minidb --version` says what a file is, and `started` in `sys_events` what runs. A leader of before step 9 has no `--drain`; without it, stopping the other holds the commits for a moment. The lab does all this in `update.txt`, with two nodes of an earlier commit, built from the history of the repository, that go to this version while clients move money. `go test` does it from three commits. Commits stopped for at most 0.23 seconds in six runs, on one Mac.
 
 So that this is always possible, every step below obeys:
 
@@ -125,5 +127,5 @@ Each is a commit, or a few, that could go to production.
 - [x] 7. **Taking over**: lease, new leader, old leader that returns, handing over on purpose, and promoting by hand.
 - [x] 8. **Passing connections** to the leader.
 - [x] 9. **Nodes that come and go**, with the copy over the network.
-- [ ] 10. **Updating without stopping**, as a scenario of the lab that goes from one version to the next under load.
+- [x] 10. **Updating without stopping**, as a scenario of the lab that goes from one version to the next under load.
 - [ ] 11. **Measuring** commits, takeover and joining, and a long random run of everything.

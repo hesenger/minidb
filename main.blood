@@ -16,9 +16,10 @@
 /// `--remove NODE` takes it out for good. The server of the folder has to be running.
 namespace minidb
 
-const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE"
+const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE\n       minidb --version"
 
 fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error } {
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("${minidb.status.VERSION}\n")?; return }
     let plain: Vec<str> = []
     let token = std.sys.Env.var("MINIDB_JOIN") ?? ""
     let address = ""

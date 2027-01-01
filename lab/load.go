@@ -42,6 +42,10 @@ type Bank struct {
 	failed    int
 	lastError string
 	took      []time.Duration
+	// last is when the last one was confirmed, or the load began, and stopped the longest time
+	// without any since then.
+	last    time.Time
+	stopped time.Duration
 }
 
 func newBank(dsn func(int) string) *Bank {
@@ -104,6 +108,7 @@ func (b *Bank) Set(clients int) error {
 		}
 	}
 	b.mu.Lock()
+	b.last, b.stopped = time.Now(), 0
 	for len(b.clients) < clients {
 		ctx, cancel := context.WithCancel(context.Background())
 		n := len(b.clients)
@@ -132,6 +137,13 @@ func (b *Bank) count() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return len(b.confirmed)
+}
+
+// longestStop is the longest time without a confirmed transfer since the load changed.
+func (b *Bank) longestStop() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return max(b.stopped, time.Since(b.last))
 }
 
 func (b *Bank) connectedTo(address string) int {
@@ -224,6 +236,8 @@ func (b *Bank) transfer(ctx context.Context, c *pgx.Conn) error {
 	defer b.mu.Unlock()
 	b.confirmed[id] = true
 	b.took = append(b.took, time.Since(began))
+	b.stopped = max(b.stopped, time.Since(b.last))
+	b.last = time.Now()
 	return nil
 }
 

@@ -1,0 +1,34 @@
+# Two nodes go from an earlier version to this one under load, without stopping. First the one that
+# follows, which then takes the lead. The other gets its program while it still leads, and starts it
+# by itself when it loses the lead.
+version older
+start A
+load 8
+expect commits within 5s
+join B
+expect B in-sync within 10s
+arbiter works
+expect arbiter ready within 10s
+expect B in-sync within 10s
+update B
+expect B updated within 5s
+expect B in-sync within 10s
+expect stops under 2s
+load 0
+load 8
+install A
+hand-over B
+expect A updated within 10s
+expect A in-sync within 10s
+expect stops under 2s
+# The same between two that are new: stopping the one that follows holds no commit.
+load 0
+load 8
+update A
+expect A updated within 5s
+expect A in-sync within 10s
+expect stops under 1s
+hand-over A
+expect B in-sync within 10s
+check A
+check B

@@ -22,10 +22,13 @@ import (
 
 // Node is one real server, with its own folder and port. Both stay the same when it starts again.
 type Node struct {
-	Name    string
-	folder  string
-	port    int
+	Name   string
+	folder string
+	port   int
+	// program is a file of this node, so that it can be replaced while the server runs.
 	program string
+	// version is what the server that started last said it is.
+	version string
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
@@ -55,7 +58,28 @@ func newNode(name, folder, program string) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{Name: name, folder: filepath.Join(folder, name), port: port, program: program, alerts: map[string]string{}}, nil
+	n := &Node{Name: name, folder: filepath.Join(folder, name), port: port, program: filepath.Join(folder, name+"-program"), alerts: map[string]string{}}
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		return nil, err
+	}
+	return n, n.install(program)
+}
+
+// install replaces the program of this node, which runs the one it had until it starts again.
+func (n *Node) install(program string) error {
+	fresh := n.program + ".new"
+	os.Remove(fresh)
+	if os.Link(program, fresh) != nil {
+		// On another disk.
+		bytes, err := os.ReadFile(program)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(fresh, bytes, 0o700); err != nil {
+			return err
+		}
+	}
+	return os.Rename(fresh, n.program)
 }
 
 func (n *Node) addr() string { return "127.0.0.1:" + strconv.Itoa(n.port) }
@@ -282,6 +306,7 @@ func (n *Node) news() []string {
 		}
 		switch f[3] {
 		case "started":
+			n.version, _, _ = strings.Cut(strings.TrimPrefix(f[4], "version "), ",")
 			n.alerts = map[string]string{}
 		case "alert":
 			what, why, _ := strings.Cut(f[4], ": ")
@@ -318,9 +343,9 @@ type NodeView struct {
 }
 
 func (n *Node) view() NodeView {
-	v := NodeView{Name: n.Name, State: n.state(), Address: n.addr(), Program: filepath.Base(n.program), Number: n.number()}
+	v := NodeView{Name: n.Name, State: n.state(), Address: n.addr(), Number: n.number()}
 	n.mu.Lock()
-	v.Said, v.killed = n.said, n.killed
+	v.Said, v.killed, v.Program = n.said, n.killed, n.version
 	for _, what := range slices.Sorted(maps.Keys(n.alerts)) {
 		v.Alerts = append(v.Alerts, what+": "+n.alerts[what])
 	}

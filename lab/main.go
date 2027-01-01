@@ -84,6 +84,7 @@ func handler(l *Lab) http.Handler {
 func run() error {
 	program := flag.String("minidb", "../minidb", "the server to run")
 	sim := flag.String("sim", "../sim", "the simulator, made with: blood build minidb.sim.main -o sim")
+	older := flag.String("older", olderCommit, "the earlier commit that `version older` runs")
 	port := flag.Int("port", 7070, "where the page is, on this machine only")
 	folder := flag.String("folder", "", "where the nodes keep their files; a temporary one when empty")
 	flag.Parse()
@@ -109,7 +110,7 @@ func run() error {
 		return err
 	}
 	defer l.Close()
-	l.sim = *sim
+	l.sim, l.olderCommit = *sim, *older
 	if err := l.Do("start A"); err != nil {
 		return err
 	}
