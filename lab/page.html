@@ -34,6 +34,7 @@ button, select, input { font: inherit; color: inherit; background: transparent; 
 button { cursor: pointer } button:hover:enabled { border-color: currentColor } button:disabled { opacity: .35; cursor: default }
 button.kill { color: var(--bad) } button.on { color: var(--ink); border-color: currentColor; font-weight: 600 }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
+.alerts { list-style: none; margin: 0 0 12px; padding: 0; max-height: none; color: var(--hold) } .alerts li { display: block }
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
 .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px }
 .numbers { display: flex; flex-wrap: wrap; gap: 6px 26px; margin-top: 12px; font-variant-numeric: tabular-nums }
@@ -83,7 +84,7 @@ async function post(path, text) {
 
 const cards = new Map()
 function card(name) {
-  const box = make('article'), top = make('div', undefined, 'top'), state = make('span', '', 'state'), list = make('dl'), row = make('div', undefined, 'row')
+  const box = make('article'), top = make('div', undefined, 'top'), state = make('span', '', 'state'), list = make('dl'), alerts = make('ul', undefined, 'alerts'), row = make('div', undefined, 'row')
   top.append(make('span', name, 'name'), state)
   const fields = {}
   for (const f of ['Address', 'Running for', 'Memory', 'Data on disk', 'Log on disk']) { fields[f] = make('dd'); list.append(make('dt', f), fields[f]) }
@@ -93,9 +94,9 @@ function card(name) {
     b.onclick = () => post('/do', verb + ' ' + name)
     row.append(b)
   }
-  box.append(top, list, row)
+  box.append(top, list, alerts, row)
   $('nodes').append(box)
-  return { box, state, fields, buttons }
+  return { box, state, fields, buttons, alerts }
 }
 
 for (const n of [0, 1, 4, 8, 16]) {
@@ -144,6 +145,7 @@ function show(s) {
     const on = n.state !== 'stopped'
     const values = { 'Address': n.address, 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
     for (const f in values) c.fields[f].textContent = values[f]
+    c.alerts.replaceChildren(...(on && n.alerts || []).map(a => make('li', '⚠ ' + a)))
     c.buttons.start.disabled = on
     c.buttons.pause.disabled = n.state !== 'running'
     c.buttons.resume.disabled = n.state !== 'paused'

@@ -66,6 +66,7 @@ The simulator of step 5 has to confirm both, and that nothing else can go wrong.
 - **Damage** at the end of the last segment is a write that a crash cut, and no one was told of it. Anywhere else, the server does not start, because a commit would be missing.
 - **A failed write** to the log stops every write until the server starts again. Reads go on in the databases that are open.
 - **Moving from a log per database** happens when the server first opens the folder. `log/` only gets its first segment when all the databases are saved, so a crash in the middle starts over. From then on the version before refuses the files, instead of missing commits. To be able to go back, copy the folder first, with the server stopped.
+- **`sys_events` and `sys_alerts`** are in every database. The first is `events.txt` in the folder, plain lines that can also be read with the server stopped; at 1 MB it becomes `events.1.txt`. It also has when each alert began and ended. An alert about the log comes at 256 MB until there are members that keep it.
 - **The arbiter speaks HTTPS**, and there is a client in Blood: the package `http`, with TLS 1.3. Its authors say that it was not audited. So nothing will depend on it alone: requests and answers of the arbiter are also signed with HMAC-SHA256, with a key that both know and a number that is used once. Whoever could break the TLS would read who leads, and could delay or drop messages, but not invent an answer.
 
 ## Updating without stopping

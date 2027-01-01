@@ -215,6 +215,9 @@ pub fn Log.is_long(l: Log) -> bool { Shared.with_mutex(l.state) { mut s => s.siz
 
 pub fn Log.shortened(l: Log) { Shared.with_mutex(l.state) { mut s => s.since = 0 } }
 
+/// Bytes of records in it.
+pub fn Log.size(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.size } }
+
 /// The databases whose files lack something.
 pub fn Log.unsaved(l: Log) -> Vec<str> { Shared.with_mutex(l.state) { mut s => s.pending.keys() } }
 

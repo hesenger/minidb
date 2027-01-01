@@ -30,6 +30,15 @@ DROP DATABASE copy;                     -- for good, when no client is connected
 
 Each database has a data file in the folder and its own locks. They share one log, in `log/`. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./minidb data 5433 512`.
 
+## What the server says
+
+Every database has two more tables to read:
+
+- `sys_events`: what the server decided or noticed, when, and why. It is the file `events.txt` in the folder
+- `sys_alerts`: what is wrong or missing now. The server also writes each alert to its error output, when it begins and when it ends
+
+There are no backups yet, so there is always one alert that says so.
+
 ## SQL
 
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
@@ -45,6 +54,7 @@ Not there yet: indexes, `ALTER TABLE`, users.
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
 - `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
+- `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever

@@ -5,8 +5,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -133,6 +135,23 @@ func TestOnlyThePage(t *testing.T) {
 		h.ServeHTTP(w, r)
 		if w.Code != c.want {
 			t.Errorf("%v: %d", c, w.Code)
+		}
+	}
+}
+
+func TestShowsWhatTheServerSays(t *testing.T) {
+	l := testLab(t)
+	if err := l.Do("start A"); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		v := l.view()
+		said := slices.ContainsFunc(v.Events, func(e Event) bool { return strings.HasPrefix(e.Text, "A says started: version ") })
+		if said && len(v.Nodes) == 1 && len(v.Nodes[0].Alerts) == 1 && strings.HasPrefix(v.Nodes[0].Alerts[0], "backup: ") {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%+v %+v", v.Events, v.Nodes)
 		}
 	}
 }

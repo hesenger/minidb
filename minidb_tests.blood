@@ -463,7 +463,9 @@ test "a statement keeps seeing the pages as they were, in any amount of memory" 
             let log = minidb.wal.open("/log")?
             defer log.close()
             log.begin(1)?
-            let db = minidb.store.open_in("/t.db", "t", log, pool, 7)?
+            let status = minidb.status.new("")
+            defer status.close()
+            let db = minidb.store.open_in("/t.db", "t", log, status, pool, 7)?
             defer minidb.store.retire(move db)
             run(mut db, "CREATE TABLE t (id INT, v INT, filler TEXT)")?
             let rows: Vec<str> = []

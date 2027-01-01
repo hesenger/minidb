@@ -133,6 +133,9 @@ func (l *Lab) watch(ctx context.Context) {
 		}
 		var views []NodeView
 		for _, n := range l.all() {
+			for _, text := range n.news() {
+				l.tell("node", "%s says %s", n.Name, text)
+			}
 			v := n.view()
 			if was[v.Name] == "running" && v.State == "stopped" && !v.killed {
 				l.tell("wrong", "%s ended by itself: %s", v.Name, v.Said)

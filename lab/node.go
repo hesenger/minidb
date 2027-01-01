@@ -2,14 +2,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +35,9 @@ type Node struct {
 	began  time.Time
 	// said is the last thing the server wrote to its error output.
 	said string
+	// read is how much of its events the lab has seen, and alerts what they say is wrong now.
+	read   int64
+	alerts map[string]string
 }
 
 // freePort finds a port no one uses now.
@@ -49,7 +55,7 @@ func newNode(name, folder, program string) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Node{Name: name, folder: filepath.Join(folder, name), port: port, program: program}, nil
+	return &Node{Name: name, folder: filepath.Join(folder, name), port: port, program: program, alerts: map[string]string{}}, nil
 }
 
 func (n *Node) addr() string { return "127.0.0.1:" + strconv.Itoa(n.port) }
@@ -182,6 +188,41 @@ func (n *Node) Resume() error {
 	return nil
 }
 
+// news is what the server wrote in its events since the last time, also when it is paused or dead.
+func (n *Node) news() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	text, err := os.ReadFile(filepath.Join(n.folder, "events.txt"))
+	if err != nil {
+		return nil
+	}
+	if int64(len(text)) < n.read {
+		// The server began another file.
+		n.read = 0
+	}
+	text = text[n.read:]
+	text = text[:bytes.LastIndexByte(text, '\n')+1]
+	n.read += int64(len(text))
+	var out []string
+	for line := range strings.Lines(string(text)) {
+		f := strings.Split(strings.TrimSpace(line), "\t")
+		if len(f) != 5 {
+			continue
+		}
+		switch f[3] {
+		case "started":
+			n.alerts = map[string]string{}
+		case "alert":
+			what, why, _ := strings.Cut(f[4], ": ")
+			n.alerts[what] = why
+		case "alert ended":
+			delete(n.alerts, f[4])
+		}
+		out = append(out, f[3]+": "+f[4])
+	}
+	return out
+}
+
 // NodeView is what the page shows of a node.
 type NodeView struct {
 	Name    string  `json:"name"`
@@ -193,13 +234,18 @@ type NodeView struct {
 	Data    int64   `json:"data"`
 	Log     int64   `json:"log"`
 	Said    string  `json:"said"`
-	killed  bool
+	// Alerts is what the server says is wrong or missing.
+	Alerts []string `json:"alerts"`
+	killed bool
 }
 
 func (n *Node) view() NodeView {
 	v := NodeView{Name: n.Name, State: n.state(), Address: n.addr(), Program: filepath.Base(n.program)}
 	n.mu.Lock()
 	v.Said, v.killed = n.said, n.killed
+	for _, what := range slices.Sorted(maps.Keys(n.alerts)) {
+		v.Alerts = append(v.Alerts, what+": "+n.alerts[what])
+	}
 	pid := 0
 	if n.cmd != nil {
 		pid = n.cmd.Process.Pid
@@ -222,7 +268,7 @@ func (n *Node) view() NodeView {
 		}
 		if strings.HasSuffix(path, ".db") {
 			v.Data += info.Size()
-		} else {
+		} else if filepath.Base(filepath.Dir(path)) == "log" {
 			v.Log += info.Size()
 		}
 		return nil

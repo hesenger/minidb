@@ -32,6 +32,7 @@ var ctx = context.Background()
 type server struct {
 	addr, folder string
 	cmd          *exec.Cmd
+	said         *said
 }
 
 func start(t *testing.T, folder string) *server {
@@ -51,8 +52,37 @@ func start(t *testing.T, folder string) *server {
 	if err != nil || !ok {
 		t.Fatalf("server did not start: %q %v", line, err)
 	}
-	go io.Copy(os.Stderr, r)
-	return &server{addr, folder, cmd}
+	s := &server{addr, folder, cmd, &said{}}
+	go io.Copy(io.MultiWriter(os.Stderr, s.said), r)
+	return s
+}
+
+// said is what a server wrote to the error output.
+type said struct {
+	sync.Mutex
+	text strings.Builder
+}
+
+func (s *said) Write(b []byte) (int, error) {
+	s.Lock()
+	defer s.Unlock()
+	return s.text.Write(b)
+}
+
+// waits for the server to say something.
+func (s *server) says(t *testing.T, what string) {
+	t.Helper()
+	text := ""
+	for range 100 {
+		s.said.Lock()
+		text = s.said.text.String()
+		s.said.Unlock()
+		if strings.Contains(text, what) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Errorf("the server did not say %q, but %q", what, text)
 }
 
 // fresh is a server with an empty database x.

@@ -364,6 +364,15 @@ fn attend(sock: std.os.Fd, dbs: minidb.databases.Databases, clients: std.sync.At
     }
 }
 
+/// Says what is wrong, until the process ends.
+fn look_after(dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while true {
+        dbs.look_after()
+        for line in dbs.status.unsaid() { std.sys.Stdio.eprintln(line) }
+        std.tasks.sleep(std.time.millis(500)) catch { _ => return }
+    }
+}
+
 /// Serves the databases in `folder` on `127.0.0.1:port` until the process ends. Killing it is
 /// safe: opening a database replays its log. `memory` is for the pages of all of them.
 pub fn serve(folder: str, port: u16, memory: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
@@ -373,7 +382,8 @@ pub fn serve(folder: str, port: u16, memory: u64) needs { std.sys.Fs, std.sys.Ne
     let clients = std.sync.Atomic.new(0u64)
     // On a terminal only errors are shown.
     if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
-    std.tasks.for_n_unordered(THREADS, THREADS) { _ =>
+    std.tasks.for_n_unordered(THREADS, THREADS) { i =>
+        if i == 0 { look_after(dbs); return }
         while true {
             let sock = std.sys.Net.accept(listener) catch {
                 // Out of descriptors, for example: wait for a client to leave.

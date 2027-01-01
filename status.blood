@@ -1,0 +1,140 @@
+/// What this node decided, and what is wrong or missing now.
+///
+/// Decisions go to `events.txt` in the folder, one line each, to be read later, also without the
+/// server: time in UTC, node, epoch, what and why, separated by tabs. At 1 MB it becomes
+/// `events.1.txt`, in place of the one before. Never put a secret in one.
+///
+/// Alerts are about now, so they are only in memory. They go to the error output when they appear
+/// and when they end, and both are also decisions worth a line.
+///
+/// Clients read them as the tables `sys_events` and `sys_alerts`, in any database.
+namespace minidb.status
+
+pub const VERSION: str = "0.2.0"
+pub const EVENTS: str = "sys_events"
+pub const ALERTS: str = "sys_alerts"
+const LIMIT: u64 = 1_048_576
+
+struct Alert { what: str, since: str, why: str }
+
+struct State {
+    /// Empty when there is nowhere to write.
+    folder: str
+    node: u64
+    epoch: u64
+    alerts: Vec<Alert>
+    /// Lines for the error output.
+    unsaid: Vec<str>
+}
+
+pub linear struct Status { priv state: Shared<Mutex<State>> }
+
+/// The status of the server of a folder, or of none when it is empty.
+pub fn new(folder: str) -> Status {
+    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], unsaid: [] }) }
+}
+
+pub fn Status.share(s: Status) -> Status { Status { state: s.state.share() } }
+
+pub fn Status.close(move s: Status) {
+    let Status { state } = move s
+    Shared.release_mutex(move state)
+}
+
+/// The moment it is, as `2027-01-31T12:00:00.123Z`, which sorts as text.
+fn now() -> str needs { std.sys.Clock } {
+    let ms = std.time.wall_ns() / 1_000_000
+    let t = std.time.at_offset(std.sys.Clock.wall(), 0)
+    let part = "${ms % 1000}"
+    "${std.time.format_date(t.date)}T${std.time.format_time(t.time)[0..8]}.${"0".repeat(3 - part.len())}${part}Z"
+}
+
+/// One line, whatever is in it.
+fn plain(text: str) -> str { text.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+/// Writes down something that happened. A disk that does not take it stops nothing, but it is said.
+pub fn Status.note(s: Status, what: str, why: str) needs { std.sys.Fs, std.sys.Clock } {
+    Shared.with_mutex(s.state) { mut t => t.note(what, why) }
+}
+
+fn State.note(mut t: State, what: str, why: str) needs { std.sys.Fs, std.sys.Clock } {
+    if t.folder.is_empty() { return }
+    let line = "${now()}\t${t.node}\t${t.epoch}\t${plain(what)}\t${plain(why)}\n"
+    try { append(t.folder, line)? } catch { e => t.unsaid.push("cannot write ${e.path}: ${e.kind}; not written: ${plain(line)}") }
+}
+
+fn append(folder: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$folder/events.txt"
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    let bytes = std.bytes.Bytes.new()
+    // A crash may have cut the last line.
+    if size > 0 { if std.sys.Fs.read_exact_at(file, size - 1, 1)?.byte(0) != '\n' { bytes.push_str("\n") } }
+    bytes.push_str(line)
+    let _ = std.sys.Fs.write_at(file, size, bytes.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
+    if size + bytes.len() >= LIMIT { std.sys.Fs.rename(path, "$folder/events.1.txt")? }
+}
+
+/// Says that `what` is wrong, and why, or with `.None` that it no longer is.
+pub fn Status.alert(s: Status, what: str, why: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    Shared.with_mutex(s.state) { mut t =>
+        let at = t.alerts.find_index { a => a.what == what }
+        match (at, why) {
+            (.Some(i), .None) => {
+                let _ = t.alerts.try_remove(i)
+                t.unsaid.push("alert ended: $what")
+                t.note("alert ended", what)
+            }
+            (.Some(i), .Some(text)) => t.alerts[i].why = text.clone()
+            (.None, .Some(text)) => {
+                t.alerts.push(Alert { what: what.clone(), since: now(), why: text.clone() })
+                t.unsaid.push("alert: $what: $text")
+                t.note("alert", "$what: $text")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What to write to the error output since the last time.
+pub fn Status.unsaid(s: Status) -> Vec<str> { Shared.with_mutex(s.state) { mut t => std.mem.replace(mut t.unsaid, []) } }
+
+fn text(name: str) -> minidb.sql.Column { minidb.sql.Column { name: name.clone(), kind: .Text } }
+
+fn number(name: str) -> minidb.sql.Column { minidb.sql.Column { name: name.clone(), kind: .Int } }
+
+/// The columns of one of the two tables, or `.None` when it is another.
+pub fn columns(table: str) -> Option<Vec<minidb.sql.Column>> {
+    if table == EVENTS { return .Some([text("at"), number("node"), number("epoch"), text("what"), text("why")]) }
+    if table == ALERTS { return .Some([text("since"), text("what"), text("why")]) }
+    .None
+}
+
+/// Its rows as they are now, oldest first, as `minidb.row.encode` writes them.
+pub fn Status.rows(s: Status, table: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Vec<u8>> = []
+    Shared.with_mutex(s.state) { mut t =>
+        if table == ALERTS {
+            for a in t.alerts { out.push(minidb.row.encode([.Text(a.since.clone()), .Text(a.what.clone()), .Text(a.why.clone())])) }
+        } else if !t.folder.is_empty() {
+            for name in ["events.1.txt", "events.txt"] { read("${t.folder}/$name", mut out)? }
+        }
+    }
+    out
+}
+
+/// Lines cut by a crash are left out.
+fn read(path: str, mut out: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let text = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?).to_str() ?? return
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len() != 5 { continue }
+        let numbers: Option<(u64, u64)> = (try { (std.num.parse_u64(f[1])?, std.num.parse_u64(f[2])?) }).ok()
+        if numbers is .Some(n) {
+            out.push(minidb.row.encode([.Text(f[0].clone()), .Int(n.0.to_i64()), .Int(n.1.to_i64()), .Text(f[3].clone()), .Text(f[4].clone())]))
+        }
+    }
+}
