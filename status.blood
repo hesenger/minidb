@@ -11,7 +11,7 @@
 /// `sys_nodes` has the nodes, as the leader sees them. `sys_backups` has each place that gets backups.
 namespace minidb.status
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 pub const EVENTS: str = "sys_events"
 pub const ALERTS: str = "sys_alerts"
 pub const NODES: str = "sys_nodes"

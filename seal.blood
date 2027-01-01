@@ -16,6 +16,23 @@
 /// cut in pieces, and two logs that once differed never have the same mark again.
 namespace minidb.seal
 
+/// The format of what is in a backup: how files are sealed and named, and the pages and the entries of
+/// the log in them. It goes up by one when any of it changes, and the first line of every file says it.
+pub const FORMAT: u64 = 2
+
+/// Whether this program reads a format: its own, and the one before.
+pub fn can_read(format: u64) -> bool { format == FORMAT || format + 1 == FORMAT }
+
+/// The format of a file, or 0 when it is not of a backup.
+pub fn format_of(sealed: [u8]) -> u64 {
+    let start = std.bytes.Bytes.from_vec(sealed[0..std.num.min(sealed.len, 32)].to_vec())
+    let n: u64 = 0
+    let i: u64 = 14
+    if sealed.len < 32 || start.view_range(0, i) != std.bytes.of_str("minidb backup ").view_of() { return 0 }
+    while i < 24 && start.byte(i) >= '0' && start.byte(i) <= '9' { n = n * 10 + (start.byte(i) - '0').to_u64(); i += 1 }
+    if start.byte(i) == '\n' { n } else { 0 }
+}
+
 const FIRST: str = "minidb backup 1\n"
 const MAGIC: str = "minidb backup 2\n"
 const HEADER: u64 = 41

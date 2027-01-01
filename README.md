@@ -111,6 +111,16 @@ What to expect:
 
 This is not finished: two real machines, Linux and an arbiter published at Cloudflare were not tried yet, only processes on a Mac and `wrangler dev`. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
 
+## Versions and updating
+
+Stop the server, put the new program in its place, and start it. **Update one version at a time**: a program is made to open the folders, and to restore the backups, of its own version and of the one right before it.
+
+- **Folders**: when a version changes the files, it changes them in place the first time it opens the folder, and makes no copy. To be able to go back, copy the folder first, with the server stopped. Do not open a folder with an older version than the last one that used it: not every case is noticed.
+- **Indexes** in a format that is not the one of the program are made again from the data, when the database opens. `sys_events` says so, and how long it took.
+- **Backups**: a restore refuses one of another format before it writes anything, and says which version made it. Restore with that version, and then update one at a time. After an update that changes the format, the server makes a new full backup at once. The older ones still need an older program, so keep it with them.
+
+There are no releases yet, so a version is a commit, and what counts is whether it changed a format.
+
 ## SQL
 
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
@@ -196,7 +206,7 @@ blood test                                      # includes a crash at every disk
 (cd bench && go run . compare_pages /tmp/pages) # speed, next to SQLite
 (cd bench && go run . indexes)                  # speed with indexes, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
-                                               # MINIDB_BEFORE=PROGRAM also updates files of an earlier version
+                                               # MINIDB_BEFORE=PROGRAM also updates files and restores backups of an earlier version
 (cd lab && go test -race -count=1 ./...)         # servers that are killed and paused while clients move money
 blood build minidb.sim.main -o sim --release && ./sim 1 3000   # the decisions of a cluster, with failures of every kind
 (cd bench && go run .)                          # clients changing the same rows and pages, and SQLite doing the same

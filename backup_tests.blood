@@ -81,7 +81,7 @@ const PLACE: str = "/b"
 const NAME: str = "h/log/a"
 
 fn put() needs { std.sys.Fs } fails { std.sys.IoError } {
-    minidb.vault.put_in(PLACE, NAME, std.bytes.of_str("all of it").view_of()) catch { minidb.vault.Error.Away(m) | minidb.vault.Error.Damaged(m) => fail std.sys.IoError { path: m, kind: .Invalid } }
+    minidb.vault.put_in(PLACE, NAME, std.bytes.of_str("all of it").view_of()) catch { minidb.vault.Error.Away(m) | minidb.vault.Error.Damaged(m) | minidb.vault.Error.Other(m) => fail std.sys.IoError { path: m, kind: .Invalid } }
 }
 
 fn is_whole() -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$PLACE/$NAME")?.view_of() == std.bytes.of_str("all of it").view_of() }

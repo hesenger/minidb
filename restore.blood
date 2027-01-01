@@ -58,8 +58,6 @@ pub fn source_of(target: minidb.bucket.Bucket, key: str, until: str) -> Source n
     Source { place: move place, key: move k, text: target.text.clone(), until: at }
 }
 
-fn plain(e: minidb.vault.Error) -> minidb.store.Error { match e { .Away(m) => .Sql(m.clone()), .Damaged(m) => .Corrupt(m.clone()) } }
-
 /// The pieces of the log in a history.
 fn Source.pieces(s: Source, history: str) -> Vec<minidb.backup.Piece> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let out: Vec<minidb.backup.Piece> = []
@@ -136,18 +134,21 @@ fn Source.last_time(s: Source, history: str, p: minidb.backup.Piece) -> u64 need
 /// The newest full backup of a history that is whole at the moment asked, other than `not` and the
 /// ones after it, and what is wrong with the ones that were passed over.
 fn Source.full(s: Source, history: str, not: str) -> (Option<minidb.backup.Full>, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
-    let names = s.place.list("$history/full", "")?
+    let names = minidb.backup.fulls(s.place, history)?
     names.reverse()
     let wrong = ""
-    for f in names {
-        if !not.is_empty() && f.name >= not { continue }
-        let full = minidb.backup.get_full(s.place, s.key, history, f.name) catch { minidb.vault.Error.Damaged(m) => { wrong = move m; continue }, e => fail e }
+    let is_before = not.is_empty()
+    for name in names {
+        if !is_before { is_before = name == not; continue }
+        if minidb.backup.maker_of(name).at > s.until { continue }
+        let full = minidb.backup.get_full(s.place, s.key, history, name) catch { minidb.vault.Error.Damaged(m) => { wrong = move m; continue }, e => fail e }
         if full.at <= s.until { return (.Some(move full), wrong) }
     }
     (.None, wrong)
 }
 
-/// The history to restore from, and its full backup.
+/// The history to restore from, and its full backup. It fails when this program does not read the one
+/// that it would have to use.
 fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, minidb.store.Error } {
     let all = minidb.backup.histories(s.place, s.key)?
     if all.is_empty() {
@@ -160,21 +161,35 @@ fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { st
     let best: Option<(str, minidb.backup.Full)> = .None
     let most: u64 = 0
     let wrong = ""
+    let unread = ""
     let others: Vec<str> = []
     for h in all {
-        let (found, bad) = s.full(h, "")?
+        let (found, bad) = s.full(h, "") catch {
+            // An old history may be there for long after the updates. What is newer than this program says
+            // that this is not the one to use.
+            minidb.vault.Error.Other(m) => { if s.has_newer(h)? { fail minidb.vault.Error.Other(m) }; unread = move m; continue }
+            e => fail e
+        }
         if !bad.is_empty() { wrong = move bad }
         let .Some(f) = found else { continue }
         // How close to the moment it gets. Of two that get there, the one that began later.
         let (pieces, _) = after(s.pieces(h)?, f.to)
         let reach = f.at
-        if !pieces.is_empty() { reach = std.num.max(reach, s.last_time(h, pieces[pieces.len() - 1]) catch { minidb.vault.Error.Damaged(_) => f.at, e => fail e }) }
+        if !pieces.is_empty() { reach = std.num.max(reach, s.last_time(h, pieces[pieces.len() - 1]) catch { minidb.vault.Error.Damaged(_) => f.at, minidb.vault.Error.Other(m) => if s.until == std.u64.MAX { fail minidb.vault.Error.Other(m) } else { f.at }, e => fail e }) }
         others.push("$h goes until ${minidb.status.moment(reach)}")
         if best is .None || std.num.min(reach, s.until) > most { most = std.num.min(reach, s.until); best = .Some((h.clone(), move f)) }
     }
+    if best is .None && !unread.is_empty() { fail minidb.vault.Error.Other(unread) }
+    if !unread.is_empty() { std.sys.Stdio.eprintln("Left out: $unread") }
     let .Some(b) = best else { fail .Sql("there is no full backup ${if wrong.is_empty() { if s.until < std.u64.MAX { "before ${minidb.status.moment(s.until)}" } else { "in ${s.text}" } } else { "that can be used: $wrong" }}") }
     if others.len() > 1 { std.sys.Stdio.eprintln("There is more than one history, and this uses ${b.0}. To use another, in an empty folder: --history NAME\n  ${std.text.join(others, "\n  ")}") }
     (b.0.clone(), b.1.clone())
+}
+
+/// Whether a version after this one wrote in a history.
+fn Source.has_newer(s: Source, history: str) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    for name in minidb.backup.fulls(s.place, history)? { if minidb.backup.maker_of(name).format > minidb.seal.FORMAT { return true } }
+    false
 }
 
 /// Brings the data files of a full backup, except the parts that are there already.
@@ -190,7 +205,7 @@ fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str
         for i in 0..d.parts.len() {
             let at = i * minidb.backup.PART
             let len = std.num.min(minidb.backup.PART, size - std.num.min(at, size))
-            let name = "$history/data/${minidb.backup.digits(full.from)}/${minidb.backup.part_name(d.name, i, d.parts[i])}"
+            let name = "${minidb.backup.data_folder(history, full.from, minidb.backup.maker_of(full.name).format)}/${minidb.backup.part_name(d.name, i, d.parts[i])}"
             let here = std.bytes.Bytes.with_capacity(len)
             let _ = std.sys.Fs.read_at(file, at, len, mut here)?
             done += len
@@ -267,19 +282,26 @@ pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, s
     } else if std.sys.Fs.exists(folder)? {
         for e in std.sys.Fs.list(folder)? { if e.name != "restore" { fail .Sql("$folder is not empty, and was not touched; restore into an empty folder") } }
     }
+    // Nothing is written before it is known what to restore, and that this program reads it.
+    let history = ""
+    let full: Option<minidb.backup.Full> = .None
+    if !goes_on {
+        s.place.check()?
+        let (h, f) = s.choose(wanted)?
+        history = move h
+        full = .Some(move f)
+    }
     std.sys.Fs.make_dir_all(here)?
     let lock = std.sys.Fs.open("$here/lock", .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
     if !std.sys.Fs.exists(done_file(folder))? {
-        s.place.check()?
-        let history = ""
-        let full: Option<minidb.backup.Full> = .None
         if goes_on {
+            s.place.check()?
             let lines = read(plan_file(folder))?.split("\n")
             history = lines[3].split(" ")[1].clone()
             full = .Some(minidb.backup.get_full(s.place, s.key, history, lines[4].split(" ")[1])?)
-        } else { let (h, f) = s.choose(wanted)?; history = move h; full = .Some(move f) }
+        }
         while full is .Some(f) {
             full = .None
             let next = s.bring(folder, asked, history, f)?

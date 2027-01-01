@@ -20,9 +20,9 @@ Both destinations can be given at once.
 ## What is kept
 
 ```text
-HISTORY/data/FROM/DATABASE-PART-SUM      the pages of each database, 8 MB at a time
-HISTORY/full/FROM-TO-SUM                 what a full backup has; written last
-HISTORY/log/FIRST-LAST-BEFORE-AFTER      the log, in order, 16 MB at most in each piece
+HISTORY/data/FROM-FORMAT/DATABASE-PART-SUM     the pages of each database, 8 MB at a time
+HISTORY/full/FROM-TO-SUM-AT-FORMAT-PROGRAM     what a full backup has; written last
+HISTORY/log/FIRST-LAST-BEFORE-AFTER            the log, in order, 16 MB at most in each piece
 ```
 
 - **Full**: once a week, and when the log since the last one is larger than the databases, and than 64 MB. It is the same copy a joining node gets, taken while the server works. Without its file in `full/` it does not count.
@@ -76,6 +76,8 @@ The credential of the servers should not be able to delete or replace, or the bu
 - **What is missing or damaged** in the log stops the restore, unless it is after the moment asked, and the message says until when it can go. It never goes around a hole by itself. For a damaged full backup it does, with the one before it and more of the log, and says so.
 - **Which history**: of those made with the key, the one that gets closest to the moment, and of two that get there, the newest. It names the others, and `--history` chooses.
 - **What comes back is a new server**, alone and without backups, with a log that begins after the last entry restored. Since it has no entry of the past, it can neither join the old cluster nor go on with the old history, and its first backup begins another.
+- **Versions.** The format of the backups is a number that goes up when anything in them changes, and a program reads its own and the one before. The name of each full backup says its format and the version of the program that made it, so a restore knows before it writes anything, also without reading the file. It refuses one of another format, and says which version made it. Restore with that version, and then update one version at a time. A piece of the log in a later format is found only when its turn comes, and stops the restore in the same way.
+- **After an update** that changes the format, the server makes a full backup at once, in the same history. **The older ones that are kept still need a program that reads them**: the version that made them, or the one after it. So keep those programs for as long as the backups. Between the update and the new full backup, the log of both versions is needed, and only the new program reads both.
 - **Commits** go first: while clients write, a full backup rests three times as long as it works.
 
 ## With a real bucket

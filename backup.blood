@@ -2,9 +2,12 @@
 ///
 /// A history is the log without a hole, with its full backups, and nobody else's. Its files are
 ///
-///     HISTORY/data/FROM/DATABASE-PART-SUM     the pages of a data file, 8 MB at a time
-///     HISTORY/full/FROM-TO-SUM                what a full backup has, written after all of it
-///     HISTORY/log/FIRST-LAST-BEFORE-AFTER     entries of the log, and the marks at both ends
+///     HISTORY/data/FROM-FORMAT/DATABASE-PART-SUM     the pages of a data file, 8 MB at a time
+///     HISTORY/full/FROM-TO-SUM-AT-FORMAT-PROGRAM     what a full backup has, written after all of it
+///     HISTORY/log/FIRST-LAST-BEFORE-AFTER            entries of the log, and the marks at both ends
+///
+/// The names in `full` begin and end like that in every version, so that each one can tell which
+/// backups it does not read, and who made them. `AT` is the time of the entry `TO`.
 ///
 /// A full backup has each data file as it was at one of its checkpoints, as a copy for another node
 /// does. With the log from entry FROM on, it can become any moment from TO on.
@@ -160,6 +163,32 @@ pub fn piece_of(name: str) -> Option<Piece> {
 /// A data file in a full backup.
 pub struct Table { pub name: str, pub lsn: u64, pub pages: u64, pub parts: Vec<str> }
 
+/// What the name of a full backup says of it. `at` is 0 when it does not say.
+pub struct Maker { pub at: u64, pub format: u64, pub program: str }
+
+pub fn maker_of(name: str) -> Maker {
+    let w = name.split("-")
+    // The first version said nothing.
+    if w.len() == 3 { return Maker { at: 0, format: 1, program: "0.3.0" } }
+    if w.len() != 6 { return Maker { at: 0, format: 0, program: "another program" } }
+    Maker { at: number(w[3]), format: number(w[4]), program: w[5].clone() }
+}
+
+/// Why this program does not read what another made.
+fn other(what: str, format: u64, program: str) -> minidb.vault.Error {
+    .Other("$what was made ${if program.is_empty() { "" } else { "by minidb $program, " }}with format $format of the backups, and this is minidb ${minidb.status.VERSION}, which reads formats ${minidb.seal.FORMAT - 1} and ${minidb.seal.FORMAT}. Restore it with the version that made it, and then update one version at a time")
+}
+
+/// Fails when this program does not read a full backup.
+pub fn check_maker(name: str) fails { minidb.vault.Error } {
+    let m = maker_of(name)
+    if !minidb.seal.can_read(m.format) { fail other("the full backup $name", m.format, m.program) }
+}
+
+/// The folder with the data files of a full backup. Each format has its own, so that one that stopped
+/// before an update does not go on with another.
+pub fn data_folder(history: str, from: u64, format: u64) -> str { "$history/data/${digits(from)}${if format == 1 { "" } else { "-$format" }}" }
+
 /// What a full backup has. `at` is the time of the entry `to`, and `made` the time when it was done.
 pub struct Full { pub name: str, pub from: u64, pub to: minidb.seal.Spot, pub at: u64, pub made: u64, pub databases: Vec<Table> }
 
@@ -202,13 +231,25 @@ pub fn fetch(place: minidb.vault.Place, key: minidb.seal.Key, name: str, most: u
     // Once more, in case it was only damaged on the way.
     for _ in 0..2 {
         let .Some(sealed) = place.get(name)? else { fail minidb.vault.Error.Damaged("$name is missing") }
+        let format = minidb.seal.format_of(sealed.view_of())
+        if format > 0 && !minidb.seal.can_read(format) { fail other(name, format, "") }
         if key.open(name, sealed.view_of(), most) is .Some(plain) { return plain.clone() }
     }
     fail minidb.vault.Error.Damaged("$name is damaged")
 }
 
+/// The names of the full backups of a history, oldest first. Two can be of the same moment, when the
+/// server was updated in between, and then the newer format comes later.
+pub fn fulls(place: minidb.vault.Place, history: str) -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    let out = [f.name.clone() for f in place.list("$history/full", "")? if f.name.len() > 2 * DIGITS + 1]
+    let entries = 2 * DIGITS + 1
+    out.sort_by { a, b => std.bytes.cmp(std.bytes.of_str("${a[0..entries]}${digits(maker_of(a).format)}$a").view_of(), std.bytes.of_str("${b[0..entries]}${digits(maker_of(b).format)}$b").view_of()) }
+    out
+}
+
 /// Reads a full backup, which has to be as it was written.
 pub fn get_full(place: minidb.vault.Place, key: minidb.seal.Key, history: str, name: str) -> Full needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    check_maker(name)?
     let path = "$history/full/$name"
     let plain = fetch(place, key, path, LIST)?
     read_full(name, plain.to_str() ?? "") ?? fail minidb.vault.Error.Damaged("$path is of a version that this one does not know")
@@ -333,9 +374,9 @@ fn Work.find(mut w: Work, dbs: minidb.databases.Databases) needs { std.sys.Fs, s
     }
     if w.history.is_empty() { return }
     w.full = .None
-    for f in w.place.list("${w.history}/full", "")? {
+    for name in fulls(w.place, w.history)? {
         // One that cannot be read does not count.
-        let full = get_full(w.place, w.key, w.history, f.name) catch { minidb.vault.Error.Damaged(_) => continue, e => fail e }
+        let full = get_full(w.place, w.key, w.history, name) catch { minidb.vault.Error.Damaged(_) | minidb.vault.Error.Other(_) => continue, e => fail e }
         w.full = .Some(move full)
     }
     w.logged = 0
@@ -425,6 +466,8 @@ fn Work.is_log_due(w: Work, dbs: minidb.databases.Databases, c: Config) -> bool 
 fn Work.is_full_due(w: Work, dbs: minidb.databases.Databases, c: Config) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let .Some(f) = w.full else { return true }
     if w.filling > 0 { return true }
+    // After an update, so that there is soon one that the next version reads too.
+    if maker_of(f.name).format != minidb.seal.FORMAT { return true }
     let now = minidb.databases.wall()
     if now > f.made + c.full * 1000 { return true }
     if w.logged < ENOUGH { return false }
@@ -446,7 +489,7 @@ fn Work.fill(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { st
         if w.filling < w.begins { let first = w.filling; w.filling = 0; fail .Corrupt("the databases still need entry $first of the log, from before the history began; see sys_alerts") }
         w.save()?
     }
-    let folder = "${w.history}/data/${digits(w.filling)}"
+    let folder = data_folder(w.history, w.filling, minidb.seal.FORMAT)
     let there: Map<str, bool> = Map.new()
     for f in w.place.list(folder, "")? { there.insert(f.name.clone(), true) }
     let databases: Vec<Table> = []
@@ -488,7 +531,7 @@ fn Work.fill(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { st
     w.send_log(dbs, dbs.log.confirmed())?
     let f = Full { name: "", from: w.filling, to: w.at, at: w.at_time, made: minidb.databases.wall(), databases: move databases }
     let text = f.text()
-    f.name = "${digits(f.from)}-${digits(f.to.lsn)}-${minidb.seal.hex(w.key.sum(std.bytes.of_str(text).view_of()))}"
+    f.name = "${digits(f.from)}-${digits(f.to.lsn)}-${minidb.seal.hex(w.key.sum(std.bytes.of_str(text).view_of()))}-${f.at}-${minidb.seal.FORMAT}-${minidb.status.VERSION}"
     w.put("${w.history}/full/${f.name}", std.bytes.of_str(text).view_of())?
     dbs.status.note("full backup", "${w.text}: ${f.databases.len()} databases, ${size / 1_048_576} MB, in ${w.history} from entry ${f.from} to ${f.to.lsn}, in ${(clock() - began) / 1000} s")
     w.full = .Some(move f)
@@ -579,7 +622,7 @@ fn is_same_disk(folder: str, place: minidb.vault.Place) -> bool needs { std.sys.
 
 fn Work.try_turn(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, http.Client } {
     w.problem = try { w.turn(dbs, c)?; "" } catch {
-        minidb.vault.Error.Away(m) | minidb.vault.Error.Damaged(m) => move m
+        minidb.vault.Error.Away(m) | minidb.vault.Error.Damaged(m) | minidb.vault.Error.Other(m) => move m
         std.sys.IoError { path, kind } => "$path: $kind"
         minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => move m
         _ => "the log of the server cannot be read"

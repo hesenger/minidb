@@ -331,3 +331,111 @@ func TestRestoreAfterKills(t *testing.T) {
 		t.Errorf("%s and not %s", got, want)
 	}
 }
+
+// A backup of a format that is not its own nor the one before is refused, by who made it, and before
+// anything is written. What another version left does not stop the server.
+func TestBackupOfAnotherVersion(t *testing.T) {
+	t.Parallel()
+	a := start(t, t.TempDir())
+	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY)", "INSERT INTO t VALUES (1)")
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	a.kill()
+	h := histories(t, place)[0]
+	full := names(t, filepath.Join(place, h, "full"))[0]
+	w := strings.Split(full, "-")
+	if len(w) != 6 || w[4] != "2" {
+		t.Fatal(full)
+	}
+	as := func(at, format, program string) string {
+		bad := copyFolder(t, place)
+		name := strings.Join([]string{w[0], w[1], w[2], at, format, program}, "-")
+		if err := os.Rename(filepath.Join(bad, h, "full", full), filepath.Join(bad, h, "full", name)); err != nil {
+			t.Fatal(err)
+		}
+		return bad
+	}
+	for format, program := range map[string]string{"0": "0.1.0", "3": "9.8.7"} {
+		folder := filepath.Join(t.TempDir(), "restored")
+		out, err := restoring(k, folder, as(w[3], format, program)).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "was made by minidb "+program+", with format "+format+" of the backups") {
+			t.Errorf("format %s: %v %s", format, err, out)
+		}
+		if _, err := os.Stat(folder); !os.IsNotExist(err) {
+			t.Errorf("format %s: it made the folder", format)
+		}
+	}
+	// One that a later version made after the moment asked does not matter.
+	later := as("99999999999999", "3", "9.8.7")
+	b, _ := os.ReadFile(filepath.Join(place, h, "full", full))
+	os.WriteFile(filepath.Join(later, h, "full", full), b, 0o644)
+	refused(t, "was made by minidb 9.8.7", k, later)
+	restore(t, k, later, "--until", "2200-01-01 00:00:00")
+
+	// A piece of the log of a later version.
+	log := names(t, filepath.Join(place, h, "log"))
+	bad := copyFolder(t, place)
+	file := filepath.Join(bad, h, "log", log[len(log)-1])
+	b, _ = os.ReadFile(file)
+	b[14] = '3'
+	os.WriteFile(file, b, 0o644)
+	refused(t, "with format 3 of the backups", k, bad)
+}
+
+// The program restores what the version before backed up. Updated, a server goes on in the same
+// history and soon has a full backup that the next version reads too.
+func TestBackupOfTheVersionBefore(t *testing.T) {
+	old := before(t)
+	t.Parallel()
+	a := startWith(t, old, t.TempDir())
+	exec1(t, a, "main", "CREATE DATABASE x")
+	exec1(t, a, "x", "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "CREATE INDEX by_v ON t (v)", "INSERT INTO t VALUES (1, 10), (2, 20)")
+	place := filepath.Join(t.TempDir(), "backups")
+	out, err := exec.Command(old, a.folder, "--backup", place).CombinedOutput()
+	m := keyLine.FindStringSubmatch(string(out))
+	if err != nil || m == nil {
+		t.Skipf("the program in MINIDB_BEFORE makes no backups: %s", out)
+	}
+	k := keysOf(t, m[1])
+	setting(t, a.folder, "every", "1")
+	backedUp(t, a)
+	exec1(t, a, "x", "INSERT INTO t VALUES (3, 30)")
+	backedUp(t, a)
+	a.kill()
+	s := start(t, restore(t, k, place))
+	if got := values(t, s.on(t, "x"), "SELECT COUNT(*), SUM(v) FROM t WHERE v > 0"); got != "3 60" {
+		t.Error(got)
+	}
+	h := histories(t, place)
+	fulls := len(names(t, filepath.Join(place, h[0], "full")))
+	a = start(t, a.folder)
+	exec1(t, a, "x", "INSERT INTO t VALUES (4, 40)")
+	backedUp(t, a)
+	// Only one more, and not one each time.
+	time.Sleep(3 * time.Second)
+	backedUp(t, a)
+	now := names(t, filepath.Join(place, h[0], "full"))
+	made := 0
+	for _, n := range now {
+		if strings.HasSuffix(n, "-2-"+version(t)) {
+			made++
+		}
+	}
+	if len(histories(t, place)) != 1 || made < 1 || len(now) > fulls+1 {
+		t.Errorf("histories %v, full ones %v", histories(t, place), now)
+	}
+	a.kill()
+	s = start(t, restore(t, k, place))
+	if got := values(t, s.on(t, "x"), "SELECT COUNT(*), SUM(v) FROM t WHERE v > 0"); got != "4 100" {
+		t.Error(got)
+	}
+}
+
+func version(t *testing.T) string {
+	t.Helper()
+	out, err := command("--version")
+	if err != nil {
+		t.Fatal(out)
+	}
+	return out
+}
