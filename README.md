@@ -64,10 +64,21 @@ python3 tools/compare_sqlite.py                 # random queries, compared with 
 python3 tools/shop.py                           # reports on a small shop with made-up data
 python3 tools/compare_pages.py /tmp/pages       # speed, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
+(cd lab && go test -race -count=1 ./...)         # servers that are killed and paused while clients move money
 (cd bench && go run .)                          # clients changing the same rows and pages, and SQLite doing the same
 ```
 
 All data in the tests is made up when they run.
+
+## Lab
+
+```sh
+cd lab && go run .    # http://127.0.0.1:7070
+```
+
+A page to watch real servers on this machine and make them fail: kill, pause, start, more or fewer clients. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
+
+The way to several nodes is in [CLUSTER.md](CLUSTER.md).
 
 ## License
 

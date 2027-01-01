@@ -41,7 +41,7 @@ So that this is always possible, every step below obeys:
 
 Each is a commit, or a few, that could go to production.
 
-- [ ] 1. **Lab.** `lab/`, a Go program that runs real servers on this machine and serves a page to watch them: start, kill, pause and resume a node, run a load, see a timeline, and check all the time that no confirmed transfer is lost and that the total never changes. Scenarios are text files, recorded from the page or written by hand, that also run under `go test`. It starts with one node and grows with each step.
+- [x] 1. **Lab.** `lab/`, a Go program that runs real servers on this machine and serves a page to watch them: start, kill, pause and resume a node, run a load, see a timeline, and check all the time that no confirmed transfer is lost and that the total never changes. Scenarios are text files, recorded from the page or written by hand, that also run under `go test`. It starts with one node and grows with each step.
 - [ ] 2. **One log for the server**, in segments, with the epoch in each record, instead of one per database. Opens the logs of the version before.
 - [ ] 3. **Link between nodes**: key, encryption, versions.
 - [ ] 4. **Replication** with fixed roles: a commit waits for both disks.

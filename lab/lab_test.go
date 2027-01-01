@@ -1,0 +1,138 @@
+package main
+
+import (
+	"context"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func testLab(t *testing.T) *Lab {
+	t.Helper()
+	program, err := filepath.Abs("../minidb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := newLab(t.TempDir(), program, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Close)
+	return l
+}
+
+func TestScenarios(t *testing.T) {
+	files, err := filepath.Glob("scenarios/*.txt")
+	if err != nil || len(files) == 0 {
+		t.Fatal("no scenarios", err)
+	}
+	for _, f := range files {
+		t.Run(strings.TrimSuffix(filepath.Base(f), ".txt"), func(t *testing.T) {
+			t.Parallel()
+			text, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := testLab(t)
+			if err := l.Run(string(text)); err != nil {
+				for _, e := range l.view().Events {
+					t.Logf("%6.2fs %-5s %s", e.At, e.Kind, e.Text)
+				}
+				t.Fatal(err)
+			}
+			if l.bank.count() == 0 {
+				t.Error("no transfer was made")
+			}
+		})
+	}
+}
+
+// The checks are worth what they catch.
+func TestChecksCatch(t *testing.T) {
+	for name, q := range map[string]string{
+		"a lost transfer":           "DELETE FROM done WHERE id = 3",
+		"money from nowhere":        "UPDATE accounts SET v = 5000 WHERE id = 1",
+		"a transfer no one made":    "INSERT INTO done VALUES (900000, 1, 2)",
+		"an account that went away": "DELETE FROM accounts WHERE id = 7",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			l := testLab(t)
+			if err := l.Run("start A\nload 4\nexpect commits within 5s\nwait 300ms\nload 0"); err != nil {
+				t.Fatal(err)
+			}
+			c, err := pgx.Connect(context.Background(), l.dsn(0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close(context.Background())
+			if tag, err := c.Exec(context.Background(), q); err != nil || tag.RowsAffected() != 1 {
+				t.Fatal(tag, err)
+			}
+			if err := l.Do("check"); err == nil {
+				t.Error("the check passed")
+			}
+		})
+	}
+}
+
+func TestRecording(t *testing.T) {
+	l := testLab(t)
+	if err := l.Do("start A"); err != nil {
+		t.Fatal(err)
+	}
+	l.Record()
+	for _, line := range []string{"load 2", "wait 200ms", "kill A", "start A"} {
+		if err := l.Do(line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.Save("../out"); err == nil {
+		t.Error("saved outside the folder")
+	}
+	if err := l.Save("again"); err != nil {
+		t.Fatal(err)
+	}
+	text, err := os.ReadFile(filepath.Join(l.scenarios, "again.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"start A\n", "load 2\n", "wait 200ms\n", "kill A\n"} {
+		if !strings.Contains(string(text), line) {
+			t.Errorf("no %q in:\n%s", line, text)
+		}
+	}
+	if err := testLab(t).Run(string(text)); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestOnlyThePage(t *testing.T) {
+	h := handler(testLab(t))
+	for _, c := range []struct {
+		method, path, host, mark string
+		want                     int
+	}{
+		{"GET", "/", "127.0.0.1:7070", "", 200},
+		{"GET", "/state", "localhost:7070", "", 200},
+		{"GET", "/state", "example.com:7070", "", 403},
+		{"POST", "/do", "127.0.0.1:7070", "", 403},
+		{"POST", "/do", "example.com:7070", "1", 403},
+		{"POST", "/do", "127.0.0.1:7070", "1", 200},
+	} {
+		r := httptest.NewRequest(c.method, c.path, strings.NewReader("wait 1ms"))
+		r.Host = c.host
+		if c.mark != "" {
+			r.Header.Set("X-Lab", c.mark)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != c.want {
+			t.Errorf("%v: %d", c, w.Code)
+		}
+	}
+}

@@ -1,0 +1,458 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Event is something that happened, for the timeline.
+type Event struct {
+	At   float64 `json:"at"`
+	Kind string  `json:"kind"`
+	Text string  `json:"text"`
+}
+
+// Point is one moment of the chart.
+type Point struct {
+	At   float64 `json:"at"`
+	Rate float64 `json:"rate"`
+}
+
+// Lab runs servers and does to them what the commands say. Buttons, scenarios and tests all use the
+// same commands.
+type Lab struct {
+	folder, program, scenarios string
+	began                      time.Time
+	bank                       *Bank
+
+	// one makes the commands wait for each other.
+	one sync.Mutex
+
+	mu     sync.Mutex
+	nodes  []*Node
+	events []Event
+	points []Point
+	load   LoadView
+	views  []NodeView
+	// broken is the first check that failed. It stays: a wrong moment is a bug even if it passes.
+	broken  string
+	checked float64
+	// A recording, as the lines of a scenario.
+	recording bool
+	lines     []string
+	lastLine  time.Time
+	playing   string
+
+	stop context.CancelFunc
+	done sync.WaitGroup
+}
+
+func newLab(folder, program, scenarios string) (*Lab, error) {
+	l := &Lab{folder: folder, program: program, scenarios: scenarios, began: time.Now()}
+	if _, err := l.addNode("A"); err != nil {
+		return nil, err
+	}
+	l.bank = newBank(l.dsn)
+	ctx, stop := context.WithCancel(context.Background())
+	l.stop = stop
+	l.done.Go(func() { l.watch(ctx) })
+	l.done.Go(func() { l.inspect(ctx) })
+	return l, nil
+}
+
+// Close ends the load and every server.
+func (l *Lab) Close() {
+	l.stop()
+	l.done.Wait()
+	for _, n := range l.all() {
+		n.Kill()
+	}
+	l.bank.Set(0)
+}
+
+func (l *Lab) addNode(name string) (*Node, error) {
+	n, err := newNode(name, l.folder, l.program)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.nodes = append(l.nodes, n)
+	return n, nil
+}
+
+func (l *Lab) all() []*Node {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.nodes)
+}
+
+func (l *Lab) node(name string) (*Node, error) {
+	for _, n := range l.all() {
+		if strings.EqualFold(n.Name, name) {
+			return n, nil
+		}
+	}
+	return nil, fmt.Errorf("no node %q", name)
+}
+
+func (l *Lab) dsn(client int) string {
+	nodes := l.all()
+	return "postgres://lab@" + nodes[client%len(nodes)].addr() + "/main?sslmode=disable"
+}
+
+func (l *Lab) now() float64 { return time.Since(l.began).Seconds() }
+
+func (l *Lab) tell(kind, format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, Event{l.now(), kind, fmt.Sprintf(format, args...)})
+	if len(l.events) > 500 {
+		l.events = l.events[len(l.events)-500:]
+	}
+}
+
+// watch measures, twice a second, and tells when a server ends by itself.
+func (l *Lab) watch(ctx context.Context) {
+	last := time.Now()
+	was := map[string]string{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+		var views []NodeView
+		for _, n := range l.all() {
+			v := n.view()
+			if was[v.Name] == "running" && v.State == "stopped" && !v.killed {
+				l.tell("wrong", "%s ended by itself: %s", v.Name, v.Said)
+			}
+			was[v.Name] = v.State
+			views = append(views, v)
+		}
+		load := l.bank.view()
+		now := time.Now()
+		rate := float64(load.Fresh) / now.Sub(last).Seconds()
+		last = now
+		l.mu.Lock()
+		l.views, l.load = views, load
+		l.points = append(l.points, Point{l.now(), rate})
+		if len(l.points) > 240 {
+			l.points = l.points[len(l.points)-240:]
+		}
+		l.mu.Unlock()
+	}
+}
+
+// inspect looks at the data once a second.
+func (l *Lab) inspect(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+		look, cancel := context.WithTimeout(ctx, patience)
+		err := l.bank.Glance(look)
+		cancel()
+		l.judge(err)
+	}
+}
+
+func (l *Lab) judge(err error) {
+	var u unknown
+	if errors.As(err, &u) {
+		return
+	}
+	if err != nil {
+		l.tell("wrong", "%v", err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.checked = l.now()
+	if err != nil && l.broken == "" {
+		l.broken = err.Error()
+	}
+}
+
+func (l *Lab) brokenBy() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.broken != "" {
+		return errors.New(l.broken)
+	}
+	return nil
+}
+
+// Do runs one command and records it.
+func (l *Lab) Do(line string) error {
+	words := strings.Fields(line)
+	if len(words) == 0 || strings.HasPrefix(words[0], "#") {
+		return nil
+	}
+	l.one.Lock()
+	defer l.one.Unlock()
+	began := time.Now()
+	err := l.do(words)
+	if err != nil {
+		l.tell("error", "%s: %v", strings.Join(words, " "), err)
+		return fmt.Errorf("%s: %w", strings.Join(words, " "), err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.recording {
+		if gap := began.Sub(l.lastLine).Round(100 * time.Millisecond); gap > 0 {
+			l.lines = append(l.lines, "wait "+gap.String())
+		}
+		l.lines = append(l.lines, strings.Join(words, " "))
+		l.lastLine = time.Now()
+	}
+	return nil
+}
+
+func (l *Lab) do(words []string) error {
+	switch verb := words[0]; {
+	case verb == "start" || verb == "kill" || verb == "pause" || verb == "resume":
+		if len(words) != 2 {
+			return errors.New("which node?")
+		}
+		n, err := l.node(words[1])
+		if err != nil {
+			return err
+		}
+		switch verb {
+		case "start":
+			if err := n.Start(); err != nil {
+				return err
+			}
+			l.tell("up", "%s started", n.Name)
+		case "kill":
+			if n.state() == "stopped" {
+				return errors.New("it is not running")
+			}
+			l.tell("down", "%s killed", n.Name)
+			return n.Kill()
+		case "pause":
+			l.tell("down", "%s paused", n.Name)
+			return n.Pause()
+		case "resume":
+			l.tell("up", "%s resumed", n.Name)
+			return n.Resume()
+		}
+		return nil
+	case verb == "load" && len(words) == 2:
+		clients, err := strconv.Atoi(words[1])
+		if err != nil {
+			return err
+		}
+		if err := l.bank.Set(clients); err != nil {
+			return err
+		}
+		l.tell("load", "%d clients", clients)
+		return nil
+	case verb == "check" && len(words) == 1:
+		err := l.bank.Audit()
+		if err == nil {
+			err = l.brokenBy()
+		}
+		if err == nil {
+			l.tell("good", "everything confirmed is there: %d transfers", l.bank.count())
+		}
+		return err
+	case verb == "wait" && len(words) == 2:
+		d, err := time.ParseDuration(words[1])
+		if err != nil || d < 0 || d > time.Hour {
+			return errors.New("a time such as 2s or 500ms")
+		}
+		time.Sleep(d)
+		return nil
+	case verb == "expect":
+		return l.expect(words[1:])
+	}
+	return errors.New("unknown command")
+}
+
+// expect waits for something to become true: `commits within 5s`, `A running within 3s`. Or makes
+// sure that it does not: `no commits for 2s`.
+func (l *Lab) expect(words []string) error {
+	if len(words) == 4 && words[0] == "no" && words[1] == "commits" && words[2] == "for" {
+		d, err := time.ParseDuration(words[3])
+		if err != nil {
+			return err
+		}
+		before := l.bank.count()
+		time.Sleep(d)
+		if n := l.bank.count() - before; n > 0 {
+			return fmt.Errorf("%d commits", n)
+		}
+		return nil
+	}
+	at := slices.Index(words, "within")
+	if at < 1 || at != len(words)-2 {
+		return errors.New("expect SOMETHING within TIME")
+	}
+	limit, err := time.ParseDuration(words[at+1])
+	if err != nil {
+		return err
+	}
+	var is func() bool
+	switch what := words[:at]; {
+	case len(what) == 1 && what[0] == "commits":
+		before := l.bank.count()
+		is = func() bool { return l.bank.count() > before }
+	case len(what) == 2:
+		n, err := l.node(what[0])
+		if err != nil {
+			return err
+		}
+		if !slices.Contains([]string{"running", "paused", "stopped"}, what[1]) {
+			return fmt.Errorf("unknown state %s", what[1])
+		}
+		is = func() bool { return n.state() == what[1] }
+	default:
+		return errors.New("unknown expectation")
+	}
+	for end := time.Now().Add(limit); ; time.Sleep(20 * time.Millisecond) {
+		if is() {
+			return nil
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("not in %s", limit)
+		}
+	}
+}
+
+// Run does every line of a scenario, and ends with a check.
+func (l *Lab) Run(text string) error {
+	for i, line := range strings.Split(text, "\n") {
+		if err := l.Do(line); err != nil {
+			return fmt.Errorf("line %d: %w", i+1, err)
+		}
+	}
+	return l.Do("check")
+}
+
+var scenarioName = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
+
+func (l *Lab) scenarioNames() []string {
+	files, _ := filepath.Glob(filepath.Join(l.scenarios, "*.txt"))
+	names := []string{}
+	for _, f := range files {
+		names = append(names, strings.TrimSuffix(filepath.Base(f), ".txt"))
+	}
+	return names
+}
+
+// Play runs a saved scenario while the page watches.
+func (l *Lab) Play(name string) error {
+	if !scenarioName.MatchString(name) {
+		return errors.New("bad name")
+	}
+	text, err := os.ReadFile(filepath.Join(l.scenarios, name+".txt"))
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	if l.playing != "" {
+		l.mu.Unlock()
+		return fmt.Errorf("%s is running", l.playing)
+	}
+	l.playing = name
+	l.mu.Unlock()
+	go func() {
+		l.tell("load", "scenario %s", name)
+		// It begins with everything stopped, as in a test.
+		l.bank.Set(0)
+		for _, n := range l.all() {
+			if n.state() != "stopped" {
+				n.Kill()
+			}
+		}
+		if err := l.Run(string(text)); err == nil {
+			l.tell("good", "scenario %s passed", name)
+		} else {
+			l.tell("wrong", "scenario %s failed: %v", name, err)
+		}
+		l.mu.Lock()
+		l.playing = ""
+		l.mu.Unlock()
+	}()
+	return nil
+}
+
+func (l *Lab) Record() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.recording, l.lines, l.lastLine = true, nil, time.Now()
+	// A scenario begins with nothing running, so it first repeats what there is.
+	for _, n := range l.nodes {
+		if s := n.state(); s != "stopped" {
+			l.lines = append(l.lines, "start "+n.Name)
+			if s == "paused" {
+				l.lines = append(l.lines, "pause "+n.Name)
+			}
+		}
+	}
+	if clients := l.bank.size(); clients > 0 {
+		l.lines = append(l.lines, "load "+strconv.Itoa(clients))
+	}
+}
+
+// Save ends the recording. Without a name it is thrown away.
+func (l *Lab) Save(name string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.recording {
+		return errors.New("nothing is being recorded")
+	}
+	if name != "" {
+		if !scenarioName.MatchString(name) {
+			return errors.New("a name has small letters, digits and -")
+		}
+		f, err := os.OpenFile(filepath.Join(l.scenarios, name+".txt"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if _, err := f.WriteString(strings.Join(l.lines, "\n") + "\n"); err != nil {
+			return err
+		}
+	}
+	l.recording, l.lines = false, nil
+	return nil
+}
+
+// View is everything the page shows.
+type View struct {
+	Now       float64    `json:"now"`
+	Nodes     []NodeView `json:"nodes"`
+	Load      LoadView   `json:"load"`
+	Points    []Point    `json:"points"`
+	Events    []Event    `json:"events"`
+	Broken    string     `json:"broken"`
+	Checked   float64    `json:"checked"`
+	Recording bool       `json:"recording"`
+	Lines     []string   `json:"lines"`
+	Playing   string     `json:"playing"`
+	Scenarios []string   `json:"scenarios"`
+}
+
+func (l *Lab) view() View {
+	names := l.scenarioNames()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return View{
+		Now: l.now(), Nodes: slices.Clone(l.views), Load: l.load, Points: slices.Clone(l.points), Events: slices.Clone(l.events),
+		Broken: l.broken, Checked: l.checked, Recording: l.recording, Lines: slices.Clone(l.lines), Playing: l.playing, Scenarios: names,
+	}
+}

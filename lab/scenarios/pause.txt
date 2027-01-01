@@ -1,0 +1,10 @@
+# A server that stops answering and comes back loses nothing.
+start A
+load 8
+expect commits within 5s
+pause A
+wait 200ms
+expect no commits for 1s
+resume A
+expect commits within 5s
+wait 500ms

@@ -1,0 +1,18 @@
+# The server is killed in the middle of the transfers, three times.
+start A
+load 8
+expect commits within 5s
+wait 1s
+kill A
+expect no commits for 500ms
+start A
+expect commits within 5s
+check
+wait 500ms
+kill A
+start A
+expect commits within 5s
+wait 500ms
+kill A
+start A
+expect commits within 5s

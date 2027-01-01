@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>minidb lab</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --back: light-dark(#f4f5f3, #15181a); --card: light-dark(#fff, #1e2326); --line: light-dark(#d9ddd8, #353c40);
+  --text: light-dark(#1c2321, #e7ebe9); --soft: light-dark(#5d6864, #9aa6a2);
+  --good: light-dark(#187a4b, #4fc48a); --bad: light-dark(#c0362c, #ff7d70); --hold: light-dark(#9a6200, #e9ad4b); --ink: light-dark(#2459a8, #7fb0f5);
+}
+* { box-sizing: border-box }
+body { margin: 0; background: var(--back); color: var(--text); font: 15px/1.45 system-ui, sans-serif }
+main { max-width: 1120px; margin: 0 auto; padding: 20px 16px 48px; display: grid; gap: 16px }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px }
+h1 { font-size: 20px; margin: 0 }
+h2 { font-size: 14px; margin: 0 0 10px; color: var(--soft); font-weight: 600 }
+section, .node { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px }
+#verdict { padding: 5px 12px; border-radius: 99px; border: 1px solid currentColor; font-weight: 600 }
+#now { color: var(--soft) }
+.good { color: var(--good) } .bad { color: var(--bad) } .hold { color: var(--hold) }
+#nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px }
+.node { border-top: 5px solid var(--mark) }
+.node.running { --mark: var(--good) } .node.paused { --mark: var(--hold) } .node.stopped { --mark: var(--bad) }
+.node.stopped dl { opacity: .55 }
+.top { display: flex; align-items: baseline; justify-content: space-between }
+.name { font-size: 26px; font-weight: 700 }
+.state { color: var(--mark); font-weight: 600 }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; margin: 8px 0 12px; font-variant-numeric: tabular-nums }
+dt { color: var(--soft) } dd { margin: 0; text-align: right }
+button, select, input { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 7px; padding: 6px 12px; min-height: 36px }
+button { cursor: pointer } button:hover:enabled { border-color: currentColor } button:disabled { opacity: .35; cursor: default }
+button.kill { color: var(--bad) } button.on { color: var(--ink); border-color: currentColor; font-weight: 600 }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px }
+.numbers { display: flex; flex-wrap: wrap; gap: 6px 26px; margin-top: 12px; font-variant-numeric: tabular-nums }
+.numbers b { display: block; font-size: 22px }
+.numbers span { color: var(--soft); font-size: 13px }
+svg { display: block; width: 100%; height: 190px } svg text { fill: var(--soft); font-size: 12px }
+ol { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; font-variant-numeric: tabular-nums }
+li { display: grid; grid-template-columns: 62px 1fr; padding: 3px 0; overflow-wrap: anywhere }
+li time { color: var(--soft) }
+pre { margin: 10px 0 0; max-height: 170px; overflow: auto; font: 13px/1.5 ui-monospace, monospace }
+#problem { color: var(--bad); min-height: 1.4em; margin: 0 }
+</style>
+<main>
+<header><h1>minidb lab</h1><span id="verdict">…</span><span id="now"></span></header>
+<p id="problem" role="alert"></p>
+<div id="nodes"></div>
+<section>
+  <h2>Load: clients that move money between accounts</h2>
+  <div class="row" id="loads"></div>
+  <div class="numbers" id="numbers"></div>
+</section>
+<section><h2>Confirmed transfers per second, and what happened</h2><svg id="chart" role="img" aria-label="Confirmed transfers per second"></svg></section>
+<div class="two">
+  <section><h2>Events</h2><ol id="events"></ol></section>
+  <section>
+    <h2>Scenarios</h2>
+    <div class="row"><select id="scenario" aria-label="Scenario"></select><button id="play">Run</button><button id="check">Check all data now</button></div>
+    <div class="row" style="margin-top:10px"><button id="record">Record</button><input id="name" placeholder="name-to-save" aria-label="Name of the recording" hidden><button id="save" hidden>Save</button><button id="drop" hidden>Discard</button></div>
+    <pre id="lines"></pre>
+  </section>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id)
+const make = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e }
+const bytes = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB'
+const span = s => s < 60 ? s.toFixed(0) + ' s' : Math.floor(s / 60) + ' min ' + Math.floor(s % 60) + ' s'
+
+async function post(path, text) {
+  $('problem').textContent = ''
+  try {
+    const r = await fetch(path, { method: 'POST', headers: { 'X-Lab': '1' }, body: text })
+    if (!r.ok) $('problem').textContent = await r.text()
+  } catch { $('problem').textContent = 'The lab is not running.' }
+  refresh()
+}
+
+const cards = new Map()
+function card(name) {
+  const box = make('article'), top = make('div', undefined, 'top'), state = make('span', '', 'state'), list = make('dl'), row = make('div', undefined, 'row')
+  top.append(make('span', name, 'name'), state)
+  const fields = {}
+  for (const f of ['Address', 'Running for', 'Memory', 'Data on disk', 'Log on disk']) { fields[f] = make('dd'); list.append(make('dt', f), fields[f]) }
+  const buttons = {}
+  for (const [verb, label] of [['start', 'Start'], ['pause', 'Pause'], ['resume', 'Resume'], ['kill', 'Kill']]) {
+    const b = buttons[verb] = make('button', label, verb)
+    b.onclick = () => post('/do', verb + ' ' + name)
+    row.append(b)
+  }
+  box.append(top, list, row)
+  $('nodes').append(box)
+  return { box, state, fields, buttons }
+}
+
+for (const n of [0, 1, 4, 8, 16]) {
+  const b = make('button', n ? n + (n > 1 ? ' clients' : ' client') : 'Off')
+  b.dataset.n = n
+  b.onclick = () => post('/do', 'load ' + n)
+  $('loads').append(b)
+}
+
+function chart(s) {
+  const svg = $('chart'), W = svg.clientWidth || 800, H = 190, left = 44, base = H - 22
+  const NS = 'http://www.w3.org/2000/svg'
+  const put = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text !== undefined) e.textContent = text; svg.append(e) }
+  svg.replaceChildren()
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`)
+  const seconds = 90, from = Math.max(0, s.now - seconds), points = s.points.filter(p => p.at >= from)
+  const top = Math.max(10, ...points.map(p => p.rate)) * 1.1
+  const x = at => left + (at - from) / seconds * (W - left - 8), y = v => base - v / top * (base - 24)
+  for (const part of [0, .5, 1]) {
+    const v = top / 1.1 * part
+    put('line', { x1: left, x2: W, y1: y(v), y2: y(v), stroke: 'var(--line)' })
+    put('text', { x: left - 6, y: y(v) + 4, 'text-anchor': 'end' }, v.toFixed(0))
+  }
+  let lastX = -99
+  for (const e of s.events.filter(e => e.at >= from && ['up', 'down', 'wrong'].includes(e.kind))) {
+    const color = e.kind === 'up' ? 'var(--good)' : 'var(--bad)'
+    put('line', { x1: x(e.at), x2: x(e.at), y1: 18, y2: base, stroke: color, 'stroke-dasharray': '3 3' })
+    if (x(e.at) - lastX > 62) { put('text', { x: x(e.at) + 4, y: 14, style: 'fill:' + color }, e.text.split(' ').slice(0, 2).join(' ')); lastX = x(e.at) }
+  }
+  if (points.length) put('polyline', { points: points.map(p => x(p.at).toFixed(1) + ',' + y(p.rate).toFixed(1)).join(' '), fill: 'none', stroke: 'var(--ink)', 'stroke-width': 2 })
+  put('text', { x: left, y: H - 4 }, from.toFixed(0) + ' s')
+  put('text', { x: x(s.now), y: H - 4, 'text-anchor': 'end' }, 'now')
+}
+
+function show(s) {
+  const started = s.load.confirmed > 0
+  const v = $('verdict')
+  v.className = s.broken ? 'bad' : started ? 'good' : ''
+  v.textContent = s.broken ? 'DATA IS WRONG: ' + s.broken : started ? 'No confirmed transfer lost' : 'No transfers yet'
+  $('now').textContent = s.playing ? 'running scenario ' + s.playing : started && s.checked ? 'checked ' + Math.max(0, s.now - s.checked).toFixed(0) + ' s ago' : ''
+  for (const n of s.nodes || []) {
+    if (!cards.has(n.name)) cards.set(n.name, card(n.name))
+    const c = cards.get(n.name)
+    c.box.className = 'node ' + n.state
+    c.state.textContent = n.state
+    const on = n.state !== 'stopped'
+    const values = { 'Address': n.address, 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
+    for (const f in values) c.fields[f].textContent = values[f]
+    c.buttons.start.disabled = on
+    c.buttons.pause.disabled = n.state !== 'running'
+    c.buttons.resume.disabled = n.state !== 'paused'
+    c.buttons.kill.disabled = !on
+  }
+  for (const b of $('loads').children) b.className = +b.dataset.n === s.load.clients ? 'on' : ''
+  const rate = s.points.length ? s.points[s.points.length - 1].rate : 0
+  $('numbers').replaceChildren(...[
+    [rate.toFixed(0), 'per second'], [s.load.confirmed.toLocaleString('en'), 'confirmed'],
+    [s.load.half.toFixed(1) + ' ms', 'half take up to'], [s.load.most.toFixed(1) + ' ms', '95% take up to'], [s.load.failed, 'failed'],
+  ].map(([n, what]) => { const d = make('div'); d.append(make('b', n), make('span', what)); return d }))
+  if (s.load.failed) $('numbers').title = s.load.lastError
+  chart(s)
+  $('events').replaceChildren(...s.events.slice(-60).reverse().map(e => {
+    const li = make('li'); li.append(make('time', e.at.toFixed(1) + ' s'), make('span', e.text, { up: 'good', good: 'good', down: 'bad', wrong: 'bad', error: 'hold' }[e.kind])); return li
+  }))
+  const pick = $('scenario')
+  if (pick.dataset.names !== s.scenarios.join()) { pick.dataset.names = s.scenarios.join(); pick.replaceChildren(...s.scenarios.map(n => make('option', n))) }
+  $('play').disabled = !!s.playing || !s.scenarios.length
+  $('record').hidden = s.recording
+  for (const id of ['name', 'save', 'drop']) $(id).hidden = !s.recording
+  $('lines').textContent = s.recording ? ['● recording', ...(s.lines || [])].join('\n') : ''
+}
+
+$('play').onclick = () => post('/play', $('scenario').value)
+$('check').onclick = () => post('/do', 'check')
+$('record').onclick = () => post('/record', '')
+$('save').onclick = () => $('name').value ? post('/save', $('name').value) : ($('problem').textContent = 'Give the recording a name.')
+$('drop').onclick = () => post('/save', '')
+
+async function refresh() {
+  try { show(await (await fetch('/state')).json()) }
+  catch { $('verdict').textContent = 'The lab is not running'; $('verdict').className = 'bad' }
+}
+refresh()
+setInterval(refresh, 500)
+</script>
+</html>

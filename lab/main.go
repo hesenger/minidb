@@ -1,0 +1,114 @@
+// Command lab runs real minidb servers on this machine and serves a page to watch them and to make
+// them fail:
+//
+//	blood build -o minidb && cd lab && go run .
+//
+// Everything a button does is a command, and the same commands make a scenario: a text file in
+// scenarios/, which the page runs and `go test` too.
+package main
+
+import (
+	_ "embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+//go:embed page.html
+var page []byte
+
+// local refuses what does not come from the page itself. Another site open in the same browser
+// could otherwise send commands here.
+func local(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.Host)
+		if host != "127.0.0.1" && host != "localhost" || (r.Method == http.MethodPost && r.Header.Get("X-Lab") == "") {
+			http.Error(w, "only from this machine", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func handler(l *Lab) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(page)
+	})
+	mux.HandleFunc("GET /state", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(l.view())
+	})
+	post := func(path string, do func(text string) error) {
+		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
+			text, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1000))
+			if err == nil {
+				err = do(strings.TrimSpace(string(text)))
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			}
+		})
+	}
+	post("/do", l.Do)
+	post("/play", l.Play)
+	post("/record", func(string) error { l.Record(); return nil })
+	post("/save", l.Save)
+	return local(mux)
+}
+
+func run() error {
+	program := flag.String("minidb", "../minidb", "the server to run")
+	port := flag.Int("port", 7070, "where the page is, on this machine only")
+	folder := flag.String("folder", "", "where the nodes keep their files; a temporary one when empty")
+	flag.Parse()
+	full, err := filepath.Abs(*program)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(full); err != nil {
+		return err
+	}
+	if *folder == "" {
+		if *folder, err = os.MkdirTemp("", "minidb-lab"); err != nil {
+			return err
+		}
+		defer os.RemoveAll(*folder)
+	}
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
+	if err != nil {
+		return err
+	}
+	l, err := newLab(*folder, full, "scenarios")
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	if err := l.Do("start A"); err != nil {
+		return err
+	}
+	fmt.Printf("http://%s\n", listener.Addr())
+	server := &http.Server{Handler: handler(l), ReadHeaderTimeout: 5 * time.Second}
+	go server.Serve(listener)
+	ended := make(chan os.Signal, 1)
+	signal.Notify(ended, os.Interrupt, syscall.SIGTERM)
+	<-ended
+	return server.Close()
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
