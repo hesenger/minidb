@@ -1,0 +1,113 @@
+/// A place for backups outside this machine: a folder, such as another disk or one of the network.
+///
+/// It only has to keep files by name. A file gets its name when all of it is there, and never changes
+/// after that.
+namespace minidb.vault
+
+/// How many places can get the same backups.
+pub const MOST: u64 = 2
+/// Is in a folder that was given for backups. Without it, it may be a disk that is not there now.
+const SIGN: str = "minidb-backups.txt"
+
+pub enum Error {
+    /// It did not do what was asked, and may do it later.
+    Away(str)
+    /// What it has is not what was put there.
+    Damaged(str)
+}
+
+pub struct File { pub name: str, pub size: u64 }
+
+pub enum Place { Folder(str) }
+
+/// The place that a person wrote.
+pub fn place_of(text: str) -> Option<Place> { if text.starts_with("/") { .Some(.Folder(text.clone())) } else { .None } }
+
+fn away(e: std.sys.IoError) -> Error { .Away("${e.path}: ${e.kind}") }
+
+/// Gets a folder ready to be used for the first time.
+pub fn prepare(path: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if !std.sys.Fs.exists(std.path.parent(path) ?? "/")? { fail .Sql("there is no folder ${std.path.parent(path) ?? "/"}; is the disk there?") }
+    std.sys.Fs.make_dir_all(path)?
+    if std.sys.Fs.exists("$path/$SIGN")? { return }
+    if !std.sys.Fs.list(path)?.is_empty() { fail .Sql("$path is not empty, and has no backups of minidb") }
+    std.sys.Fs.write("$path/$SIGN", std.bytes.of_str("Backups of minidb. Only minidb removes what is here, when it is not needed any more.\n"))?
+}
+
+/// Fails when it is not there.
+pub fn Place.check(p: Place) needs { std.sys.Fs } fails { Error } {
+    let .Folder(root) = p
+    let is_there = std.sys.Fs.exists("$root/$SIGN") catch { e => fail away(e) }
+    if !is_there { fail .Away("$root has no backups of minidb; is the disk there?") }
+}
+
+/// Puts a file there, as a whole or not at all. One that is there already is the same.
+pub fn Place.put(p: Place, name: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let .Folder(root) = p
+    let path = "$root/$name"
+    try {
+        if std.sys.Fs.exists(path)? { return }
+        let folder = std.path.parent(path) ?? root
+        if !std.sys.Fs.exists(folder)? { make_folder(root, folder)? }
+        {
+            let file = std.sys.Fs.open("${path}.part", .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move file)
+            let _ = std.sys.Fs.write_at(file, 0, bytes)?
+            std.sys.Fs.truncate(file, bytes.len)?
+            std.sys.Fs.sync(file, .Stable)?
+        }
+        std.sys.Fs.rename("${path}.part", path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    } catch {
+        e => {
+            // Another node may be writing the same, and was first.
+            if std.sys.Fs.exists(path) catch { _ => false } { return }
+            std.sys.Fs.remove("${path}.part") catch { _ => {} }
+            fail away(e)
+        }
+    }
+}
+
+/// A folder that is there after the power goes.
+fn make_folder(root: str, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let at = folder.clone()
+    while at.len() > root.len() {
+        at = std.path.parent(at) ?? return
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(at))?
+    }
+}
+
+/// What is in a file, or nothing when it is not there.
+pub fn Place.get(p: Place, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Error } {
+    let .Folder(root) = p
+    try {
+        if !std.sys.Fs.exists("$root/$name")? { return .None }
+        .Some(std.bytes.Bytes.from_vec(std.sys.Fs.read("$root/$name")?))
+    } catch { e => fail away(e) }
+}
+
+/// The files in a folder of the place, in the order of their names, from `from` on.
+pub fn Place.list(p: Place, folder: str, from: str) -> Vec<File> needs { std.sys.Fs } fails { Error } {
+    let .Folder(root) = p
+    let out: Vec<File> = []
+    try {
+        if !std.sys.Fs.exists("$root/$folder")? { return out }
+        for e in std.sys.Fs.list("$root/$folder")? {
+            if !(e.kind is .File) || e.name < from || e.name.ends_with(".part") { continue }
+            out.push(File { name: e.name.clone(), size: std.sys.Fs.stat("$root/$folder/${e.name}")?.len })
+        }
+    } catch { e => fail away(e) }
+    out
+}
+
+/// The folders in a folder of the place, in the order of their names.
+pub fn Place.folders(p: Place, folder: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let .Folder(root) = p
+    let out: Vec<str> = []
+    try {
+        if !std.sys.Fs.exists("$root/$folder")? { return out }
+        for e in std.sys.Fs.list("$root/$folder")? { if e.kind is .Dir { out.push(e.name.clone()) } }
+    } catch { e => fail away(e) }
+    out
+}

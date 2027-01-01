@@ -47,7 +47,17 @@ Every database has two more tables to read:
 - `sys_events`: what the server decided or noticed, when, and why. It is the file `events.txt` in the folder
 - `sys_alerts`: what is wrong or missing now. The server also writes each alert to its error output, when it begins and when it ends
 
-There are no backups yet, so there is always one alert that says so.
+Without a backup, there is always one alert that says so.
+
+## Backups
+
+```sh
+./minidb data --backup /mnt/disk/minidb   # also while the server runs; an empty folder in another disk
+```
+
+It shows the key of the backups, once. **Without the key they cannot be restored**, so store it outside this machine, and then end the alert with `./minidb data --key-stored`. From then on the server sends its log every minute, encrypted, and a full copy of everything each week, by itself. `sys_backups` says until when the backup goes, and `sys_alerts` when it fails or when there is none.
+
+Restoring does not work yet. The plan, and how far it is, are in [BACKUP.md](BACKUP.md).
 
 ## Two machines
 
@@ -137,6 +147,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `cluster.blood`, `link.blood`, `arbiter.blood`: the nodes that keep the same databases, the encrypted connection between them, and the questions to the arbiter
 - `pass.blood`, `copy.blood`, `shelf.blood`: the clients of a node that follows, the copy of everything for one that joins, and how a data file is read as it was while the database goes on
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
+- `backup.blood`, `seal.blood`, `vault.blood`: what goes to the backups and when, how it is encrypted, and the places that keep it
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other

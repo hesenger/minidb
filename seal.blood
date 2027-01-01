@@ -1,0 +1,89 @@
+/// The key of the backups, and what it does: no one without it can read, make or change a file of a
+/// backup, nor put one in the place of another.
+///
+/// Each file is sealed with AES-256-GCM and a key of its own, which comes out of the key of the
+/// backups and the whole name of the file. The name has a checksum of what is in the file, that only
+/// who has the key can make. So a name never has two contents, no number has to be remembered, and a
+/// file that was cut, changed or renamed does not open.
+///
+/// The log goes in pieces, and each entry has a mark that comes from its bytes and the mark of the one
+/// before. So the mark at the end of a piece says everything that happened until there, however it was
+/// cut in pieces, and two logs that once differed never have the same mark again.
+namespace minidb.seal
+
+const MAGIC: str = "minidb backup 1\n"
+/// How much longer a sealed file is.
+pub const MORE: u64 = 32
+
+/// What the log says up to an entry.
+@derive(Copy, Eq)
+pub struct Spot { pub lsn: u64, pub mark: [u8; 16] }
+
+pub struct Key {
+    /// Tells keys apart, and is in the names of the backups. It says nothing about the key.
+    pub id: str
+    seal: Vec<u8>
+    marks: Vec<u8>
+}
+
+/// The key that a text of 64 hexadecimal digits has.
+pub fn key_of(text: str) -> Option<Key> {
+    let t = std.text.ascii_lower_str(text.trim())
+    if t.len() != 64 { return .None }
+    let root = std.text.from_hex(t) catch { _ => return .None }
+    let keys = std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract("minidb backup", root.view_of()), "keys", 68) catch { _ => return .None }
+    .Some(Key { id: std.text.to_hex(keys.slice(64, 68)), seal: keys.slice(0, 32), marks: keys.slice(32, 64) })
+}
+
+fn short(long: [u8; 32]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = long[i] }
+    out
+}
+
+pub fn hex(mark: [u8; 16]) -> str { std.text.to_hex(mark.to_vec()) }
+
+pub fn mark_of(text: str) -> Option<[u8; 16]> {
+    if text.len() != 32 { return .None }
+    let b = std.text.from_hex(text) catch { _ => return .None }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = b[i] }
+    .Some(out)
+}
+
+/// For the name of a file: the checksum of what is in it.
+pub fn Key.sum(k: Key, plain: [u8]) -> [u8; 16] { short(std.crypto.hmac_sha256(k.marks.view_of(), plain)) }
+
+/// The mark before the first entry of a history.
+pub fn Key.first(k: Key, history: str) -> [u8; 16] { k.sum(std.bytes.of_str("history $history").view_of()) }
+
+/// The mark after one more entry.
+pub fn Key.next(k: Key, mark: [u8; 16], record: [u8]) -> [u8; 16] {
+    let m = std.crypto.HmacSha256.new(k.marks.view_of())
+    m.update(mark)
+    m.update(record)
+    short(m.finish())
+}
+
+fn Key.of_file(k: Key, name: str) -> Vec<u8> {
+    std.crypto.hkdf_sha256_expand(k.seal.view_of(), std.bytes.of_str("file $name").view_of(), 32) catch { _ => Vec.filled(32, 0u8) }
+}
+
+const NO_NUMBER: [u8; 12] = [0; 12]
+
+/// What goes to the file `name`.
+pub fn Key.close(k: Key, name: str, plain: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(plain.len + MORE)
+    out.push_str(MAGIC)
+    // It only fails with many gigabytes.
+    std.crypto.aes_gcm_seal(k.of_file(name).view_of(), NO_NUMBER, std.bytes.of_str(MAGIC).view_of(), plain, mut out) catch { _ => out.clear() }
+    out
+}
+
+/// What is in the file `name`, or nothing when it is not as it was written.
+pub fn Key.open(k: Key, name: str, sealed: [u8]) -> Option<std.bytes.Bytes> {
+    if sealed.len < MORE || sealed[0..MAGIC.len()] != std.bytes.of_str(MAGIC).view_of() { return .None }
+    let out = std.bytes.Bytes.with_capacity(sealed.len)
+    std.crypto.aes_gcm_open(k.of_file(name).view_of(), NO_NUMBER, std.bytes.of_str(MAGIC).view_of(), sealed[MAGIC.len()..sealed.len], mut out) catch { _ => return .None }
+    .Some(move out)
+}

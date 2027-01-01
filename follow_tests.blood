@@ -116,35 +116,35 @@ fn read_frozen() -> str needs { std.sys.Fs, std.sys.Clock } {
         say(d, "x", ["INSERT INTO t VALUES ${std.text.join(rows, ", ")}"])?
         checkpoint(d)?
         let before = std.sys.Fs.read("/c/x.db")?
-        let .Some(file) = d.freeze("x")? else { return "no file" }
+        let .Some(file) = d.freeze("x", 0)? else { return "no file" }
         defer std.sys.Fs.close_quiet(move file)
         let got = std.bytes.Bytes.new()
-        got.push_bytes(d.log.shelf.read(file)?.view_of())
+        got.push_bytes(d.log.shelf.read(0, file)?.view_of())
         let first = got.len()
         for v in 1..4u64 {
             say(d, "x", ["UPDATE t SET v = $v WHERE id < 3", "UPDATE t SET v = $v WHERE id > 2950", "INSERT INTO t VALUES (9000, $v, '$filler')"])?
             checkpoint(d)?
-            if v == 2 { got.push_bytes(d.log.shelf.read(file)?.view_of()) }
+            if v == 2 { got.push_bytes(d.log.shelf.read(0, file)?.view_of()) }
         }
         // Another database takes the name.
         say(d, "main", ["-x", "+x"])?
         say(d, "x", ["CREATE TABLE other (id INT)", "INSERT INTO other VALUES (1)"])?
         checkpoint(d)?
         while true {
-            let some = d.log.shelf.read(file)?
+            let some = d.log.shelf.read(0, file)?
             if some.is_empty() { break }
             got.push_bytes(some.view_of())
         }
-        d.log.shelf.end()
+        d.log.shelf.end(0)
         // The same before any page was read.
         let other = std.sys.Fs.read("/c/x.db")?
-        let .Some(gone) = d.freeze("x")? else { return "no file" }
+        let .Some(gone) = d.freeze("x", 0)? else { return "no file" }
         defer std.sys.Fs.close_quiet(move gone)
         say(d, "main", ["-x", "+x"])?
         say(d, "x", ["CREATE TABLE third (id INT, x TEXT)", "INSERT INTO third VALUES (2, '$filler')"])?
         checkpoint(d)?
-        if d.log.shelf.read(gone)?.view_of() != other.view_of() { return "it reads the other" }
-        d.log.shelf.end()
+        if d.log.shelf.read(0, gone)?.view_of() != other.view_of() { return "it reads the other" }
+        d.log.shelf.end(0)
         "${first < before.len()} ${got.view_of() == before.view_of()} ${std.sys.Fs.exists("/c/shelf.pages")?}"
     } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
 }
@@ -207,12 +207,12 @@ fn keep_without_room() -> str needs { std.sim.Disk, std.sys.Fs } {
         let _ = std.sys.Fs.write_at(file, 0, [0u8; 40960])?
         let shelf = minidb.shelf.new("/s")
         defer shelf.close()
-        shelf.begin("/s/x.db", 10)
+        shelf.begin(0, "/s/x.db", 10)
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 50_000 })
         let pages = std.bytes.Bytes.new()
         for n in 0..10u32 { pages.push_u32_le(n); pages.push_bytes([1u8; 4096]) }
         shelf.keep("/s/x.db", file, pages.view_of())
-        let said = try { let _ = shelf.read(file)?; "read" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        let said = try { let _ = shelf.read(0, file)?; "read" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
         "$said, ${std.sys.Fs.exists("/s/shelf.pages")?}"
     } catch { std.sys.IoError { path, kind } => "$path $kind" }
 }

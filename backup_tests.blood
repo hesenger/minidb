@@ -1,0 +1,77 @@
+namespace minidb.backup.tests
+
+const KEY: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "a sealed file opens only whole, with its name and its key" {
+    let .Some(k) = minidb.seal.key_of(KEY) else { assert false; return }
+    let .Some(other) = minidb.seal.key_of("1${KEY[1..64]}") else { assert false; return }
+    let text = std.bytes.of_str("what is in it, which is not short")
+    let sealed = k.close("h/data/1/a", text.view_of())
+    assert sealed.len() == text.len() + minidb.seal.MORE
+    assert k.open("h/data/1/a", sealed.view_of()) is .Some(p) && p.view_of() == text.view_of()
+    assert k.open("h/data/1/b", sealed.view_of()) is .None
+    assert k.open("g/data/1/a", sealed.view_of()) is .None
+    assert other.open("h/data/1/a", sealed.view_of()) is .None
+    assert k.id != other.id && !KEY.contains(k.id)
+    let opened: u64 = 0
+    for i in 0..sealed.len() {
+        if k.open("h/data/1/a", sealed.view_range(0, i)) is .Some(_) { opened += 1 }
+        let changed = std.bytes.Bytes.from_vec(sealed.view_range(0, i).to_vec())
+        changed.push_byte(sealed.byte(i) ^ 1)
+        changed.push_bytes(sealed.view_range(i + 1, sealed.len()))
+        if k.open("h/data/1/a", changed.view_of()) is .Some(_) { opened += 1 }
+    }
+    assert opened == 0
+    for bad in ["", "abc", KEY[0..62].clone(), "${KEY}00", "x${KEY[1..64]}"] { assert minidb.seal.key_of(bad) is .None }
+}
+
+test "the marks tell the order, and not how the log was cut" {
+    let .Some(k) = minidb.seal.key_of(KEY) else { assert false; return }
+    let a = std.bytes.of_str("one")
+    let b = std.bytes.of_str("two")
+    let start = k.first("h")
+    assert k.next(k.next(start, a.view_of()), b.view_of()) != k.next(k.next(start, b.view_of()), a.view_of())
+    assert k.first("h") != k.first("g")
+    let p = minidb.backup.Piece { before: minidb.seal.Spot { lsn: 6, mark: start }, end: minidb.seal.Spot { lsn: 8, mark: k.next(start, a.view_of()) } }
+    assert p.name().starts_with("00000000000000000007-00000000000000000008-")
+    assert minidb.backup.piece_of(p.name()) is .Some(q) && q.before == p.before && q.end == p.end
+    for bad in ["", "1-2", "0-1-${minidb.seal.hex(start)}-${minidb.seal.hex(start)}", "9-8-${minidb.seal.hex(start)}-${minidb.seal.hex(start)}", "1-2-x-y"] { assert minidb.backup.piece_of(bad) is .None }
+}
+
+test "what a full backup says is read again, and nothing that was cut" {
+    let f = minidb.backup.Full { name: "n", from: 5, to: minidb.seal.Spot { lsn: 9, mark: [7; 16] }, at: 1000, made: 2000, databases: [minidb.backup.Table { name: "main", lsn: 4, pages: 3, parts: ["aa", "bb"] }, minidb.backup.Table { name: "x", lsn: 8, pages: 1, parts: ["cc"] }] }
+    let text = f.text()
+    let .Some(g) = minidb.backup.read_full("n", text) else { assert false; return }
+    assert g.text() == text && g.databases.len() == 2 && g.databases[0].parts.len() == 2 && g.to == f.to
+    let read: u64 = 0
+    for i in 0..text.len() { if minidb.backup.read_full("n", text[0..i].clone()) is .Some(_) { read += 1 } }
+    assert read == 0
+}
+
+const PLACE: str = "/b"
+const NAME: str = "h/log/a"
+
+fn put() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(p) = minidb.vault.place_of(PLACE) else { return }
+    p.put(NAME, std.bytes.of_str("all of it").view_of()) catch { minidb.vault.Error.Away(m) | minidb.vault.Error.Damaged(m) => fail std.sys.IoError { path: m, kind: .Invalid } }
+}
+
+fn is_whole() -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$PLACE/$NAME")?.view_of() == std.bytes.of_str("all of it").view_of() }
+
+priv layer PutCut: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { std.sys.Fs.make_dir_all(PLACE)?; std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))? }
+    fn run() fails { std.sys.IoError } { put()? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if std.sys.Fs.exists("$PLACE/$NAME")? && !is_whole()? { return false }
+        put()?
+        is_whole()?
+    }
+}
+
+test "a file in a folder of backups is whole or not there, whenever the power goes" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, PutCut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+    assert sweep.edges() > 5
+}

@@ -14,9 +14,14 @@
 /// can be lost, and does it with `--promote --sure`. In the folder of the one that leads, `--drain
 /// NODE` goes on without a node until it connects again, to stop it without commits waiting, and
 /// `--remove NODE` takes it out for good. The server of the folder has to be running.
+///
+/// `minidb FOLDER --backup PLACE` makes backups from now on, also when the server of the folder is
+/// already running. The first time it makes their key and shows it, unless there is one in
+/// `MINIDB_BACKUP_KEY` or in a file, with `--key-file`. It can be given twice, for two places, and
+/// `--backup off` ends them. `--key-stored` says that the key is in a safe place.
 namespace minidb
 
-const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE\n       minidb --version"
+const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE\n       minidb FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       minidb --version"
 
 fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error } {
     if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("${minidb.status.VERSION}\n")?; return }
@@ -27,6 +32,9 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     let wants_token = false
     let order = ""
     let is_sure = false
+    let backups: Vec<str> = []
+    let is_stored = false
+    let key = std.sys.Env.var("MINIDB_BACKUP_KEY") ?? ""
     let i: u64 = 0
     while i < args.len() {
         let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
@@ -35,11 +43,12 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
             "--promote" => order = "promote"
             "--drain" | "--remove" => { order = "${args[i][2..args[i].len()]} $next"; i += 1 }
             "--sure" => is_sure = true
+            "--key-stored" => is_stored = true
             "--token" => { wants_token = true; address = move next; i += 1 }
-            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" => {
+            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" | "--backup" | "--key-file" => {
                 if next.is_empty() { fail .Sql(USAGE) }
                 let value = if args[i].ends_with("-file") { std.bytes.Bytes.from_vec(std.sys.Fs.read(next)?).to_str() ?? "" } else { move next }
-                match args[i] { "--address" => address = move value, "--join" | "--join-file" => token = move value, _ => arbiter = if value.is_empty() { "?" } else { move value } }
+                match args[i] { "--address" => address = move value, "--join" | "--join-file" => token = move value, "--backup" => backups.push(move value), "--key-file" => key = move value, _ => arbiter = if value.is_empty() { "?" } else { move value } }
                 i += 1
             }
             a => { if a.starts_with("-") { fail .Sql(USAGE) }; plain.push(a.clone()) }
@@ -55,6 +64,11 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     if !order.is_empty() {
         if plain.len() > 1 { fail .Sql(USAGE) }
         std.sys.Stdio.write_out("${minidb.cluster.ask_server(plain[0], order, is_sure)?}\n")?
+        return
+    }
+    if !backups.is_empty() || is_stored {
+        if plain.len() > 1 { fail .Sql(USAGE) }
+        std.sys.Stdio.write_out("${if is_stored { minidb.backup.key_stored(plain[0])? } else { minidb.backup.turn_on(plain[0], backups, key)? }}\n")?
         return
     }
     if !arbiter.is_empty() {

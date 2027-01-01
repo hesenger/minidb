@@ -24,11 +24,6 @@ const SLOW: u64 = 30_000
 /// How long until the next try after one that failed. It doubles each time, up to the longest.
 const PAUSE: u64 = 3000
 const PAUSE_MOST: u64 = 60_000
-/// While clients write, the copy rests after each piece for so many times what the piece took, so that
-/// the disk and the network are mostly theirs, but never for longer than `REST_MOST` milliseconds.
-const YIELD: u64 = 3
-const REST_MOST: u64 = 100
-
 /// What a node is told when it cannot get one.
 fn too_old(why: str) -> minidb.store.Error { .Corrupt("$why; it needs a full copy, and the program of the other node is too old for that") }
 
@@ -39,7 +34,7 @@ fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.
     if !dbs.are_ready() { fail minidb.link.Error.Refused("it cannot make a copy before it serves") }
     let is_mine = c.state.with { mut s => if s.copying is .Some(_) { false } else { s.copying = .Some((node, 0, 0)); true } }
     if !is_mine { fail minidb.link.Error.Refused("it is making another copy") }
-    defer { dbs.log.shelf.end(); c.state.with { mut s => s.copying = .None } }
+    defer { dbs.log.shelf.end(minidb.shelf.COPY); c.state.with { mut s => s.copying = .None } }
 
     // From here on the log keeps what the copy will lack.
     dbs.log.follower(node, 0, false)
@@ -53,21 +48,21 @@ fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.
     head.push_str(reason)
     l.send(COPY, head.view_of(), SLOW)?
     let done: u64 = 0
-    let pace = Pace { entry: dbs.log.last(), since: clock() }
+    let pace = minidb.shelf.pace(dbs.log)
     for name in names {
         // One that was dropped meanwhile. The log says so.
-        let frozen = dbs.freeze(name) catch { minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
+        let frozen = dbs.freeze(name, minidb.shelf.COPY) catch { minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
         match move frozen {
             .None => continue
             .Some(data) => {
                 defer std.sys.Fs.close_quiet(move data)
                 l.send(FILE, std.bytes.of_str(name).view_of(), SLOW)?
                 while true {
-                    let some = dbs.log.shelf.read(data) catch { minidb.store.Error.Corrupt(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
+                    let some = dbs.log.shelf.read(minidb.shelf.COPY, data) catch { minidb.store.Error.Corrupt(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
                     if some.is_empty() { break }
                     if c.is_deposed() { fail minidb.link.Error.Refused("it does not lead any more") }
                     l.send(PAGES, some.view_of(), SLOW)?
-                    pace.yield(dbs)
+                    pace.yield(dbs.log)
                     done += some.len()
                     c.state.with { mut s => s.copying = .Some((node, done, std.num.max(total, done))) }
                 }
@@ -80,27 +75,13 @@ fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.
     while feed.next <= end {
         let .Some(batch) = dbs.log.read(mut feed, true)? else { break }
         l.send(LOG, batch.bytes.view_of(), SLOW)?
-        pace.yield(dbs)
+        pace.yield(dbs.log)
     }
     l.send(DONE, numbers([feed.next - 1]).view_of(), SLOW)?
     let m = l.receive(SLOW)?
     if m.kind != HAVE || number_at(m, 0) != feed.next - 1 { fail minidb.link.Error.Refused("it did not say that it has the copy") }
     dbs.log.got(node, feed.next - 1)
     dbs.status.note("copied", "everything to node $node, ${done / 1_048_576} MB and the log from entry $from to ${feed.next - 1}")
-}
-
-struct Pace {
-    /// The last entry of the log, and the time, when the last piece was sent.
-    entry: u64
-    since: u64
-}
-
-fn Pace.yield(mut p: Pace, dbs: minidb.databases.Databases) needs { std.tasks.Tasks } {
-    let entry = dbs.log.last()
-    // One that no one writes to sends as fast as it can.
-    if entry != p.entry { let _ = nap(std.num.min((clock() - p.since + 1) * YIELD, REST_MOST)) }
-    p.entry = entry
-    p.since = clock()
 }
 
 fn copy_folder(folder: str) -> str { "$folder/copy" }

@@ -14,8 +14,8 @@ const GAP: u64 = 1 << 32
 const LONG: u64 = 16 * minidb.wal.SEGMENT
 /// How long a statement waits until this node can answer, in milliseconds.
 const PATIENCE: u64 = 5000
-/// Room for every client, and for a copy.
-const SLOTS: u64 = minidb.server.THREADS + 2
+/// Room for every client, for a copy and for the backups.
+const SLOTS: u64 = minidb.server.THREADS + 2 + minidb.vault.MOST
 /// Before the pages in an entry of the log that has some, and how many go in each.
 const LOADING: u64 = 17
 const SOME: u64 = 1_048_576 / minidb.page.SIZE
@@ -65,6 +65,8 @@ pub linear struct Databases {
     priv lack: Mutex<str>
     /// Whether every other node understands a database that comes through the log.
     priv all_load: std.sync.Atomic<bool>
+    /// Whether there are backups, which need all that happens to be in the log.
+    priv backed: std.sync.Atomic<bool>
 }
 
 /// Where a client works.
@@ -88,7 +90,7 @@ pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.F
     let d = Databases {
         folder: folder.clone(), log: move log, status: minidb.status.new(folder), pages: minidb.pool.new(memory), slots: move slots, admin: minidb.queue.new(), saving: minidb.queue.new(), closed: Mutex.new("the server is starting"), 
         shared: std.sync.Atomic.new(role != .Alone), follows: std.sync.Atomic.new(role != .Alone),
-        until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64), lack: Mutex.new(""), all_load: std.sync.Atomic.new(false),
+        until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64), lack: Mutex.new(""), all_load: std.sync.Atomic.new(false), backed: std.sync.Atomic.new(false),
         registry: Mutex.new(Registry { known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
     }
     errdefer d.close()
@@ -243,6 +245,9 @@ pub fn Databases.lacks(d: Databases) -> str { d.lack.with { mut l => l.clone() }
 /// Says whether a database that comes through the log is understood by all.
 pub fn Databases.let_load(d: Databases, on: bool) { d.all_load.store(on, .Release) }
 
+/// Says whether there are backups.
+pub fn Databases.back_up(d: Databases, on: bool) { d.backed.store(on, .Release) }
+
 /// Every database there is now, when none is being created or dropped.
 pub fn Databases.names(d: Databases) -> Vec<str> {
     let ticket = d.admin.enter()
@@ -255,9 +260,9 @@ pub fn Databases.names(d: Databases) -> Vec<str> {
 /// How many bytes its data file has, or 0.
 pub fn Databases.size_of(d: Databases, name: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(d.path(name))?.len } catch { _ => 0 } }
 
-/// The data file of a database, to be read from the shelf of the log as it is now, or nothing when
+/// The data file of a database, for `reader` to read from the shelf of the log as it is now, or nothing when
 /// there is no such database any more.
-pub fn Databases.freeze(d: Databases, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.freeze(d: Databases, name: str, reader: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
     // `drop` waits for this turn, and does not take the copy for a client.
     let ticket = d.saving.enter()
     defer d.saving.leave(ticket)
@@ -270,7 +275,7 @@ pub fn Databases.freeze(d: Databases, name: str) -> Option<std.os.Fd> needs { st
     defer d.leave(p)
     let db = d.handle(p)?
     defer minidb.store.close(move db)
-    .Some(minidb.store.freeze(db)?)
+    .Some(minidb.store.freeze(db, reader)?)
 }
 
 fn Databases.follow_drop(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
@@ -355,7 +360,6 @@ fn Databases.upgrade(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails { s
 
 /// Keeps the alerts as things are. Call it from time to time.
 pub fn Databases.look_after(d: Databases) needs { std.sys.Fs, std.sys.Clock } {
-    d.status.alert("backup", .Some("there is no copy outside this machine, and this version cannot make one"))
     d.status.alert("write", if d.log.is_broken() { .Some("the log could not be written; nothing can change until the server starts again") } else { .None })
     let (size, _) = d.log.size()
     d.status.alert("log", if size > LONG { .Some("it has ${size / 1_048_576} MB, because these databases could not be saved: ${std.text.join(d.log.unsaved(), ", ")}") } else { .None })
@@ -495,14 +499,27 @@ pub fn Databases.tidy(d: Databases) needs { std.sys.Fs } fails { std.sys.IoError
     // Another client may have done it meanwhile.
     if !d.log.is_long() { return }
     d.log.shortened()
+    d.save_open()
+}
+
+/// Brings up to date the files of the databases that are open.
+pub fn Databases.save(d: Databases) needs { std.sys.Fs } {
+    let ticket = d.saving.enter()
+    defer d.saving.leave(ticket)
+    d.save_open()
+}
+
+fn Databases.save_open(d: Databases) needs { std.sys.Fs } {
     for name in d.log.unsaved() {
         let place = d.registry.with { mut r => r.stay(name) }
         if place is .Some(p) {
             defer d.leave(p)
-            let db = d.handle(p)?
-            defer minidb.store.close(move db)
-            // What is wrong with another database does not concern this client.
-            try { minidb.store.checkpoint(mut db)? } catch { _ => {} }
+            // What is wrong with one does not concern the others, nor who called.
+            try {
+                let db = d.handle(p)?
+                defer minidb.store.close(move db)
+                minidb.store.checkpoint(mut db)?
+            } catch { _ => {} }
         }
     }
 }
@@ -544,8 +561,8 @@ pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, nam
     only_from_main(p)?
     if !is_name(name) { fail Refused { code: "42602", msg: "a database name has up to 63 letters, digits or _, and does not begin with a digit" } }
     // The file is only on this machine, so its pages go through the log.
-    let goes = from is .Some(_) && d.shared.load(.Acquire)
-    if goes && !d.all_load.load(.Acquire) { fail Refused { code: "0A000", msg: "a database can only begin as a copy of a file while every node is connected and up to date" } }
+    let goes = from is .Some(_) && (d.shared.load(.Acquire) || d.backed.load(.Acquire))
+    if goes && d.shared.load(.Acquire) && !d.all_load.load(.Acquire) { fail Refused { code: "0A000", msg: "a database can only begin as a copy of a file while every node is connected and up to date" } }
     let ticket = d.admin.enter()
     defer d.admin.leave(ticket)
     let taken = name == MAIN || d.registry.with { mut r => r.known.contains(name) }

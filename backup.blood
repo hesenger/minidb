@@ -1,0 +1,578 @@
+/// The backups: a copy of every database, and the log since then, in a place outside this machine.
+///
+/// A history is the log without a hole, with its full backups, and nobody else's. Its files are
+///
+///     HISTORY/data/FROM/DATABASE-PART-SUM     the pages of a data file, 8 MB at a time
+///     HISTORY/full/FROM-TO-SUM                what a full backup has, written after all of it
+///     HISTORY/log/FIRST-LAST-BEFORE-AFTER     entries of the log, and the marks at both ends
+///
+/// A full backup has each data file as it was at one of its checkpoints, as a copy for another node
+/// does. With the log from entry FROM on, it can become any moment from TO on.
+///
+/// Before writing, a server looks at what came after its last piece of the log. When it is of another
+/// server with the same log, it goes on from there. When it is not what this one has, or cannot be
+/// compared, this one begins a new history and leaves the other as it is. So a history never has two
+/// pasts, except for what two servers wrote at the same moment, and there the marks tell them apart.
+///
+/// What a person asked for is in `backup.txt` in the folder of the server, with the key, so only its
+/// owner can read it. `backup-state-N.txt` is where each place is; without it the server finds out.
+namespace minidb.backup
+
+const FORMAT: u64 = 1
+/// Pages in each file of a full backup, and bytes of the log in each piece, unless one entry has more.
+const PART: u64 = 8 * 1_048_576
+const PIECE: u64 = 16 * 1_048_576
+/// How long until the log goes again, in seconds, when there is less than a piece of it.
+const EVERY: u64 = 60
+/// When there is a new full backup: after so many milliseconds, or when the log since the last one is
+/// larger than the databases and than this.
+const WEEK: u64 = 7 * 86_400_000
+const ENOUGH: u64 = 64 * 1_048_576
+/// What the log keeps for backups that are late, in megabytes, in a server without a cluster.
+const KEEP: u64 = 10_240
+/// After an error the next try comes after so many milliseconds, and then twice as many.
+const PAUSE: u64 = 1000
+const PAUSE_MOST: u64 = 60_000
+/// How many histories are looked at to find the one of this server.
+const LOOKS: u64 = 5
+const DIGITS: u64 = 20
+
+fn clock() -> u64 { minidb.databases.clock() }
+
+/// What `backup.txt` says.
+pub struct Config { pub key: str, stored: bool, every: u64, keep: u64, pub places: Vec<str> }
+
+fn file_of(folder: str) -> str { "$folder/backup.txt" }
+
+fn read_config(text: str) -> Option<Config> {
+    let c = Config { key: "", stored: false, every: EVERY, keep: KEEP, places: [] }
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let at = line.find(" ") catch { _ => return .None }
+        let rest = line[at + 1..line.len()].clone()
+        let n = std.num.parse_u64(rest) catch { _ => 0 }
+        match line[0..at] {
+            "format" => if n == 0 || n > FORMAT { return .None }
+            "key" => c.key = move rest
+            "stored" => c.stored = rest == "yes"
+            "every" => c.every = n
+            "keep" => c.keep = n
+            "to" => c.places.push(move rest)
+            _ => return .None
+        }
+    }
+    if minidb.seal.key_of(c.key) is .None || c.places.len() > minidb.vault.MOST { return .None }
+    .Some(c)
+}
+
+fn load(folder: str) -> Option<Config> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if !std.sys.Fs.exists(file_of(folder))? { return .None }
+    .Some(read_config(std.bytes.Bytes.from_vec(std.sys.Fs.read(file_of(folder))?).to_str() ?? "?") ?? fail minidb.store.Error.Sql("${file_of(folder)} makes no sense to this version"))
+}
+
+fn Config.save(c: Config, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "format $FORMAT\nkey ${c.key}\nstored ${if c.stored { "yes" } else { "no" }}\nevery ${c.every}\nkeep ${c.keep}\n"
+    for p in c.places { text.push("to $p\n") }
+    minidb.cluster.write_private(folder, file_of(folder), text)?
+}
+
+/// Turns the backups of a folder on, to these places and no others, or off. `given` is a key that
+/// exists already, or empty. Answers what to tell the person.
+pub fn turn_on(folder: str, wanted: Vec<str>, given: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, minidb.store.Error } {
+    if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) { fail .Sql("$folder is a file, and minidb serves a folder") }
+    let known = load(folder)?
+    if !given.is_empty() && minidb.seal.key_of(given) is .None { fail .Sql("the key of the backups has 64 hexadecimal digits") }
+    if wanted.len() == 1 && wanted[0] == "off" {
+        let .Some(c) = known else { return "there were no backups" }
+        c.places = []
+        c.save(folder)?
+        return "No more backups are made from now on. What is there stays, and the key is still in ${file_of(folder)}."
+    }
+    if wanted.len() > minidb.vault.MOST { fail .Sql("backups go to ${minidb.vault.MOST} places at most") }
+    std.sys.Fs.make_dir_all(folder)?
+    let places: Vec<str> = []
+    for w in wanted {
+        let path = std.sys.Fs.resolve(w)?
+        let inside = std.sys.Fs.resolve(folder)?
+        if path == inside || path.starts_with("${inside}/") { fail .Sql("$path is inside the folder of the databases") }
+        if places.contains(path) { fail .Sql("$path is there twice") }
+        minidb.vault.prepare(path)?
+        places.push(move path)
+    }
+    let is_new = known is .None && given.is_empty()
+    let c = known ?? Config { key: "", stored: false, every: EVERY, keep: KEEP, places: [] }
+    if is_new { c.key = std.text.to_hex(std.sys.Random.bytes(32) catch { _ => fail minidb.store.Error.Sql("this machine gives no random numbers") }) }
+    if !given.is_empty() { c.key = std.text.ascii_lower_str(given.trim()); c.stored = true }
+    c.places = places.clone()
+    c.save(folder)?
+    let out = "Backups go to ${std.text.join(places, " and ")} from now on, also if the server is already running. See them in sys_backups."
+    if is_new { out.push("\n\nThis is the key of the backups, shown only this once:\n\n    ${c.key}\n\nWITHOUT IT NO BACKUP CAN BE RESTORED, by anyone. It is not in the backups. Store it now in a place\nthat is not this machine, such as a password manager. Then say so, and the alert ends:\n\n    minidb $folder --key-stored") }
+    out
+}
+
+/// A person says that the key is in another place.
+pub fn key_stored(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let .Some(c) = load(folder)? else { fail .Sql("$folder has no backups") }
+    c.stored = true
+    c.save(folder)?
+    "Good. To try it, restore into an empty folder."
+}
+
+/// Lets the databases know that there are backups, before any client comes.
+pub fn prepare(folder: str, dbs: minidb.databases.Databases) needs { std.sys.Fs } {
+    let c = load(folder) catch { _ => return }
+    dbs.back_up(if c is .Some(x) { !x.places.is_empty() } else { false })
+}
+
+fn digits(n: u64) -> str { let d = "$n"; "${"0".repeat(DIGITS - d.len())}$d" }
+
+/// A piece of the log, as its name says it: what comes before, and its last entry.
+pub struct Piece { pub before: minidb.seal.Spot, pub end: minidb.seal.Spot }
+
+pub fn Piece.name(p: Piece) -> str { "${digits(p.before.lsn + 1)}-${digits(p.end.lsn)}-${minidb.seal.hex(p.before.mark)}-${minidb.seal.hex(p.end.mark)}" }
+
+fn number(text: str) -> u64 { std.num.parse_u64(text) catch { _ => 0 } }
+
+pub fn piece_of(name: str) -> Option<Piece> {
+    let w = name.split("-")
+    if w.len() != 4 { return .None }
+    let .Some(before) = minidb.seal.mark_of(w[2]) else { return .None }
+    let .Some(end) = minidb.seal.mark_of(w[3]) else { return .None }
+    if number(w[0]) == 0 || number(w[1]) < number(w[0]) { return .None }
+    .Some(Piece { before: minidb.seal.Spot { lsn: number(w[0]) - 1, mark: before }, end: minidb.seal.Spot { lsn: number(w[1]), mark: end } })
+}
+
+/// A data file in a full backup.
+pub struct Table { pub name: str, pub lsn: u64, pub pages: u64, pub parts: Vec<str> }
+
+/// What a full backup has. `at` is the time of the entry `to`, and `made` the time when it was done.
+pub struct Full { pub name: str, pub from: u64, pub to: minidb.seal.Spot, pub at: u64, pub made: u64, pub databases: Vec<Table> }
+
+fn Full.text(f: Full) -> str {
+    let out = "minidb full backup 1\nprogram ${minidb.status.VERSION}\nfrom ${f.from}\nto ${f.to.lsn} ${minidb.seal.hex(f.to.mark)}\nat ${f.at}\nmade ${f.made}\n"
+    for d in f.databases {
+        out.push("database ${d.name} ${d.lsn} ${d.pages}\n")
+        for p in d.parts { out.push("part $p\n") }
+    }
+    out.push("end\n")
+    out
+}
+
+/// The name of a part of a data file, in the folder of its full backup.
+pub fn part_name(database: str, i: u64, sum: str) -> str { let d = "$i"; "$database-${"0".repeat(8 - std.num.min(8, d.len()))}$d-$sum" }
+
+pub fn read_full(name: str, text: str) -> Option<Full> {
+    let lines = text.split("\n")
+    if lines[0] != "minidb full backup 1" || lines.len() < 3 || lines[lines.len() - 2] != "end" { return .None }
+    let f = Full { name: name.clone(), from: 0, to: minidb.seal.Spot { lsn: 0, mark: [0; 16] }, at: 0, made: 0, databases: [] }
+    for i in 1..lines.len() - 2 {
+        let w = lines[i].split(" ")
+        match w[0] {
+            "program" => {}
+            "from" => f.from = number(w[1])
+            "to" => { if w.len() != 3 { return .None }; f.to = minidb.seal.Spot { lsn: number(w[1]), mark: minidb.seal.mark_of(w[2]) ?? return .None } }
+            "at" => f.at = number(w[1])
+            "made" => f.made = number(w[1])
+            "database" => { if w.len() != 4 || !minidb.databases.is_name(w[1]) { return .None }; f.databases.push(Table { name: w[1].clone(), lsn: number(w[2]), pages: number(w[3]), parts: [] }) }
+            "part" => { if f.databases.is_empty() { return .None }; f.databases[f.databases.len() - 1].parts.push(w[1].clone()) }
+            _ => return .None
+        }
+    }
+    if f.from == 0 || f.to.lsn < f.from || f.databases.is_empty() { return .None }
+    .Some(f)
+}
+
+/// Reads a full backup, which has to be as it was written.
+pub fn get_full(place: minidb.vault.Place, key: minidb.seal.Key, history: str, name: str) -> Full needs { std.sys.Fs } fails { minidb.vault.Error } {
+    let path = "$history/full/$name"
+    let .Some(sealed) = place.get(path)? else { fail minidb.vault.Error.Damaged("$path is missing") }
+    let .Some(plain) = key.open(path, sealed.view_of()) else { fail minidb.vault.Error.Damaged("$path is damaged") }
+    read_full(name, plain.to_str() ?? "") ?? fail minidb.vault.Error.Damaged("$path is of a version that this one does not know")
+}
+
+/// The histories made with a key, newest first.
+pub fn histories(place: minidb.vault.Place, key: minidb.seal.Key) -> Vec<str> needs { std.sys.Fs } fails { minidb.vault.Error } {
+    let out = place.folders("")?
+    out.retain { h => h.ends_with("-${key.id}") }
+    out.reverse()
+    out
+}
+
+/// The work for one place.
+struct Work {
+    folder: str
+    i: u64
+    text: str
+    place: minidb.vault.Place
+    key: minidb.seal.Key
+    /// Whether the history was found or begun since the server started.
+    ready: bool
+    /// Empty when there is none.
+    history: str
+    /// The first entry that the history has for sure.
+    begins: u64
+    /// The last piece of the log, if there is one, and where the backup is.
+    piece: Option<Piece>
+    at: minidb.seal.Spot
+    /// The time of the last entry there.
+    at_time: u64
+    /// The first entry that the full backup being made needs, or 0.
+    filling: u64
+    full: Option<Full>
+    /// Bytes of the log since the last full one.
+    logged: u64
+    /// How much was ever written to the log here, when it was last sent.
+    grown: u64
+    /// When it last went well, and the wait until the next try.
+    went: u64
+    pause: u64
+    problem: str
+}
+
+fn state_file(w: Work) -> str { "${w.folder}/backup-state-${w.i}.txt" }
+
+fn Work.save(w: Work) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last = if w.piece is .Some(p) { p.name() } else { "none" }
+    minidb.cluster.write_private(w.folder, state_file(w), "to ${w.text}\nhistory ${w.history}\nbegins ${w.begins}\npiece $last\nat ${w.at.lsn} ${minidb.seal.hex(w.at.mark)} ${w.at_time}\nfilling ${w.filling}\n")?
+}
+
+/// Goes on from where this server was, if it was there.
+fn Work.load(mut w: Work) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(state_file(w))? { return }
+    let lines = (std.bytes.Bytes.from_vec(std.sys.Fs.read(state_file(w))?).to_str() ?? "").split("\n")
+    if lines.len() < 6 || lines[0] != "to ${w.text}" { return }
+    let history = lines[1].split(" ")
+    let at = lines[4].split(" ")
+    if history.len() != 2 || at.len() != 4 || !history[1].ends_with("-${w.key.id}") { return }
+    w.at = minidb.seal.Spot { lsn: number(at[1]), mark: minidb.seal.mark_of(at[2]) ?? return }
+    w.at_time = number(at[3])
+    w.begins = number(lines[2].split(" ")[1])
+    w.piece = piece_of(lines[3].split(" ")[1])
+    w.filling = number(lines[5].split(" ")[1])
+    w.history = history[1].clone()
+}
+
+/// The marks of the log of this server after some entries, going on from `from`. Nothing for the ones
+/// it does not have.
+fn marks(log: minidb.wal.Log, key: minidb.seal.Key, from: minidb.seal.Spot, wanted: Vec<u64>) -> Map<u64, [u8; 16]> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let out: Map<u64, [u8; 16]> = Map.new()
+    let last: u64 = 0
+    for n in wanted { last = std.num.max(last, n) }
+    if log.first() > from.lsn + 1 || last > log.confirmed() { return out }
+    if wanted.contains(from.lsn) { out.insert(from.lsn, from.mark) }
+    let feed = minidb.wal.feed_from(from.lsn + 1)
+    let mark = from.mark
+    while feed.next <= last {
+        let .Some(batch) = log.read(mut feed, true)? else { break }
+        let at: u64 = 0
+        while minidb.wal.record_at(batch.bytes.view_of(), at) is .Some(r) {
+            mark = key.next(mark, batch.bytes.view_range(at, r.next))
+            if wanted.contains(r.lsn) { out.insert(r.lsn, mark) }
+            at = r.next
+        }
+    }
+    out
+}
+
+/// Whether the log of this server says the same as these pieces, going on from `from`.
+fn says_the_same(log: minidb.wal.Log, key: minidb.seal.Key, from: minidb.seal.Spot, pieces: Vec<Piece>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let wanted: Vec<u64> = []
+    for p in pieces { wanted.push(p.before.lsn); wanted.push(p.end.lsn) }
+    let mine = marks(log, key, from, wanted)?
+    for p in pieces { for s in [p.before, p.end] { if mine.lookup(s.lsn) != .Some(s.mark) { return false } } }
+    true
+}
+
+/// Finds the history of this server, or nothing when there is none that is surely its own.
+fn Work.find(mut w: Work, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    if w.history.is_empty() {
+        let all = histories(w.place, w.key)?
+        for i in 0..std.num.min(all.len(), LOOKS) {
+            let last: Option<Piece> = .None
+            for f in w.place.list("${all[i]}/log", "")? {
+                let .Some(p) = piece_of(f.name) else { continue }
+                if last is .Some(x) { if x.end.lsn > p.end.lsn { continue } }
+                last = .Some(move p)
+            }
+            let .Some(p) = last else { continue }
+            if !says_the_same(dbs.log, w.key, p.before, [p.clone()])? { continue }
+            w.history = all[i].clone()
+            w.begins = p.before.lsn + 1
+            w.at = p.end
+            w.at_time = dbs.log.time_of(p.end.lsn)?
+            w.piece = .Some(move p)
+            dbs.status.note("backup", "${w.text}: goes on with ${w.history}, after entry ${w.at.lsn}")
+            break
+        }
+    }
+    if w.history.is_empty() { return }
+    w.full = .None
+    for f in w.place.list("${w.history}/full", "")? {
+        // One that cannot be read does not count.
+        let full = get_full(w.place, w.key, w.history, f.name) catch { minidb.vault.Error.Damaged(_) => continue, e => fail e }
+        w.full = .Some(move full)
+    }
+    w.logged = 0
+    if w.full is .Some(full) { for f in w.place.list("${w.history}/log", digits(full.to.lsn + 1))? { w.logged += f.size } }
+}
+
+/// Begins a history: nothing of the others is touched.
+fn Work.begin(mut w: Work, dbs: minidb.databases.Databases, why: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    let random = std.sys.Random.bytes(4) catch { _ => fail minidb.store.Error.Sql("this machine gives no random numbers") }
+    let now = minidb.status.moment(minidb.databases.wall())[0..19].clone()
+    let name = "${now.replace(":", "").replace("-", "")}-${std.text.to_hex(random)}-${w.key.id}"
+    dbs.save()
+    w.filling = dbs.log.start_of_copy()?
+    w.begins = w.filling
+    w.at = minidb.seal.Spot { lsn: w.filling - 1, mark: w.key.first(name) }
+    w.at_time = 0
+    w.piece = .None
+    w.full = .None
+    w.logged = 0
+    w.history = move name
+    dbs.log.backed_up(w.i, w.at.lsn)
+    w.save()?
+    dbs.status.note("backup history", "${w.text}: ${w.history} begins at entry ${w.begins}, $why")
+}
+
+/// Looks at what others wrote after the last piece of this server. Answers why the history cannot go
+/// on, or nothing.
+fn Work.look(mut w: Work, dbs: minidb.databases.Databases) -> str needs { std.sys.Fs } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    if dbs.log.first() > w.at.lsn + 1 { return "because the log does not have entries ${w.at.lsn + 1} to ${dbs.log.first() - 1} any more, which the backup lacks" }
+    if w.at.lsn > dbs.log.confirmed() { return "because the one before has entries up to ${w.at.lsn}, and this server only up to ${dbs.log.confirmed()}" }
+    let .Some(mine) = w.piece.clone() else { return "" }
+    let others: Vec<Piece> = []
+    let is_there = false
+    for f in w.place.list("${w.history}/log", digits(mine.before.lsn + 1))? {
+        let .Some(p) = piece_of(f.name) else { continue }
+        if p.name() == mine.name() { is_there = true } else { others.push(move p) }
+    }
+    if !is_there { return "because the last piece of the one before is gone" }
+    if others.is_empty() { return "" }
+    if !says_the_same(dbs.log, w.key, mine.before, others)? { return "because another server wrote in the one before what this one does not have" }
+    for p in others { if p.end.lsn > w.at.lsn { w.at = p.end; w.at_time = dbs.log.time_of(p.end.lsn)?; w.piece = .Some(p.clone()) } }
+    dbs.log.backed_up(w.i, w.at.lsn)
+    w.save()?
+    ""
+}
+
+fn Work.put(w: Work, name: str, plain: [u8]) needs { std.sys.Fs } fails { minidb.vault.Error } { w.place.put(name, w.key.close(name, plain).view_of())? }
+
+/// Sends the confirmed log up to entry `to`, and maybe some more.
+fn Work.send_log(mut w: Work, dbs: minidb.databases.Databases, to: u64) needs { std.sys.Fs } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    let feed = minidb.wal.feed_from(w.at.lsn + 1)
+    w.grown = dbs.log.grown()
+    while feed.next <= to {
+        let bytes = std.bytes.Bytes.new()
+        let end = w.at
+        let time = w.at_time
+        while bytes.len() < PIECE {
+            let .Some(batch) = dbs.log.read(mut feed, true)? else { break }
+            let at: u64 = 0
+            while minidb.wal.record_at(batch.bytes.view_of(), at) is .Some(r) {
+                end = minidb.seal.Spot { lsn: r.lsn, mark: w.key.next(end.mark, batch.bytes.view_range(at, r.next)) }
+                time = r.time
+                at = r.next
+            }
+            bytes.push_bytes(batch.bytes.view_of())
+        }
+        if bytes.is_empty() { return }
+        let p = Piece { before: w.at, end }
+        w.put("${w.history}/log/${p.name()}", bytes.view_of())?
+        w.at = end
+        w.at_time = time
+        w.piece = .Some(move p)
+        w.logged += bytes.len()
+        w.save()?
+        dbs.log.backed_up(w.i, end.lsn)
+        dbs.log.trim()?
+    }
+}
+
+/// Whether there is enough to send, or it waited enough.
+fn Work.is_log_due(w: Work, dbs: minidb.databases.Databases, every: u64) -> bool {
+    let has = dbs.log.confirmed()
+    has > w.at.lsn && (clock() >= w.went + every * 1000 || dbs.log.grown() >= w.grown + PIECE)
+}
+
+fn Work.is_full_due(w: Work, dbs: minidb.databases.Databases) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(f) = w.full else { return true }
+    if w.filling > 0 { return true }
+    let now = minidb.databases.wall()
+    if now > f.made + WEEK { return true }
+    if w.logged < ENOUGH { return false }
+    let size: u64 = 0
+    for name in dbs.names() { size += dbs.size_of(name) }
+    w.logged > size
+}
+
+/// Copies every database while the server works. One that stopped goes on with the files that are
+/// there already and would be the same.
+fn Work.fill(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    let reader = minidb.shelf.BACKUP + w.i
+    defer dbs.log.shelf.end(reader)
+    let began = clock()
+    if w.filling == 0 {
+        // So that it needs little of the log of before.
+        dbs.save()
+        w.filling = dbs.log.start_of_copy()?
+        if w.filling < w.begins { let first = w.filling; w.filling = 0; fail .Corrupt("the databases still need entry $first of the log, from before the history began; see sys_alerts") }
+        w.save()?
+    }
+    let folder = "${w.history}/data/${digits(w.filling)}"
+    let there: Map<str, bool> = Map.new()
+    for f in w.place.list(folder, "")? { there.insert(f.name.clone(), true) }
+    let databases: Vec<Table> = []
+    let size: u64 = 0
+    let pace = minidb.shelf.pace(dbs.log)
+    for name in dbs.names() {
+        let frozen = dbs.freeze(name, reader) catch { minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
+        match move frozen {
+            // It was dropped meanwhile, and the log says so.
+            .None => continue
+            .Some(data) => {
+                defer std.sys.Fs.close_quiet(move data)
+                let d = Table { name: name.clone(), lsn: 0, pages: 0, parts: [] }
+                while true {
+                    let part = std.bytes.Bytes.with_capacity(PART)
+                    while part.len() < PART {
+                        let some = dbs.log.shelf.read(reader, data) catch { minidb.store.Error.Corrupt(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
+                        if some.is_empty() { break }
+                        part.push_bytes(some.view_of())
+                        pace.yield(dbs.log)
+                    }
+                    if part.is_empty() { break }
+                    if d.pages == 0 { d.lsn = minidb.store.lsn_of(part.view_of()) }
+                    d.pages += part.len() / minidb.page.SIZE
+                    size += part.len()
+                    let sum = minidb.seal.hex(w.key.sum(part.view_of()))
+                    let file = part_name(name, d.parts.len(), sum)
+                    d.parts.push(move sum)
+                    if !there.contains(file) { w.put("$folder/$file", part.view_of())? }
+                    pace.yield(dbs.log)
+                    // The log does not wait for a copy that takes long.
+                    if w.is_log_due(dbs, every) { w.send_log(dbs, dbs.log.confirmed())?; w.went = clock() }
+                }
+                databases.push(move d)
+            }
+        }
+    }
+    // Each file is of an entry confirmed by now. Before the full one counts, the log up to there is there.
+    w.send_log(dbs, dbs.log.confirmed())?
+    let f = Full { name: "", from: w.filling, to: w.at, at: w.at_time, made: minidb.databases.wall(), databases: move databases }
+    let text = f.text()
+    f.name = "${digits(f.from)}-${digits(f.to.lsn)}-${minidb.seal.hex(w.key.sum(std.bytes.of_str(text).view_of()))}"
+    w.put("${w.history}/full/${f.name}", std.bytes.of_str(text).view_of())?
+    dbs.status.note("full backup", "${w.text}: ${f.databases.len()} databases, ${size / 1_048_576} MB, in ${w.history} from entry ${f.from} to ${f.to.lsn}, in ${(clock() - began) / 1000} s")
+    w.full = .Some(move f)
+    w.filling = 0
+    w.logged = 0
+    w.save()?
+}
+
+/// Does what there is to do now.
+fn Work.turn(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    w.place.check()?
+    if !w.ready {
+        w.find(dbs)?
+        if w.history.is_empty() { w.begin(dbs, "because there was none of this server")? }
+        w.ready = true
+        w.went = 0
+    }
+    if w.is_log_due(dbs, every) || clock() >= w.went + every * 1000 {
+        let why = w.look(dbs)?
+        if !why.is_empty() { w.begin(dbs, why)? }
+        w.send_log(dbs, dbs.log.confirmed())?
+        w.went = clock()
+    }
+    if w.is_full_due(dbs) { w.fill(dbs, every)? }
+}
+
+fn Work.tell(w: Work, dbs: minidb.databases.Databases) {
+    let full: minidb.row.Value = if w.full is .Some(f) { .Text(minidb.status.moment(f.made)) } else { .Null }
+    let at: minidb.row.Value = if w.at_time == 0 { .Null } else { .Text(minidb.status.moment(w.at_time)) }
+    let problem: minidb.row.Value = if w.problem.is_empty() { .Null } else { .Text(w.problem.clone()) }
+    let has = dbs.log.confirmed()
+    dbs.status.set_backup(w.i, [.Text(w.text.clone()), if w.history.is_empty() { .Null } else { .Text(w.history.clone()) }, full, .Int(w.at.lsn.to_i64()), at, .Int((has - std.num.min(has, w.at.lsn)).to_i64()), .Null, problem])
+}
+
+/// The work for place `i`, until the process ends.
+pub fn work(folder: str, i: u64, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    // Nothing, or the one.
+    let now: Vec<Work> = []
+    while true {
+        std.tasks.sleep(std.time.millis(200)) catch { _ => return }
+        let problem = ""
+        let config: Option<Config> = load(folder) catch { minidb.store.Error.Sql(m) => { problem = move m; .None }, _ => { problem = "backup.txt cannot be read"; .None } }
+        if i == 0 { look_after(dbs, config, problem) }
+        if !problem.is_empty() { continue }
+        let c = config ?? Config { key: "", stored: false, every: EVERY, keep: KEEP, places: [] }
+        let text = if i < c.places.len() { c.places[i].clone() } else { "" }
+        if !now.is_empty() {
+            let was = now[0].text.clone()
+            if was != text || minidb.seal.key_of(c.key) is .Some(k) && k.id != now[0].key.id {
+                dbs.status.alert(alert_of(was), .None)
+                dbs.status.alert("${alert_of(was)} disk", .None)
+                dbs.status.set_backup(i, [])
+                dbs.log.backed_up(i, std.u64.MAX)
+                now.clear()
+            }
+        }
+        if text.is_empty() { continue }
+        if now.is_empty() { if start(folder, i, text, c.key, dbs) is .Some(w) { now.push(w.clone()) } else { continue } }
+        // Without a cluster nothing else says how much to keep.
+        if !dbs.is_shared() { dbs.log.keep(c.keep * 1_048_576) }
+        if dbs.are_ready() && (now[0].pause == 0 || clock() >= now[0].went + now[0].pause) { now[0].try_turn(dbs, c.every) }
+        now[0].tell(dbs)
+    }
+}
+
+fn alert_of(place: str) -> str { "backup to $place" }
+
+fn start(folder: str, i: u64, text: str, key: str, dbs: minidb.databases.Databases) -> Option<Work> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(place) = minidb.vault.place_of(text) else { return .None }
+    let .Some(k) = minidb.seal.key_of(key) else { return .None }
+    let w = Work {
+        folder: folder.clone(), i, text: text.clone(), place: move place, key: move k, ready: false, history: "", begins: 0, piece: .None, at: minidb.seal.Spot { lsn: 0, mark: [0; 16] }, at_time: 0, filling: 0,
+        full: .None, logged: 0, grown: 0, went: 0, pause: 0, problem: "",
+    }
+    w.load() catch { _ => {} }
+    // What it may lack stays, before anything is known.
+    dbs.log.backed_up(i, w.at.lsn)
+    dbs.status.alert("${alert_of(text)} disk", if is_same_disk(folder, w.place) { .Some("it is on the same disk as the databases, and is lost with it") } else { .None })
+    .Some(move w)
+}
+
+fn is_same_disk(folder: str, place: minidb.vault.Place) -> bool needs { std.sys.Fs } {
+    let .Folder(path) = place
+    try { std.sys.Fs.stat(path)?.dev == std.sys.Fs.stat(folder)?.dev } catch { _ => false }
+}
+
+fn Work.try_turn(mut w: Work, dbs: minidb.databases.Databases, every: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    w.problem = try { w.turn(dbs, every)?; "" } catch {
+        minidb.vault.Error.Away(m) | minidb.vault.Error.Damaged(m) => move m
+        std.sys.IoError { path, kind } => "$path: $kind"
+        minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => move m
+        _ => "the log of the server cannot be read"
+    }
+    if w.problem.is_empty() {
+        w.pause = 0
+        dbs.status.alert(alert_of(w.text), .None)
+        return
+    }
+    // What the place has may not be what was thought.
+    w.ready = false
+    // One failure that passes is nothing to worry about.
+    if w.pause > 0 { dbs.status.alert(alert_of(w.text), .Some("${w.problem}; it lacks what happened after entry ${w.at.lsn}")) }
+    w.pause = std.num.min(std.num.max(w.pause * 2, PAUSE), PAUSE_MOST)
+    w.went = clock()
+}
+
+/// The alerts that are not about one place.
+fn look_after(dbs: minidb.databases.Databases, config: Option<Config>, problem: str) needs { std.sys.Fs, std.sys.Clock } {
+    let places: u64 = if config is .Some(c) { c.places.len() } else { 0 }
+    dbs.back_up(places > 0)
+    dbs.status.alert("backup", if !problem.is_empty() { .Some(problem.clone()) } else if places == 0 { .Some("there is no copy outside this machine; to have one: minidb FOLDER --backup PLACE") } else { .None })
+    let stored = if config is .Some(c) { c.stored } else { true }
+    dbs.status.alert("backup key", if places > 0 && !stored { .Some("nobody said yet that the key of the backups is stored outside this machine, and without it they cannot be restored; say so with: minidb FOLDER --key-stored") } else { .None })
+}

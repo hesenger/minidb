@@ -410,17 +410,18 @@ fn look_after(dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock
     }
 }
 
-/// The work between nodes, each part in its own thread until the process ends.
-const PARTS: u64 = 5
+/// The work between nodes and for the backups, each part in its own thread until the process ends.
+const PARTS: u64 = 5 + minidb.vault.MOST
 
-fn work(part: u64, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases)
+fn work(part: u64, folder: str, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } {
     match part {
         0 => cluster.watch(dbs)
         1 => cluster.serve(dbs)
         2 => cluster.follow(dbs)
         3 => cluster.consult(dbs)
-        _ => cluster.repeat(dbs)
+        4 => cluster.repeat(dbs)
+        n => minidb.backup.work(folder, n - 5, dbs)
     }
 }
 
@@ -469,6 +470,7 @@ pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) n
     let role = cluster.role()
     let dbs = open(folder, memory, role)?
     defer dbs.close()
+    minidb.backup.prepare(folder, dbs)
     if role == .Alone { dbs.ready()? } else { cluster.start(dbs)? }
     let listener = listen(port)?
     let clients = std.sync.Atomic.new(0u64)
@@ -478,7 +480,7 @@ pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) n
     if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
     // Two groups, because one cannot have this many threads.
     std.tasks.for_n_unordered(2, 2) { group =>
-        if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, cluster, dbs) } } else {
+        if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, folder, cluster, dbs) } } else {
             std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else { receive_clients(listener, cluster, dbs, clients) } }
         }
     }

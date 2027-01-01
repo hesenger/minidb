@@ -23,7 +23,7 @@ Two machines, each with the application and minidb, and a tiny arbiter outside b
 
 With one node left there is one copy, until the other is back.
 
-A cluster is not a backup. The plan for those is in [BACKUP.md](BACKUP.md), and comes after step 9.
+A cluster is not a backup. Those are in [BACKUP.md](BACKUP.md).
 
 A server without a cluster needs no arbiter and no configuration, and runs the same code as a cluster of one.
 
@@ -57,7 +57,7 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 ## Knowing what happened, and what is missing
 
 - **`sys_events`**: each node writes every decision to a file of its own, limited in size: time, node, epoch, what, and why. Changes of leader and of `in_sync`, swaps in the arbiter and their answers, nodes that join or are refused, copies, updates of format, backups and restores. Never a secret. The timeline of the lab reads it.
-- **`sys_alerts`**: what is wrong or missing now. Each also goes to the error output when it appears and when it ends. At least: a cluster without an arbiter, a node out of `in_sync`, only one copy, the log near its limit, no backup outside, a backup that fails or is late. None of them stops the server, and a server alone also says that it has no backup. Until there are backups, it says that this version cannot make them.
+- **`sys_alerts`**: what is wrong or missing now. Each also goes to the error output when it appears and when it ends. At least: a cluster without an arbiter, a node out of `in_sync`, only one copy, the log near its limit, no backup outside, a backup that fails or is late. None of them stops the server, and a server alone also says that it has no backup.
 
 ## Choices made
 

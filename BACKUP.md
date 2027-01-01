@@ -1,6 +1,6 @@
 # Backup
 
-The plan for backups, to a folder or to S3 and what speaks like it, such as R2. Nothing here works until its step is checked. It comes after step 9 of [CLUSTER.md](CLUSTER.md), whose copy of the databases it uses.
+Backups, to a folder or to S3 and what speaks like it, such as R2: the plan, the choices made, and how far it is. Nothing here works until its step is checked. It reads the databases the same way as the copy for a new node, of step 9 of [CLUSTER.md](CLUSTER.md).
 
 ## Goal
 
@@ -20,14 +20,14 @@ Both destinations can be given at once.
 ## What is kept
 
 ```text
-HISTORY/full/INDEX/DATABASE.db    every database as of a checkpoint
-HISTORY/full/INDEX/manifest       sizes, checksums, index of each database, version; written last
-HISTORY/log/FIRST-LAST            the log in between, in order
+HISTORY/data/FROM/DATABASE-PART-SUM      the pages of each database, 8 MB at a time
+HISTORY/full/FROM-TO-SUM                 what a full backup has; written last
+HISTORY/log/FIRST-LAST-BEFORE-AFTER      the log, in order, 16 MB at most in each piece
 ```
 
-- **Full**: once a week, and when the log has grown more than the databases. It is the same copy a joining node gets, taken while the server works. Without its manifest it does not count.
+- **Full**: once a week, and when the log since the last one is larger than the databases, and than 64 MB. It is the same copy a joining node gets, taken while the server works. Without its file in `full/` it does not count.
 - **Log**: what was committed since the last time, every minute, or sooner with 16 MB. Only commits that are confirmed, so never one that a new leader drops.
-- **Names say the contents** and are never written twice. Two nodes that do the same backup at once do no harm.
+- **Names say the contents** and are never written twice with others. Two nodes that do the same backup at once do no harm.
 - **Encrypted** before leaving the machine, with a key that is not kept with the backup. Without the key there is no restore, so it has to be stored somewhere else too.
 
 ## Who does it
@@ -56,9 +56,24 @@ Only minidb removes, and never the last full backup that passed `--verify`, nor 
 
 The credential of the servers should not be able to delete or replace, or the bucket should lock objects for some days. Then whoever breaks into a server cannot destroy the backups.
 
+## Choices made
+
+- **Turning it on** is a command that ends, like `--token`: `minidb data --backup PLACE`. It leaves `backup.txt` in the folder, which only its owner can read, and the server notices, running or not. It says all the places there are from then on, two at most, and `--backup off` ends the backups. `every` and `keep` in that file are how many seconds the log waits, and how many megabytes of it stay for a place that is away, in a server without a cluster.
+- **The key** is made by the first `--backup` and shown there, once. The server only keeps it in `backup.txt`. `MINIDB_BACKUP_KEY`, or a file with `--key-file`, gives one that exists. An alert stays until a person says that it is stored in another place, with `--key-stored`. The last part of the name of each history tells which key it is of, without saying anything about the key.
+- **How a file is sealed.** AES-256-GCM, with a key for each file that comes from the key of the backups and the whole name of the file. The name has a checksum of the contents that only the owner of the key can make. So the same name always has the same contents, no number used once has to be remembered, and a file that is cut, changed, renamed, or taken from another place, backup or history does not open.
+- **How pieces hang together.** A full backup lists the checksum of each of its parts, in order. Each entry of the log has a mark made from its bytes and the mark of the entry before, and the name of a piece has the marks at both of its ends. So a missing piece is a hole that the names already show, and pieces of two different pasts never fit.
+- **Who can read the place** sees the names of the databases, sizes and times, and not the data. Who can write there can remove files, or put old ones back. A restore notices anything that is missing in the middle. It cannot notice that the last pieces were removed, except by saying until when it went, which `sys_backups` also says.
+- **Never two pasts in one history.** Before it writes, a server looks at what came after its last piece. Pieces of another server have to agree with its own log, by the marks, and then it goes on after them. If they do not, if the log does not have what is needed to compare, or if its last piece is gone, it begins a new history, with a full backup, and leaves the other as it is. So do a leader that confirmed alone, a folder that was put back from an old copy, and a copy of it that runs somewhere else. Two servers that write at exactly the same moment can both leave a piece in the same history. The marks keep those apart too, and both begin a new history when they look again.
+- **A hole** is the same: when the place was away for so long that the log passed its limit, the entries that it lacks are gone, `sys_events` says which, and a new history begins.
+- **Large databases** go in files of 8 MB, so nothing needs the multipart of S3, and little memory is used. A full backup that stops goes on under the same name: the files that are there, and would be the same, are not sent again. The databases are read again, because their files changed.
+- **An entry** of the log is never cut, so a commit of more than 16 MB makes a piece as large as it is.
+- **A folder** has to have `minidb-backups.txt`, which `--backup` leaves there. So when its disk is not there the server does not write in the folder below it. There is an alert when it is on the same disk as the databases.
+- **`CREATE DATABASE ... FROM`** sends the file through the log while there are backups, as in a cluster.
+- **Commits** go first: while clients write, a full backup rests three times as long as it works.
+
 ## Steps
 
-- [ ] B1. **Full and log to a folder**, and `sys_backups`.
+- [x] B1. **Full and log to a folder**, and `sys_backups`.
 - [ ] B2. **`--restore`** from a folder, also `--until`, and going on after a `kill -9`.
 - [ ] B3. **S3 and R2**: the same over HTTPS, tested against a server of the lab that fails and answers late.
 - [ ] B4. **`--verify`** and removing old ones.

@@ -8,13 +8,14 @@
 /// and when they end, and both are also decisions worth a line.
 ///
 /// Clients read them as the tables `sys_events` and `sys_alerts`, in any database. In a cluster
-/// `sys_nodes` has the nodes, as the leader sees them.
+/// `sys_nodes` has the nodes, as the leader sees them. `sys_backups` has each place that gets backups.
 namespace minidb.status
 
 pub const VERSION: str = "0.3.0"
 pub const EVENTS: str = "sys_events"
 pub const ALERTS: str = "sys_alerts"
 pub const NODES: str = "sys_nodes"
+pub const BACKUPS: str = "sys_backups"
 const LIMIT: u64 = 1_048_576
 
 struct Alert { what: str, since: str, why: str }
@@ -26,6 +27,8 @@ struct State {
     epoch: u64
     alerts: Vec<Alert>
     nodes: Vec<Vec<minidb.row.Value>>
+    /// One for each place, empty when there is none.
+    backups: Vec<Vec<minidb.row.Value>>
     /// Lines for the error output.
     unsaid: Vec<str>
 }
@@ -34,7 +37,7 @@ pub linear struct Status { priv state: Shared<Mutex<State>> }
 
 /// The status of the server of a folder, or of none when it is empty.
 pub fn new(folder: str) -> Status {
-    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], nodes: [], unsaid: [] }) }
+    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], nodes: [], backups: Vec.filled(minidb.vault.MOST, []), unsaid: [] }) }
 }
 
 pub fn Status.share(s: Status) -> Status { Status { state: s.state.share() } }
@@ -44,10 +47,11 @@ pub fn Status.close(move s: Status) {
     Shared.release_mutex(move state)
 }
 
-/// The moment it is, as `2027-01-31T12:00:00.123Z`, which sorts as text.
-fn now() -> str needs { std.sys.Clock } {
-    let ms = std.time.wall_ns() / 1_000_000
-    let t = std.time.at_offset(std.sys.Clock.wall(), 0)
+fn now() -> str needs { std.sys.Clock } { moment((std.time.wall_ns() / 1_000_000).to_u64()) }
+
+/// A time in milliseconds since 1970 as `2027-01-31T12:00:00.123Z`, which sorts as text.
+pub fn moment(ms: u64) -> str {
+    let t = std.time.at_offset(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }, 0)
     let part = "${ms % 1000}"
     "${std.time.format_date(t.date)}T${std.time.format_time(t.time)[0..8]}.${"0".repeat(3 - part.len())}${part}Z"
 }
@@ -62,6 +66,12 @@ pub fn Status.set_node(s: Status, node: u64, epoch: u64) { Shared.with_mutex(s.s
 pub fn Status.set_nodes(s: Status, move nodes: Vec<Vec<minidb.row.Value>>) {
     let rows = move nodes
     Shared.with_mutex(s.state) { mut t => t.nodes = rows.clone() }
+}
+
+/// A row of `sys_backups`, or no row when it is empty.
+pub fn Status.set_backup(s: Status, place: u64, move row: Vec<minidb.row.Value>) {
+    let fresh = move row
+    Shared.with_mutex(s.state) { mut t => t.backups[place] = fresh.clone() }
 }
 
 /// Writes down something that happened. A disk that does not take it stops nothing, but it is said.
@@ -136,6 +146,7 @@ pub fn columns(table: str) -> Option<Vec<minidb.sql.Column>> {
     if table == EVENTS { return .Some([text("at"), number("node"), number("epoch"), text("what"), text("why")]) }
     if table == ALERTS { return .Some([text("since"), text("what"), text("why")]) }
     if table == NODES { return .Some([number("node"), text("address"), text("role"), text("state"), number("behind")]) }
+    if table == BACKUPS { return .Some([text("place"), text("history"), text("full_at"), number("entry"), text("entry_at"), number("behind"), text("verified_at"), text("problem")]) }
     .None
 }
 
@@ -147,6 +158,8 @@ pub fn Status.rows(s: Status, table: str) -> Vec<Vec<u8>> needs { std.sys.Fs } f
             for a in t.alerts { out.push(minidb.row.encode([.Text(a.since.clone()), .Text(a.what.clone()), .Text(a.why.clone())])) }
         } else if table == NODES {
             for n in t.nodes { out.push(minidb.row.encode(n)) }
+        } else if table == BACKUPS {
+            for b in t.backups { if !b.is_empty() { out.push(minidb.row.encode(b)) } }
         } else if !t.folder.is_empty() {
             for name in ["events.1.txt", "events.txt"] { read("${t.folder}/$name", mut out)? }
         }
