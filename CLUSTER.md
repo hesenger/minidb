@@ -18,9 +18,12 @@ Two machines, each with the application and minidb, and a tiny arbiter outside b
 - **Uncertain swap.** When the arbiter does not answer, the swap may have happened. The node reads the object again before it does anything that depends on it.
 - **Uncertain commit.** When a connection ends during `COMMIT`, the client cannot know whether it happened, as in any database.
 - **Joining and coming back.** From the log, when the leader still has it. If not, the leader sends each data file over the network while it works: the file only changes at a checkpoint, and a page that is about to be overwritten before it was sent is kept aside. Then the log since that checkpoint. Only then does the node enter `in_sync`.
+- **Keeping the log.** The leader keeps the log until every member has it, up to a limit by size: 10 GB, or what the configuration says. A node that was away for longer than that gets a full copy.
 - **Link.** Nodes prove that they know a shared key, and everything between them is encrypted.
 
 With one node left there is one copy, until the other is back.
+
+A cluster is not a backup. The plan for those is in [BACKUP.md](BACKUP.md), and comes after step 9.
 
 A server without a cluster needs no arbiter and no configuration, and runs the same code as a cluster of one.
 
@@ -42,7 +45,7 @@ So that this is always possible, every step below obeys:
 Each is a commit, or a few, that could go to production.
 
 - [x] 1. **Lab.** `lab/`, a Go program that runs real servers on this machine and serves a page to watch them: start, kill, pause and resume a node, run a load, see a timeline, and check all the time that no confirmed transfer is lost and that the total never changes. Scenarios are text files, recorded from the page or written by hand, that also run under `go test`. It starts with one node and grows with each step.
-- [ ] 2. **One log for the server**, in segments, with the epoch in each record, instead of one per database. Opens the logs of the version before.
+- [ ] 2. **One log for the server**, in segments, with the epoch and the time in each record, instead of one per database. A closed segment never changes. Opens the logs of the version before.
 - [ ] 3. **Link between nodes**: key, encryption, versions.
 - [ ] 4. **Replication** with fixed roles: a commit waits for both disks.
 - [ ] 5. **Decisions**, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
