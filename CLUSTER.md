@@ -27,6 +27,38 @@ A cluster is not a backup. The plan for those is in [BACKUP.md](BACKUP.md), and 
 
 A server without a cluster needs no arbiter and no configuration, and runs the same code as a cluster of one.
 
+## Starting
+
+One command per node, and the nodes work out the rest:
+
+```sh
+minidb data                            # a server alone, as always
+minidb data --token                    # asks the server of this folder for a token
+MINIDB_JOIN=TOKEN minidb data2         # on the second machine: makes the cluster
+```
+
+- **The token** has the address of the node and the shared key. It is a secret, and only shown when asked for. `--join TOKEN` works too, but arguments show in the list of processes, so it is also read from the environment or from a file, with `--join-file`.
+- **The node that joins** learns the members, the arbiter, the versions and the databases from the other. From then on `minidb data2` is enough, because the folder remembers its cluster.
+- **Its folder** has to be empty or already belong to that cluster. Any other is refused and left as it was. Two different sets of data are never merged.
+- The first node leads at the beginning.
+- **The arbiter** is given once, to one node, with its address and credential. The others get it through the cluster.
+
+## Without an arbiter
+
+Every commit is still copied, but the roles are fixed. A follower never takes over by itself: it cannot tell a leader that died from one it does not reach. For the same reason the leader may go on alone when the follower fails. It writes down on its own disk that it did, before the first commit that the follower lacks.
+
+Promoting a follower by hand is possible, and warns of two things:
+
+- **Commits may be lost.** The leader may have gone on alone, and only its disk says so. A follower cannot prove that it was up to date, except when the leader itself handed over.
+- **The old leader must not come back on its own.** If it starts where it does not reach the others, it would serve too. Where it does reach them, the newer epoch wins and it follows.
+
+The simulator of step 5 has to confirm both, and that nothing else can go wrong.
+
+## Knowing what happened, and what is missing
+
+- **`sys_events`**: each node writes every decision to a file of its own, limited in size: time, node, epoch, what, and why. Changes of leader and of `in_sync`, swaps in the arbiter and their answers, nodes that join or are refused, copies, updates of format, backups and restores. Never a secret. The timeline of the lab reads it.
+- **`sys_alerts`**: what is wrong or missing now. Each also goes to the error output when it appears and when it ends. At least: a cluster without an arbiter, a node out of `in_sync`, only one copy, the log near its limit, no backup outside, a backup that fails or is late. None of them stops the server, and a server alone also says that it has no backup. Until there are backups, it says that this version cannot make them.
+
 ## Updating without stopping
 
 1. Take a follower out (`drain`), replace the program, start it, and wait for `in_sync`.
@@ -46,11 +78,11 @@ Each is a commit, or a few, that could go to production.
 
 - [x] 1. **Lab.** `lab/`, a Go program that runs real servers on this machine and serves a page to watch them: start, kill, pause and resume a node, run a load, see a timeline, and check all the time that no confirmed transfer is lost and that the total never changes. Scenarios are text files, recorded from the page or written by hand, that also run under `go test`. It starts with one node and grows with each step.
 - [ ] 2. **One log for the server**, in segments, with the epoch and the time in each record, instead of one per database. A closed segment never changes. Opens the logs of the version before.
-- [ ] 3. **Link between nodes**: key, encryption, versions.
-- [ ] 4. **Replication** with fixed roles: a commit waits for both disks.
-- [ ] 5. **Decisions**, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
-- [ ] 6. **Arbiter**: a Cloudflare Durable Object in `arbiter/`, run here with `wrangler dev`, and a stand-in inside the lab for the tests. A follower that fails leaves `in_sync`, and comes back through the log.
-- [ ] 7. **Taking over**: lease, new leader, old leader that returns, and handing over on purpose.
+- [ ] 3. **Link between nodes**: key, encryption, versions, and the token. With it come `sys_events` and `sys_alerts`, which every later step adds to.
+- [ ] 4. **Replication** with fixed roles, as without an arbiter: `--join`, a commit waits for both disks, and the leader goes on alone when the follower fails.
+- [ ] 5. **Decisions**, with an arbiter and without, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.
+- [ ] 6. **Arbiter**: a Cloudflare Durable Object in `arbiter/`, run here with `wrangler dev`, and a stand-in inside the lab for the tests. Given to one node, known by all. A follower that fails leaves `in_sync`, and comes back through the log.
+- [ ] 7. **Taking over**: lease, new leader, old leader that returns, handing over on purpose, and promoting by hand.
 - [ ] 8. **Passing connections** to the leader.
 - [ ] 9. **Nodes that come and go**, with the copy over the network.
 - [ ] 10. **Updating without stopping**, as a scenario of the lab that goes from one version to the next under load.

@@ -36,7 +36,7 @@ One node: a follower in `in_sync`, or the leader when there is none. Nodes have 
 
 The log of the server is not removed before it is in the backup, up to the limit that also holds for a node that is away. Past that limit the server goes on, says that the backup has a gap, and makes a new full one.
 
-`sys_backups` shows the last full backup, the last commit in it and the last error, for an alert from outside.
+`sys_backups` shows the last full backup, the last commit in it and the last error, for an alert from outside. Backups and restores are also in `sys_events`, and `sys_alerts` says when there is no backup outside, or when it fails or is late. The server works all the same. Both come with [CLUSTER.md](CLUSTER.md).
 
 ## Restoring
 
