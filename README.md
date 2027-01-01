@@ -91,6 +91,7 @@ python3 tools/compare_sqlite.py                 # random queries, compared with 
 python3 tools/shop.py                           # reports on a small shop with made-up data
 python3 tools/compare_pages.py /tmp/pages       # speed, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
+                                               # MINIDB_BEFORE=PROGRAM also updates files of an earlier version
 (cd lab && go test -race -count=1 ./...)         # servers that are killed and paused while clients move money
 blood build minidb.sim.main -o sim --release && ./sim 1 3000   # the decisions of a cluster, with failures of every kind
 (cd bench && go run .)                          # clients changing the same rows and pages, and SQLite doing the same

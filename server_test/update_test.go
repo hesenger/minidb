@@ -1,0 +1,116 @@
+package server
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// before is the program of an earlier commit, given in MINIDB_BEFORE.
+func before(t *testing.T) string {
+	t.Helper()
+	p := os.Getenv("MINIDB_BEFORE")
+	if p == "" {
+		t.Skip("MINIDB_BEFORE has no program of an earlier version")
+	}
+	return p
+}
+
+// oldPair is a cluster made by the version before.
+func oldPair(t *testing.T, old string) (a, b *server) {
+	t.Helper()
+	a = startWith(t, old, t.TempDir())
+	out, err := exec.Command(old, a.folder, "--token", freeAddress(t)).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = startWith(t, old, filepath.Join(t.TempDir(), "b"), "--join", strings.TrimSpace(string(out)))
+	inSync(t, a)
+	exec1(t, a, "main", "CREATE DATABASE x", "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)", "INSERT INTO t VALUES (0, 'old')")
+	return a, b
+}
+
+// bothHave looks at the disk of each node alone.
+func bothHave(t *testing.T, a, b *server, rows int) {
+	t.Helper()
+	a.kill()
+	b.kill()
+	for _, s := range []*server{a, b} {
+		if got := values(t, alone(t, s.folder).on(t, "main"), "SELECT COUNT(*) FROM t"); got != fmt.Sprint(rows) {
+			t.Errorf("%s has %s rows and not %d", s.folder, got, rows)
+		}
+	}
+}
+
+// Each node changes at its time, the follower first, and everything it does is copied.
+func TestUpdateOneByOne(t *testing.T) {
+	old := before(t)
+	a, b := oldPair(t, old)
+	b.kill()
+	exec1(t, a, "main", "INSERT INTO t VALUES (1, 'alone')")
+	b = restart(t, b)
+	inSync(t, a)
+	exec1(t, a, "main", "INSERT INTO t VALUES (2, 'old leader')")
+	a.kill()
+	a = restart(t, a)
+	inSync(t, a)
+	exec1(t, a, "main", "INSERT INTO t VALUES (3, 'both new')")
+	bothHave(t, a, b, 4)
+}
+
+// The leader first, and a follower of the version before.
+func TestUpdateLeaderFirst(t *testing.T) {
+	old := before(t)
+	a, b := oldPair(t, old)
+	a.kill()
+	a = restart(t, a)
+	inSync(t, a)
+	exec1(t, a, "main", "INSERT INTO t VALUES (1, 'new leader')")
+	b.kill()
+	nodes(t, a, "1 leader in sync;2 follower away")
+	exec1(t, a, "main", "INSERT INTO t VALUES (2, 'alone')")
+	b = startWith(t, old, b.folder)
+	inSync(t, a)
+	exec1(t, a, "main", "INSERT INTO t VALUES (3, 'again')")
+	b.kill()
+	b = restart(t, b)
+	inSync(t, a)
+	exec1(t, a, "main", "INSERT INTO t VALUES (4, 'both new')")
+	bothHave(t, a, b, 5)
+}
+
+// Both killed while they write, and both new.
+func TestUpdateAfterKill(t *testing.T) {
+	old := before(t)
+	a, b := oldPair(t, old)
+	c := a.on(t, "main")
+	done := make(chan int)
+	go func() {
+		n := 0
+		for {
+			if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d, '%s')", n+1, strings.Repeat("x", 500))); err != nil {
+				done <- n
+				return
+			}
+			n++
+		}
+	}()
+	time.Sleep(700 * time.Millisecond)
+	signal(a, 9)
+	signal(b, 9)
+	sure := <-done
+	a.cmd.Wait()
+	b.cmd.Wait()
+	a, b = restart(t, a), restart(t, b)
+	inSync(t, a)
+	rows := 0
+	fmt.Sscan(values(t, a.on(t, "main"), "SELECT COUNT(*) FROM t"), &rows)
+	if sure == 0 || rows < sure+1 || rows > sure+2 {
+		t.Errorf("%d rows after %d confirmed", rows, sure+1)
+	}
+	bothHave(t, a, b, rows)
+}

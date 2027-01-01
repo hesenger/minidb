@@ -91,7 +91,7 @@ func alone(t *testing.T, folder string) *server {
 	}
 	plan := planOf(t, to)
 	node := regexp.MustCompile(`(?m)^node (\d+)$`).FindStringSubmatch(plan)[1]
-	plan = regexp.MustCompile(`(?m)^member .*\n`).ReplaceAllString(plan, "")
+	plan = regexp.MustCompile(`(?m)^(member|wary|arbiter) .*\n`).ReplaceAllString(plan, "")
 	plan = regexp.MustCompile(`(?m)^leader .*`).ReplaceAllString(plan, "leader "+node)
 	plan = regexp.MustCompile(`(?m)^address .*`).ReplaceAllString(plan, "address 127.0.0.1:0") + "member " + node + " x 127.0.0.1:1 in-sync\n"
 	if err := os.WriteFile(filepath.Join(to, "cluster.txt"), []byte(plan), 0o600); err != nil {
@@ -217,7 +217,18 @@ func TestTwoNodes(t *testing.T) {
 	}
 
 	// From now on the folder is enough, and it is still the same node.
-	a2 := restart(t, a)
+	a2, b2 := restart(t, a), restart(t, b)
+	inSync(t, a2)
+	// Each start has its own entries, also when nothing else changed.
+	term, epoch := regexp.MustCompile(`(?m)^term .*`), regexp.MustCompile(`(?m)^epoch .*`)
+	was := planOf(t, a.folder)
+	a2.kill()
+	b2.kill()
+	a2 = restart(t, a)
+	now := planOf(t, a.folder)
+	if term.FindString(now) == term.FindString(was) || epoch.FindString(now) != epoch.FindString(was) {
+		t.Errorf("a start went from %s to %s", term.FindString(was), term.FindString(now))
+	}
 	restart(t, b)
 	inSync(t, a2)
 	exec1(t, a2, "x", "INSERT INTO t VALUES (3, 'later')")
@@ -245,7 +256,7 @@ func TestFollowerThatStops(t *testing.T) {
 	wants(t, a.on(t, "main"), "SELECT COUNT(*) FROM t", 0)
 	done("INSERT 0 1")
 	took := time.Since(began)
-	if !strings.Contains(planOf(t, a.folder), "behind") || took < 2*time.Second || took > 8*time.Second {
+	if !strings.Contains(planOf(t, a.folder), "behind") || took < 1200*time.Millisecond || took > 5*time.Second {
 		t.Errorf("the commit took %v, and the plan is:\n%s", took, regexp.MustCompile(`key .*`).ReplaceAllString(planOf(t, a.folder), "key"))
 	}
 	nodes(t, a, "1 leader in sync;2 follower away")

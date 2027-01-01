@@ -74,7 +74,7 @@ func (n *Node) leadAlone() error {
 	var out strings.Builder
 	for line := range strings.Lines(string(text)) {
 		switch word, _, _ := strings.Cut(line, " "); word {
-		case "member":
+		case "member", "wary", "arbiter":
 		case "leader":
 			out.WriteString("leader " + number + "\n")
 		case "address":

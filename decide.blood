@@ -357,3 +357,25 @@ pub fn Node.promote(mut n: Node, now: u64) -> Vec<Action> {
     let _ = n.adopt(s, now, mut out)
     out
 }
+
+/// A state as text, for the disk, the link and the arbiter. Without the arbiter, which has a key
+/// and goes only where that can be.
+pub fn State.text(s: State) -> str {
+    let out = "epoch ${s.epoch}\nleader ${s.leader}\n"
+    for m in s.members { out.push("member ${m.node} ${m.id} ${m.address} ${if s.in_sync.contains(m.node) { "in-sync" } else { "behind" }}\n") }
+    out
+}
+
+pub fn no_state() -> State { State { epoch: 0, leader: 0, in_sync: [], members: [], arbiter: "" } }
+
+/// Reads one line of it. Answers false when the line is something else.
+pub fn State.read(mut s: State, line: str) -> bool {
+    let w = line.trim().split(" ")
+    let n = if w.len() > 1 { std.num.parse_u64(w[1]) catch { _ => return false } } else { return false }
+    if w[0] == "epoch" && w.len() == 2 { s.epoch = n; return true }
+    if w[0] == "leader" && w.len() == 2 { s.leader = n; return true }
+    if w[0] != "member" || w.len() != 5 { return false }
+    s.members.push(Member { node: n, id: w[2].clone(), address: w[3].clone() })
+    if w[4] == "in-sync" { s.in_sync.push(n) }
+    true
+}

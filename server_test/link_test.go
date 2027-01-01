@@ -226,7 +226,16 @@ func TestProtocolBetweenNodes(t *testing.T) {
 	p.numbers(kindHave, last+1)
 	p.refused(t, "not sent")
 
-	// Where two logs part. The first entry was made before the cluster, in epoch 0.
+	// It counts for a little longer, and until then it has to have what it had.
+	early := call(t, token, 2)
+	early.until(t, kindPlan)
+	early.numbers(kindFollow, 0, 0, 0, 1, 0)
+	early.refused(t, "only has up to entry 0")
+	happened(t, a.folder, "out of sync")
+
+	// Where two logs part. The first entry was made before the cluster, in epoch 0, and the others
+	// in the first start of the first epoch.
+	const term = 1 << 20
 	at := func(last, epoch, first, mark uint64) string {
 		t.Helper()
 		p := call(t, token, 2)
@@ -244,14 +253,14 @@ func TestProtocolBetweenNodes(t *testing.T) {
 		}
 		return out
 	}
-	if got := at(last, 1, 2, mark); got != fmt.Sprintf("%d:%d ", kindGo, last) {
+	if got := at(last, term, 2, mark); got != fmt.Sprintf("%d:%d ", kindGo, last) {
 		t.Errorf("with the same: %s", got)
 	}
 	// The numbers are the same, and the entry is another.
-	if got := at(last, 1, 1, mark+1); got != fmt.Sprintf("%d:0 %d:0 ", kindBack, kindGo) {
+	if got := at(last, term, 1, mark+1); got != fmt.Sprintf("%d:0 %d:0 ", kindBack, kindGo) {
 		t.Errorf("with another entry: %s", got)
 	}
-	if got := at(last+5, 1, 1, 0); got != fmt.Sprintf("%d:%d %d:1 %d:0 %d:0 ", kindBack, last, kindBack, kindBack, kindGo) {
+	if got := at(last+5, term, 1, 0); got != fmt.Sprintf("%d:%d %d:1 %d:0 %d:0 ", kindBack, last, kindBack, kindBack, kindGo) {
 		t.Errorf("with more than the leader: %s", got)
 	}
 	if got := at(0, 0, 0, 0); got != fmt.Sprintf("%d:0 ", kindGo) {
