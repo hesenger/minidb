@@ -6,7 +6,7 @@ namespace minidb.report
 pub struct Groups {
     priv keys: u64
     priv totals: Vec<minidb.sql.Total>
-    /// Where the value for each total is in an added row. `COUNT(*)` has none.
+    /// Which of the columns given to `add` is for each total. `COUNT(*)` has none.
     priv inputs: Vec<Option<u64>>
     priv groups: Vec<Vec<minidb.row.Value>>
     priv by_key: Map<Vec<u8>, u64>
@@ -15,7 +15,6 @@ pub struct Groups {
     priv at: u64
 }
 
-/// For rows that have the values of `keys` and then the ones of `totals` that have an argument.
 pub fn new(keys: Vec<minidb.sql.Expr>, totals: Vec<minidb.sql.Expr>) -> Groups {
     let g = Groups { keys: keys.len(), totals: [], inputs: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: minidb.cells.new([], []), at: 0 }
     for k in keys { let _ = g.row.compute(k.kind) }
@@ -28,26 +27,27 @@ pub fn new(keys: Vec<minidb.sql.Expr>, totals: Vec<minidb.sql.Expr>) -> Groups {
     g
 }
 
-fn Groups.start(mut g: Groups, keys: [minidb.row.Value]) {
-    let first = keys.to_vec()
+fn Groups.start(mut g: Groups, move keys: Vec<minidb.row.Value>) {
+    let first = move keys
     for total in g.totals { first.push(if total == .Count { .Int(0) } else { .Null }) }
     g.groups.push(move first)
 }
 
-pub fn Groups.add(mut g: Groups, row: Vec<minidb.row.Value>) fails { minidb.store.Error } {
+/// Adds a row that has in `columns` what it is grouped by, and then the arguments of the totals.
+pub fn Groups.add(mut g: Groups, row: minidb.cells.Row, columns: [u64]) fails { minidb.store.Error } {
     g.key.clear()
-    for i in 0..g.keys { minidb.row.push_key(mut g.key, row[i]) }
+    for i in 0..g.keys { minidb.row.push_key(mut g.key, row.value(columns[i])?) }
     // Groups enter the map in order and never leave it, so the place there is the number.
     let n = g.groups.len()
     if g.by_key.index_of_slice_opt(g.key.view_of()) is .Some(found) { n = found } else {
         g.by_key.insert(g.key.view_of().to_vec(), n)
-        g.start(row.view_of()[0..g.keys])
+        g.start(row.pick(columns[0..g.keys])?)
     }
     for i in 0..g.totals.len() {
         let at = g.keys + i
         let next = match g.inputs[i] {
             .None => plus(g.groups[n][at], .Int(1))?
-            .Some(input) => totalled(g.totals[i], g.groups[n][at], row[input])?
+            .Some(input) => totalled(g.totals[i], g.groups[n][at], row.value(columns[input])?)?
         }
         g.groups[n][at] = move next
     }

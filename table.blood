@@ -359,7 +359,7 @@ pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = min
             let shape = minidb.plan.shape(mut source.scan.row, inputs)
             while advance(db, mut source)? {
                 shape.fill(mut source.scan.row)?
-                groups.add(source.scan.row.pick(shape.columns.view_of())?)?
+                groups.add(source.scan.row, shape.columns.view_of())?
             }
         }
     }
