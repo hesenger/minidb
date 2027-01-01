@@ -1,25 +1,33 @@
-// Command bench measures clients that change the same rows, rows of one page and rows of different
-// pages, and how much the writes hold back the reads. It does the same in minidb and in SQLite:
+// Command bench measures minidb next to SQLite, and compares their answers:
 //
-//	blood build -o minidb && cd bench && go run .
+//	blood build -o minidb && cd bench
+//	go run .                                  # clients at the same time
+//	go run . compare_sqlite [SECONDS] [SEED]  # random queries
+//	go run . shop [SCALE]                     # reports on a small shop with made-up data
+//	go run . compare_pages NEW_FOLDER         # pages of 4, 8 and 16 KB
 //
-// Both have to reach the disk before a commit returns. SQLite runs in this process, in WAL mode,
-// and finds a row by its index. minidb has no indexes, so it reads the whole table to find one.
+// SCALE multiplies the rows; without it there are 10 cities, 40 customers, 300 sales and 30 refunds.
+//
+// Without a command it measures clients that change the same rows, rows of one page and rows of
+// different pages, and how much the writes hold back the reads. It does the same in minidb and in
+// SQLite. Both have to reach the disk before a commit returns. SQLite runs in this process, in WAL
+// mode, and finds a row by its index. minidb has no indexes, so it reads the whole table to find one.
 package main
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"flag"
 	"fmt"
-	"log"
+	"math/rand/v2"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -38,24 +46,10 @@ var (
 )
 
 // openMinidb starts a server with an empty database.
-func openMinidb(program, folder string) (*sql.DB, func(), error) {
-	cmd := exec.Command(program, folder, "0")
-	errs, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, nil, err
-	}
-	stop := func() { cmd.Process.Kill(); cmd.Wait() }
-	line, err := bufio.NewReader(errs).ReadString('\n')
-	addr, ok := strings.CutPrefix(strings.TrimSpace(line), "listening on ")
-	if !ok {
-		stop()
-		return nil, nil, fmt.Errorf("the server did not start: %q %v", line, err)
-	}
-	db, err := sql.Open("pgx", "postgres://x@"+addr+"/main?sslmode=disable")
-	return db, stop, err
+func openMinidb(program string) (*sql.DB, func(), error) {
+	s := start(program, "")
+	db, err := sql.Open("pgx", "postgres://x@"+s.address+"/main?sslmode=disable")
+	return db, s.stop, err
 }
 
 func openSQLite(folder string) (*sql.DB, func(), error) {
@@ -80,12 +74,6 @@ func connect(db *sql.DB, driver string, n int) client {
 		check(err)
 	}
 	return client{c, n}
-}
-
-func check(err error) {
-	if err != nil {
-		log.Fatal(err)
-	}
 }
 
 // result is what a group of clients did.
@@ -279,19 +267,65 @@ func bench(driver string, db *sql.DB) {
 	show("  those writes", r[1])
 }
 
+const usage = `usage: go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sqlite]
+       go run . [-minidb PROGRAM] compare_sqlite [SECONDS] [SEED]
+       go run . [-minidb PROGRAM] shop [SCALE]
+       go run . compare_pages NEW_FOLDER
+`
+
 func main() {
 	only := flag.String("driver", "", "minidb or sqlite; both when empty")
 	program := flag.String("minidb", "../minidb", "the server to measure")
+	flag.Usage = func() {
+		fmt.Fprint(os.Stderr, usage)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
+	interrupted := make(chan os.Signal, 1)
+	signal.Notify(interrupted, os.Interrupt, syscall.SIGPIPE)
+	go func() { <-interrupted; quit(130) }()
+
+	command := flag.Arg(0)
+	switch {
+	case command == "compare_sqlite" && flag.NArg() <= 3:
+		length, seed, err := 20.0, rand.Int64N(1e6), error(nil)
+		if flag.NArg() > 1 {
+			length, err = strconv.ParseFloat(flag.Arg(1), 64)
+			check(err)
+		}
+		if flag.NArg() > 2 {
+			seed, err = strconv.ParseInt(flag.Arg(2), 10, 64)
+			check(err)
+		}
+		compareSQLite(*program, length, seed)
+	case command == "shop" && flag.NArg() <= 2:
+		scale, err := 1, error(nil)
+		if flag.NArg() > 1 {
+			scale, err = strconv.Atoi(flag.Arg(1))
+			check(err)
+		}
+		shop(*program, max(scale, 1))
+	case command == "compare_pages" && flag.NArg() == 2:
+		comparePages(flag.Arg(1))
+	case command == "":
+		compareClients(*program, *only)
+	default:
+		flag.Usage()
+		quit(1)
+	}
+	quit(0)
+}
+
+func compareClients(program, only string) {
 	for _, driver := range []string{"minidb", "sqlite"} {
-		if *only != "" && *only != driver {
+		if only != "" && only != driver {
 			continue
 		}
 		folder, err := os.MkdirTemp("", "bench")
 		check(err)
 		open := openSQLite
 		if driver == "minidb" {
-			open = func(folder string) (*sql.DB, func(), error) { return openMinidb(*program, folder) }
+			open = func(string) (*sql.DB, func(), error) { return openMinidb(program) }
 		}
 		db, stop, err := open(folder)
 		check(err)

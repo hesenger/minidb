@@ -1,0 +1,164 @@
+package main
+
+import (
+	"bufio"
+	"database/sql"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+var (
+	quitting sync.Mutex
+	atQuit   []func()
+)
+
+// quit ends the program, and first the servers it started.
+func quit(code int, why ...any) {
+	quitting.Lock()
+	if len(why) > 0 {
+		fmt.Fprintln(os.Stderr, why...)
+	}
+	for _, f := range slices.Backward(atQuit) {
+		f()
+	}
+	os.Exit(code)
+}
+
+func check(err error) {
+	if err != nil {
+		quit(1, err)
+	}
+}
+
+type server struct {
+	folder, address string
+	stop            func()
+}
+
+// start runs a server on a free port. Without a folder, it gets one that goes away with it.
+func start(program, folder string) server {
+	own := folder == ""
+	if own {
+		var err error
+		folder, err = os.MkdirTemp("", "minidb")
+		check(err)
+	}
+	cmd := exec.Command(program, folder, "0")
+	errs, err := cmd.StderrPipe()
+	check(err)
+	check(cmd.Start())
+	s := server{folder: folder, stop: func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+		if own {
+			os.RemoveAll(folder)
+		}
+	}}
+	atQuit = append(atQuit, s.stop)
+	line, err := bufio.NewReader(errs).ReadString('\n')
+	address, ok := strings.CutPrefix(strings.TrimSpace(line), "listening on ")
+	if !ok {
+		check(fmt.Errorf("the server did not start: %q %v", line, err))
+	}
+	s.address = address
+	return s
+}
+
+// database is minidb or SQLite. A value is nil for NULL. minidb gives all others as the text it
+// sent, and SQLite as int64, float64 or string, so nothing on the way changes them.
+type database interface {
+	query(sql string) (names []string, rows [][]any, err error)
+	close()
+}
+
+type minidb struct{ *pgconn.PgConn }
+
+func (s server) connect(name string) minidb {
+	c, err := pgconn.Connect(ctx, "postgres://tools@"+s.address+"/"+name+"?sslmode=disable")
+	check(err)
+	return minidb{c}
+}
+
+func (s server) create(name string) minidb {
+	c := s.connect("main")
+	must(c, "CREATE DATABASE "+name)
+	c.close()
+	return s.connect(name)
+}
+
+func (db minidb) query(sql string) (names []string, rows [][]any, err error) {
+	results, err := db.Exec(ctx, sql).ReadAll()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range results {
+		for _, f := range r.FieldDescriptions {
+			names = append(names, f.Name)
+		}
+		for _, values := range r.Rows {
+			row := make([]any, len(values))
+			for i, v := range values {
+				if v != nil {
+					row[i] = string(v)
+				}
+			}
+			rows = append(rows, row)
+		}
+	}
+	return names, rows, nil
+}
+
+func (db minidb) close() { db.Close(ctx) }
+
+type sqlite struct{ *sql.DB }
+
+// openLite opens a file, or ":memory:", with the same guarantees as minidb on a Mac.
+func openLite(path string) sqlite {
+	db, err := sql.Open("sqlite3", path)
+	check(err)
+	// The settings belong to the connection, and so does a database in memory.
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = 1; PRAGMA checkpoint_fullfsync = 1")
+	check(err)
+	return sqlite{db}
+}
+
+func (db sqlite) query(sql string) (names []string, rows [][]any, err error) {
+	r, err := db.Query(sql)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer r.Close()
+	if names, err = r.Columns(); err != nil {
+		return nil, nil, err
+	}
+	for r.Next() {
+		row, to := make([]any, len(names)), make([]any, len(names))
+		for i := range row {
+			to[i] = &row[i]
+		}
+		if err := r.Scan(to...); err != nil {
+			return nil, nil, err
+		}
+		rows = append(rows, row)
+	}
+	return names, rows, r.Err()
+}
+
+func (db sqlite) close() { db.Close() }
+
+// must gives the rows of a statement that has to work.
+func must(db database, sql string) [][]any {
+	_, rows, err := db.query(sql)
+	check(err)
+	return rows
+}
+
+// forLite is a CREATE TABLE for SQLite. The driver turns what is in a DATE into a time.
+func forLite(create string) string { return strings.ReplaceAll(create, " DATE", " TEXT") }

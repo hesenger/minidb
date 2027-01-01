@@ -87,9 +87,9 @@ Joined tables, except the first, and groups are held in memory without a limit.
 
 ```sh
 blood test                                      # includes a crash at every disk operation
-python3 tools/compare_sqlite.py                 # random queries, compared with SQLite
-python3 tools/shop.py                           # reports on a small shop with made-up data
-python3 tools/compare_pages.py /tmp/pages       # speed, next to SQLite
+(cd bench && go run . compare_sqlite)           # random queries, compared with SQLite
+(cd bench && go run . shop)                     # reports on a small shop with made-up data
+(cd bench && go run . compare_pages /tmp/pages) # speed, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
                                                # MINIDB_BEFORE=PROGRAM also updates files of an earlier version
 (cd lab && go test -race -count=1 ./...)         # servers that are killed and paused while clients move money
