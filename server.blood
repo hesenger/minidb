@@ -120,15 +120,19 @@ fn push_ready(mut c: Client) {
 }
 
 /// Runs a statement that changes rows, and commits it when it is not in a transaction.
-fn save(c: Client, mut db: minidb.store.Db, stmt: minidb.sql.Stmt) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if c.state == 'I' { minidb.exec(mut db, stmt)? } else { minidb.change(mut db, stmt)? }
+fn save(c: Client, dbs: minidb.databases.Databases, mut db: minidb.store.Db, stmt: minidb.sql.Stmt) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    if c.state != 'I' { return minidb.change(mut db, stmt)? }
+    let count = minidb.exec(mut db, stmt)?
+    dbs.tidy()?
+    count
 }
 
 /// Ends the transaction of the client and answers how: a failed one is undone whatever was asked.
-fn finish(mut c: Client, mut db: minidb.store.Db, keep: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn finish(mut c: Client, dbs: minidb.databases.Databases, mut db: minidb.store.Db, keep: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
     let state = std.mem.replace(mut c.state, 'I')
     if keep && state != 'E' {
         minidb.store.commit(mut db)?
+        dbs.tidy()?
         "COMMIT"
     } else {
         minidb.store.rollback(mut db)
@@ -163,14 +167,14 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
             }
             "SELECT $count"
         }
-        .Create { .. } => { let _ = save(c, mut db, stmt)?; "CREATE TABLE" }
-        .Insert { .. } => "INSERT 0 ${save(c, mut db, stmt)?}"
-        .Update { .. } => "UPDATE ${save(c, mut db, stmt)?}"
-        .Delete { .. } => "DELETE ${save(c, mut db, stmt)?}"
+        .Create { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE TABLE" }
+        .Insert { .. } => "INSERT 0 ${save(c, dbs, mut db, stmt)?}"
+        .Update { .. } => "UPDATE ${save(c, dbs, mut db, stmt)?}"
+        .Delete { .. } => "DELETE ${save(c, dbs, mut db, stmt)?}"
         .SetLockTimeout(ms) => { db.locks.timeout = ms; "SET" }
         .Begin => { c.state = 'T'; "BEGIN" }
-        .Commit => finish(mut c, mut db, true)?
-        .Rollback => finish(mut c, mut db, false)?
+        .Commit => finish(mut c, dbs, mut db, true)?
+        .Rollback => finish(mut c, dbs, mut db, false)?
         .CreateDatabase { name, from } => { dbs.create(place, mut db, name, from)?; "CREATE DATABASE" }
         .DropDatabase(name) => { dbs.drop(place, mut db, name)?; "DROP DATABASE" }
     }
@@ -303,7 +307,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.dat
             minidb.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
             minidb.store.Error.Deadlock => .Some(("40P01", "two transactions wait for each other, and this one was undone"))
             minidb.store.Error.LockTimeout => .Some(("55P03", "another transaction kept the row or key locked for longer than lock_timeout"))
-            minidb.store.Error.Poisoned => .Some(("58030", "a write failed; to recover, disconnect every client of this database or restart the server"))
+            minidb.store.Error.Poisoned => .Some(("58030", "a write failed; to recover, restart the server"))
             minidb.databases.Refused { code, msg } => .Some((move code, move msg))
             std.sys.IoError { path, kind } => .Some(("58030", "$path: $kind"))
             minidb.wire.Fault.Unsupported(msg) => .Some(("0A000", "not supported: $msg"))

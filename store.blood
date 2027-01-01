@@ -1,4 +1,5 @@
-/// One database: `NAME` holds the pages and `NAME.log` the transactions not yet checkpointed.
+/// One database: `NAME.db` holds the pages, and the log of the server what its last checkpoint does
+/// not have. `NAME.db.pages` is only used during a checkpoint.
 ///
 /// A commit is durable once the rows it changed are in the log. Its pages stay in memory, where the
 /// statements that begin later see them, and reach the data file at a checkpoint. Opening makes
@@ -18,6 +19,11 @@ pub const CATALOG: u64 = 1
 
 /// A change in the log: `[kind u8][table u32][page u32][slot u16][size u32][row]`, with zeros for
 /// what the kind does not use. A table is its first page.
+/// Who has the pages of a database only open to be copied.
+pub const COPYING: u64 = 0xffff_fff0
+/// What the first page says of the file: the size of the pages, and above it the version. The
+/// versions that kept a log beside each database refuse it, instead of missing what is in the log.
+const WRITTEN: u32 = (minidb.page.SIZE | 1 << 24).to_u32()
 const CHANGE_HEADER: u64 = 15
 const NEW_TABLE: u8 = 1
 const INSERT: u8 = 2
@@ -46,12 +52,20 @@ struct Common {
     keys: Map<u64, minidb.keys.Filter>
     /// Pages committed since the last checkpoint, which the data file does not have.
     unsaved: Map<u64, bool>
+    /// The last commit of this database, and how much its commits since the last checkpoint take in
+    /// the log.
+    last: u64
+    logged: u64
+    /// A checkpoint failed midway. Opening the database again repairs it.
+    broken: bool
 }
 
 /// A handle, for one thread. Each has its own transaction.
 pub linear struct Db {
     /// Where the database is; temporary files go beside it.
     pub path: str
+    /// As the log calls it.
+    priv name: str
     priv data: std.os.Fd
     priv log: minidb.wal.Log
     /// The pages of the databases of a server are together.
@@ -73,96 +87,193 @@ pub linear struct Db {
     priv moved: Vec<(u64, u64)>
 }
 
-/// Opens or creates the database at `path`. Fails `WouldBlock` when another process has it open.
+/// Opens or creates the database at `path`, and the log of its folder. Fails `WouldBlock` when
+/// another process has them open.
 pub fn open(path: str) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let pool = minidb.pool.new(ALONE)
     defer pool.close()
-    open_in(path, pool, 1)?
-}
-
-/// `open`, keeping the pages in `pool`. `owner` is a number only this database has there.
-pub fn open_in(path: str, pool: minidb.pool.Pool, owner: u64) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let data = std.sys.Fs.open(path, .ReadWriteCreate)?
-    let log = minidb.wal.open("${path}.log") catch {
-        e => { std.sys.Fs.close_quiet(move data); fail e }
-    }
-    let common = Shared.new_mutex(Common { keys: Map.new(), unsaved: Map.new() })
-    let db = handle(path, move data, move log, pool.share(owner), minidb.snaps.new(0), move common, Shared.new(minidb.queue.new()), minidb.locks.new())
+    let log = minidb.wal.open(log_folder(path))?
+    defer log.close()
+    let db = open_in(path, name_of(path), log, pool, 1)?
     errdefer close(move db)
-    std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
-    let dir = std.path.parent(path) ?? "."
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
-    check_page_size(db.data)?
-    if db.log.is_old()? { fail .Sql("the log of $path is from an older version; open it once with that version and stop it, or remove the log to lose its last commits") }
-    let changes_at = restore_pages(db)?
-    if std.sys.Fs.size(db.data)? == 0 {
-        // Nothing was ever saved, so nothing in the log was either.
-        let head = minidb.page.blank()
-        head.put_u32_le(4, MAGIC.to_u32())
-        head.put_u32_le(8, 2)
-        head.put_u32_le(20, minidb.page.SIZE.to_u32())
-        put(mut db, 0, move head)
-        let catalog = minidb.page.new()
-        minidb.page.set_last(mut catalog, CATALOG)
-        put(mut db, CATALOG, move catalog)
-        show(mut db, 0)?
-        db.log.clear()?
-        checkpoint(mut db)?
-    }
-    let magic = view(db, 0) { p => minidb.page.u32_at(p.view_of(), 4) }?
-    if magic != MAGIC { fail .Corrupt("not a minidb file") }
-    let saved = view(db, 0) { p => std.bytes.load_u64_le(p.view_of(), 12) }?
-    db.log.start_from(saved, 0)
-    if changes_at is .Some(at) { repeat(mut db, at, saved)? }
-    let _ = db.snaps.advance(db.log.last())
+    if log.is_new() { log.begin(lsn(db) + 1)? }
+    catch_up(mut db)?
     db
 }
 
+/// Where the log of the databases of a folder is.
+pub fn log_folder(path: str) -> str {
+    let folder = std.path.parent(path) ?? "."
+    if folder == "/" { "/log" } else { "$folder/log" }
+}
+
+/// What the log calls the database at `path`.
+pub fn name_of(path: str) -> str {
+    let file = std.path.file_name(path) ?? path
+    if file.ends_with(".db") { file[0..file.len() - 3].clone() } else { file.clone() }
+}
+
+/// Opens or creates the database at `path`, keeping its pages in `pool`. `owner` is a number only
+/// this database has there. It is as the last checkpoint left it, until `catch_up`.
+pub fn open_in(path: str, name: str, log: minidb.wal.Log, pool: minidb.pool.Pool, owner: u64) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if !std.sys.Fs.exists(path)? || std.sys.Fs.stat(path)?.len == 0 {
+        let fresh = "${path}.new"
+        write_empty(fresh, 0)?
+        std.sys.Fs.rename(fresh, path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+    }
+    let data = std.sys.Fs.open(path, .ReadWrite)?
+    let common = Shared.new_mutex(Common { keys: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
+    let db = handle(path, name, move data, log.share(), pool.share(owner), minidb.snaps.new(0), move common, Shared.new(minidb.queue.new()), minidb.locks.new())
+    errdefer close(move db)
+    std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
+    check_page_size(db.data)?
+    restore_pages(db)?
+    let has_old_log = std.sys.Fs.exists("${path}.log")?
+    // Once a checkpoint of this version is in the file, the pages in the old log are of the past.
+    if has_old_log && !is_written_anew(db.data)? { restore_old_pages(db)? }
+    let magic = view(db, 0) { p => minidb.page.u32_at(p.view_of(), 4) }?
+    if magic != MAGIC { fail .Corrupt("not a minidb file") }
+    let saved = view(db, 0) { p => std.bytes.load_u64_le(p.view_of(), 12) }?
+    Shared.with_mutex(db.common) { mut c => c.last = saved }
+    reveal(db, saved)
+    if has_old_log { take_old_log(mut db, saved)? }
+    db
+}
+
+/// Writes a database without tables. The log goes on from `saved`.
+pub fn write_empty(path: str, saved: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = minidb.page.blank()
+    head.put_u32_le(4, MAGIC.to_u32())
+    head.put_u32_le(8, 2)
+    head.put_u64_le(12, saved)
+    head.put_u32_le(20, WRITTEN)
+    seal(mut head)
+    let catalog = minidb.page.new()
+    minidb.page.set_last(mut catalog, CATALOG)
+    seal(mut catalog)
+    head.push_bytes(catalog.view_of())
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.truncate(file, 0)?
+    let _ = std.sys.Fs.write_at(file, 0, head.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+fn seal(mut p: std.bytes.Bytes) { p.put_u32_le(0, std.hash.crc32c(p.view_range(4, minidb.page.SIZE))) }
+
+/// Makes `to` a copy of the database `source`, which no one may have open, with what the log still
+/// has of it. `used` is the log of this server, for a database of its own. The log goes on from
+/// `saved`.
+pub fn copy(source: str, to: str, saved: u64, used: minidb.wal.Log, pool: minidb.pool.Pool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let held = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move held)
+    std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
+    for beside in ["", ".log", ".pages"] {
+        if std.sys.Fs.exists("$source$beside")? { let _ = std.sys.Fs.copy_file("$source$beside", "$to$beside")? }
+    }
+    let db = open_in(to, name_of(source), used, pool, COPYING)?
+    defer retire_as_is(move db)
+    if log_folder(source) == log_folder(to) { repeat(mut db, used)? } else if std.sys.Fs.exists(log_folder(source))? {
+        let theirs = minidb.wal.open(log_folder(source))?
+        defer theirs.close()
+        repeat(mut db, theirs)?
+    }
+    Shared.with_mutex(db.common) { mut c => c.last = saved }
+    write_pages(mut db)?
+}
+
 fn handle(
-    path: str, move data: std.os.Fd, move log: minidb.wal.Log, move pool: minidb.pool.Pool, move snaps: minidb.snaps.Snaps,
+    path: str, name: str, move data: std.os.Fd, move log: minidb.wal.Log, move pool: minidb.pool.Pool, move snaps: minidb.snaps.Snaps,
     move common: Shared<Mutex<Common>>, move turn: Shared<minidb.queue.Queue>, move locks: minidb.locks.Locks,
 ) -> Db {
     Db {
-        path: path.clone(), data: move data, log: move log, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
+        path: path.clone(), name: name.clone(), data: move data, log: move log, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
         tx: minidb.tx.new(), at: minidb.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [],
     }
 }
 
-/// Finishes a checkpoint that a crash stopped, if the log has all its pages. Answers where the
-/// changes to repeat begin, if there are any.
-fn restore_pages(db: Db) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let at: u64 = 0
-    while db.log.read(at)? is .Some(record) {
-        if record.kind == minidb.wal.PAGES {
-            save(db.data, record.body.view_of())?
-            db.log.clear()?
-            return .None
-        }
-        at = record.next
-    }
-    if at == 0 { .None } else { .Some(0) }
+/// Finishes a checkpoint that a crash stopped, if all its pages were written beside the data.
+fn restore_pages(db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${db.path}.pages"
+    if !std.sys.Fs.exists(path)? { return }
+    let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+    if bytes.len() < 12 { return }
+    let size = std.bytes.load_u64_le(bytes.view_of(), 4)
+    if size == 0 || size > bytes.len() - 12 { return }
+    if std.bytes.load_u32_le(bytes.view_of(), 0) != std.hash.crc32c(bytes.view_range(4, 12 + size)) { return }
+    save(db.data, bytes.view_range(12, 12 + size))?
 }
 
-/// Makes the changes of the log again over a data file that has everything up to `saved`.
-fn repeat(mut db: Db, start: u64, saved: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let at = start
-    let last = saved
-    while db.log.read(at)? is .Some(record) {
-        if record.lsn != last + 1 { fail .Corrupt("the log does not follow the data file") }
-        last = record.lsn
+fn is_written_anew(data: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.sys.Fs.read_exact_at(data, 0, 24)?
+    std.bytes.load_u32_le(head.view_of(), 20) == WRITTEN
+}
+
+/// The same for the log that the database had beside it once.
+fn restore_old_pages(db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let old = std.sys.Fs.open("${db.path}.log", .Read)?
+    defer std.sys.Fs.close_quiet(move old)
+    if minidb.legacy.is_too_old(old)? { fail .Sql("the log of ${db.path} is from an older version; open it once with commit 5792a2a and stop it, or remove the log to lose its last commits") }
+    let at: u64 = 0
+    while minidb.legacy.read(old, at)? is .Some(record) {
+        if record.kind == minidb.legacy.PAGES { save(db.data, record.body.view_of())?; return }
         at = record.next
-        let body = record.body.view_of()
-        let next: u64 = 0
-        while next < body.len {
-            let size = std.bytes.load_u32_le(body, next + 11).to_u64()
-            redo(mut db, body[next..next + CHANGE_HEADER + size])?
-            next += CHANGE_HEADER + size
+    }
+}
+
+/// Brings into the data file what is in the log that the database had beside it once, and removes
+/// that log. Until the end, opening again starts over.
+fn take_old_log(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let path = "${db.path}.log"
+    {
+        let old = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move old)
+        let at: u64 = 0
+        let last = saved
+        while minidb.legacy.read(old, at)? is .Some(record) {
+            at = record.next
+            // The pages were saved, and they had everything.
+            if record.kind != minidb.legacy.CHANGES || record.lsn <= saved { continue }
+            if record.lsn != last + 1 { fail .Corrupt("the log does not follow the data file") }
+            last = record.lsn
+            redo_all(mut db, last, record.body.view_of())?
         }
     }
-    show(mut db, last)?
-    db.changes.clear()
-    db.log.start_from(last, at)
-    checkpoint(mut db)?
+    write_pages(mut db)?
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+}
+
+/// Makes again the commits that the log has and the data file does not.
+pub fn catch_up(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if lsn(db) > db.log.last() { fail .Corrupt("${db.path} is not from this server; bring it in with CREATE DATABASE ... FROM") }
+    let log = db.log.share()
+    defer log.close()
+    if log.pending(db.name) is .None { return }
+    repeat(mut db, log)?
+    save_all(mut db)?
+}
+
+/// Makes again what a log has of this database.
+fn repeat(mut db: Db, log: minidb.wal.Log) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let first = log.pending(db.name) ?? return
+    let saved = lsn(db)
+    let reader = minidb.wal.read_from(db.name, std.num.max(first, saved + 1))
+    while log.next(mut reader)? is .Some(commit) { redo_all(mut db, commit.lsn, commit.changes.view_of())? }
+}
+
+/// Makes the changes of commit `lsn` again.
+fn redo_all(mut db: Db, lsn: u64, changes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let next: u64 = 0
+    while next < changes.len {
+        let size = std.bytes.load_u32_le(changes, next + 11).to_u64()
+        redo(mut db, changes[next..next + CHANGE_HEADER + size])?
+        next += CHANGE_HEADER + size
+    }
+    show(mut db, lsn)?
+    discard(mut db)
+    reveal(db, lsn)
 }
 
 fn redo(mut db: Db, c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -186,7 +297,7 @@ fn check_page_size(data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError
     if std.bytes.load_u32_le(head.view_of(), 4).to_u64() != MAGIC { return }
     // The first files did not say it, and were all 4096.
     let written = std.bytes.load_u32_le(head.view_of(), 20).to_u64()
-    let size: u64 = if written == 0 { 4096 } else { written }
+    let size: u64 = if written == 0 { 4096 } else { written % (1 << 24) }
     if size != minidb.page.SIZE { fail .Sql("the file has pages of $size bytes and this program uses ${minidb.page.SIZE}") }
 }
 
@@ -203,10 +314,7 @@ pub fn is_database(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
 pub fn share(db: Db) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let locks = db.locks.share()?
     let data = std.sys.Fs.open(db.path, .ReadWrite) catch { e => { locks.close(); fail e } }
-    let log = db.log.share("${db.path}.log") catch {
-        e => { locks.close(); std.sys.Fs.close_quiet(move data); fail e }
-    }
-    handle(db.path, move data, move log, db.pool.again(), db.snaps.share(), db.common.share(), db.turn.share(), move locks)
+    handle(db.path, db.name, move data, db.log.share(), db.pool.again(), db.snaps.share(), db.common.share(), db.turn.share(), move locks)
 }
 
 /// Until `end`, the handle sees the database as it is now, whatever others commit meanwhile.
@@ -232,14 +340,21 @@ pub fn close(move db: Db) needs { std.sys.Fs } {
     log.close()
 }
 
-/// Closes the last handle of a database, whose pages leave the memory.
+/// Closes the last handle of a database, whose pages leave the memory. What cannot be saved now
+/// stays in the log, and `catch_up` finds it.
 pub fn retire(move db: Db) needs { std.sys.Fs } {
+    try { checkpoint(mut db)? } catch { _ => {} }
+    retire_as_is(move db)
+}
+
+/// Closes the last handle of a database without saving it: the log keeps what the file lacks.
+pub fn retire_as_is(move db: Db) needs { std.sys.Fs } {
     db.pool.forget()
     close(move db)
 }
 
-/// Number of the last commit.
-pub fn lsn(db: Db) -> u64 { db.log.last() }
+/// Number of the last commit of this database.
+pub fn lsn(db: Db) -> u64 { Shared.with_mutex(db.common) { mut c => c.last } }
 
 /// Lends page `n` to `use`, as the current statement sees it.
 pub fn view<R>(db: Db, n: u64, use: |std.bytes.Bytes| -> R from { use }) -> R needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -421,23 +536,29 @@ fn settle_keys(db: Db, tx: minidb.tx.Tx) {
     }
 }
 
-pub fn check_usable(db: Db) fails { Error } { if db.log.is_broken() { fail .Poisoned } }
+pub fn check_usable(db: Db) fails { Error } { if db.log.is_broken() || needs_reopening(db) { fail .Poisoned } }
+
+/// Whether opening the database again would repair it.
+pub fn needs_reopening(db: Db) -> bool { Shared.with_mutex(db.common) { mut c => c.broken } && !db.log.is_broken() }
+
+fn break_off(db: Db) { Shared.with_mutex(db.common) { mut c => c.broken = true } }
 
 /// Makes the changes of the transaction permanent, all or none, and gives back its locks.
 ///
 /// Only putting them in the pages needs the turn. Waiting for the disk does not, so one sync serves
 /// the commits that arrived during the last.
-pub fn commit(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+pub fn commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
     defer rollback(mut db)
     if db.tx.is_empty() { return }
     let lsn = stage(mut db)?
-    db.log.flush(lsn) { last => reveal(db, last) }?
+    db.log.flush(lsn)?
+    reveal(db, lsn)
     if is_trim_due(db) { trim(mut db)? }
 }
 
 /// Puts the changes in the pages, in the order of the log, and answers the number of the commit.
 /// The next commit builds on it, but no one sees it and a crash would undo it.
-fn stage(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
     let ticket = Shared.with(db.turn) { q => q.enter() }
     defer Shared.with(db.turn) { q => q.leave(ticket) }
     check_usable(db)?
@@ -446,11 +567,9 @@ fn stage(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error 
         errdefer discard(mut db)
         make(mut db, tx)?
     }
-    let lsn = db.log.last() + 1
+    let lsn = db.log.add(minidb.wal.CHANGES, db.name, db.changes.view_of())
     errdefer db.log.break_off()
     show(mut db, lsn)?
-    let unsaved = Shared.with_mutex(db.common) { mut c => c.unsaved.len() }
-    db.log.add(db.changes.view_of(), unsaved)
     discard(mut db)
     settle_keys(db, tx)
     lsn
@@ -487,12 +606,19 @@ fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Erro
         replaced.push(minidb.snaps.old(n, since, lsn))
         numbers.push(n)
     }
-    Shared.with_mutex(db.common) { mut c => for n in numbers { c.unsaved.insert(n, true) } }
+    Shared.with_mutex(db.common) { mut c =>
+        for n in numbers { c.unsaved.insert(n, true) }
+        c.last = lsn
+        c.logged += db.changes.len()
+    }
     db.snaps.replace(replaced, db.moved, lsn)
 }
 
 /// Whether there is enough to save for a checkpoint.
-fn is_trim_due(db: Db) -> bool { db.log.size() >= LOG_LIMIT || db.log.pages() * minidb.page.SIZE >= std.num.min(LOG_LIMIT, db.pool.memory() / 2) }
+fn is_trim_due(db: Db) -> bool {
+    let (logged, pages) = Shared.with_mutex(db.common) { mut c => (c.logged, c.unsaved.len()) }
+    logged >= LOG_LIMIT || pages * minidb.page.SIZE >= std.num.min(LOG_LIMIT, db.pool.memory() / 2)
+}
 
 fn trim(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let ticket = Shared.with(db.turn) { q => q.enter() }
@@ -512,7 +638,7 @@ fn save(data: std.os.Fd, pages: [u8]) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.sync(data, .Stable)?
 }
 
-/// Brings the data file up to date, after which the log is no longer needed and is emptied. Reads
+/// Brings the data file up to date, after which this database needs nothing from the log. Reads
 /// go on: they find these pages in memory.
 pub fn checkpoint(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let ticket = Shared.with(db.turn) { q => q.enter() }
@@ -523,26 +649,52 @@ pub fn checkpoint(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Erro
 /// A checkpoint. The caller has the turn.
 fn save_all(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     check_usable(db)?
-    let numbers = Shared.with_mutex(db.common) { mut c => c.unsaved.keys() }
-    if numbers.is_empty() { return }
+    let (last, unsaved) = Shared.with_mutex(db.common) { mut c => (c.last, c.unsaved.len()) }
+    if unsaved > 0 {
+        // The data file never has what the log could still lose.
+        db.log.flush(last)?
+        reveal(db, last)
+        write_pages(mut db)?
+    }
+    db.log.saved(db.name)
+    db.log.trim()?
+}
+
+/// Writes the changed pages over the data file. First they go to a file beside it, so that a crash
+/// in the middle can be repaired.
+fn write_pages(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    errdefer break_off(db)
+    let (last, numbers) = Shared.with_mutex(db.common) { mut c => (c.last, c.unsaved.keys()) }
     // The first page says which commit the file has.
     if !numbers.contains(0) { numbers.push(0) }
     numbers.sort()
     let at = std.mem.replace(mut db.at, minidb.pool.NEWEST)
     defer db.at = at
-    let pages = std.bytes.Bytes.with_capacity(numbers.len() * (minidb.page.SIZE + 4))
+    let pages = std.bytes.Bytes.with_capacity(numbers.len() * (minidb.page.SIZE + 4) + 12)
+    pages.push_u32_le(0)
+    pages.push_u64_le(numbers.len() * (minidb.page.SIZE + 4))
     for n in numbers {
         pages.push_u32_le(n.to_u32())
         let start = pages.len()
         view(db, n) { p => pages.push_bytes(p.view_of()) }?
-        if n == 0 { pages.put_u64_le(start + 12, db.log.last()) }
+        if n == 0 {
+            pages.put_u64_le(start + 12, last)
+            pages.put_u32_le(start + 20, WRITTEN)
+        }
         pages.put_u32_le(start, std.hash.crc32c(pages.view_range(start + 4, start + minidb.page.SIZE)))
     }
-    let turn = db.log.protect(pages.view_of()) { last => reveal(db, last) }?
-    defer db.log.leave(turn)
-    errdefer db.log.break_off()
-    save(db.data, pages.view_of())?
-    db.log.clear()?
+    pages.put_u32_le(0, std.hash.crc32c(pages.view_range(4, pages.len())))
+    let beside = std.sys.Fs.open("${db.path}.pages", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move beside)
+    let _ = std.sys.Fs.write_at(beside, 0, pages.view_of())?
+    std.sys.Fs.sync(beside, .Stable)?
+    sync_name(db)?
+    save(db.data, pages.view_range(12, pages.len()))?
+    // Left there, it would only be written again.
+    std.sys.Fs.truncate(beside, 0)?
     for n in numbers { db.pool.saved(n) }
-    Shared.with_mutex(db.common) { mut c => c.unsaved = Map.new() }
+    Shared.with_mutex(db.common) { mut c => c.unsaved = Map.new(); c.logged = 0 }
 }
+
+/// The file beside the data has to be found after a crash.
+fn sync_name(db: Db) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(db.path) ?? "."))? }

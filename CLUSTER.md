@@ -59,6 +59,15 @@ The simulator of step 5 has to confirm both, and that nothing else can go wrong.
 - **`sys_events`**: each node writes every decision to a file of its own, limited in size: time, node, epoch, what, and why. Changes of leader and of `in_sync`, swaps in the arbiter and their answers, nodes that join or are refused, copies, updates of format, backups and restores. Never a secret. The timeline of the lab reads it.
 - **`sys_alerts`**: what is wrong or missing now. Each also goes to the error output when it appears and when it ends. At least: a cluster without an arbiter, a node out of `in_sync`, only one copy, the log near its limit, no backup outside, a backup that fails or is late. None of them stops the server, and a server alone also says that it has no backup. Until there are backups, it says that this version cannot make them.
 
+## Choices made
+
+- **The log** is `FOLDER/log/`, in segments of 16 MB named after their first entry. Every database of the server writes to it, so its numbers are of the server, and one of them says exactly how far a node is. The epoch is 0 until there is a cluster.
+- **Saving.** A database saves itself after 16 MB of its own commits, and the ones that changed little are saved when the log passes 64 MB. A database that cannot be read keeps its part of the log, and so all that comes after it, until its file is good again or it is dropped.
+- **Damage** at the end of the last segment is a write that a crash cut, and no one was told of it. Anywhere else, the server does not start, because a commit would be missing.
+- **A failed write** to the log stops every write until the server starts again. Reads go on in the databases that are open.
+- **Moving from a log per database** happens when the server first opens the folder. `log/` only gets its first segment when all the databases are saved, so a crash in the middle starts over. From then on the version before refuses the files, instead of missing commits. To be able to go back, copy the folder first, with the server stopped.
+- **The arbiter speaks HTTPS**, and there is a client in Blood: the package `http`, with TLS 1.3. Its authors say that it was not audited. So nothing will depend on it alone: requests and answers of the arbiter are also signed with HMAC-SHA256, with a key that both know and a number that is used once. Whoever could break the TLS would read who leads, and could delay or drop messages, but not invent an answer.
+
 ## Updating without stopping
 
 1. Take a follower out (`drain`), replace the program, start it, and wait for `in_sync`.
@@ -77,7 +86,7 @@ So that this is always possible, every step below obeys:
 Each is a commit, or a few, that could go to production.
 
 - [x] 1. **Lab.** `lab/`, a Go program that runs real servers on this machine and serves a page to watch them: start, kill, pause and resume a node, run a load, see a timeline, and check all the time that no confirmed transfer is lost and that the total never changes. Scenarios are text files, recorded from the page or written by hand, that also run under `go test`. It starts with one node and grows with each step.
-- [ ] 2. **One log for the server**, in segments, with the epoch and the time in each record, instead of one per database. A closed segment never changes. Opens the logs of the version before.
+- [x] 2. **One log for the server**, in segments, with the epoch and the time in each record, instead of one per database. A closed segment never changes. Opens the logs of the version before.
 - [ ] 3. **Link between nodes**: key, encryption, versions, and the token. With it come `sys_events` and `sys_alerts`, which every later step adds to.
 - [ ] 4. **Replication** with fixed roles, as without an arbiter: `--join`, a commit waits for both disks, and the leader goes on alone when the follower fails.
 - [ ] 5. **Decisions**, with an arbiter and without, as code without network, disk or clock, tested by a simulator that loses, delays and repeats messages, stops nodes, and has an arbiter that fails or answers without certainty. Any failure replays from its seed, in the page of the lab.

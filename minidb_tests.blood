@@ -1,6 +1,6 @@
 namespace minidb.tests
 
-fn run(mut db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = []) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn run(mut db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = []) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
     minidb.exec(mut db, minidb.sql.parse(text, params)?)?
 }
 
@@ -21,12 +21,12 @@ fn sql_error(text: str) -> str {
     try { let _ = minidb.sql.parse(text)?; "" } catch { minidb.store.Error.Sql(msg) => msg, _ => "other" }
 }
 
-fn exec_error(mut db: minidb.store.Db, text: str) -> str needs { std.sys.Fs } {
+fn exec_error(mut db: minidb.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     try { let _ = run(mut db, text)?; "" } catch { minidb.store.Error.Sql(msg) => msg, minidb.store.Error.Duplicate(msg) => msg, _ => "other" }
 }
 
 test "insert, select, update and delete" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE customers (id INT, name TEXT, age INT)")?
@@ -43,7 +43,7 @@ test "insert, select, update and delete" {
     }
 }
 
-fn fill_two_tables() needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn fill_two_tables() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
     let db = minidb.store.open("/t.db")?
     defer minidb.store.close(move db)
     run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
@@ -57,7 +57,7 @@ fn fill_two_tables() needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.
 }
 
 test "two tables grow interleaved and survive reopening" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
         let again = minidb.store.open("/t.db")?
         defer minidb.store.close(move again)
@@ -71,7 +71,7 @@ test "two tables grow interleaved and survive reopening" {
 }
 
 test "an update that moves rows touches each one once" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
@@ -84,7 +84,7 @@ test "an update that moves rows touches each one once" {
 }
 
 test "a failed statement changes nothing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
@@ -99,7 +99,7 @@ test "a failed statement changes nothing" {
 }
 
 test "dates and decimals are exact" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE f (id INT, due DATE, price DECIMAL(10,2), rate DECIMAL(18,6))")?
@@ -122,7 +122,7 @@ test "dates and decimals are exact" {
 }
 
 test "where with or, not, in, between and nulls" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, x INT, y INT)")?
@@ -141,7 +141,7 @@ test "where with or, not, in, between and nulls" {
 }
 
 test "where on a column after texts, nulls and eight others" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE t (a INT, d DATE, s TEXT, b INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, z INT)")?
@@ -178,7 +178,7 @@ test "where on a column after texts, nulls and eight others" {
 }
 
 test "inner and left joins" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE customer (id INT, name TEXT)")?
@@ -199,7 +199,7 @@ test "inner and left joins" {
 }
 
 test "totals, groups, order and limit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE f (id INT, team TEXT, price DECIMAL(10,2), due DATE)")?
@@ -231,7 +231,7 @@ test "the parser refuses what it does not know" {
 }
 
 test "a damaged page is reported, not returned" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
         let bytes = std.sys.Fs.read("/t.db")?
         bytes[2 * minidb.page.SIZE + 100] = 7
@@ -245,7 +245,7 @@ test "a damaged page is reported, not returned" {
 
 /// Power loss before and after every disk operation. The transaction spans several pages and must
 /// be found whole or absent, and the one acknowledged before it must always be there.
-priv layer CommitCut: std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer CommitCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
     fn setup() fails { std.sys.IoError } { setup_rows()? }
     fn run() fails { std.sys.IoError } { big_update()? }
     fn verify() -> bool fails { std.sys.IoError } { whole_or_absent() }
@@ -253,7 +253,7 @@ priv layer CommitCut: std.sim.CutSweepTarget needs { std.sys.Fs } {
 
 fn io(e: minidb.store.Error) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: "minidb" } }
 
-fn setup_rows() needs { std.sys.Fs } fails { std.sys.IoError } {
+fn setup_rows() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     try {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
@@ -264,7 +264,7 @@ fn setup_rows() needs { std.sys.Fs } fails { std.sys.IoError } {
     } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) }
 }
 
-fn big_update() needs { std.sys.Fs } fails { std.sys.IoError } {
+fn big_update() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     try {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
@@ -284,15 +284,37 @@ fn whole_or_absent() -> bool needs { std.sys.Fs } {
 }
 
 test "a crash at any disk operation leaves the transaction whole or absent" {
-    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, CommitCut } { std.sim.sim_fs_cut_sweep()? }
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, CommitCut } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.first_bad() == (0, false)
     assert sweep.passed()
     assert sweep.edges() > 10
 }
 
+/// The same when another client saves the database before that commit is in the log.
+priv layer StagedCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { setup_rows()? }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let db = minidb.store.open("/t.db")?
+            defer minidb.store.close(move db)
+            let _ = minidb.change(mut db, minidb.sql.parse("UPDATE a SET t = '${"n".repeat(1200)}'")?)?
+            let _ = minidb.store.stage(mut db)?
+            minidb.store.checkpoint(mut db)?
+        } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } { whole_or_absent() }
+}
+
+test "a checkpoint never saves what the log could lose" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, StagedCut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+}
+
 /// The same for a database being created: whatever survives must open.
-priv layer CreateCut: std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer CreateCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
     fn setup() fails { std.sys.IoError } { std.sys.Fs.write("/other", [])? }
     fn run() fails { std.sys.IoError } { setup_rows()? }
     fn verify() -> bool fails { std.sys.IoError } { opens() }
@@ -309,14 +331,14 @@ fn opens() -> bool needs { std.sys.Fs } {
 }
 
 test "a crash while creating the database leaves one that opens" {
-    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, CreateCut } { std.sim.sim_fs_cut_sweep()? }
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, CreateCut } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.first_bad() == (0, false)
     assert sweep.passed()
 }
 
 test "a primary key is never null nor repeated" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT PRIMARY KEY, t TEXT)")?
@@ -341,7 +363,7 @@ test "a primary key is never null nor repeated" {
 }
 
 test "the primary key holds after reopening and while the filter grows" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         for turn in 0..3u64 {
             let db = minidb.store.open("/t.db")?
             defer minidb.store.close(move db)
@@ -379,7 +401,7 @@ test "the filter never misses a key and seldom sees one that is not there" {
 }
 
 test "a file with another page size is refused" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
         let f = std.sys.Fs.open("/t.db", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move f)
@@ -392,7 +414,7 @@ test "a file with another page size is refused" {
 }
 
 test "sorting in little memory answers the same" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, k INT, v DECIMAL(9,2), d DATE, t TEXT)")?
@@ -416,7 +438,7 @@ test "sorting in little memory answers the same" {
 }
 
 test "sort keys order as the values do" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = minidb.store.open("/t.db")?
         defer minidb.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, n INT, v DECIMAL(9,2), d DATE, t TEXT)")?
@@ -435,10 +457,13 @@ test "sort keys order as the values do" {
 
 test "a statement keeps seeing the pages as they were, in any amount of memory" {
     for memory in [1u64, 4_194_304] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let pool = minidb.pool.new(memory)
             defer pool.close()
-            let db = minidb.store.open_in("/t.db", pool, 7)?
+            let log = minidb.wal.open("/log")?
+            defer log.close()
+            log.begin(1)?
+            let db = minidb.store.open_in("/t.db", "t", log, pool, 7)?
             defer minidb.store.retire(move db)
             run(mut db, "CREATE TABLE t (id INT, v INT, filler TEXT)")?
             let rows: Vec<str> = []
@@ -470,27 +495,134 @@ test "a statement keeps seeing the pages as they were, in any amount of memory" 
     }
 }
 
-test "the log is repeated in order, and one of an older version is refused" {
-    provide { std.sys.MemFs } {
+test "a file put in the place of another is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
-        {
-            let db = minidb.store.open("/t.db")?
-            defer minidb.store.close(move db)
-            // Rows that grow and leave their page, new pages and a new table, all only in the log.
-            run(mut db, "UPDATE a SET t = '${"y".repeat(900)}' WHERE id < 30")?
-            run(mut db, "DELETE FROM b WHERE id < 1020")?
-            run(mut db, "CREATE TABLE c (id INT, t TEXT)")?
-            for i in 0..50u64 { run(mut db, "INSERT INTO c VALUES ($i, '${"z".repeat(300)}')")? }
-            run(mut db, "UPDATE a SET id = 1000 WHERE id = 3")?
+        std.sys.Fs.make_dir_all("/other")?
+        minidb.store.close(minidb.store.open("/other/t.db")?)
+        std.sys.Fs.write("/other/t.db", std.sys.Fs.read("/t.db")?)?
+        let msg = try { minidb.store.close(minidb.store.open("/other/t.db")?); "" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        assert msg.starts_with("/other/t.db is not from this server")
+    }
+}
+
+/// Changes of many kinds that are only in the log: rows that grow and leave their page, new pages
+/// and a new table.
+fn leave_in_log() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    let db = minidb.store.open("/t.db")?
+    defer minidb.store.close(move db)
+    run(mut db, "UPDATE a SET t = '${"y".repeat(900)}' WHERE id < 30")?
+    run(mut db, "DELETE FROM b WHERE id < 1020")?
+    run(mut db, "CREATE TABLE c (id INT, t TEXT)")?
+    for i in 0..50u64 { run(mut db, "INSERT INTO c VALUES ($i, '${"z".repeat(300)}')")? }
+    let _ = run(mut db, "UPDATE a SET id = 1000 WHERE id = 3")?
+}
+
+/// What `leave_in_log` left, or an error.
+fn summary() -> str needs { std.sys.Fs } {
+    try {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        let a = all(db, "SELECT COUNT(*), MAX(id) FROM a WHERE t = '${"y".repeat(900)}'")?
+        let b = all(db, "SELECT COUNT(*), MIN(id) FROM b")?
+        "$a $b ${all(db, "SELECT COUNT(*), MAX(id) FROM c")?} ${minidb.store.lsn(db)}"
+    } catch { minidb.store.Error.Corrupt(m) => m, minidb.store.Error.Sql(m) => m, _ => "other" }
+}
+
+const LEFT: str = "30|1000 40|1020 50|49 176"
+
+test "the log is repeated in order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        fill_two_tables()?
+        leave_in_log()?
+        assert summary() == LEFT
+        assert summary() == LEFT
+    }
+}
+
+fn old_record(mut out: std.bytes.Bytes, kind: u64, lsn: u64, body: [u8]) {
+    let start = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(kind.to_u32())
+    out.push_u64_le(lsn)
+    out.push_u64_le(body.len)
+    out.push_bytes(body)
+    let crc = std.hash.crc32c(out.view_range(start + 4, out.len()))
+    out.put_u32_le(start, crc)
+}
+
+/// The data file with the mark of the versions that kept a log beside each database.
+fn as_before() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.from_vec(std.sys.Fs.read("/t.db")?)
+    data.put_u32_le(20, minidb.page.SIZE.to_u32())
+    let crc = std.hash.crc32c(data.view_range(4, minidb.page.SIZE))
+    data.put_u32_le(0, crc)
+    data.view_of().to_vec()
+}
+
+/// The same database as the version before left it in a crash: its own log beside it, here with a
+/// checkpoint that only wrote part of page 2.
+fn leave_as_before() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    fill_two_tables()?
+    leave_in_log()?
+    let data = as_before()?
+    let pages = std.bytes.Bytes.new()
+    pages.push_u32_le(2)
+    pages.push_bytes(data[2 * minidb.page.SIZE..3 * minidb.page.SIZE])
+    let old = std.bytes.Bytes.new()
+    old_record(mut old, minidb.legacy.PAGES, 122, pages.view_of())
+    for name in ["00000000000000000001"] {
+        let bytes = std.sys.Fs.read("/log/$name.log")?
+        let at: u64 = 16
+        while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
+            if r.lsn > 122 { old_record(mut old, minidb.legacy.CHANGES, r.lsn, bytes[r.start..r.next]) }
+            at = r.next
         }
-        {
-            let db = minidb.store.open("/t.db")?
-            defer minidb.store.close(move db)
-            assert all(db, "SELECT COUNT(*), MAX(id) FROM a WHERE t = '${"y".repeat(900)}'")? == "30|1000"
-            assert all(db, "SELECT COUNT(*), MIN(id) FROM b")? == "40|1020"
-            assert all(db, "SELECT COUNT(*), MAX(id) FROM c")? == "50|49"
-            assert minidb.store.lsn(db) == 122 + 54
-        }
+        std.sys.Fs.remove("/log/$name.log")?
+    }
+    // One cut by the crash, which no one was told of.
+    old.push_u32_le(7)
+    std.sys.Fs.write("/t.db.log", old.view_of().to_vec())?
+    for i in 0..1000u64 { data[2 * minidb.page.SIZE + i] = 0 }
+    std.sys.Fs.write("/t.db", data)?
+    for path in ["/t.db", "/t.db.log"] {
+        let file = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    for path in ["/", "/log"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+}
+
+test "a database that had its own log is opened with all its commits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        leave_as_before()?
+        assert summary() == LEFT
+        assert !std.sys.Fs.exists("/t.db.log")?
+        assert summary() == LEFT
+    }
+}
+
+/// Power loss at any point of that.
+priv layer UpgradeCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { try { leave_as_before()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) } }
+    fn run() fails { std.sys.IoError } {
+        try { minidb.store.close(minidb.store.open("/t.db")?) } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } { summary() == LEFT && summary() == LEFT }
+}
+
+test "a crash while bringing in an old log loses nothing" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, UpgradeCut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+    assert sweep.edges() > 10
+}
+
+test "the log of the first versions is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        fill_two_tables()?
+        std.sys.Fs.write("/t.db", as_before()?)?
         let old = std.bytes.Bytes.new()
         old.push_u32_le(0)
         old.push_u64_le(9)
@@ -500,7 +632,70 @@ test "the log is repeated in order, and one of an older version is refused" {
         let crc = std.hash.crc32c(old.view_range(4, old.len()))
         old.put_u32_le(0, crc)
         std.sys.Fs.write("/t.db.log", old.view_of().to_vec())?
-        let msg = try { minidb.store.close(minidb.store.open("/t.db")?); "" } catch { minidb.store.Error.Sql(m) => m, _ => "other" }
-        assert msg.starts_with("the log of /t.db is from an older version")
+        assert summary().starts_with("the log of /t.db is from an older version")
+        assert std.sys.Fs.exists("/t.db.log")?
+    }
+}
+
+/// The segments in the log, by their first entry.
+fn segments() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("/log")? { if e.name.ends_with(".log") { out.push("${std.num.parse_u64(e.name[0..20]) ?? 0}") } }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+/// Opens the log and answers the first entry that each database lacks, the last one and the error.
+fn reopened() -> str needs { std.sys.Fs } {
+    try {
+        let log = minidb.wal.open("/log")?
+        defer log.close()
+        "a ${log.pending("a") ?? 0} b ${log.pending("b") ?? 0} last ${log.last()}"
+    } catch { minidb.store.Error.Corrupt(m) => m, minidb.store.Error.Sql(m) => m, _ => "other" }
+}
+
+test "segments stay while a database lacks something in them, and closed ones must be whole" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let big = "x".repeat(6_000_000)
+        {
+            let log = minidb.wal.open("/log")?
+            defer log.close()
+            log.begin(1)?
+            for name in ["a", "b", "b", "b", "b", "b", "b"] { log.flush(log.add(minidb.wal.CHANGES, name, std.bytes.of_str(big).view_of()))? }
+            assert segments()? == "1 4 7"
+            log.trim()?
+            assert segments()? == "1 4 7"
+            let reader = minidb.wal.read_from("b", 3)
+            let found: Vec<str> = []
+            while log.next(mut reader)? is .Some(c) { assert c.changes.len() == 6_000_000; found.push("${c.lsn}") }
+            assert std.text.join(found, " ") == "3 4 5 6 7"
+        }
+        assert reopened() == "a 1 b 2 last 7"
+        // Damage in the end of the last one is a write that a crash cut; anywhere else it is a loss.
+        let last = std.sys.Fs.read("/log/00000000000000000007.log")?
+        let _ = last.pop()?
+        std.sys.Fs.write("/log/00000000000000000007.log", last)?
+        assert reopened() == "a 1 b 2 last 6"
+        let middle = std.sys.Fs.read("/log/00000000000000000004.log")?
+        let whole = middle.clone()
+        middle[middle.len() - 5] = 0
+        std.sys.Fs.write("/log/00000000000000000004.log", middle)?
+        assert reopened().starts_with("/log/00000000000000000004.log is damaged at byte ")
+        std.sys.Fs.remove("/log/00000000000000000004.log")?
+        assert reopened() == "the log lacks what comes before /log/00000000000000000007.log"
+        std.sys.Fs.write("/log/00000000000000000004.log", whole)?
+        {
+            let log = minidb.wal.open("/log")?
+            defer log.close()
+            log.saved("a")
+            log.trim()?
+            assert segments()? == "1 4 7"
+            // One that ends is needed no more, nor is what it had.
+            log.flush(log.add(minidb.wal.DROP, "b", []))?
+            log.trim()?
+            assert segments()? == "7"
+            log.flush(log.add(minidb.wal.CHANGES, "b", [1]))?
+        }
+        assert reopened() == "a 0 b 8 last 8"
     }
 }

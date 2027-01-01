@@ -207,6 +207,8 @@ func TestDamagedDatabase(t *testing.T) {
 	m := s.on(t, "main")
 	run(t, m, "CREATE DATABASE good", "")
 	run(t, m, "CREATE DATABASE bad", "")
+	run(t, s.on(t, "bad"), "CREATE TABLE t (n INT)", "")
+	run(t, s.on(t, "bad"), "INSERT INTO t VALUES (5)", "")
 	s.cmd.Process.Kill()
 	s.cmd.Wait()
 	file := filepath.Join(s.folder, "bad.db")
@@ -214,13 +216,22 @@ func TestDamagedDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b[30] ^= 1
+	b[4096+30] ^= 1 // in the catalog
 	os.WriteFile(file, b, 0o644)
 	s = start(t, s.folder)
 	if _, err := pgx.Connect(ctx, s.dsnOf("bad")); code(err) != "XX001" {
 		t.Error(err)
 	}
 	run(t, s.on(t, "good"), "CREATE TABLE t (n INT)", "")
+	s.cmd.Process.Kill()
+	s.cmd.Wait()
+	// Once the file is good again, the log still has what it lacked.
+	b[4096+30] ^= 1 // in the catalog
+	os.WriteFile(file, b, 0o644)
+	s = start(t, s.folder)
+	if n := value(t, s, "bad"); n != 5 {
+		t.Error(n)
+	}
 }
 
 // Clients come and go while databases are created and dropped.

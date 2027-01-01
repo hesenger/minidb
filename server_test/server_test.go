@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -50,7 +51,7 @@ func start(t *testing.T, folder string) *server {
 	if err != nil || !ok {
 		t.Fatalf("server did not start: %q %v", line, err)
 	}
-	go io.Copy(io.Discard, r)
+	go io.Copy(os.Stderr, r)
 	return &server{addr, folder, cmd}
 }
 

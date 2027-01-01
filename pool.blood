@@ -42,8 +42,10 @@ pub fn new(memory: u64) -> Pool {
     Pool { owner: 0, room: std.num.max(memory / minidb.page.SIZE / SHARDS, 2), shards: move shards }
 }
 
-/// Another handle, for the database numbered `owner`, from 1.
+/// Another handle, for the database numbered `owner`, from 1 and in 32 bits.
 pub fn Pool.share(p: Pool, owner: u64) -> Pool {
+    // Databases that shared a number would share pages.
+    assert owner >> 32 == 0
     let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
     for i in 0..SHARDS { shards.push_linear(p.shards[i].share()) }
     Pool { owner, room: p.room, shards: move shards }

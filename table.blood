@@ -497,7 +497,7 @@ fn next_joined(db: minidb.store.Db, mut r: Joined, mut out: Vec<minidb.row.Value
 
 /// Runs a statement that writes, as one transaction, and answers how many rows it touched.
 /// `system` allows changing the tables that begin with `sys_`.
-pub fn exec(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn exec(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
     let count = change(mut db, stmt, system)?
     minidb.store.commit(mut db)?
     count

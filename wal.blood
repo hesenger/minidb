@@ -1,159 +1,341 @@
-/// The log of one database: every commit since the last checkpoint, in order.
+/// The log of a server: every commit of all its databases, in order, in the files of one folder.
 ///
 /// Clients add their commits here in memory, and whoever gets the turn writes and syncs all the
 /// ones waiting. So a sync, which takes milliseconds, serves everyone who arrived during the last.
 ///
-/// Record: `[crc u32][kind u32][lsn u64][size u64]` and then `size` bytes.
+/// The files are segments, each named after the first entry in it. Entries only go to the last
+/// one. The others never change, and go away when every database has in its own file what they say.
+///
+/// Segment: `[magic u32][format u32][first u64]` and records. Record: `[crc u32][kind u32][lsn u64]
+/// [epoch u64][time u64][size u64]`, the name of the database as `[length u8][bytes]`, and the rest.
+/// The time is in milliseconds since 1970.
 namespace minidb.wal
 
-const HEADER: u64 = 24
+const MAGIC: u32 = 0x6c64_626d
+const FORMAT: u32 = 1
+const SEGMENT_HEADER: u64 = 16
+const HEADER: u64 = 40
+/// When a segment ends.
+pub const SEGMENT: u64 = 16 * 1_048_576
+/// With more than this, databases that changed little are saved too, so that old segments can go.
+const ENOUGH: u64 = 4 * SEGMENT
+
 /// The changes of a commit, one after another.
-pub const CHANGES: u64 = 0x6368_6731
-/// Every page the data file lacks, and so all the commits before it.
-pub const PAGES: u64 = 0x7067_7331
+pub const CHANGES: u64 = 1
+/// A database that begins here. The rest is 1 when it began as a copy of a file, which the log does
+/// not have, and 0 when it began empty.
+pub const CREATE: u64 = 2
+/// A database that ends here.
+pub const DROP: u64 = 3
 
 struct State {
     /// Records not written yet.
     waiting: std.bytes.Bytes
-    /// The last commit added, and the last one on the disk.
+    /// The last entry added, and the last one on the disk.
     last: u64
     durable: u64
+    /// Which leader made the entries; always 0 without a cluster.
+    epoch: u64
+    /// Bytes of records in all the segments, and how many came since databases were last saved to shorten it.
     size: u64
-    /// Pages the data file lacks.
-    pages: u64
+    since: u64
+    /// The first entry that the file of each database does not have, for the ones that lack any.
+    pending: Map<str, u64>
     /// After a failed write the state of the files is unknown.
     broken: bool
 }
 
+@derive(Copy)
+struct Segment { first: u64, size: u64 }
+
+linear struct Files {
+    folder: str
+    /// Held while the log is open, so that no other process opens it.
+    lock: std.os.Fd
+    /// The last segment, if there is any.
+    file: Option<std.os.Fd>
+    segments: Vec<Segment>
+}
+
 /// One handle, for one thread at a time.
-pub linear struct Log { priv file: std.os.Fd, priv state: Shared<Mutex<State>>, priv turn: Shared<minidb.queue.Queue> }
+pub linear struct Log { priv state: Shared<Mutex<State>>, priv files: Shared<Mutex<Files>>, priv turn: Shared<minidb.queue.Queue> }
 
-/// A record read back.
-pub struct Record { pub kind: u64, pub lsn: u64, pub body: std.bytes.Bytes, pub next: u64 }
+/// Where a record is in a segment. Its rest goes from `start` to `next`.
+@derive(Copy)
+pub struct Record { pub kind: u64, pub lsn: u64, pub epoch: u64, pub time: u64, name: u64, pub start: u64, pub next: u64 }
 
-pub fn open(path: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
-    let state = State { waiting: std.bytes.Bytes.new(), last: 0, durable: 0, size: 0, pages: 0, broken: false }
-    Log { file: move file, state: Shared.new_mutex(state), turn: Shared.new(minidb.queue.new()) }
+pub fn Record.name(r: Record, segment: [u8]) -> str { std.bytes.Bytes.from_vec(segment[r.name..r.start].to_vec()).to_str() ?? "" }
+
+/// Opens the log in `folder`, which is created. Fails `WouldBlock` when another process has it
+/// open. A log with no entries yet waits for `begin`.
+pub fn open(folder: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    std.sys.Fs.make_dir_all(folder)?
+    let lock = std.sys.Fs.open("$folder/lock", .ReadWriteCreate)?
+    let state = State { waiting: std.bytes.Bytes.new(), last: 0, durable: 0, epoch: 0, size: 0, since: 0, pending: Map.new(), broken: false }
+    let files = Files { folder: folder.clone(), lock: move lock, file: .None, segments: [] }
+    errdefer files.close()
+    std.sys.Fs.lock(files.lock, .ExclusiveNonBlocking)?
+    files.find(mut state)?
+    Log { state: Shared.new_mutex(move state), files: Shared.new_mutex(move files), turn: Shared.new(minidb.queue.new()) }
 }
 
-/// Another handle for the log at `path`.
-pub fn Log.share(l: Log, path: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
-    Log { file: move file, state: l.state.share(), turn: l.turn.share() }
+fn Files.close(move f: Files) needs { std.sys.Fs } {
+    let Files { lock, file, .. } = move f
+    match move file { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+    std.sys.Fs.close_quiet(move lock)
 }
+
+fn segment_path(folder: str, first: u64) -> str {
+    let digits = "$first"
+    "$folder/${"0".repeat(20 - digits.len())}$digits.log"
+}
+
+/// Finds the segments and what is in them.
+fn Files.find(mut f: Files, mut s: State) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let firsts: Vec<u64> = []
+    for e in std.sys.Fs.list(f.folder)? {
+        if !e.name.ends_with(".log") || e.name.len() != 24 { continue }
+        let first: Option<u64> = try std.num.parse_u64(e.name[0..20])
+        if first is .Some(n) { firsts.push(n) }
+    }
+    firsts.sort()
+    for i in 0..firsts.len() {
+        let first = firsts[i]
+        let path = segment_path(f.folder, first)
+        let is_last = i + 1 == firsts.len()
+        let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+        if i > 0 && first != s.last + 1 { fail .Corrupt("the log lacks what comes before $path") }
+        s.last = first - 1
+        let b = bytes.view_of()
+        let size: u64 = 0
+        if b.len >= SEGMENT_HEADER && std.bytes.load_u32_le(b, 0) == MAGIC {
+            let format = std.bytes.load_u32_le(b, 4)
+            if format != FORMAT { fail .Sql("$path has format $format and this program reads $FORMAT") }
+            size = SEGMENT_HEADER
+            while record_at(b, size) is .Some(r) {
+                if r.lsn != s.last + 1 { break }
+                s.note(r.kind, r.name(b), r.lsn)
+                s.last = r.lsn
+                s.epoch = r.epoch
+                size = r.next
+            }
+        }
+        // Only the last one can have been cut by a crash, and no one was told of what is lost.
+        if size < b.len && !is_last { fail .Corrupt("$path is damaged at byte $size") }
+        s.size += std.num.max(size, SEGMENT_HEADER) - SEGMENT_HEADER
+        f.segments.push(Segment { first, size })
+        if is_last { f.take_last(path, size)? }
+    }
+    s.durable = s.last
+}
+
+/// Opens the last segment to go on after `size`.
+fn Files.take_last(mut f: Files, path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    if size < std.sys.Fs.size(file)? {
+        std.sys.Fs.truncate(file, size)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    if size == 0 {
+        let first = f.segments[f.segments.len() - 1].first
+        write_header(file, first)?
+        f.segments[f.segments.len() - 1].size = SEGMENT_HEADER
+    }
+    match std.mem.replace(mut f.file, .Some(move file)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
+}
+
+fn write_header(file: std.os.Fd, first: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(MAGIC)
+    head.push_u32_le(FORMAT)
+    head.push_u64_le(first)
+    let _ = std.sys.Fs.write_at(file, 0, head.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+/// Starts a segment for the entries from `first` on.
+fn Files.add_segment(mut f: Files, first: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(segment_path(f.folder, first), .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    write_header(file, first)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.folder))?
+    f.segments.push(Segment { first, size: SEGMENT_HEADER })
+    match std.mem.replace(mut f.file, .Some(move file)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
+}
+
+/// The record at `at` of a segment, or `.None` at the end or at one cut by a crash.
+pub fn record_at(segment: [u8], at: u64) -> Option<Record> {
+    if at + HEADER > segment.len { return .None }
+    let len = std.bytes.load_u64_le(segment, at + 32)
+    if len == 0 || len > segment.len - at - HEADER { return .None }
+    let next = at + HEADER + len
+    if std.bytes.load_u32_le(segment, at) != std.hash.crc32c(segment[at + 4..next]) { return .None }
+    let name = at + HEADER + 1
+    let start = name + segment[at + HEADER].to_u64()
+    if start > next { return .None }
+    .Some(Record {
+        kind: std.bytes.load_u32_le(segment, at + 4).to_u64(), lsn: std.bytes.load_u64_le(segment, at + 8), epoch: std.bytes.load_u64_le(segment, at + 16),
+        time: std.bytes.load_u64_le(segment, at + 24), name, start, next,
+    })
+}
+
+/// Keeps track of which databases lack something.
+fn State.note(mut s: State, kind: u64, name: str, lsn: u64) {
+    if kind != CHANGES { let _ = s.pending.remove(name) } else if !s.pending.contains(name) { s.pending.insert(name.clone(), lsn) }
+}
+
+pub fn Log.share(l: Log) -> Log { Log { state: l.state.share(), files: l.files.share(), turn: l.turn.share() } }
 
 pub fn Log.close(move l: Log) needs { std.sys.Fs } {
-    let Log { file, state, turn } = move l
+    let Log { state, files, turn } = move l
     Shared.release_mutex(move state)
+    Shared.release_mutex_with(move files) { move f => f.close() }
     Shared.release(move turn)
-    std.sys.Fs.close_quiet(move file)
+}
+
+/// Whether the log has no segment yet.
+pub fn Log.is_new(l: Log) -> bool { Shared.with_mutex(l.files) { mut f => f.segments.is_empty() } }
+
+/// Makes the first segment, for the entries from `first` on.
+pub fn Log.begin(l: Log, first: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    Shared.with_mutex(l.files) { mut f => f.add_segment(first)? }
+    Shared.with_mutex(l.state) { mut s => s.last = first - 1; s.durable = first - 1 }
 }
 
 pub fn Log.is_broken(l: Log) -> bool { Shared.with_mutex(l.state) { mut s => s.broken } }
 
 pub fn Log.break_off(l: Log) { Shared.with_mutex(l.state) { mut s => s.broken = true } }
 
-/// Bytes written and waiting.
-pub fn Log.size(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.size + s.waiting.len() } }
-
-pub fn Log.pages(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.pages } }
-
 pub fn Log.last(l: Log) -> u64 { Shared.with_mutex(l.state) { mut s => s.last } }
 
-/// Says which is the last commit so far, and where its record ends.
-pub fn Log.start_from(l: Log, lsn: u64, size: u64) { Shared.with_mutex(l.state) { mut s => s.last = lsn; s.durable = lsn; s.size = size } }
+/// Whether it is time to save the databases that changed little, because old segments stay for
+/// them. One that cannot be saved does not make every commit try again.
+pub fn Log.is_long(l: Log) -> bool { Shared.with_mutex(l.state) { mut s => s.size >= ENOUGH && s.since >= SEGMENT } }
 
-/// Adds the next commit, which only counts after `flush`.
-/// `pages` is how many the data file lacks by now.
-pub fn Log.add(l: Log, changes: [u8], pages: u64) {
+pub fn Log.shortened(l: Log) { Shared.with_mutex(l.state) { mut s => s.since = 0 } }
+
+/// The databases whose files lack something.
+pub fn Log.unsaved(l: Log) -> Vec<str> { Shared.with_mutex(l.state) { mut s => s.pending.keys() } }
+
+/// The first entry that the file of a database does not have.
+pub fn Log.pending(l: Log, name: str) -> Option<u64> { Shared.with_mutex(l.state) { mut s => (try s.pending.get(name)).ok() } }
+
+/// Says that the file of a database has everything, or that no one wants what it lacks.
+pub fn Log.saved(l: Log, name: str) { Shared.with_mutex(l.state) { mut s => let _ = s.pending.remove(name) } }
+
+/// Adds the next entry and answers its number. It only counts after `flush`.
+pub fn Log.add(l: Log, kind: u64, name: str, rest: [u8]) -> u64 needs { std.sys.Clock } {
+    let now = (std.time.wall_ns() / 1_000_000).to_u64()
     Shared.with_mutex(l.state) { mut s =>
         s.last += 1
-        s.pages = pages
-        push(mut s.waiting, CHANGES, s.last, changes)
+        s.note(kind, name, s.last)
+        let start = s.waiting.len()
+        s.waiting.push_u32_le(0)
+        s.waiting.push_u32_le(kind.to_u32())
+        s.waiting.push_u64_le(s.last)
+        s.waiting.push_u64_le(s.epoch)
+        s.waiting.push_u64_le(now)
+        s.waiting.push_u64_le(1 + name.len() + rest.len)
+        s.waiting.push_byte(name.len().to_u8())
+        s.waiting.push_str(name)
+        s.waiting.push_bytes(rest)
+        let crc = std.hash.crc32c(s.waiting.view_range(start + 4, s.waiting.len()))
+        s.waiting.put_u32_le(start, crc)
+        s.last
     }
 }
 
-fn push(mut out: std.bytes.Bytes, kind: u64, lsn: u64, body: [u8]) {
-    let start = out.len()
-    out.push_u32_le(0)
-    out.push_u32_le(kind.to_u32())
-    out.push_u64_le(lsn)
-    out.push_u64_le(body.len)
-    out.push_bytes(body)
-    let crc = std.hash.crc32c(out.view_range(start + 4, out.len()))
-    out.put_u32_le(start, crc)
-}
-
-/// Waits until commit `lsn` is on the disk. `show` is told of each new last commit there.
-pub fn Log.flush(l: Log, lsn: u64, show: |u64| -> ()) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let turn = l.enter()
-    defer l.leave(turn)
+/// Waits until entry `lsn` is on the disk.
+pub fn Log.flush(l: Log, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let turn = Shared.with(l.turn) { q => q.enter() }
+    defer Shared.with(l.turn) { q => q.leave(turn) }
     let done = Shared.with_mutex(l.state) { mut s => s.durable >= lsn }
     if done { return }
-    show(l.write_waiting()?)
-}
-
-fn Log.enter(l: Log) -> u64 { Shared.with(l.turn) { q => q.enter() } }
-pub fn Log.leave(l: Log, ticket: u64) { Shared.with(l.turn) { q => q.leave(ticket) } }
-
-/// Writes and syncs what is waiting and answers the last commit in it. The caller has the turn.
-fn Log.write_waiting(l: Log) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
     if l.is_broken() { fail minidb.store.Error.Poisoned }
     errdefer l.break_off()
-    let (bytes, at, last) = Shared.with_mutex(l.state) { mut s => (std.mem.replace(mut s.waiting, std.bytes.Bytes.new()), s.size, s.last) }
-    if !bytes.is_empty() {
-        let _ = std.sys.Fs.write_at(l.file, at, bytes.view_of())?
-        std.sys.Fs.sync(l.file, .Stable)?
+    let (bytes, last) = Shared.with_mutex(l.state) { mut s =>
+        s.size += s.waiting.len()
+        s.since += s.waiting.len()
+        (std.mem.replace(mut s.waiting, std.bytes.Bytes.new()), s.last)
     }
-    Shared.with_mutex(l.state) { mut s => s.size = at + bytes.len(); s.durable = last }
-    last
+    Shared.with_mutex(l.files) { mut f => f.append(bytes.view_of(), last)? }
+    Shared.with_mutex(l.state) { mut s => s.durable = last }
 }
 
-/// Writes here `pages`, which are all the data file lacks, so that a crash while they go to the
-/// data file can be repaired. Then `clear` empties the log, and `leave` lets the commits go on: the
-/// caller keeps the turn answered here until then.
-pub fn Log.protect(l: Log, pages: [u8], show: |u64| -> ()) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let turn = l.enter()
-    errdefer l.leave(turn)
-    show(l.write_waiting()?)
-    errdefer l.break_off()
-    let (at, last) = Shared.with_mutex(l.state) { mut s => (s.size, s.last) }
-    let record = std.bytes.Bytes.with_capacity(HEADER + pages.len)
-    push(mut record, PAGES, last, pages)
-    let _ = std.sys.Fs.write_at(l.file, at, record.view_of())?
-    std.sys.Fs.sync(l.file, .Stable)?
-    turn
+/// Writes records at the end of the last segment, and syncs them. `last` is the last entry in them.
+fn Files.append(mut f: Files, bytes: [u8], last: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let i = f.segments.len() - 1
+    if f.file is .Some(file) {
+        let _ = std.sys.Fs.write_at(file, f.segments[i].size, bytes)?
+        std.sys.Fs.sync(file, .Stable)?
+    } else { fail .Corrupt("the log has no file") }
+    f.segments[i].size += bytes.len
+    if f.segments[i].size >= SEGMENT { f.add_segment(last + 1)? }
 }
 
-pub fn Log.clear(l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.truncate(l.file, 0)?
-    std.sys.Fs.sync(l.file, .Stable)?
-    Shared.with_mutex(l.state) { mut s => s.size = 0; s.pages = 0 }
+/// Removes the segments that no database needs, but never the last.
+pub fn Log.trim(l: Log) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let needed = Shared.with_mutex(l.state) { mut s =>
+        let first = s.durable + 1
+        for n in s.pending.values() { first = std.num.min(first, n) }
+        first
+    }
+    let freed = Shared.with_mutex(l.files) { mut f => f.remove_before(needed)? }
+    Shared.with_mutex(l.state) { mut s => s.size -= freed }
 }
 
-/// The record at `at`, or `.None` at the end or at one cut by a crash, which was never answered.
-pub fn Log.read(l: Log, at: u64) -> Option<Record> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let size = std.sys.Fs.size(l.file)?
-    if at + HEADER > size { return .None }
-    let head = std.sys.Fs.read_exact_at(l.file, at, HEADER)?
-    let kind = std.bytes.load_u32_le(head.view_of(), 4).to_u64()
-    let len = std.bytes.load_u64_le(head.view_of(), 16)
-    if (kind != CHANGES && kind != PAGES) || len > size - at - HEADER { return .None }
-    let whole = std.sys.Fs.read_exact_at(l.file, at, HEADER + len)?
-    if std.bytes.load_u32_le(whole.view_of(), 0) != std.hash.crc32c(whole.view_range(4, HEADER + len)) { return .None }
-    let body = std.bytes.Bytes.from_vec(whole.view_range(HEADER, HEADER + len).to_vec())
-    .Some(Record { kind, lsn: std.bytes.load_u64_le(head.view_of(), 8), body: move body, next: at + HEADER + len })
+fn Files.remove_before(mut f: Files, needed: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let freed: u64 = 0
+    while f.segments.len() > 1 && f.segments[1].first <= needed {
+        std.sys.Fs.remove(segment_path(f.folder, f.segments[0].first))?
+        // One at a time, so that a crash never leaves a hole.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.folder))?
+        freed += f.segments[0].size - SEGMENT_HEADER
+        let _ = f.segments.try_remove(0)
+    }
+    freed
 }
 
-/// Whether the log begins as the first versions wrote it: `[crc u32][lsn u64][count u32]` and
-/// `count` pages.
-pub fn Log.is_old(l: Log) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let size = std.sys.Fs.size(l.file)?
-    if size < 16 { return false }
-    let head = std.sys.Fs.read_exact_at(l.file, 0, 16)?
-    let len = 16 + std.bytes.load_u32_le(head.view_of(), 12).to_u64() * (minidb.page.SIZE + 4)
-    if len > size { return false }
-    let whole = std.sys.Fs.read_exact_at(l.file, 0, len)?
-    std.bytes.load_u32_le(whole.view_of(), 0) == std.hash.crc32c(whole.view_range(4, len))
+/// The segment that has entry `lsn`, as far as it is on the disk, or `.None` after the last entry.
+/// Fails when the log no longer has it.
+pub fn Log.segment(l: Log, lsn: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let durable = Shared.with_mutex(l.state) { mut s => s.durable }
+    if lsn > durable { return .None }
+    let (path, size) = Shared.with_mutex(l.files) { mut f =>
+        let at = f.segments.len()
+        while at > 0 && f.segments[at - 1].first > lsn { at -= 1 }
+        if at == 0 { ("", 0u64) } else { (segment_path(f.folder, f.segments[at - 1].first), f.segments[at - 1].size) }
+    }
+    if size == 0 { fail .Corrupt("the log no longer has entry $lsn") }
+    let bytes = std.sys.Fs.read(path)?
+    .Some(std.bytes.Bytes.from_vec(bytes[0..std.num.min(size, bytes.len())].to_vec()))
+}
+
+/// Goes through the commits of one database, in order.
+pub struct Reader { name: str, wanted: u64, segment: std.bytes.Bytes, at: u64 }
+
+/// A commit, and its changes one after another.
+pub struct Commit { pub lsn: u64, pub changes: std.bytes.Bytes }
+
+/// Reads the commits of a database from entry `first` on.
+pub fn read_from(name: str, first: u64) -> Reader { Reader { name: name.clone(), wanted: first, segment: std.bytes.Bytes.new(), at: 0 } }
+
+/// The next commit, or `.None` after the last.
+pub fn Log.next(l: Log, mut r: Reader) -> Option<Commit> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    while true {
+        while record_at(r.segment.view_of(), r.at) is .Some(found) {
+            r.at = found.next
+            if found.lsn < r.wanted { continue }
+            r.wanted = found.lsn + 1
+            if found.kind == CHANGES && found.name(r.segment.view_of()) == r.name {
+                return .Some(Commit { lsn: found.lsn, changes: std.bytes.Bytes.from_vec(r.segment.view_range(found.start, found.next).to_vec()) })
+            }
+        }
+        match l.segment(r.wanted)? {
+            .Some(bytes) => { r.segment = move bytes; r.at = SEGMENT_HEADER }
+            .None => return .None
+        }
+    }
+    .None
 }
