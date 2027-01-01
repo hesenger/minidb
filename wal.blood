@@ -29,11 +29,15 @@ const ENOUGH: u64 = 4 * SEGMENT
 
 /// The changes of a commit, one after another.
 pub const CHANGES: u64 = 1
-/// A database that begins here. The rest is 1 when it began as a copy of a file, which the log does
-/// not have, and 0 when it began empty.
+/// A database that begins here. The rest is 0 when it began empty, 2 when its pages come in the
+/// entries after this one, and 1 when it began as a copy of a file that the log does not have.
 pub const CREATE: u64 = 2
 /// A database that ends here.
 pub const DROP: u64 = 3
+/// Pages of a database that began as a copy of a file, when other nodes need them. The rest is
+/// `[the entry where it began u64][number of the first page u64][1 in the last one u8]` and the
+/// pages.
+pub const LOAD: u64 = 4
 
 @derive(Copy)
 struct Segment { first: u64, size: u64 }
@@ -98,6 +102,8 @@ pub linear struct Log {
     /// For who waits for entries to be written, and to be confirmed.
     priv news: minidb.line.Line
     priv sure: minidb.line.Line
+    /// For a copy of the data files, which goes with the log since then.
+    pub shelf: minidb.shelf.Shelf
 }
 
 /// Where a record is in a segment. Its rest goes from `start` to `next`.
@@ -120,7 +126,7 @@ pub fn open(folder: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, mi
     std.sys.Fs.lock(files.lock, .ExclusiveNonBlocking)?
     files.find(mut state)?
     state.confirmed = state.last
-    Log { folder: folder.clone(), state: Shared.new_mutex(move state), files: Shared.new_mutex(move files), turn: Shared.new(minidb.queue.new()), news: minidb.line.new(), sure: minidb.line.new() }
+    Log { folder: folder.clone(), state: Shared.new_mutex(move state), files: Shared.new_mutex(move files), turn: Shared.new(minidb.queue.new()), news: minidb.line.new(), sure: minidb.line.new(), shelf: minidb.shelf.new(folder) }
 }
 
 fn Files.close(move f: Files) needs { std.sys.Fs } {
@@ -250,15 +256,16 @@ fn State.confirm(mut s: State) {
     s.confirmed = std.num.max(s.confirmed, all)
 }
 
-pub fn Log.share(l: Log) -> Log { Log { folder: l.folder.clone(), state: l.state.share(), files: l.files.share(), turn: l.turn.share(), news: l.news.share(), sure: l.sure.share() } }
+pub fn Log.share(l: Log) -> Log { Log { folder: l.folder.clone(), state: l.state.share(), files: l.files.share(), turn: l.turn.share(), news: l.news.share(), sure: l.sure.share(), shelf: l.shelf.share() } }
 
 pub fn Log.close(move l: Log) needs { std.sys.Fs } {
-    let Log { state, files, turn, news, sure, .. } = move l
+    let Log { state, files, turn, news, sure, shelf, .. } = move l
     Shared.release_mutex(move state)
     Shared.release_mutex_with(move files) { move f => f.close() }
     Shared.release(move turn)
     news.close()
     sure.close()
+    shelf.close()
 }
 
 /// Whether the log has no segment yet.
@@ -439,6 +446,22 @@ pub fn Log.hold(l: Log, on: bool) { Shared.with_mutex(l.state) { mut s => s.held
 
 /// Waits while commits cannot begin.
 pub fn Log.wait_turn(l: Log) { while Shared.with_mutex(l.state, { mut s => s.held }) { l.sure.wait(std.u64.MAX, 5) { => 0 } } }
+
+/// From which entry on a copy of the data files needs the log, when the files are read after this.
+/// It is an entry that is there, because where a node goes on is found by its last one.
+pub fn Log.start_of_copy(l: Log) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    if Shared.with_mutex(l.state, { mut s => s.segments.is_empty() || s.last < s.segments[0].first }) {
+        // Nothing happened since the log began. No database can have this name.
+        let lsn = l.add(DROP, "0", [])
+        l.flush(lsn)?
+        l.settle(lsn)?
+    }
+    Shared.with_mutex(l.state) { mut s =>
+        let first = s.confirmed
+        for n in s.pending.values() { first = std.num.min(first, n) }
+        std.num.max(first, s.segments[0].first)
+    }
+}
 
 /// How much to keep for nodes that are away.
 pub fn Log.keep(l: Log, bytes: u64) { Shared.with_mutex(l.state) { mut s => s.keep = bytes } }

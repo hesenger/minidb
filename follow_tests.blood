@@ -100,3 +100,100 @@ test "a follower that loses power at any moment goes on from there" {
     assert sweep.passed()
     assert sweep.edges() > 30
 }
+
+/// Reads a file from the shelf while the database goes on: a page already read, and ones that were
+/// not, change more than once, and the file grows.
+fn read_frozen() -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let d = minidb.databases.open("/c", 1_048_576, .Alone)?
+        defer d.close()
+        d.ready()?
+        say(d, "main", ["+x", "+y"])?
+        let filler = "x".repeat(900)
+        say(d, "x", ["CREATE TABLE t (id INT, v INT, x TEXT)"])?
+        let rows: Vec<str> = []
+        for i in 0..3000u64 { rows.push("($i, 0, '$filler')") }
+        say(d, "x", ["INSERT INTO t VALUES ${std.text.join(rows, ", ")}"])?
+        checkpoint(d)?
+        let before = std.sys.Fs.read("/c/x.db")?
+        let .Some(file) = d.freeze("x")? else { return "no file" }
+        defer std.sys.Fs.close_quiet(move file)
+        let got = std.bytes.Bytes.new()
+        got.push_bytes(d.log.shelf.read(file)?.view_of())
+        let first = got.len()
+        for v in 1..4u64 {
+            say(d, "x", ["UPDATE t SET v = $v WHERE id < 3", "UPDATE t SET v = $v WHERE id > 2950", "INSERT INTO t VALUES (9000, $v, '$filler')"])?
+            checkpoint(d)?
+            if v == 2 { got.push_bytes(d.log.shelf.read(file)?.view_of()) }
+        }
+        // Another database takes the name.
+        say(d, "main", ["-x", "+x"])?
+        say(d, "x", ["CREATE TABLE other (id INT)", "INSERT INTO other VALUES (1)"])?
+        checkpoint(d)?
+        while true {
+            let some = d.log.shelf.read(file)?
+            if some.is_empty() { break }
+            got.push_bytes(some.view_of())
+        }
+        d.log.shelf.end()
+        // The same before any page was read.
+        let other = std.sys.Fs.read("/c/x.db")?
+        let .Some(gone) = d.freeze("x")? else { return "no file" }
+        defer std.sys.Fs.close_quiet(move gone)
+        say(d, "main", ["-x", "+x"])?
+        say(d, "x", ["CREATE TABLE third (id INT, x TEXT)", "INSERT INTO third VALUES (2, '$filler')"])?
+        checkpoint(d)?
+        if d.log.shelf.read(gone)?.view_of() != other.view_of() { return "it reads the other" }
+        d.log.shelf.end()
+        "${first < before.len()} ${got.view_of() == before.view_of()} ${std.sys.Fs.exists("/c/shelf.pages")?}"
+    } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
+}
+
+fn checkpoint(d: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+    let p = d.enter("x")?
+    defer d.leave(p)
+    let db = d.handle(p)?
+    defer minidb.store.close(move db)
+    minidb.store.checkpoint(mut db)?
+}
+
+test "a data file is read as it was while the database goes on" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { assert read_frozen() == "true true false" }
+}
+
+/// A database that begins as a copy of a file, for the nodes that follow.
+fn lead_with_file() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+    {
+        let d = minidb.databases.open("/old", 1_048_576, .Alone)?
+        defer d.close()
+        d.ready()?
+        say(d, "main", ["+x"])?
+        say(d, "x", ["CREATE TABLE u (id INT, t TEXT)", "INSERT INTO u VALUES (1, '${"y".repeat(3000)}')"])?
+    }
+    let d = minidb.databases.open("/a", 1_048_576, .Alone)?
+    defer d.close()
+    d.ready()?
+    d.share_with_others()
+    d.let_load(true)
+    say(d, "main", ["CREATE TABLE m (id INT PRIMARY KEY)", "INSERT INTO m VALUES (1)", "INSERT INTO m VALUES (2)"])?
+    let p = d.enter("main")?
+    defer d.leave(p)
+    let db = d.handle(p)?
+    defer minidb.store.close(move db)
+    d.create(p, mut db, "x", .Some("/old/x.db"))?
+}
+
+priv layer LoadCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        try { lead_with_file()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, minidb.databases.Refused { msg, .. } => fail std.sys.IoError { path: move msg, kind: .Invalid }, e => fail io(e) }
+    }
+    fn run() fails { std.sys.IoError } { try { follow(2)? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) } }
+    fn verify() -> bool fails { std.sys.IoError } { found() == WHOLE }
+}
+
+test "a follower that loses power while a file comes through the log goes on from there" {
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, LoadCut } { std.sim.sim_fs_cut_sweep()? }
+    assert sweep.baseline()
+    assert sweep.first_bad() == (0, false)
+    assert sweep.passed()
+}

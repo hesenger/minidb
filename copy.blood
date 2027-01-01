@@ -1,0 +1,220 @@
+/// Giving a node everything again, when the log does not have what it lacks or when it has entries
+/// that no one else does.
+///
+/// The leader sends each data file as it was at one of its checkpoints, and then the log since the
+/// oldest of them. The index files do not go: they are made again when a database opens.
+///
+/// The node receives it in `copy/`, beside what it has and still uses. When all of it is on the disk
+/// it writes `copy/whole` and starts again, and what it had goes to the folder that `whole` names
+/// before the copy takes its place. A crash at any point goes on from there, or begins again.
+namespace minidb.cluster
+
+/// A node asks for a copy and says why.
+const WANT: u64 = 30
+/// The leader begins one: how many bytes the files have, and why. Then, for each data file, its name,
+/// and its pages in order; the log; and the end, with the last entry in it.
+const COPY: u64 = 31
+const FILE: u64 = 32
+const PAGES: u64 = 33
+const LOG: u64 = 34
+const DONE: u64 = 35
+const COPIES: u64 = 5
+/// How long a message of a copy may take, in milliseconds: the disk of the other side may be busy.
+const SLOW: u64 = 30_000
+/// How long until the next try after one that failed.
+const PAUSE: u64 = 3000
+
+/// What a node is told when it cannot get one.
+fn too_old(why: str) -> minidb.store.Error { .Corrupt("$why; it needs a full copy, and the program of the other node is too old for that") }
+
+/// In the one that leads: sends everything to a node on which no commit counts.
+fn Cluster.give_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, node: u64, reason: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+    if c.is_needed(node) { fail minidb.link.Error.Refused("commits count on what it has, so it cannot begin again yet") }
+    if !dbs.are_ready() { fail minidb.link.Error.Refused("it cannot make a copy before it serves") }
+    let is_mine = c.state.with { mut s => if s.copying is .Some(_) { false } else { s.copying = .Some((node, 0, 0)); true } }
+    if !is_mine { fail minidb.link.Error.Refused("it is making another copy") }
+    defer { dbs.log.shelf.end(); c.state.with { mut s => s.copying = .None } }
+
+    // From here on the log keeps what the copy will lack.
+    dbs.log.follower(node, 0, false)
+    let from = dbs.log.start_of_copy()?
+    let names = dbs.names()
+    let total: u64 = 0
+    for name in names { total += dbs.size_of(name) }
+    c.state.with { mut s => s.copying = .Some((node, 0, total)) }
+    dbs.status.note("copying", "everything to node $node, ${total / 1_048_576} MB: $reason")
+    let head = numbers([from, total])
+    head.push_str(reason)
+    l.send(COPY, head.view_of(), SLOW)?
+    let done: u64 = 0
+    for name in names {
+        // One that was dropped meanwhile. The log says so.
+        let frozen = dbs.freeze(name) catch { minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
+        match move frozen {
+            .None => continue
+            .Some(data) => {
+                defer std.sys.Fs.close_quiet(move data)
+                l.send(FILE, std.bytes.of_str(name).view_of(), SLOW)?
+                while true {
+                    let some = dbs.log.shelf.read(data) catch { minidb.store.Error.Corrupt(m) => fail minidb.store.Error.Corrupt("database $name cannot be copied: $m"), e => fail e }
+                    if some.is_empty() { break }
+                    if c.is_deposed() { fail minidb.link.Error.Refused("it does not lead any more") }
+                    l.send(PAGES, some.view_of(), SLOW)?
+                    done += some.len()
+                    c.state.with { mut s => s.copying = .Some((node, done, std.num.max(total, done))) }
+                }
+            }
+        }
+    }
+    // Every file is of an entry confirmed by now.
+    let end = dbs.log.confirmed()
+    let feed = minidb.wal.feed_from(from)
+    while feed.next <= end {
+        let .Some(batch) = dbs.log.read(mut feed, true)? else { break }
+        l.send(LOG, batch.bytes.view_of(), SLOW)?
+    }
+    l.send(DONE, numbers([feed.next - 1]).view_of(), SLOW)?
+    let m = l.receive(SLOW)?
+    if m.kind != HAVE || number_at(m, 0) != feed.next - 1 { fail minidb.link.Error.Refused("it did not say that it has the copy") }
+    dbs.log.got(node, feed.next - 1)
+    dbs.status.note("copied", "everything to node $node, ${done / 1_048_576} MB and the log from entry $from to ${feed.next - 1}")
+}
+
+fn copy_folder(folder: str) -> str { "$folder/copy" }
+
+/// Writes a file that is there as a whole or not at all.
+fn write_mark(folder: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_private(folder, "$folder/$name", text)? }
+
+/// In a node that follows: receives everything, and has this program start again to use it.
+fn Cluster.take_copy(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, first: minidb.link.Message)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+    let counts = if c.plan() is .Some(p) { p.saved.state.in_sync.contains(p.node) } else { true }
+    if counts { fail .Corrupt("the leader sends a full copy, and commits count on what is here") }
+    // If anything fails, not at once again.
+    c.state.with { mut s => s.rests = clock() + PAUSE }
+    let from = number_at(first, 0)
+    let total = number_at(first, 1)
+    let reason = std.bytes.Bytes.from_vec(first.body.view_range(std.num.min(16, first.body.len()), first.body.len()).to_vec()).to_str() ?? ""
+    dbs.status.note("copying", "everything from node ${l.peer.node}, ${total / 1_048_576} MB: $reason")
+    let to = copy_folder(c.folder)
+    if std.sys.Fs.exists(to)? { std.sys.Fs.remove_tree(to)? }
+    std.sys.Fs.make_dir_all(to)?
+    let files: u64 = 0
+    let done: u64 = 0
+    let m = l.receive(SLOW)?
+    while m.kind == FILE {
+        let name = m.body.to_str() ?? ""
+        if !minidb.databases.is_name(name) { fail minidb.link.Error.Refused("it sent a file without a good name") }
+        let file = std.sys.Fs.open("$to/$name.db", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let at: u64 = 0
+        m = l.receive(SLOW)?
+        while m.kind == PAGES {
+            let _ = std.sys.Fs.write_at(file, at, m.body.view_of())?
+            at += m.body.len()
+            done += m.body.len()
+            dbs.status.alert("copy", .Some("this node is getting a full copy"))
+            if c.role() != .Follows { return }
+            m = l.receive(SLOW)?
+        }
+        std.sys.Fs.sync(file, .Stable)?
+        files += 1
+    }
+    let last = {
+        let log = minidb.wal.open("$to/log")?
+        defer log.close()
+        log.begin(from)?
+        while m.kind == LOG {
+            log.flush(log.take(m.body.view_of())?)?
+            if c.role() != .Follows { return }
+            m = l.receive(SLOW)?
+        }
+        log.last()
+    }
+    if m.kind != DONE || number_at(m, 0) != last || last < from || files == 0 { fail minidb.link.Error.Refused("the copy it sent is not whole") }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(to))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.folder))?
+
+    let aside = if dbs.log.last() == 0 && is_untouched(c.folder)? { "" } else { free_name(c.folder, "before-${dbs.log.last()}")? }
+    // From the moment it is written down there is no way back, and this node may not lead any more.
+    c.state.with { mut s =>
+        let .Some(p) = s.plan.clone() else { return }
+        if p.leads() || s.deposed { fail minidb.link.Error.Refused("this node leads now") }
+        write_mark(to, "whole", "$aside\n")?
+        s.deposed = true
+        s.restarts = "to use the copy"
+    }
+    dbs.status.note("copied", "$files databases, ${done / 1_048_576} MB and the log from entry $from to $last; ${if aside.is_empty() { "there was nothing here before" } else { "what was here before goes to ${c.folder}/$aside" }}")
+    l.send(HAVE, numbers([last]).view_of(), ANSWER)?
+}
+
+/// Whether the folder only has what a node that never had anything makes.
+fn is_untouched(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(folder)? { if e.name.contains(".db") && !e.name.starts_with("main.db") { return false } }
+    minidb.store.saved_in("$folder/main.db")? == 0
+}
+
+fn free_name(folder: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = name.clone()
+    let n: u64 = 2
+    while std.sys.Fs.exists("$folder/$out")? { out = "$name-$n"; n += 1 }
+    out
+}
+
+/// Puts a copy that is whole in place of what is in the folder, and removes one that is not. Call it
+/// before anything opens the folder. Fails `WouldBlock` while another process has it open.
+pub fn use_copy(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let from = copy_folder(folder)
+    if !std.sys.Fs.exists(folder)? || !std.sys.Fs.exists(from)? { return }
+    std.sys.Fs.make_dir_all("$folder/log")?
+    let lock = std.sys.Fs.open("$folder/log/lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    if std.sys.Fs.exists("$from/whole")? {
+        if !std.sys.Fs.exists("$from/moved")? {
+            let aside = (std.bytes.Bytes.from_vec(std.sys.Fs.read("$from/whole")?).to_str() ?? "").trim().clone()
+            put_away(folder, aside)?
+            put_away("$folder/log", if aside.is_empty() { "" } else { "../$aside/log" })?
+            // What this node confirmed alone is not here any more.
+            if load(folder)? is .Some(p) { p.sure = 0; p.save(folder)? }
+            // From here on, what is in the folder is of the copy.
+            write_mark(from, "moved", "")?
+        }
+        for part in ["", "/log"] {
+            for e in std.sys.Fs.list("$from$part")? {
+                if e.name.ends_with(".db") || e.name.ends_with(".log") { std.sys.Fs.rename("$from$part/${e.name}", "$folder$part/${e.name}")? }
+            }
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$folder$part"))?
+        }
+        std.sys.Fs.remove("$from/whole")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(from))?
+    }
+    std.sys.Fs.remove_tree(from)?
+}
+
+/// Moves the files of databases, or of the log, to a folder inside this one. Without one they go
+/// away, because there is nothing in them.
+fn put_away(folder: str, aside: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !aside.is_empty() {
+        std.sys.Fs.make_dir_all("$folder/$aside")?
+        // The folder has to be there for good before what is moved to it leaves this one.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent("$folder/$aside") ?? folder))?
+    }
+    for e in std.sys.Fs.list(folder)? {
+        if !(e.name.contains(".db") || e.name.ends_with(".idx") || e.name.ends_with(".log")) { continue }
+        if std.sys.Fs.stat("$folder/${e.name}")?.kind is .Dir { continue }
+        if aside.is_empty() { std.sys.Fs.remove("$folder/${e.name}")? } else { std.sys.Fs.rename("$folder/${e.name}", "$folder/$aside/${e.name}")? }
+    }
+    if !aside.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$folder/$aside"))? }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+}
+
+/// What was here before a copy, which only a person removes.
+fn kept_aside(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for e in std.sys.Fs.list(folder) catch { _ => return .None } { if e.name.starts_with("before-") { found.push(e.name.clone()) } }
+    if found.is_empty() { return .None }
+    found.sort()
+    .Some("what this node had before a full copy is in ${std.text.join(found, ", ")}, in $folder; remove it when no one needs it")
+}

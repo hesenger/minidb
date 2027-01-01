@@ -42,7 +42,16 @@ func start(t *testing.T, folder string, args ...string) *server {
 
 func startWith(t *testing.T, program, folder string, args ...string) *server {
 	t.Helper()
-	cmd := exec.Command(program, append([]string{folder, "0"}, args...)...)
+	return startCommand(t, folder, exec.Command(program, append([]string{folder, "0"}, args...)...))
+}
+
+func startAt(t *testing.T, folder, port string) *server {
+	t.Helper()
+	return startCommand(t, folder, exec.Command("../minidb", folder, port))
+}
+
+func startCommand(t *testing.T, folder string, cmd *exec.Cmd) *server {
+	t.Helper()
 	errs, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)

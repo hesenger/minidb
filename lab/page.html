@@ -114,7 +114,7 @@ function card(name) {
   const check = buttons.check = make('button', 'Check its disk')
   check.title = 'Opens a copy of what this node has on its disk, without the others, and looks for every confirmed transfer'
   check.onclick = () => post('/do', 'check ' + name)
-  for (const [verb, label, title] of [['hand-over', 'Hand over to it', 'The leader stops taking commits, waits until this node has everything, and gives it the lead'], ['promote', 'Promote by hand', 'For when the leader is lost and there is no arbiter: this node leads, whatever the other confirmed alone']]) {
+  for (const [verb, label, title] of [['hand-over', 'Hand over to it', 'The leader stops taking commits, waits until this node has everything, and gives it the lead'], ['promote', 'Promote by hand', 'For when the leader is lost and there is no arbiter: this node leads, whatever the other confirmed alone'], ['drain', 'Leave it out', 'Before stopping it on purpose: commits stop waiting for it at once, until it starts again'], ['remove', 'Remove', 'Takes it out of the cluster for good. A new one can join after that']]) {
     const b = buttons[verb] = make('button', label)
     b.title = title
     b.onclick = () => post('/do', verb + ' ' + name)
@@ -130,6 +130,12 @@ for (const n of [0, 1, 4, 8, 16]) {
   const b = make('button', n ? n + (n > 1 ? ' clients' : ' client') : 'Off')
   b.dataset.n = n
   b.onclick = () => post('/do', 'load ' + n)
+  $('loads').append(b)
+}
+{
+  const b = make('button', 'Write 100 MB more')
+  b.title = 'To another database. After it the log does not go back to the beginning, and a node that joins gets a copy of the files'
+  b.onclick = () => post('/do', 'fill 100')
   $('loads').append(b)
 }
 
@@ -173,7 +179,7 @@ function show(s) {
     c.box.className = 'node ' + n.state
     c.state.textContent = n.state
     const on = n.state !== 'stopped'
-    const copy = { 'in sync': ['good', 'in sync: commits wait for it'], 'catching up': ['hold', 'catching up, ' + n.behind + ' behind'], 'away': ['bad', 'away, ' + n.behind + ' behind'] }[n.copy] || ['', '–']
+    const copy = n.copy.startsWith('copying') ? ['hold', n.copy.replace('copying', 'getting a full copy,') + '; commits do not wait'] : { 'in sync': ['good', 'in sync: commits wait for it'], 'catching up': ['hold', 'catching up, ' + n.behind + ' behind'], 'left out': ['hold', 'left out: commits do not wait for it'], 'away': ['bad', 'away, ' + n.behind + ' behind'] }[n.copy] || ['', '–']
     if (n.role === 'leader') copy[1] = 'the one that answers clients'
     c.fields.Copy.className = copy[0]
     const values = { 'Address': n.address, 'Role': n.role || (n.number ? 'no one leads now' : 'alone, no cluster'), 'Copy': copy[1], 'Clients': !on ? '–' : n.role === 'follower' && n.clients ? n.clients + ', passed to the leader' : n.clients, 'Running for': on ? span(n.up) : '–', 'Memory': on ? bytes(n.memory) : '–', 'Data on disk': bytes(n.data), 'Log on disk': bytes(n.log) }
@@ -182,6 +188,8 @@ function show(s) {
     c.crown.textContent = n.role === 'leader' ? '★ leads' : ''
     c.buttons['hand-over'].hidden = n.role !== 'follower'
     c.buttons['hand-over'].disabled = n.copy !== 'in sync'
+    for (const b of ['drain', 'remove']) c.buttons[b].hidden = n.role !== 'follower'
+    c.buttons.drain.disabled = n.copy !== 'in sync'
     c.buttons.promote.hidden = led || !n.number || n.state !== 'running' || !!s.arbiter.mode
     c.buttons.start.disabled = on
     c.buttons.pause.disabled = n.state !== 'running'

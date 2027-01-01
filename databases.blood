@@ -14,7 +14,11 @@ const GAP: u64 = 1 << 32
 const LONG: u64 = 16 * minidb.wal.SEGMENT
 /// How long a statement waits until this node can answer, in milliseconds.
 const PATIENCE: u64 = 5000
-const SLOTS: u64 = minidb.server.THREADS + 1
+/// Room for every client, and for a copy.
+const SLOTS: u64 = minidb.server.THREADS + 2
+/// Before the pages in an entry of the log that has some, and how many go in each.
+const LOADING: u64 = 17
+const SOME: u64 = 1_048_576 / minidb.page.SIZE
 
 /// What the server cannot do now, with its Postgres code.
 pub struct Refused { pub code: str, pub msg: str }
@@ -57,6 +61,10 @@ pub linear struct Databases {
     /// The first stops while a machine is suspended, and the second can be set.
     priv until: std.sync.Atomic<u64>
     priv until_wall: std.sync.Atomic<u64>
+    /// Why this node cannot go on without a copy of everything, or empty.
+    priv lack: Mutex<str>
+    /// Whether every other node understands a database that comes through the log.
+    priv all_load: std.sync.Atomic<bool>
 }
 
 /// Where a client works.
@@ -80,7 +88,7 @@ pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.F
     let d = Databases {
         folder: folder.clone(), log: move log, status: minidb.status.new(folder), pages: minidb.pool.new(memory), slots: move slots, admin: minidb.queue.new(), saving: minidb.queue.new(), closed: Mutex.new("the server is starting"), 
         shared: std.sync.Atomic.new(role != .Alone), follows: std.sync.Atomic.new(role != .Alone),
-        until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64),
+        until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64), lack: Mutex.new(""), all_load: std.sync.Atomic.new(false),
         registry: Mutex.new(Registry { known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
     }
     errdefer d.close()
@@ -159,6 +167,7 @@ pub fn Databases.follow(d: Databases, mut reader: minidb.wal.Reader) needs { std
         match e.kind {
             minidb.wal.CREATE => d.follow_create(e)?
             minidb.wal.DROP => d.follow_drop(e)?
+            minidb.wal.LOAD => d.follow_load(e)?
             _ => d.follow_changes(e)?
         }
         d.log.passed(e.lsn)
@@ -169,12 +178,90 @@ pub fn Databases.follow(d: Databases, mut reader: minidb.wal.Reader) needs { std
 fn Databases.follow_create(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
     let path = d.path(e.name)
     if d.is_past(e)? { return }
-    if e.rest.len() > 0 && e.rest.byte(0) != 0 { fail .Corrupt("database ${e.name} began as a copy of a file, which the log does not have") }
+    let how = if e.rest.len() > 0 { e.rest.byte(0) } else { 0 }
+    if how == 1 {
+        let why = "database ${e.name} began as a copy of a file, which the log does not have"
+        d.lack.with { mut l => l = why.clone() }
+        fail .Corrupt(why)
+    }
     d.registry.with { mut r => d.stop_named(mut r, e.name) }
     remove_files(path)?
     remove_files("${path}.new")?
+    // Its pages come next.
+    if how == 2 { return }
     minidb.store.write_empty("${path}.new", e.lsn)?
     finish(path)?
+}
+
+/// Pages of a new database. Each time they are on the disk before the next ones, because the log may
+/// go away after that.
+fn Databases.follow_load(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    let path = d.path(e.name)
+    let b = e.rest.view_of()
+    if b.len < LOADING { fail .Corrupt("the log has pages of ${e.name} that make no sense") }
+    if std.sys.Fs.exists(path)? && minidb.store.saved_in(path)? >= std.bytes.load_u64_le(b, 0) { return }
+    {
+        let file = std.sys.Fs.open("${path}.new", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.write_at(file, std.bytes.load_u64_le(b, 8) * minidb.page.SIZE, b[LOADING..b.len])?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    sync_folder(path)?
+    if b[16] == 1 { d.registry.with { mut r => d.stop_named(mut r, e.name) }; finish(path)? }
+}
+
+/// Puts the file of a new database in the log, for the nodes that follow.
+fn Databases.load(d: Databases, name: str, path: str, begins: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let pages = std.sys.Fs.size(file)? / minidb.page.SIZE
+    let at: u64 = 0
+    while at < pages {
+        let some = std.num.min(pages - at, SOME)
+        let rest = std.bytes.Bytes.with_capacity(LOADING + some * minidb.page.SIZE)
+        rest.push_u64_le(begins)
+        rest.push_u64_le(at)
+        rest.push_byte(if at + some == pages { 1 } else { 0 })
+        rest.push_bytes(std.sys.Fs.read_exact_at(file, at * minidb.page.SIZE, some * minidb.page.SIZE)?.view_of())
+        let lsn = d.log.add(minidb.wal.LOAD, name, rest.view_of())
+        // No faster than the other disks take it, so that commits do not wait for all of it.
+        d.log.flush(lsn)?
+        d.log.settle(lsn)?
+        at += some
+    }
+}
+
+/// Why this node cannot go on without a copy of everything, or empty.
+pub fn Databases.lacks(d: Databases) -> str { d.lack.with { mut l => l.clone() } }
+
+/// Says whether a database that comes through the log is understood by all.
+pub fn Databases.let_load(d: Databases, on: bool) { d.all_load.store(on, .Release) }
+
+/// Every database there is now, when none is being created or dropped.
+pub fn Databases.names(d: Databases) -> Vec<str> {
+    let ticket = d.admin.enter()
+    defer d.admin.leave(ticket)
+    let out: Vec<str> = [MAIN.clone()]
+    d.registry.with { mut r => for n in r.known { out.push(n.clone()) } }
+    out
+}
+
+/// How many bytes its data file has, or 0.
+pub fn Databases.size_of(d: Databases, name: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(d.path(name))?.len } catch { _ => 0 } }
+
+/// The data file of a database, to be read from the shelf of the log as it is now, or nothing when
+/// there is no such database any more.
+pub fn Databases.freeze(d: Databases, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    // Opening it also finishes a checkpoint that a crash stopped.
+    let p = d.enter(name) catch {
+        Refused { .. } => return .None
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        e => fail e
+    }
+    defer d.leave(p)
+    let db = d.handle(p)?
+    defer minidb.store.close(move db)
+    .Some(minidb.store.freeze(db)?)
 }
 
 fn Databases.follow_drop(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
@@ -269,8 +356,9 @@ fn Databases.recover(d: Databases) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 pub fn Databases.close(move d: Databases) needs { std.sys.Fs } {
-    let Databases { log, status, pages, slots, registry, closed, .. } = move d
+    let Databases { log, status, pages, slots, registry, closed, lack, .. } = move d
     let _ = Mutex.into_inner(move closed)
+    let _ = Mutex.into_inner(move lack)
     let _ = Mutex.into_inner(move registry)
     Vec.drain_with(move slots) { move s => close_db(Mutex.into_inner(move s)) }
     pages.close()
@@ -417,13 +505,13 @@ pub fn Databases.handle(d: Databases, p: Place) -> minidb.store.Db needs { std.s
 }
 
 /// Letters without accents, digits and `_`, so a name never leads out of the folder.
-fn check_name(name: str) fails { Refused } {
+pub fn is_name(name: str) -> bool {
     let ok = !name.is_empty() && name.len() <= 63
     for i in 0..name.len() {
         let c = name.byte(i)
         if !(c >= 'a' && c <= 'z' || c == '_' || c >= '0' && c <= '9' && i > 0) { ok = false }
     }
-    if !ok { fail Refused { code: "42602", msg: "a database name has up to 63 letters, digits or _, and does not begin with a digit" } }
+    ok
 }
 
 fn only_from_main(p: Place) fails { Refused } {
@@ -436,8 +524,10 @@ fn only_from_main(p: Place) fails { Refused } {
 /// the commit in `main`. If the server stops in between, `start` finishes it.
 pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, name: str, from: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, Refused } {
     only_from_main(p)?
-    check_name(name)?
-    if from is .Some(_) && d.shared.load(.Acquire) { fail Refused { code: "0A000", msg: "in a cluster a database cannot begin as a copy of a file yet" } }
+    if !is_name(name) { fail Refused { code: "42602", msg: "a database name has up to 63 letters, digits or _, and does not begin with a digit" } }
+    // The file is only on this machine, so its pages go through the log.
+    let goes = from is .Some(_) && d.shared.load(.Acquire)
+    if goes && !d.all_load.load(.Acquire) { fail Refused { code: "0A000", msg: "a database can only begin as a copy of a file while every node is connected and up to date" } }
     let ticket = d.admin.enter()
     defer d.admin.leave(ticket)
     let taken = name == MAIN || d.registry.with { mut r => r.known.contains(name) }
@@ -457,11 +547,12 @@ pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, nam
     remove_files(fresh)?
     if from is .Some(source) { if !minidb.store.is_database(source)? { fail Refused { code: "58P01", msg: "$source is not a minidb file" } } }
     // The file is whole on the disk before `main` can have it.
-    let begins = d.log.add(minidb.wal.CREATE, name, [if from is .Some(_) { 1 } else { 0 }])
+    let begins = d.log.add(minidb.wal.CREATE, name, [if goes { 2 } else if from is .Some(_) { 1 } else { 0 }])
     if from is .Some(source) { minidb.store.copy(source, fresh, begins, d.log, d.status, d.pages)? } else { minidb.store.write_empty(fresh, begins)? }
     // The nodes that follow make the file when they see the entry.
     let listed = false
     errdefer { if !listed { let _ = d.log.add(minidb.wal.DROP, name, []) } }
+    if goes { d.load(name, fresh, begins)? }
     let today = std.time.format_date(std.time.at_offset(std.sys.Clock.wall(), 0).date)
     let _ = minidb.exec(mut client, minidb.sql.parse("INSERT INTO sys_databases VALUES (?, ?)", [.Text(name.clone()), .Text(today)])?, true)?
     listed = true
@@ -516,6 +607,7 @@ pub fn Databases.drop(d: Databases, p: Place, mut client: minidb.store.Db, name:
     }
     let _ = d.log.add(minidb.wal.DROP, name, [])
     let path = d.path(name)
+    d.log.shelf.let_go(path)
     remove_files("${path}.new")?
     remove_files(path)?
     d.status.alert("database $name", .None)

@@ -432,6 +432,18 @@ fn open(folder: str, memory: u64, role: minidb.databases.Role) -> minidb.databas
     }
 }
 
+/// Puts in its place a copy that came from another node.
+fn use_copy(folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
+    let until = minidb.databases.clock() + SOON
+    loop {
+        try { minidb.cluster.use_copy(folder)?; return } catch {
+            std.sys.IoError { path, kind } => if !(kind is .WouldBlock) || minidb.databases.clock() > until { fail std.sys.IoError { path, kind } }
+            e => fail e
+        }
+        std.tasks.sleep(std.time.millis(20)) catch { _ => {} }
+    }
+}
+
 fn listen(port: u16) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let until = minidb.databases.clock() + SOON
     loop {
@@ -444,6 +456,7 @@ fn listen(port: u16) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } fails {
 /// safe: opening a database replays its log. `memory` is for the pages of all of them.
 /// `environment` is to start again with.
 pub fn serve(folder: str, port: u16, memory: u64, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error } {
+    use_copy(folder)?
     let cluster = minidb.cluster.open(folder)?
     defer cluster.close()
     let role = cluster.role()

@@ -62,6 +62,8 @@ An arbiter, a small service outside both machines, is what lets the second take 
 
 `./minidb data --hand-over` gives the lead to the other node, for an update, and takes a fraction of a second. Without an arbiter, or when it is lost, `./minidb data2 --promote` makes a node lead; it first says what may be lost.
 
+Before stopping the second on purpose, `./minidb data --drain 2` on the first makes no commit wait for it; it counts again when it is back. `./minidb data --remove 2` takes it out for good. A node that joins late, or that was away for longer than the log is kept, gets a copy of everything over the network while the first goes on. If it had commits that the other never had, its old files stay aside in its folder, and an alert says where.
+
 What to expect:
 
 | | |
@@ -71,11 +73,12 @@ What to expect:
 | The arbiter is away | Nothing stops, while both nodes work |
 | The arbiter is away and a node is dead | The one left answers nothing until one of them is back, not even reads, so that there are never two leaders |
 | The lead changes | Clients are cut off and have to connect again |
-| An update | The node that follows goes first, then `--hand-over`, then the other |
+| A node joins, or was away for too long | It gets a copy of everything, and commits do not wait for it |
+| An update | The node that follows goes first, after `--drain`, then `--hand-over`, then the other |
 
 `sys_nodes` has the nodes as the leader sees them.
 
-This is not finished: a node joins through the log, so it cannot yet join a server whose log no longer goes back to the beginning. Two real machines, Linux and an arbiter published at Cloudflare were not tried yet, only processes on a Mac and `wrangler dev`. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
+This is not finished: two real machines, Linux and an arbiter published at Cloudflare were not tried yet, only processes on a Mac and `wrangler dev`. The plan, and how far it is, are in [CLUSTER.md](CLUSTER.md).
 
 ## SQL
 
@@ -127,6 +130,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
 - `decide.blood`, `sim.blood`: who leads and whose disk counts, as code without network, disk or clock, and the simulator that tries it against everything that fails. `cluster.blood` does what they say
 - `cluster.blood`, `link.blood`, `arbiter.blood`: the nodes that keep the same databases, the encrypted connection between them, and the questions to the arbiter
+- `pass.blood`, `copy.blood`, `shelf.blood`: the clients of a node that follows, the copy of everything for one that joins, and how a data file is read as it was while the database goes on
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `legacy.blood`: reads the log that each database had beside it until commit `d6abf8e`, to open those files

@@ -72,6 +72,8 @@ struct Heard { node: u64, sent: u64 }
 
 pub struct Node {
     pub me: u64
+    /// Tells this node from another that has its number, after this one was removed. May be empty.
+    pub id: str
     pub saved: Saved
     began: u64
     /// This node takes no place until then.
@@ -89,12 +91,14 @@ pub struct Node {
     leaving: Option<(u64, u64)>
     left: bool
     setting: Option<str>
+    /// Nodes that do not count, because a person said so, until they connect again.
+    out: Vec<u64>
 }
 
 /// A node that starts with what it had saved.
 pub fn begin(me: u64, saved: Saved, now: u64) -> Node {
     let n = Node {
-        me, saved: saved.clone(), began: now, promised: 0, led: now, heard: [], beat: 0, asking: .None, asked: 0, answered: .None, leaving: .None, left: false, setting: .None,
+        me, id: "", saved: saved.clone(), began: now, promised: 0, led: now, heard: [], beat: 0, asking: .None, asked: 0, answered: .None, leaving: .None, left: false, setting: .None, out: [],
     }
     // What it promised before is not known any more.
     if saved.waits || !n.leads() { n.promised = now + PROMISE }
@@ -155,6 +159,8 @@ pub fn Node.arbiter_is_there(n: Node, now: u64) -> bool { if n.answered is .Some
 /// Takes a newer state. Questions about older ones cannot change anything any more.
 fn Node.adopt(mut n: Node, s: State, now: u64, mut out: Vec<Action>) -> bool {
     if s.epoch <= n.saved.state.epoch { return false }
+    // What is said there of this number is of another node.
+    for m in s.members { if m.node == n.me && !n.id.is_empty() && m.id != n.id { return false } }
     let led = n.leads()
     n.saved.state = s.clone()
     n.saved.wary = []
@@ -229,7 +235,7 @@ fn Node.lead(mut n: Node, now: u64, mut out: Vec<Action>) {
     let s = n.saved.state.clone()
     s.epoch += 1
     let keep: Vec<u64> = [n.me]
-    for m in n.needs() { if n.is_there(m, now) { keep.push(m) } }
+    for m in n.needs() { if n.is_there(m, now) && !n.out.contains(m) { keep.push(m) } }
     s.in_sync = keep.clone()
     if n.leaving is .Some((to, _)) { if n.left { s.leader = to; s.in_sync = [to] } }
     let differs = s.leader != n.me || !same(keep, n.saved.state.in_sync) || !n.saved.wary.is_empty()
@@ -312,7 +318,7 @@ pub fn Node.use_arbiter(mut n: Node, arbiter: str) -> bool {
 
 /// Whether a node that has everything could be in sync now.
 pub fn Node.can_let_in(mut n: Node, node: u64, now: u64, mut out: Vec<Action>) -> bool {
-    if !n.leads() || n.asking is .Some(_) || n.leaving is .Some(_) || n.sent_to(node) is .None || !n.is_there(node, now) { return false }
+    if !n.leads() || n.asking is .Some(_) || n.leaving is .Some(_) || n.out.contains(node) || n.sent_to(node) is .None || !n.is_there(node, now) { return false }
     // With the arbiter away, needing one more node would only make things worse.
     if n.has_arbiter() {
         let is_near = if n.answered is .Some(t) { now < t + 3 * AGAIN } else { false }
@@ -334,6 +340,13 @@ pub fn Node.let_in(mut n: Node, node: u64, now: u64) -> (bool, Vec<Action>) {
     (true, out)
 }
 
+/// Goes on without a node, in the leader, as if it had stopped. It may still be asking the arbiter
+/// after this: see `needs`.
+pub fn Node.leave_out(mut n: Node, node: u64) { if n.leads() && node != n.me && !n.out.contains(node) { n.out.push(node) } }
+
+/// The node connected again, and can count.
+pub fn Node.take_back(mut n: Node, node: u64) { n.out.retain { m => m != node } }
+
 /// Changes who the members are. A node that is needed stays.
 pub fn Node.set_members(mut n: Node, members: Vec<Member>, now: u64) -> (bool, Vec<Action>) {
     let out: Vec<Action> = []
@@ -351,7 +364,7 @@ pub fn Node.set_members(mut n: Node, members: Vec<Member>, now: u64) -> (bool, V
 
 /// Stops serving, to give the place to a node in sync. Then say `has_all` when it does.
 pub fn Node.hand_over(mut n: Node, to: u64, now: u64) -> bool {
-    if !n.leads() || !n.saved.state.in_sync.contains(to) || to == n.me || !n.is_there(to, now) { return false }
+    if !n.leads() || !n.saved.state.in_sync.contains(to) || n.out.contains(to) || to == n.me || !n.is_there(to, now) { return false }
     n.leaving = .Some((to, now))
     n.left = false
     true

@@ -227,6 +227,53 @@ func (l *Lab) join(name string) error {
 	return n.Start(token)
 }
 
+// putAway stops a node that is not in the cluster any more. Another can take its name.
+func (l *Lab) putAway(n *Node) error {
+	if n.state() != "stopped" {
+		if err := n.Kill(); err != nil {
+			return err
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.nodes = slices.DeleteFunc(l.nodes, func(m *Node) bool { return m == n })
+	return os.Rename(n.folder, fmt.Sprintf("%s-removed-%d", n.folder, time.Now().UnixNano()))
+}
+
+// fill writes to a database that the load does not use. After some 100 MB the log does not go back
+// to the beginning any more, and a node that joins gets a copy of the files.
+func (l *Lab) fill(megabytes int) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	c, err := pgx.Connect(ctx, l.leader().dsn())
+	if err != nil {
+		return err
+	}
+	defer c.Close(ctx)
+	name := fmt.Sprintf("filler%d", time.Now().UnixNano())
+	if _, err := c.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		return err
+	}
+	d, err := pgx.Connect(ctx, strings.Replace(l.leader().dsn(), "/main?", "/"+name+"?", 1))
+	if err != nil {
+		return err
+	}
+	defer d.Close(ctx)
+	if _, err := d.Exec(ctx, "CREATE TABLE filler (id INT PRIMARY KEY, x TEXT)"); err != nil {
+		return err
+	}
+	for m := range megabytes {
+		rows := make([]string, 340)
+		for i := range rows {
+			rows[i] = fmt.Sprintf("(%d, '%s')", m*len(rows)+i, strings.Repeat("x", 3000))
+		}
+		if _, err := d.Exec(ctx, "INSERT INTO filler VALUES "+strings.Join(rows, ", ")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 var nodeName = regexp.MustCompile(`^[B-D]$`)
 
 // compare opens what a node has on its disk, as it would be if the machine stopped now, as a
@@ -440,6 +487,30 @@ func (l *Lab) do(words []string) error {
 		}
 		l.tell("up", "%s leads, handed over by %s", n.Name, from.Name)
 		return nil
+	case (verb == "drain" || verb == "remove") && len(words) == 2:
+		n, err := l.node(words[1])
+		if err != nil {
+			return err
+		}
+		if err := l.leader().order("--"+verb, strconv.Itoa(n.number())); err != nil {
+			return err
+		}
+		if verb == "drain" {
+			l.tell("up", "%s left out: commits do not wait for it until it starts again", n.Name)
+			return nil
+		}
+		l.tell("down", "%s removed from the cluster", n.Name)
+		return l.putAway(n)
+	case verb == "fill" && len(words) == 2:
+		megabytes, err := strconv.Atoi(words[1])
+		if err != nil || megabytes < 1 || megabytes > 1000 {
+			return errors.New("how many megabytes, up to 1000?")
+		}
+		if err := l.fill(megabytes); err != nil {
+			return err
+		}
+		l.tell("load", "%d MB written to another database", megabytes)
+		return nil
 	case verb == "promote" && len(words) == 2:
 		n, err := l.node(words[1])
 		if err != nil {
@@ -504,7 +575,7 @@ func (l *Lab) do(words []string) error {
 
 // expect waits for something to become true: `commits within 5s`, `A running within 3s`, `B in-sync
 // within 10s`, `B behind within 10s`, `B leads within 10s`, `B has-clients within
-// 5s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`.
+// 5s`, `B got-a-copy within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`.
 func (l *Lab) expect(words []string) error {
 	if len(words) == 4 && words[0] == "no" && words[1] == "commits" && words[2] == "for" {
 		d, err := time.ParseDuration(words[3])
@@ -545,6 +616,11 @@ func (l *Lab) expect(words []string) error {
 			is = func() bool {
 				m, ok := l.members(context.Background())[n.number()]
 				return ok && (m.State == "in sync") == (what[1] == "in-sync")
+			}
+		case "got-a-copy":
+			is = func() bool {
+				text, _ := os.ReadFile(filepath.Join(n.folder, "events.txt"))
+				return strings.Contains(string(text), "\tcopied\t")
 			}
 		case "has-clients":
 			is = func() bool { return l.bank.connectedTo(n.addr()) > 0 }

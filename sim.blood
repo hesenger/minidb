@@ -319,7 +319,7 @@ fn Run.replicate(mut w: Run, i: u64) {
 fn Run.break_something(mut w: Run) {
     let count = w.nodes.len()
     let i = w.r.below(count)
-    match w.r.below(9) {
+    match w.r.below(10) {
         0 | 1 => if w.nodes[i].up { w.stop(i) }
         2 => { 
             w.nodes[i].frozen = w.now + w.r.below(9000)
@@ -338,7 +338,13 @@ fn Run.break_something(mut w: Run) {
             w.decide(i) { mut n, now => done = n.hand_over(to, now); [] }
             if done { w.given.push(to); w.tell(i + 1, "hands over to $to") }
         }
-        7 => if w.kind == .Later { w.set_arbiter(i) }
+        // Connecting again is what lets it count.
+        7 => {
+            let other = w.r.below(count) + 1
+            let back = w.chance(500)
+            w.decide(i) { mut n, _ => if back { n.take_back(other) } else { n.leave_out(other) }; [] }
+        }
+        8 => if w.kind == .Later { w.set_arbiter(i) }
         _ => if w.kind == .ByHand && w.chance(300) { w.promote(i) }
     }
 }
@@ -360,6 +366,7 @@ pub fn Run.step(mut w: Run) {
         w.cut = []
         w.arbiter_down = 0
         for i in 0..w.nodes.len() { w.nodes[i].frozen = 0; w.nodes[i].until = std.num.min(w.nodes[i].until, w.now + 500) }
+        for i in 0..w.nodes.len() { w.decide(i) { mut n, _ => n.out = []; [] } }
     }
     if w.now > STORM && w.now % 1000 == 0 && w.kind == .Later { for i in 0..w.nodes.len() { w.set_arbiter(i) } }
     for i in 0..w.nodes.len() {

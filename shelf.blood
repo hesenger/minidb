@@ -1,0 +1,103 @@
+/// Reading a data file as it was at one moment, while the database goes on.
+///
+/// Nothing changes a data file but a checkpoint. Before one writes over a page that was not read
+/// yet, the page that is there goes to a file beside, `shelf.pages`. One file at a time.
+///
+/// What is set aside is only of use to this process, so it does not wait for the disk, and a
+/// checkpoint never fails because of it: who reads is told.
+namespace minidb.shelf
+
+/// How many pages are read at a time.
+const SOME: u64 = 1_048_576 / minidb.page.SIZE
+
+struct State {
+    /// The data file that is being read, or empty.
+    path: str
+    pages: u64
+    /// The first page not read yet.
+    next: u64
+    /// Where the pages set aside are, in the file beside.
+    kept: Map<u64, u64>
+    failed: bool
+}
+
+pub linear struct Shelf { priv file: str, priv state: Shared<Mutex<State>> }
+
+pub fn new(folder: str) -> Shelf {
+    Shelf { file: "$folder/shelf.pages", state: Shared.new_mutex(State { path: "", pages: 0, next: 0, kept: Map.new(), failed: false }) }
+}
+
+pub fn Shelf.share(s: Shelf) -> Shelf { Shelf { file: s.file.clone(), state: s.state.share() } }
+
+pub fn Shelf.close(move s: Shelf) {
+    let Shelf { state, .. } = move s
+    Shared.release_mutex(move state)
+}
+
+/// From now on the data file at `path`, which has so many pages, is read as it is. Nothing may be
+/// writing to it at this moment.
+pub fn Shelf.begin(s: Shelf, path: str, pages: u64) needs { std.sys.Fs } {
+    s.end()
+    Shared.with_mutex(s.state) { mut t => t.path = path.clone(); t.pages = pages }
+}
+
+pub fn Shelf.end(s: Shelf) needs { std.sys.Fs } {
+    Shared.with_mutex(s.state) { mut t =>
+        t.path = ""
+        t.pages = 0
+        t.next = 0
+        t.kept = Map.new()
+        t.failed = false
+        try { if std.sys.Fs.exists(s.file)? { std.sys.Fs.remove(s.file)? } } catch { _ => {} }
+    }
+}
+
+/// The file at `path` was removed, and another may take its name. Who reads it still can.
+pub fn Shelf.let_go(s: Shelf, path: str) { Shared.with_mutex(s.state) { mut t => if t.path == path { t.path = "removed" } } }
+
+/// Call it before writing `pages`, each after its number, over the data file.
+pub fn Shelf.keep(s: Shelf, path: str, data: std.os.Fd, pages: [u8]) needs { std.sys.Fs } {
+    Shared.with_mutex(s.state) { mut t =>
+        if t.path != path || t.failed { return }
+        try {
+            let beside = std.sys.Fs.open(s.file, .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move beside)
+            let at: u64 = 0
+            while at < pages.len {
+                let n = std.bytes.load_u32_le(pages, at).to_u64()
+                at += 4 + minidb.page.SIZE
+                // The ones of the indexes have larger numbers than any file has.
+                if n < t.next || n >= t.pages || t.kept.contains(n) { continue }
+                let place = t.kept.len() * minidb.page.SIZE
+                let _ = std.sys.Fs.write_at(beside, place, std.sys.Fs.read_exact_at(data, n * minidb.page.SIZE, minidb.page.SIZE)?.view_of())?
+                t.kept.insert(n, place)
+            }
+        } catch { _ => t.failed = true }
+    }
+}
+
+/// The next pages, one after another, or nothing after the last.
+pub fn Shelf.read(s: Shelf, data: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let (first, bytes) = Shared.with_mutex(s.state) { mut t =>
+        if t.failed { fail minidb.store.Error.Corrupt("a page could not be kept for the copy") }
+        let some = std.num.min(SOME, t.pages - t.next)
+        if some == 0 { return (0u64, std.bytes.Bytes.new()) }
+        let first = t.next
+        let whole = std.sys.Fs.read_exact_at(data, first * minidb.page.SIZE, some * minidb.page.SIZE)?
+        let out = std.bytes.Bytes.with_capacity(some * minidb.page.SIZE)
+        for i in 0..some {
+            let place = (try t.kept.get(first + i)).ok()
+            if place is .Some(at) {
+                let beside = std.sys.Fs.open(s.file, .Read)?
+                defer std.sys.Fs.close_quiet(move beside)
+                out.push_bytes(std.sys.Fs.read_exact_at(beside, at, minidb.page.SIZE)?.view_of())
+            } else { out.push_bytes(whole.view_range(i * minidb.page.SIZE, (i + 1) * minidb.page.SIZE)) }
+        }
+        t.next += some
+        (first, move out)
+    }
+    for i in 0..bytes.len() / minidb.page.SIZE {
+        if !minidb.page.is_sound(bytes.view_range(i * minidb.page.SIZE, (i + 1) * minidb.page.SIZE)) { fail .Corrupt("page ${first + i} is damaged") }
+    }
+    bytes
+}

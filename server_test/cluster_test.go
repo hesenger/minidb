@@ -41,7 +41,11 @@ func command(args ...string) (string, error) {
 
 func tokenOf(t *testing.T, folder string) string {
 	t.Helper()
-	out, err := command(folder, "--token", freeAddress(t))
+	args := []string{folder, "--token"}
+	if _, err := os.Stat(filepath.Join(folder, "cluster.txt")); err != nil {
+		args = append(args, freeAddress(t))
+	}
+	out, err := command(args...)
 	if err != nil {
 		t.Fatalf("no token: %s", out)
 	}
@@ -181,8 +185,8 @@ func TestTwoNodes(t *testing.T) {
 
 	c := a.on(t, "main")
 	_, err := c.Exec(ctx, "CREATE DATABASE z FROM '/nowhere'")
-	if code(err) != "0A000" {
-		t.Errorf("a database from a file in a cluster: %v", err)
+	if code(err) != "58P01" {
+		t.Errorf("a database from a file that is not there: %v", err)
 	}
 	alerts(t, c, "arbiter;backup")
 	// Commits done here are on the other disk, whatever happens now.
@@ -579,7 +583,7 @@ func TestTheLogOfTheFollowerGetsShorter(t *testing.T) {
 }
 
 // A leader put back from an old copy of its folder does not have what was confirmed since. The
-// follower has it, and does not throw it away.
+// follower has it, and keeps it aside when it gets what the leader has.
 func TestLeaderFromAnOldCopy(t *testing.T) {
 	a, b := pair(t)
 	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY, x TEXT)")
@@ -594,10 +598,14 @@ func TestLeaderFromAnOldCopy(t *testing.T) {
 	churn(t, a, "main", 60)
 	a.kill()
 	a = start(t, old)
-	b.says(t, "alert: leader: the databases here have entry")
-	nodes(t, a, "1 leader in sync;2 follower away")
-	b.kill()
-	wants(t, alone(t, b.folder).on(t, "main"), "SELECT COUNT(*) FROM t", 120)
+	happened(t, b.folder, "the databases here have entry")
+	inSync(t, a)
+	b.says(t, "alert: files of before")
+	found := asides(t, b.folder)
+	if len(found) != 1 {
+		t.Fatalf("kept aside: %v", found)
+	}
+	wants(t, start(t, found[0]).on(t, "main"), "SELECT COUNT(*) FROM t", 120)
 }
 
 // The same, when the follower only has it in its log: what the leader has counts, also where both

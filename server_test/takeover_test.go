@@ -545,11 +545,12 @@ func TestPromoting(t *testing.T) {
 	exec1(t, a, "main", "INSERT INTO t VALUES (7)")
 	b = restart(t, b)
 	happened(t, b.folder, "when it was alone, and the leader has them only up to")
-	// It answers with what the leader has, and not with its own.
-	wants(t, b.on(t, "main"), "SELECT SUM(id) FROM t", 7)
-	nodes(t, a, "1 leader in sync;2 follower away")
-	b.kill()
-	wants(t, alone(t, b.folder).on(t, "main"), "SELECT COUNT(*) FROM t", 2)
+	inSync(t, a)
+	found := asides(t, b.folder)
+	if len(found) != 1 {
+		t.Fatalf("kept aside: %v", found)
+	}
+	wants(t, start(t, found[0]).on(t, "main"), "SELECT COUNT(*) FROM t", 2)
 	wants(t, a.on(t, "main"), "SELECT SUM(id) FROM t", 7)
 }
 

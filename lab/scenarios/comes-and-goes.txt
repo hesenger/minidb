@@ -1,0 +1,27 @@
+# A node joins a server whose log does not go back to the beginning, and gets a copy of the files
+# under load. It is stopped on purpose without commits waiting, taken out for good, and another
+# one takes its place.
+start A
+load 8
+expect commits within 5s
+fill 120
+join B
+expect B got-a-copy within 30s
+expect B in-sync within 30s
+check B
+drain B
+expect commits within 1s
+kill B
+expect commits within 1s
+start B
+expect B in-sync within 10s
+remove B
+expect commits within 1s
+join B
+expect B got-a-copy within 30s
+wait 300ms
+kill B
+join B
+expect B in-sync within 30s
+check B
+check A
