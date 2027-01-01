@@ -120,7 +120,7 @@ func TestQuerySubqueries(t *testing.T) {
 	c := shop(t)
 	day := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	expect(t, c, "1", "SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id AND s.at < @P0) AND c.id IN (SELECT customer FROM sale WHERE amount > @P1)", day, 1)
-	expect(t, c, "Ann|30.55", "WITH sold AS (SELECT customer, SUM(amount) AS total FROM sale GROUP BY customer) SELECT c.name, s.total FROM customer c JOIN sold s ON s.customer = c.id WHERE s.total > @P0", 0)
+	expect(t, c, "Ann|30.55;Cid|0.01", "WITH sold AS (SELECT customer, SUM(amount) AS total FROM sale GROUP BY customer) SELECT c.name, s.total FROM customer c JOIN sold s ON s.customer = c.id WHERE s.total > @P0", 0)
 	// The transaction sees what it changed, and the others do not.
 	tx, err := c.Begin(ctx)
 	if err != nil {
