@@ -2,11 +2,14 @@
 /// See https://www.postgresql.org/docs/current/protocol-message-formats.html
 namespace minidb.wire
 
+const BOOL: u32 = 16
 const INT2: u32 = 21
 const INT4: u32 = 23
 const INT8: u32 = 20
 const TEXT: u32 = 25
 const VARCHAR: u32 = 1043
+const CHAR: u32 = 1042
+const UUID: u32 = 2950
 const DATE: u32 = 1082
 const TIMESTAMP: u32 = 1114
 const TIMESTAMPTZ: u32 = 1184
@@ -109,7 +112,16 @@ pub fn push_error(mut out: std.bytes.Bytes, severity: str, code: str, msg: str) 
     end(mut out, at)
 }
 
-pub fn oid(kind: minidb.sql.Type) -> u32 {
+pub fn oid(kind: minidb.sql.Type, named: minidb.sql.Alias) -> u32 {
+    match named {
+        .Bit => return BOOL
+        .Int => return INT4
+        .SmallInt | .TinyInt => return INT2
+        .VarChar(_) | .NVarChar(_) => return VARCHAR
+        .Char(_) | .NChar(_) => return CHAR
+        .Uuid => return UUID
+        _ => {}
+    }
     match kind { .Int => INT8, .Text => TEXT, .Date => DATE, .DateTime => TIMESTAMP, .Decimal { .. } => NUMERIC }
 }
 
@@ -127,35 +139,44 @@ pub fn push_columns(mut out: std.bytes.Bytes, columns: Vec<minidb.sql.Column>, f
         push_text(mut out, columns[i].name)
         out.push_u32_be(0)
         out.push_u16_be(0)
-        out.push_u32_be(oid(columns[i].kind))
-        out.push_u16_be(match columns[i].kind { .Int | .DateTime => 8, .Date => 4, _ => 65_535 })
+        let named = columns[i].named
+        out.push_u32_be(oid(columns[i].kind, named))
+        out.push_u16_be(if named is .Uuid { 16 } else { match columns[i].kind { .Int => width(named), .DateTime => 8, .Date => 4, _ => 65_535 } })
         out.push_u32_be(match columns[i].kind {
             .Decimal { precision, scale } => (precision * 65_536 + scale + 4).to_u32()
-            _ => std.u32.MAX
+            _ => if named.size() > 0 { named.size().to_u32() + 4 } else { std.u32.MAX }
         })
         out.push_u16_be(if is_binary(formats, i) { 1 } else { 0 })
     }
     end(mut out, at)
 }
 
-pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, formats: Vec<u64>) {
+/// The bytes of an integer with this name.
+fn width(named: minidb.sql.Alias) -> u16 { match named { .Bit => 1, .Int => 4, .SmallInt | .TinyInt => 2, _ => 8 } }
+
+pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, named: Vec<minidb.sql.Alias>, formats: Vec<u64>) {
     let at = begin(mut out, 'D')
     out.push_u16_be(values.len().to_u16())
     for i in 0..values.len() {
         if values[i] is .Null { out.push_u32_be(std.u32.MAX); continue }
         let size_at = out.len()
         out.push_u32_be(0)
-        if is_binary(formats, i) { push_binary(mut out, values[i]) } else { out.push_str(minidb.row.show(values[i])) }
+        if is_binary(formats, i) { push_binary(mut out, values[i], named[i]) } else if named[i] is .Bit { out.push_str(if values[i] is .Int(0) { "f" } else { "t" }) } else { out.push_str(minidb.row.show(values[i])) }
         out.put_u32_be(size_at, (out.len() - size_at - 4).to_u32())
     }
     end(mut out, at)
 }
 
-fn push_binary(mut out: std.bytes.Bytes, v: minidb.row.Value) {
+fn push_binary(mut out: std.bytes.Bytes, v: minidb.row.Value, named: minidb.sql.Alias) {
     match v {
         .Null => {}
-        .Int(n) => out.push_u64_be(n.to_u64())
-        .Text(s) => out.push_str(s)
+        .Int(n) => match width(named) {
+            1 => out.push_byte(if n == 0 { 0 } else { 1 })
+            2 => out.push_u16_be(n.to_i16().to_u16())
+            4 => out.push_u32_be(n.to_i32().to_u32())
+            _ => out.push_u64_be(n.to_u64())
+        }
+        .Text(s) => if named is .Uuid { out.push_bytes(minidb.convert.uuid_bytes(s).view_of()) } else { out.push_str(s) }
         .Date(days) => out.push_u32_be((days - EPOCH).to_u32())
         .DateTime(t) => out.push_u64_be(((t - EPOCH * minidb.dates.DAY) * MICROS).to_u64())
         .Decimal { units, scale } => push_numeric(mut out, units, scale)
@@ -219,7 +240,7 @@ fn numeric_text(mut f: Fields) -> str fails { Fault } {
 /// Some value of the type of a parameter, or `NULL` when it is a text or not known.
 pub fn sample(kind: u32) -> minidb.row.Value {
     match kind {
-        INT2 | INT4 | INT8 => .Int(0)
+        BOOL | INT2 | INT4 | INT8 => .Int(0)
         NUMERIC | FLOAT4 | FLOAT8 => .Decimal { units: 0, scale: 0 }
         DATE => .Date(0)
         TIMESTAMP | TIMESTAMPTZ => .DateTime(0)
@@ -249,12 +270,15 @@ fn typed_text(s: str, kind: u32) -> minidb.row.Value fails { Fault } {
 /// it is used with gives it one.
 pub fn read_param(move bytes: std.bytes.Bytes, binary: bool, kind: u32, typed: bool = false) -> minidb.row.Value fails { Fault } {
     let f = Fields { bytes: move bytes, at: 0 }
-    let is_text = !binary || kind == TEXT || kind == VARCHAR || kind == UNKNOWN
+    let is_text = !binary || kind == TEXT || kind == VARCHAR || kind == CHAR || kind == UNKNOWN
     if is_text {
         let s = f.bytes.to_str() catch { _ => fail Fault.Protocol("a parameter is not UTF-8") }
+        if kind == BOOL { return minidb.convert.special(.Text(s.clone()), .Bit) ?? (minidb.row.parse_number(s) ?? fail Fault.Unsupported("the parameter $s, for its type")) }
         return if typed { typed_text(s, kind)? } else { .Text(s.clone()) }
     }
     let v: minidb.row.Value = match kind {
+        BOOL => { if f.bytes.len() != 1 { fail .Protocol("a parameter has the wrong size") }; f.at = 1; .Int(if f.bytes.byte(0) == 0 { 0 } else { 1 }) }
+        UUID => { if f.bytes.len() != 16 { fail .Protocol("a parameter has the wrong size") }; f.at = 16; .Text(minidb.convert.uuid_of(f.bytes.view_of())) }
         INT2 => { let n = f.int16()?.to_i64(); .Int(if n >= 32_768 { n - 65_536 } else { n }) }
         INT4 => .Int(f.int32()?.to_i32().to_i64())
         INT8 => .Int(f.int64()?)

@@ -125,7 +125,7 @@ test "the types of the answer and of the parameters" {
         let db = shop()?
         defer minidb.store.close(move db)
         let p = minidb.sql.prepare("SELECT amount * $2, units + 1, at, $3 FROM sale WHERE ($1 = 0 OR customer = $1) AND at >= $4 AND $5 > at AND rate IN ($6, 1)")?
-        let kinds = [minidb.sql.show_type(k) for k in minidb.param_kinds(db, p)?]
+        let kinds = [minidb.sql.show_type(k.kind) for k in minidb.param_kinds(db, p)?]
         assert std.text.join(kinds, " ") == "INT DECIMAL(10,2) TEXT DATETIME DATETIME DECIMAL(18,6)"
         let columns = [minidb.sql.show_type(c.kind) for c in minidb.answer_columns(db, p.stmt)?]
         assert std.text.join(columns, " ") == "DECIMAL(18,4) INT DATETIME TEXT"
@@ -219,11 +219,11 @@ test "cast" {
             ("CAST(10.6496 AS INT)", "10"), ("CAST(-10.6496 AS INT)", "-10"), ("CAST(10.6496 AS DECIMAL(10,2))", "10.65"), ("CAST(-0.125 AS DECIMAL(10, 2))", "-0.13"), ("CAST(2.5 AS DECIMAL)", "3")
             ("CAST(7 AS DECIMAL(3,1))", "7.0"), ("CAST(100 AS DECIMAL(4,2))", "error: cannot convert 100 to DECIMAL(4,2)"), ("CAST(99.995 AS DECIMAL(4,2))", "error: cannot convert 99.995 to DECIMAL(4,2)")
             ("CAST(' 12 ' AS INT)", "12"), ("CAST('' AS INT)", "0"), ("CAST('1.5' AS INT)", "error: cannot convert 1.5 to INT"), ("CAST('1.555' AS DECIMAL(5,2))", "1.56"), ("CAST('' AS DECIMAL(5,2))", "error: cannot convert  to DECIMAL(5,2)")
-            ("CAST(2147483648 AS INT)", "error: 2147483648 does not fit an integer of 32 bits"), ("CAST(2147483648 AS BIGINT)", "2147483648")
+            ("CAST(2147483648 AS INT)", "error: 2147483648 does not fit INT"), ("CAST(2147483648 AS BIGINT)", "2147483648")
             ("CAST('2026-02-28 23:59' AS DATE)", "2026-02-28"), ("CAST('20260228' AS DATETIME)", "2026-02-28 00:00:00"), ("CAST('02.28.2026' AS DATE)", "2026-02-28"), ("CAST('28.02.2026' AS DATE)", "error: cannot convert 28.02.2026 to DATE"), ("CAST(5 AS DATE)", "error: cannot convert 5 to DATE")
             ("CAST('1969-12-31 10:00' AS DATE)", "1969-12-31"), ("CAST(CAST('2026-02-28' AS DATE) AS DATETIME2(0))", "2026-02-28 00:00:00")
-            ("CAST('abcdef' AS VARCHAR(3))", "abc"), ("CAST('é1234567890123456789012345678901' AS NVARCHAR)", "é12345678901234567890123456789"), ("CAST(12.50 AS VARCHAR(5))", "12.50"), ("CAST(12.50 AS VARCHAR(4))", "error: 12.50 does not fit 4 characters")
-            ("CAST(1 AS CHAR(3)) + '|'", "1  |"), ("CAST('x' AS NVARCHAR(MAX))", "x"), ("CAST(NULL AS DATE)", "NULL"), ("CAST(1 AS FLOAT)", "error: type float is not supported"), ("CAST(1 AS BIT)", "error: type bit is not supported")
+            ("CAST('abcdef' AS VARCHAR(3))", "abc"), ("CAST('é1234567890123456789012345678901' AS NVARCHAR)", "é12345678901234567890123456789"), ("CAST(12.50 AS VARCHAR(5))", "12.50"), ("CAST(12.50 AS VARCHAR(4))", "error: 12.50 does not fit VARCHAR(4)")
+            ("CAST(1 AS CHAR(3)) + '|'", "1  |"), ("CAST('x' AS NVARCHAR(MAX))", "x"), ("CAST(NULL AS DATE)", "NULL"), ("CAST(1 AS FLOAT)", "error: type FLOAT is not supported: it rounds without saying so; use DECIMAL(p,s)")
         ]
         for c in cases { assert "${c.0} = ${one(db, c.0)}" == "${c.0} = ${c.1}" }
         assert all(db, "SELECT id FROM sale WHERE CAST(at AS DATE) = '2026-01-31'") == "1"

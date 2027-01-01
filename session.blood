@@ -242,7 +242,7 @@ fn Session.variables(s: Session, db: minidb.store.Db, mut given: Vec<minidb.sql.
         ("trancount", s.open.to_i64()), ("rowcount", s.rows.to_i64()), ("error", 0), ("spid", (s.number & 0x7FFF).to_i64()),
         ("lock_timeout", if db.locks.timeout == 0 { -1 } else { db.locks.timeout.to_i64() }), ("max_precision", 18),
     ]
-    for n in numbers { let v = minidb.row.Value.Int(n.1); given.push(minidb.sql.Given { name: "@${n.0}", value: v.clone(), kind: .Some(.Int), local: v.clone() }) }
+    for n in numbers { let v = minidb.row.Value.Int(n.1); given.push(minidb.sql.Given { name: "@${n.0}", value: v.clone(), kind: .Some(.Int), named: .Int, local: v.clone() }) }
     for t in [("version", "minidb ${minidb.status.VERSION}"), ("servername", "minidb")] { let v = minidb.row.Value.Text(t.1.clone()); given.push(minidb.sql.Given { name: "@${t.0}", value: v.clone(), kind: .Some(.Text), local: v.clone() }) }
 }
 
@@ -317,11 +317,11 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minid
             if needs_lease && !dbs.answers() { fail minidb.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
             let rows = minidb.select(db, stmt)?
             defer rows.close()
-            push_columns(mut s.output, rows.names, titles, rows.kinds)
+            push_columns(mut s.output, rows.names, titles, rows.kinds, rows.named)
             let n: u64 = 0
             while rows.next(db)? is .Some(values) {
                 let at = s.output.len()
-                push_row(mut s.output, values, rows.kinds) catch { e => { s.output.truncate(at); fail e } }
+                push_row(mut s.output, values, rows.kinds, rows.named) catch { e => { s.output.truncate(at); fail e } }
                 n += 1
                 if s.output.len() >= GATHER { send(sock, mut s, false)? }
             }
@@ -361,6 +361,7 @@ fn bind(declarations: str, sent: [Sent]) -> Vec<minidb.sql.Given> fails { minidb
         let given = minidb.sql.Given { name: declared[n].0.clone(), value: sent[i].value.clone(), kind: sent[i].kind, local: sent[i].local.clone() }
         if declared[n].1 is .Some(e) {
             given.kind = .Some(e.kind)
+            if e.what is .Convert { to } { given.named = to }
             given.value = as_declared(given.value, e)?
             given.local = as_declared(given.local, e)?
         }
@@ -370,11 +371,10 @@ fn bind(declarations: str, sent: [Sent]) -> Vec<minidb.sql.Given> fails { minidb
 }
 
 fn as_declared(v: minidb.row.Value, e: minidb.sql.Expr) -> minidb.row.Value fails { minidb.store.Error } {
-    let .Convert { size, fixed } = e.what else { return v.clone() }
+    let .Convert { to } = e.what else { return v.clone() }
     // The scale of a number that already is one stays as it came.
     let same = match (v, e.kind) { (.Null, _) | (.Date(_), .Date) | (.DateTime(_), .DateTime) | (.Decimal { .. }, .Decimal { .. }) | (.Int(_), .Int) | (.Text(_), .Text) => true, _ => false }
-    let out = if same { v.clone() } else { minidb.convert.to(v, e.kind)? }
-    if size == 0 { out } else { minidb.convert.within(v, move out, size, fixed)? }
+    minidb.convert.cast(v, if same && v is .Decimal { scale, .. } { .Decimal { precision: minidb.row.MAX_DIGITS, scale } } else { e.kind }, to)?
 }
 
 fn text_at(c: Call, i: u64) -> str fails { Fault } {

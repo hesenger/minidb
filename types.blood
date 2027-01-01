@@ -1,0 +1,159 @@
+/// The names of the types. Inside there are only the five of `Type`, and every other name is one of
+/// them, with the limit that it puts on what is stored. The name is kept, for the clients: each protocol says of a
+/// column what was declared.
+namespace minidb.sql
+
+/// What a type was called. The number is how many characters fit, 0 for `MAX`.
+@derive(Copy, Eq)
+pub enum Alias {
+    /// The one of its `Type`. An `INT` without a name is from before there were names, and has 64 bits.
+    Plain
+    BigInt, Int, SmallInt, TinyInt, Bit
+    Money
+    VarChar { size: u64 }, NVarChar { size: u64 }, Char { size: u64 }, NChar { size: u64 }
+    Uuid
+    DateTime2, SmallDateTime, Timestamp
+}
+
+/// The digits of `MONEY` after the point.
+pub const CENTS: u64 = 4
+/// Without a size in `CAST`, as in SQL Server.
+const TEXT_SIZE: u64 = 30
+
+/// Names that are not here because something would be lost without a word, and what to do instead.
+fn why_not(name: str) -> str {
+    match name {
+        "float" | "real" | "float4" | "float8" | "double" => "it rounds without saying so; use DECIMAL(p,s)"
+        "datetimeoffset" | "timestamptz" | "timetz" => "there are no time zones; use DATETIME, in UTC"
+        "rowversion" => "there are no versions of rows"
+        _ => ""
+    }
+}
+
+/// A type by any of its names. `stored` is for the columns in the catalog, where `INT` is from before
+/// there were names. `cast` lets the size of a text be left out.
+fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) fails { minidb.store.Error } {
+    let name = p.name()?
+    let (kind, named): (Type, Alias) = match name {
+        "int" => (Type.Int, if stored { Alias.Plain } else { .Int })
+        "integer" | "int4" => (.Int, .Int)
+        "bigint" | "int8" => (.Int, .BigInt)
+        "smallint" | "int2" => (.Int, .SmallInt)
+        "tinyint" => (.Int, .TinyInt)
+        "bit" | "boolean" | "bool" => (.Int, .Bit)
+        "decimal" | "numeric" | "dec" => (p.digits()?, .Plain)
+        "money" => (.Decimal { precision: minidb.row.MAX_DIGITS, scale: CENTS }, .Money)
+        "text" | "ntext" => (.Text, .Plain)
+        "varchar" => (.Text, .VarChar(p.length(cast)?))
+        "nvarchar" => (.Text, .NVarChar(p.length(cast)?))
+        "character" => {
+            let varying = p.take("varying")
+            (.Text, if varying { .VarChar(p.length(cast)?) } else { .Char(p.fixed_length(cast)?) })
+        }
+        "char" => (.Text, .Char(p.fixed_length(cast)?))
+        "nchar" => (.Text, .NChar(p.fixed_length(cast)?))
+        "uniqueidentifier" | "uuid" => (.Text, .Uuid)
+        "date" => (.Date, .Plain)
+        "datetime" => (.DateTime, .Plain)
+        "datetime2" => (.DateTime, .DateTime2)
+        "smalldatetime" => (.DateTime, .SmallDateTime)
+        "timestamp" => (.DateTime, .Timestamp)
+        _ => fail bad("type ${std.text.ascii_upper_str(name)} is not supported${if why_not(name).is_empty() { "" } else { ": ${why_not(name)}" }}")
+    }
+    if kind is .DateTime {
+        // Digits of a second, which are cut anyway.
+        if p.take("(") { let _ = p.size()?; p.expect(")")? }
+        if named is .Timestamp {
+            if p.take("with") { fail bad("type TIMESTAMP WITH TIME ZONE is not supported: ${why_not("timestamptz")}") }
+            if p.take("without") { p.expect("time")?; p.expect("zone")? }
+        }
+    }
+    (kind, named)
+}
+
+/// The `(n)` or `(MAX)` of a text, which is 0. SQL Server makes a column of one character when it does
+/// not say, and others one without a limit.
+fn Parser.length(mut p: Parser, cast: bool) -> u64 fails { minidb.store.Error } {
+    if p.peek() != .Symbol("(") {
+        if cast { return TEXT_SIZE }
+        fail bad("say how many characters fit, as in VARCHAR(50) or VARCHAR(MAX)")
+    }
+    p.at += 1
+    let n: u64 = if p.take("max") { 0 } else { p.characters()? }
+    p.expect(")")?
+    n
+}
+
+fn Parser.fixed_length(mut p: Parser, cast: bool) -> u64 fails { minidb.store.Error } {
+    if !p.take("(") { return if cast { TEXT_SIZE } else { 1 } }
+    let n = p.characters()?
+    p.expect(")")?
+    n
+}
+
+fn Parser.characters(mut p: Parser) -> u64 fails { minidb.store.Error } {
+    let n = p.size()?
+    if n == 0 || n > 8000 { fail bad("a text has from 1 to 8000 characters, or MAX") }
+    n
+}
+
+fn sized(name: str, n: u64) -> str { "$name(${if n == 0 { "MAX" } else { "$n" }})" }
+
+/// As `show_named`, with the name that one writes.
+pub fn say_named(kind: Type, named: Alias) -> str { if named is .Int { "INT" } else { show_named(kind, named) } }
+
+pub fn show_named(kind: Type, named: Alias) -> str {
+    match named {
+        .Plain => show_type(kind)
+        .BigInt => "BIGINT"
+        // Not INT, which in the catalog has 64 bits.
+        .Int => "INTEGER"
+        .SmallInt => "SMALLINT"
+        .TinyInt => "TINYINT"
+        .Bit => "BIT"
+        .Money => "MONEY"
+        .VarChar(n) => sized("VARCHAR", n)
+        .NVarChar(n) => sized("NVARCHAR", n)
+        .Char(n) => sized("CHAR", n)
+        .NChar(n) => sized("NCHAR", n)
+        .Uuid => "UNIQUEIDENTIFIER"
+        .DateTime2 => "DATETIME2"
+        .SmallDateTime => "SMALLDATETIME"
+        .Timestamp => "TIMESTAMP"
+    }
+}
+
+/// The least and the most that fits in an integer.
+pub fn Alias.range(n: Alias) -> Option<(i64, i64)> {
+    match n {
+        .Int => .Some((-2_147_483_648, 2_147_483_647))
+        .SmallInt => .Some((-32_768, 32_767))
+        .TinyInt => .Some((0, 255))
+        .Bit => .Some((0, 1))
+        _ => .None
+    }
+}
+
+/// How many characters fit, or 0 when there is no limit.
+pub fn Alias.size(n: Alias) -> u64 { match n { .VarChar(k) | .NVarChar(k) | .Char(k) | .NChar(k) => k, _ => 0 } }
+
+fn is_wide(n: Alias, kind: Type) -> bool { kind is .Int && n is .Plain | .BigInt }
+
+/// What values of several names are together, when all are of the type `kind`.
+pub fn together(names: Vec<Alias>, kind: Type) -> Alias {
+    if names.is_empty() { return .Plain }
+    let same = true
+    let wide = false
+    for n in names {
+        if n != names[0] { same = false }
+        if is_wide(n, kind) { wide = true }
+    }
+    if same { names[0] } else if !(kind is .Int) { .Plain } else if wide { .BigInt } else { .Int }
+}
+
+/// What a calculation with these integers gives: 64 bits when one of them has them.
+pub fn calculated(names: Vec<Alias>, kind: Type) -> Alias {
+    if !(kind is .Int) { return .Plain }
+    for n in names { if is_wide(n, kind) { return .BigInt } }
+    .Int
+}

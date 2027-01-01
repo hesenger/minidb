@@ -175,7 +175,7 @@ func code(err error) string {
 func TestTypes(t *testing.T) {
 	s := fresh(t)
 	p := s.pool(t, 2)
-	must(t, p, "CREATE TABLE t (id INT, name TEXT, day DATE, amount DECIMAL(18,3))")
+	must(t, p, "CREATE TABLE t (id BIGINT, name TEXT, day DATE, amount DECIMAL(18,3))")
 	values := []string{"0.000", "12.500", "-0.001", "10000.000", "99999999.999", "-123456789012345.678", "0.100", "20000.050", "1.000"}
 	days := []string{"1970-01-01", "2000-01-01", "1999-12-31", "2026-12-31", "2000-02-29", "1950-06-15", "2100-03-01", "2026-01-01", "2024-02-29"}
 	for i, v := range values {
@@ -390,7 +390,7 @@ func TestDatabaseSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	types, _ := rows.ColumnTypes()
-	if types[0].DatabaseTypeName() != "INT8" || types[1].DatabaseTypeName() != "NUMERIC" {
+	if types[0].DatabaseTypeName() != "INT4" || types[1].DatabaseTypeName() != "NUMERIC" {
 		t.Error(types[0].DatabaseTypeName(), types[1].DatabaseTypeName())
 	}
 	n := 0

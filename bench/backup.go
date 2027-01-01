@@ -39,7 +39,7 @@ func backup(program string, megabytes int) {
 	a := &node{number: "1", program: program, folder: filepath.Join(folder, "a"), address: freeAddress()}
 	atQuit = append(atQuit, func() { a.kill(); os.RemoveAll(folder) })
 	a.start()
-	a.run("CREATE TABLE t (id INT PRIMARY KEY, x TEXT)", "CREATE TABLE big (id INT PRIMARY KEY, who INT, at TEXT, paid DECIMAL(10,2), x TEXT)", "CREATE INDEX by_who ON big (who)", "CREATE INDEX by_at ON big (at)")
+	a.run("CREATE TABLE t (id INT PRIMARY KEY, x TEXT)", "CREATE TABLE big (id BIGINT PRIMARY KEY, who INT, at TEXT, paid DECIMAL(10,2), x TEXT)", "CREATE INDEX by_who ON big (who)", "CREATE INDEX by_at ON big (at)")
 	db := filepath.Join(a.folder, "main.db")
 	for n := 0; sizeOf(db, "")+sizeOf(filepath.Join(a.folder, "log"), "") < int64(megabytes)<<20; {
 		rows := make([]string, 500)

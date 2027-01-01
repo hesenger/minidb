@@ -40,18 +40,66 @@ fn decimal(v: minidb.row.Value, units: i64, from: u64, precision: u64, scale: u6
     .Decimal { units: n, scale }
 }
 
-/// `out`, which was `v`, in a text of `size` characters or an integer of `size` bits. Only a text
-/// that already was one can be cut.
-pub fn within(v: minidb.row.Value, move out: minidb.row.Value, size: u64, fixed: bool) -> minidb.row.Value fails { minidb.store.Error } {
-    if out is .Int(n) {
-        let limit: i64 = if size == 16 { 32_768 } else { 2_147_483_648 }
-        if n >= limit || n < -limit { fail .Sql("$n does not fit an integer of $size bits") }
+/// `v` as `CAST` gives it. Only a text that already was one is cut to its size.
+pub fn cast(v: minidb.row.Value, kind: minidb.sql.Type, named: minidb.sql.Alias) -> minidb.row.Value fails { minidb.store.Error } {
+    let out = to(special(v, named) ?? v.clone(), kind)?
+    // Any number but 0 is 1, as in SQL Server.
+    if named is .Bit { if out is .Int(n) { return .Int(if n == 0 { 0 } else { 1 }) } }
+    if limited(out.clone(), named) is .Some(fits) { return fits }
+    if out is .Text(s) { if v is .Text(_) && named.size() > 0 { return .Text(minidb.texts.left_units(s, named.size())) } }
+    fail .Sql("${minidb.row.show(v)} does not fit ${minidb.sql.say_named(kind, named)}")
+}
+
+/// What is written in a way that only the types with this name know.
+pub fn special(v: minidb.row.Value, named: minidb.sql.Alias) -> Option<minidb.row.Value> {
+    let .Text(s) = v else { return .None }
+    match named {
+        .Bit => match std.text.ascii_lower_str(s.trim()) { "true" | "t" => .Some(.Int(1)), "false" | "f" => .Some(.Int(0)), _ => .None }
+        .Uuid => if uuid(s) is .Some(u) { .Some(.Text(u)) } else { .None }
+        _ => .None
     }
-    let .Text(s) = out else { return out }
-    let length = minidb.texts.length(s)
-    if length > size {
-        if !(v is .Text(_)) { fail .Sql("$s does not fit $size characters") }
-        return .Text(minidb.texts.left(s, size))
+}
+
+/// From 1900-01-01 00:00 to 2079-06-06 23:59.
+const LEAST_SMALL: i64 = -2_208_988_800
+const MOST_SMALL: i64 = 3_453_321_540
+
+/// `v`, which is of its type already, when it is within the limits of the name. `CHAR` is filled
+/// with spaces, and `SMALLDATETIME` has whole minutes.
+pub fn limited(move v: minidb.row.Value, named: minidb.sql.Alias) -> Option<minidb.row.Value> {
+    if v is .Int(n) { if named.range() is .Some(most) { if n < most.0 || n > most.1 { return .None } } }
+    if named is .SmallDateTime {
+        // To the nearest minute, as in SQL Server, which is what it is for.
+        let .DateTime(t) = v else { return .Some(v) }
+        let at = minidb.dates.floor(t + 30, 60) * 60
+        return if at >= LEAST_SMALL && at <= MOST_SMALL { .Some(.DateTime(at)) } else { .None }
     }
-    if fixed { .Text("$s${" ".repeat(size - length)}") } else { out }
+    let .Text(s) = v else { return .Some(v) }
+    if named is .Uuid { return if uuid(s) is .Some(u) { .Some(.Text(u)) } else { .None } }
+    let size = named.size()
+    if size == 0 { return .Some(v) }
+    let units = minidb.texts.units(s)
+    if units > size { return .None }
+    if named is .Char(_) | .NChar(_) { .Some(.Text("$s${" ".repeat(size - units)}")) } else { .Some(v) }
+}
+
+/// An identifier as it is kept: 32 hexadecimal digits in small letters, with dashes. It can come in capitals, and
+/// between braces.
+pub fn uuid(s: str) -> Option<str> {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t.len() == 38 && t.starts_with("{") && t.ends_with("}") { t = t[1..37].clone() }
+    if t.len() != 36 { return .None }
+    for i in 0..36u64 {
+        let c = t.byte(i)
+        if i is 8 | 13 | 18 | 23 { if c != '-' { return .None } } else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return .None }
+    }
+    .Some(t)
+}
+
+/// The 16 bytes of an identifier, in the order that it is written.
+pub fn uuid_bytes(s: str) -> Vec<u8> { std.text.from_hex(s.replace("-", "")) catch { _ => Vec.filled(16, 0u8) } }
+
+pub fn uuid_of(bytes: [u8]) -> str {
+    let hex = std.text.to_hex(bytes.to_vec())
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
 }

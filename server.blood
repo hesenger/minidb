@@ -190,7 +190,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
             let rows = minidb.select(db, stmt)?
             defer rows.close()
             while rows.next(db)? is .Some(values) {
-                minidb.wire.push_row(mut c.output, values, p.formats)
+                minidb.wire.push_row(mut c.output, values, rows.named, p.formats)
                 count += 1
                 if c.output.len() >= BATCH { flush(sock, mut c)? }
             }
@@ -231,7 +231,7 @@ fn parse(mut c: Client, mut db: minidb.store.Db, mut f: minidb.wire.Fields) need
         let kinds = minidb.param_kinds(db, prepared)?
         for i in 0..kinds.len() {
             if i >= oids.len() { oids.push(0); typed.push(false) }
-            if oids[i] == 0 { oids[i] = minidb.wire.oid(kinds[i]) }
+            if oids[i] == 0 { oids[i] = minidb.wire.oid(kinds[i].kind, if kinds[i].named is .Bit | .Uuid { kinds[i].named } else { .Plain }) }
         }
         columns = minidb.answer_columns(db, prepared.stmt)?
     }

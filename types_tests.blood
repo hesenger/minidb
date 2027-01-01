@@ -1,0 +1,123 @@
+namespace minidb.types_tests
+
+fn run(mut db: minidb.store.Db, s: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    let _ = minidb.exec(mut db, minidb.sql.parse(s)?)?
+}
+
+fn all(db: minidb.store.Db, s: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let rows = minidb.select(db, minidb.sql.parse(s)?)?
+    defer rows.close()
+    let out: Vec<str> = []
+    while rows.next(db)? is .Some(v) { out.push(std.text.join([minidb.row.show(x) for x in v], "|")) }
+    std.text.join(out, ";")
+}
+
+/// What a statement answers or says.
+fn said(mut db: minidb.store.Db, s: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try { if s.starts_with("SELECT") { all(db, s)? } else { run(mut db, s)?; "ok" } } catch {
+        minidb.store.Error.Sql(msg) => "error: $msg"
+        _ => "another error"
+    }
+}
+
+/// How the columns of an answer are called.
+fn called(db: minidb.store.Db, s: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    let columns = try { minidb.answer_columns(db, minidb.sql.parse(s)?)? } catch { minidb.store.Error.Sql(msg) | minidb.store.Error.Missing { msg, .. } => return "error: $msg", e => fail e }
+    std.text.join([minidb.sql.show_named(c.kind, c.named) for c in columns], " ")
+}
+
+const MAKE: str = "CREATE TABLE t (i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(3), x NVARCHAR(MAX), c CHAR(4), u UNIQUEIDENTIFIER, d DATETIME2(7), q SMALLDATETIME, z TIMESTAMP, p NUMERIC(6,1), w TEXT)"
+const KEPT: str = "i INTEGER, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(3), x NVARCHAR(MAX), c CHAR(4), u UNIQUEIDENTIFIER, d DATETIME2, q SMALLDATETIME, z TIMESTAMP, p DECIMAL(6,1), w TEXT"
+
+fn make_two() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    let db = minidb.store.open("/t.db")?
+    defer minidb.store.close(move db)
+    run(mut db, MAKE)?
+    run(mut db, "CREATE TABLE o (a integer, b int8, c boolean, d character varying(7), e timestamp(3) without time zone, f uuid, g nchar, h dec(3), i datetime2)")?
+}
+
+test "the catalog keeps the names and the limits of the types" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        make_two()?
+        let again = minidb.store.open("/t.db")?
+        defer minidb.store.close(move again)
+        assert all(again, "SELECT columns FROM sys_tables ORDER BY name DESC")? == "$KEPT;a INTEGER, b BIGINT, c BIT, d VARCHAR(7), e TIMESTAMP, f UNIQUEIDENTIFIER, g NCHAR(1), h DECIMAL(3,0), i DATETIME2"
+        // What was kept is read as the same.
+        assert minidb.sql.show_columns(minidb.sql.parse_columns(KEPT)?) == KEPT
+        // And an INT that was there before has 64 bits and no name.
+        let old = minidb.sql.parse_columns("id INT, t TEXT")?
+        assert old[0].named == .Plain && old[0].kind == .Int && minidb.sql.show_columns(old) == "id INT, t TEXT"
+        for c in [
+            ("a FLOAT", "type FLOAT is not supported: it rounds without saying so; use DECIMAL(p,s)"), ("a real", "type REAL is not supported: it rounds without saying so; use DECIMAL(p,s)")
+            ("a datetimeoffset(3)", "type DATETIMEOFFSET is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamp with time zone", "type TIMESTAMP WITH TIME ZONE is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamptz", "type TIMESTAMPTZ is not supported: there are no time zones; use DATETIME, in UTC")
+            ("a rowversion", "type ROWVERSION is not supported: there are no versions of rows"), ("a varbinary(10)", "type VARBINARY is not supported"), ("a VARCHAR", "say how many characters fit, as in VARCHAR(50) or VARCHAR(MAX)"), ("a VARCHAR(0)", "a text has from 1 to 8000 characters, or MAX"), ("a VARCHAR(8001)", "a text has from 1 to 8000 characters, or MAX")
+        ] { assert said(mut again, "CREATE TABLE bad (${c.0})")? == "error: ${c.1}" }
+    }
+}
+
+test "what does not fit the name of a type is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, MAKE)?
+        let id = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
+        let cases: Vec<(str, str, str)> = [
+            ("i", "2147483647", "2147483647"), ("i", "-2147483648", "-2147483648"), ("i", "2147483648", ""), ("i", "-2147483649", ""), ("b", "9223372036854775807", "9223372036854775807")
+            ("s", "32767", "32767"), ("s", "32768", ""), ("s", "-32769", ""), ("y", "255", "255"), ("y", "256", ""), ("y", "-1", ""), ("f", "1", "1"), ("f", "2", ""), ("f", "'true'", "1"), ("f", "'False'", "0")
+            ("m", "12.3456", "12.3456"), ("m", "1.5", "1.5000"), ("m", "1.23456", ""), ("v", "'ação!'", "ação!"), ("v", "'abcdef'", ""), ("v", "'abcd  '", ""), ("x", "'abcdefghijkl'", "abcdefghijkl")
+            // A character past the first 65536 counts for two.
+            ("n", "'a😀'", "a😀"), ("n", "'ab😀'", ""), ("c", "'ab'", "ab  "), ("c", "'abcde'", ""), ("c", "''", "    ")
+            ("u", "'$id'", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"), ("u", "'{$id}'", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"), ("u", "'3F2504E0'", ""), ("u", "'3F2504E0-4F89-11D3-9A0C-0305E82C330G'", "")
+            ("d", "'2026-12-31 10:20:30.99'", "2026-12-31 10:20:30"), ("z", "'0001-01-01'", "0001-01-01 00:00:00")
+            ("q", "'2026-12-31 23:59:29'", "2026-12-31 23:59:00"), ("q", "'2026-12-31 23:59:30'", "2027-01-01 00:00:00"), ("q", "'1899-12-31 23:59:30'", "1900-01-01 00:00:00"), ("q", "'1899-12-31 23:59:29'", ""), ("q", "'2079-06-06 23:59:29'", "2079-06-06 23:59:00"), ("q", "'2079-06-06 23:59:30'", "")
+            ("p", "12345.6", "12345.6"), ("p", "123456.7", ""), ("i", "NULL", "NULL"), ("u", "NULL", "NULL")
+        ]
+        for c in cases {
+            run(mut db, "DELETE FROM t")?
+            let got = said(mut db, "INSERT INTO t (${c.0}) VALUES (${c.1})")?
+            if c.2.is_empty() { assert got.contains("does not fit column ${c.0}") } else { assert "${c.0} ${said(mut db, "SELECT ${c.0} FROM t")?}" == "${c.0} ${c.2}" }
+            run(mut db, "DELETE FROM t")?
+            run(mut db, "INSERT INTO t (w) VALUES ('here')")?
+            assert (said(mut db, "UPDATE t SET ${c.0} = ${c.1}")? == "ok") == !c.2.is_empty()
+            assert said(mut db, "SELECT COALESCE(CAST(${c.0} AS VARCHAR(50)), 'NULL') FROM t")? == (if c.2.is_empty() { "NULL" } else { c.2 })
+        }
+        run(mut db, "DELETE FROM t")?
+        run(mut db, "INSERT INTO t (u, c) VALUES ('$id', 'ab')")?
+        // However it is written, it is the same.
+        for written in [id, "{$id}", std.text.ascii_lower_str(id)] {
+            assert all(db, "SELECT COUNT(*) FROM t WHERE u = '$written'")? == "1"
+            assert all(db, "SELECT COUNT(*) FROM t WHERE u IN ('x', '$written')")? == "1"
+        }
+        assert all(db, "SELECT COUNT(*) FROM t WHERE c = 'ab'")? == "1"
+        assert said(mut db, "INSERT INTO t (v) VALUES ('abcdef')")? == "error: abcdef does not fit column v, which is VARCHAR(5)"
+        assert said(mut db, "INSERT INTO t (i) VALUES (3000000000)")? == "error: 3000000000 does not fit column i, which is INT"
+    }
+}
+
+test "an answer has the types that follow from the ones declared" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = minidb.store.open("/t.db")?
+        defer minidb.store.close(move db)
+        run(mut db, MAKE)?
+        run(mut db, "CREATE TABLE g (i INT, b BIGINT, v VARCHAR(5))")?
+        let cases: Vec<(str, str)> = [
+            ("SELECT * FROM t", "INTEGER BIGINT SMALLINT TINYINT BIT MONEY VARCHAR(5) NVARCHAR(3) NVARCHAR(MAX) CHAR(4) UNIQUEIDENTIFIER DATETIME2 SMALLDATETIME TIMESTAMP DECIMAL(6,1) TEXT")
+            ("SELECT i + 1, s * y, i + b, -s, ABS(b), i + 3000000000, m + 1 FROM t", "INTEGER INTEGER BIGINT INTEGER BIGINT BIGINT DECIMAL(18,4)")
+            ("SELECT COUNT(*), SUM(s), SUM(b), MIN(y), MAX(v), LEN(v), YEAR(d) FROM t GROUP BY v, d", "INTEGER INTEGER BIGINT TINYINT VARCHAR(5) INTEGER INTEGER")
+            ("SELECT CASE WHEN i = 1 THEN s ELSE y END, CASE WHEN i = 1 THEN f END, COALESCE(i, b), ISNULL(v, 'x'), COALESCE(v, v), NULL, 'a', v + 'a' FROM t", "INTEGER BIT BIGINT TEXT VARCHAR(5) INTEGER TEXT TEXT")
+            ("SELECT CAST(b AS INT), CAST(i AS VARCHAR(9)), CAST(1 AS BIT), CAST('a' AS NVARCHAR), 1, 3000000000 FROM t", "INTEGER VARCHAR(9) BIT NVARCHAR(30) INTEGER BIGINT")
+            ("SELECT a.i, a.v, (SELECT MAX(u) FROM t) FROM (SELECT i, v FROM t) a", "INTEGER VARCHAR(5) UNIQUEIDENTIFIER")
+            ("SELECT i, v FROM t UNION ALL SELECT i, v FROM g", "INTEGER VARCHAR(5)"), ("SELECT i, v FROM t UNION SELECT b, n FROM t", "BIGINT TEXT"), ("SELECT NULL AS a UNION ALL SELECT i FROM t", "INTEGER")
+            ("SELECT DISTINCT y FROM t ORDER BY y", "TINYINT"), ("WITH a AS (SELECT u, SUM(i) AS s FROM t GROUP BY u) SELECT * FROM a", "UNIQUEIDENTIFIER INTEGER"), ("SELECT g.v, t.q FROM g LEFT JOIN t ON t.i = g.i", "VARCHAR(5) SMALLDATETIME")
+        ]
+        for c in cases { assert "${c.0}: ${called(db, c.0)?}" == "${c.0}: ${c.1}" }
+        // More than the type of the answer is an error, and never another number.
+        run(mut db, "INSERT INTO g VALUES (2147483647, 1, 'a'), (1, 1, 'b')")?
+        assert said(mut db, "SELECT SUM(i) FROM g")? == "error: 2147483648 does not fit INT; CAST what it comes from to BIGINT"
+        assert said(mut db, "SELECT SUM(CAST(i AS BIGINT)) FROM g")? == "2147483648"
+        assert said(mut db, "SELECT i + b FROM g")? == "2147483648;2"
+        for c in [("CAST(7 AS BIT)", "1"), ("CAST(0.5 AS BIT)", "0"), ("CAST('true' AS BIT)", "1"), ("CAST(300 AS TINYINT)", "error: 300 does not fit TINYINT"), ("CAST('abc' AS CHAR(2))", "ab"), ("CAST('a😀' AS NVARCHAR(2))", "a"), ("CAST('x' AS UUID)", "error: x does not fit UNIQUEIDENTIFIER"), ("CAST(1.23456 AS MONEY)", "1.2346")] {
+            assert "${c.0} = ${said(mut db, "SELECT ${c.0}")?}" == "${c.0} = ${c.1}"
+        }
+    }
+}

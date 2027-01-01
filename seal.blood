@@ -7,9 +7,9 @@
 /// make. So a key never seals two things, also when another version packs the same in another way, no
 /// number has to be remembered, and a file that was cut, changed or renamed does not open.
 ///
-/// The first bytes: `"minidb backup 2\n"[how u8][size u64][checksum of what is sealed 16]`. `how` is 0
-/// for as it is and 1 for zstd, and `size` is what comes out. The first version had only its name, and
-/// sealed everything as it is.
+/// The first bytes: `"minidb backup 3\n"[how u8][size u64][checksum of what is sealed 16]`. `how` is 0
+/// for as it is and 1 for zstd, and `size` is what comes out. Format 2 is sealed in the same way, and its
+/// catalogs do not have the names of the types.
 ///
 /// The log goes in pieces, and each entry has a mark that comes from its bytes and the mark of the one
 /// before. So the mark at the end of a piece says everything that happened until there, however it was
@@ -18,7 +18,7 @@ namespace minidb.seal
 
 /// The format of what is in a backup: how files are sealed and named, and the pages and the entries of
 /// the log in them. It goes up by one when any of it changes, and the first line of every file says it.
-pub const FORMAT: u64 = 2
+pub const FORMAT: u64 = 3
 
 /// Whether this program reads a format: its own, and the one before.
 pub fn can_read(format: u64) -> bool { format == FORMAT || format + 1 == FORMAT }
@@ -33,8 +33,8 @@ pub fn format_of(sealed: [u8]) -> u64 {
     if start.byte(i) == '\n' { n } else { 0 }
 }
 
-const FIRST: str = "minidb backup 1\n"
-const MAGIC: str = "minidb backup 2\n"
+const BEFORE: str = "minidb backup 2\n"
+const MAGIC: str = "minidb backup 3\n"
 const HEADER: u64 = 41
 /// How much longer a sealed file is, at most.
 pub const MORE: u64 = HEADER + 16
@@ -124,11 +124,9 @@ pub fn Key.close(k: Key, name: str, plain: [u8]) -> std.bytes.Bytes {
 /// What is in the file `name`, or nothing when it is not as it was written, or has more than `most`.
 pub fn Key.open(k: Key, name: str, sealed: [u8], most: u64) -> Option<std.bytes.Bytes> {
     let out = std.bytes.Bytes.with_capacity(sealed.len)
-    if sealed.len >= FIRST.len() + 16 && sealed[0..FIRST.len()] == std.bytes.of_str(FIRST).view_of() {
-        std.crypto.aes_gcm_open(k.of_file("file $name").view_of(), NO_NUMBER, sealed[0..FIRST.len()], sealed[FIRST.len()..sealed.len], mut out) catch { _ => return .None }
-        return if out.len() <= most { .Some(move out) } else { .None }
-    }
-    if sealed.len < MORE || sealed[0..MAGIC.len()] != std.bytes.of_str(MAGIC).view_of() { return .None }
+    if sealed.len < MORE { return .None }
+    let start = sealed[0..MAGIC.len()]
+    if start != std.bytes.of_str(MAGIC).view_of() && start != std.bytes.of_str(BEFORE).view_of() { return .None }
     let header = sealed[0..HEADER]
     std.crypto.aes_gcm_open(k.of_file("file $name ${std.text.to_hex(header.to_vec())}").view_of(), NO_NUMBER, header, sealed[HEADER..sealed.len], mut out) catch { _ => return .None }
     // From here on it is what someone with the key wrote. It still takes no more room than it may.

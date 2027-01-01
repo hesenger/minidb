@@ -53,7 +53,7 @@ Part("connection strings", () =>
     {
         var said = "";
         var watch = Stopwatch.StartNew();
-        try { using var c = Open(more + ";Connect Timeout=5;ConnectRetryCount=0"); Same(One(c, "SELECT 1"), 1L, "SELECT 1"); }
+        try { using var c = Open(more + ";Connect Timeout=5;ConnectRetryCount=0"); Same(One(c, "SELECT 1"), 1, "SELECT 1"); }
         catch (Exception e) { said = e.Message; }
         Same(said == "", works, $"\"{more}\" ({said})");
         Console.WriteLine($"info {more}: {(said == "" ? "works" : said.ReplaceLineEndings(" "))} ({watch.ElapsedMilliseconds} ms)");
@@ -72,7 +72,7 @@ Part("connection strings", () =>
 Part("types", () =>
 {
     using var c = Open();
-    Do(c, "CREATE TABLE kinds (id INT PRIMARY KEY, Name TEXT, day DATE, at DATETIME, amount DECIMAL(18,2))");
+    Do(c, "CREATE TABLE kinds (id BIGINT PRIMARY KEY, Name TEXT, day DATE, at DATETIME, amount DECIMAL(18,2))");
     var rows = new (long, string?, DateTime?, DateTime?, decimal?)[]
     {
         (long.MinValue + 1, "", new(1, 1, 1), new(1753, 1, 1), -9999999999999999.99m),
@@ -92,20 +92,61 @@ Part("types", () =>
         Same(r.IsDBNull(2) ? null : r.GetDateTime(2), row.Item3, "DATE");
         Same(r.IsDBNull(3) ? null : r.GetDateTime(3), row.Item4, "DATETIME");
         Same(r.IsDBNull(4) ? null : r.GetDecimal(4), row.Item5, "DECIMAL");
-        Same(string.Join(" ", Enumerable.Range(0, r.FieldCount).Select(i => $"{r.GetName(i)}:{r.GetDataTypeName(i)}:{r.GetFieldType(i).Name}")), "id:bigint:Int64 Name:nvarchar:String day:date:DateTime at:datetime:DateTime amount:decimal:Decimal The Id:bigint:Int64 :bigint:Int64", "columns");
+        Same(string.Join(" ", Enumerable.Range(0, r.FieldCount).Select(i => $"{r.GetName(i)}:{r.GetDataTypeName(i)}:{r.GetFieldType(i).Name}")), "id:bigint:Int64 Name:nvarchar:String day:date:DateTime at:datetime:DateTime amount:decimal:Decimal The Id:bigint:Int64 :int:Int32", "columns");
         Same(r.Read(), false, "another row");
     }
     // As it comes, without waiting for the end of each row.
     using (var q = Command(c, "SELECT id, Name FROM kinds ORDER BY id"))
     using (var r = q.ExecuteReader(CommandBehavior.SequentialAccess))
     {
-        var size = 0L;
+        var size = 0;
         while (r.Read()) { _ = r.GetInt64(0); if (!r.IsDBNull(1)) size += r.GetTextReader(1).ReadToEnd().Length; }
-        Same(size, 1509L, "texts read in pieces");
+        Same(size, 1509, "texts read in pieces");
     }
     var table = new DataTable();
     using (var fill = new SqlDataAdapter(Command(c, "SELECT * FROM kinds"))) fill.Fill(table);
     Same(table.Rows.Count, 4, "rows of a DataTable");
+});
+
+// Each column comes as the type that it was declared with, as its own method reads it.
+Part("declared types", () =>
+{
+    using var c = Open();
+    Do(c, "CREATE TABLE named (i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(20), n NVARCHAR(4000), x NVARCHAR(MAX), h NCHAR(4), u UNIQUEIDENTIFIER, d2 DATETIME2, q SMALLDATETIME, p NUMERIC(10,3))");
+    const string insert = "INSERT INTO named VALUES (@i, @b, @s, @y, @f, @m, @v, @n, @x, @h, @u, @d2, @q, @p)";
+    var id = Guid.Parse("3F2504E0-4F89-11D3-9A0C-0305E82C3301");
+    SqlParameter[] Given(bool some)
+    {
+        object? V(object v) => some ? v : null;
+        return [P("@i", SqlDbType.Int, V(int.MinValue)), P("@b", SqlDbType.BigInt, V(long.MaxValue)), P("@s", SqlDbType.SmallInt, V(short.MinValue)), P("@y", SqlDbType.TinyInt, V((byte)255)), P("@f", SqlDbType.Bit, V(true)), P("@m", SqlDbType.Money, V(-99999999999999.9999m)), P("@v", SqlDbType.VarChar, V("ação")), P("@n", SqlDbType.NVarChar, V(new string('漢', 1000))), P("@x", SqlDbType.NVarChar, V(new string('é', 300))), P("@h", SqlDbType.NChar, V("ab")), P("@u", SqlDbType.UniqueIdentifier, V(id)), P("@d2", SqlDbType.DateTime2, V(new DateTime(1, 2, 3, 4, 5, 6))), P("@q", SqlDbType.SmallDateTime, V(new DateTime(2079, 6, 6, 23, 59, 0))), P("@p", SqlDbType.Decimal, V(-12.5m))];
+    }
+    Same(Do(c, insert, Given(true)) + Do(c, insert, Given(false)), 2, "rows");
+    using (var r = Command(c, "SELECT * FROM named ORDER BY i DESC").ExecuteReader())
+    {
+        r.Read();
+        Same(r.GetInt32(0), int.MinValue, "INT");
+        Same(r.GetInt64(1), long.MaxValue, "BIGINT");
+        Same(r.GetInt16(2), short.MinValue, "SMALLINT");
+        Same(r.GetByte(3), (byte)255, "TINYINT");
+        Same(r.GetBoolean(4), true, "BIT");
+        Same(r.GetDecimal(5), -99999999999999.9999m, "MONEY");
+        Same(r.GetString(6), "ação", "VARCHAR");
+        Same(r.GetString(7), new string('漢', 1000), "NVARCHAR");
+        Same(r.GetString(8), new string('é', 300), "NVARCHAR(MAX)");
+        Same(r.GetString(9), "ab  ", "NCHAR");
+        Same(r.GetGuid(10), id, "UNIQUEIDENTIFIER");
+        Same(r.GetDateTime(11), new DateTime(1, 2, 3, 4, 5, 6), "DATETIME2");
+        Same(r.GetDateTime(12), new DateTime(2079, 6, 6, 23, 59, 0), "SMALLDATETIME");
+        Same(r.GetDecimal(13), -12.5m, "NUMERIC");
+        Same(string.Join(" ", r.GetColumnSchema().Select(k => $"{k.DataTypeName}:{k.ColumnSize}")), "int:4 bigint:8 smallint:2 tinyint:1 bit:1 money:8 nvarchar:20 nvarchar:4000 nvarchar:2147483647 nchar:4 uniqueidentifier:16 datetime2:6 smalldatetime:4 decimal:9", "columns");
+        Same(r.Read() && Enumerable.Range(0, r.FieldCount).All(r.IsDBNull), true, "nulls");
+    }
+    Same(One(c, "SELECT COUNT(*) FROM named WHERE u = @u AND f = @f", P("@u", SqlDbType.UniqueIdentifier, id), P("@f", SqlDbType.Bit, true)), 1, "an identifier");
+    Same(One(c, "SELECT COUNT(*) FROM named WHERE u = @u", P("@u", SqlDbType.NVarChar, id.ToString().ToUpperInvariant())), 1, "an identifier in capitals");
+    Same(One(c, "SELECT @u", P("@u", SqlDbType.UniqueIdentifier, id)), id, "an identifier back");
+    Same(One(c, "SELECT i + 1 FROM named WHERE i IS NOT NULL"), int.MinValue + 1, "a calculation");
+    Same(Number(() => One(c, "SELECT i - 1 FROM named")), 50000, "a calculation that does not fit");
+    Same(Number(() => Do(c, "INSERT INTO named (v) VALUES ('123456789012345678901')")), 50000, "a text that does not fit");
 });
 
 Part("parameters", () =>
@@ -113,14 +154,14 @@ Part("parameters", () =>
     using var c = Open();
     Do(c, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT, day DATE, n INT)");
     Same(Do(c, "INSERT INTO t VALUES (1, 'a', '2026-02-01', 0), (2, 'b', '2026-11-30', 0), (3, '10', NULL, 0)"), 3, "rows");
-    Same(One(c, "SELECT id FROM t WHERE name = @name AND id > @least", P("@least", SqlDbType.Int, 1), P("@unused", SqlDbType.Int, null), P("@name", SqlDbType.VarChar, "b")), 2L, "named");
-    Same(One(c, "SELECT COUNT(*) FROM t WHERE day > @d", P("@d", SqlDbType.NVarChar, "2026-02-01")), 1L, "a date as text");
-    Same(One(c, "SELECT COUNT(*) FROM t WHERE day >= @d", P("@d", SqlDbType.DateTime, new DateTime(2026, 2, 1))), 2L, "a date as DATETIME");
-    Same(One(c, "SELECT COUNT(*) FROM t WHERE day >= @d", P("@d", SqlDbType.DateTime2, new DateTime(2026, 2, 1))), 2L, "a date as DATETIME2");
-    Same(One(c, "SELECT @a + 1", P("@a", SqlDbType.TinyInt, (byte)255)), 256L, "TINYINT");
-    Same(One(c, "SELECT @a", P("@a", SqlDbType.Bit, true)), 1L, "BIT");
+    Same(One(c, "SELECT id FROM t WHERE name = @name AND id > @least", P("@least", SqlDbType.Int, 1), P("@unused", SqlDbType.Int, null), P("@name", SqlDbType.VarChar, "b")), 2, "named");
+    Same(One(c, "SELECT COUNT(*) FROM t WHERE day > @d", P("@d", SqlDbType.NVarChar, "2026-02-01")), 1, "a date as text");
+    Same(One(c, "SELECT COUNT(*) FROM t WHERE day >= @d", P("@d", SqlDbType.DateTime, new DateTime(2026, 2, 1))), 2, "a date as DATETIME");
+    Same(One(c, "SELECT COUNT(*) FROM t WHERE day >= @d", P("@d", SqlDbType.DateTime2, new DateTime(2026, 2, 1))), 2, "a date as DATETIME2");
+    Same(One(c, "SELECT @a + 1", P("@a", SqlDbType.TinyInt, (byte)255)), 256, "TINYINT");
+    Same(One(c, "SELECT @a", P("@a", SqlDbType.Bit, true)), true, "BIT");
     Same(One(c, "SELECT @a", P("@a", SqlDbType.Money, 12.5m)), 12.5m, "MONEY");
-    Same(One(c, "SELECT COUNT(*) FROM t WHERE @a IS NULL", new SqlParameter("@a", DBNull.Value)), 3L, "NULL without a type");
+    Same(One(c, "SELECT COUNT(*) FROM t WHERE @a IS NULL", new SqlParameter("@a", DBNull.Value)), 3, "NULL without a type");
     Same(Number(() => One(c, "SELECT @a", new SqlParameter("@a", SqlDbType.Int) { Direction = ParameterDirection.Output })), 102, "OUTPUT");
     using var q = Command(c, "SELECT name FROM t WHERE id = @id", null, new SqlParameter("@id", SqlDbType.Int));
     q.Prepare();
@@ -135,8 +176,8 @@ Part("transactions", () =>
         using var tx = c.BeginTransaction(level);
         Command(c, "UPDATE t SET n = 1 WHERE id = 1", tx).ExecuteNonQuery();
         using var other = Open();
-        Same(One(other, "SELECT n FROM t WHERE id = 1"), 0L, "what is not committed");
-        Same(Command(c, "SELECT @@TRANCOUNT", tx).ExecuteScalar(), 1L, "@@TRANCOUNT");
+        Same(One(other, "SELECT n FROM t WHERE id = 1"), 0, "what is not committed");
+        Same(Command(c, "SELECT @@TRANCOUNT", tx).ExecuteScalar(), 1, "@@TRANCOUNT");
         tx.Rollback();
     }
     Same(Number(() => c.BeginTransaction(IsolationLevel.Serializable)), 50000, "SERIALIZABLE");
@@ -145,7 +186,7 @@ Part("transactions", () =>
         Command(c, "UPDATE t SET n = 2 WHERE id = 1", tx).ExecuteNonQuery();
         tx.Commit();
     }
-    Same(One(c, "SELECT n FROM t WHERE id = 1"), 2L, "committed");
+    Same(One(c, "SELECT n FROM t WHERE id = 1"), 2, "committed");
     // An error that undid the transaction is known by the driver.
     using (var tx = c.BeginTransaction())
     {
@@ -153,10 +194,10 @@ Part("transactions", () =>
         Same(Number(() => Command(c, "INSERT INTO t VALUES (1, '', NULL, 0)", tx).ExecuteNonQuery()), 2627, "a key twice");
         Same(tx.Connection, null, "the connection of a transaction that ended");
     }
-    Same(One(c, "SELECT @@TRANCOUNT"), 0L, "@@TRANCOUNT");
+    Same(One(c, "SELECT @@TRANCOUNT"), 0, "@@TRANCOUNT");
     // One that is left open ends with Dispose.
     using (var tx = c.BeginTransaction()) Command(c, "UPDATE t SET n = 3", tx).ExecuteNonQuery();
-    Same(One(c, "SELECT SUM(n) FROM t"), 2L, "after Dispose");
+    Same(One(c, "SELECT SUM(n) FROM t"), 2, "after Dispose");
 });
 
 Part("errors", () =>
@@ -170,7 +211,7 @@ Part("errors", () =>
     Same(One(c, "SELECT @@SPID"), spid, "the connection");
     using (var two = Command(c, "SELECT 1; SELECT 2 UNION ALL SELECT 3").ExecuteReader())
     {
-        Same(two.Read() && two.GetInt64(0) == 1 && two.NextResult() && two.Read() && two.Read() && two.GetInt64(0) == 3 && !two.NextResult(), true, "two results");
+        Same(two.Read() && two.GetInt32(0) == 1 && two.NextResult() && two.Read() && two.Read() && two.GetInt32(0) == 3 && !two.NextResult(), true, "two results");
     }
 });
 
@@ -186,9 +227,9 @@ Part("pool", () =>
     using (var c = Open(one))
     {
         Same(One(c, "SELECT @@SPID"), spid, "the same connection");
-        Same(One(c, "SELECT @@LOCK_TIMEOUT"), -1L, "LOCK_TIMEOUT");
-        Same(One(c, "SELECT @@TRANCOUNT"), 0L, "@@TRANCOUNT");
-        Same(One(c, "SELECT SUM(n) FROM t"), 2L, "what was left open");
+        Same(One(c, "SELECT @@LOCK_TIMEOUT"), -1, "LOCK_TIMEOUT");
+        Same(One(c, "SELECT @@TRANCOUNT"), 0, "@@TRANCOUNT");
+        Same(One(c, "SELECT SUM(n) FROM t"), 2, "what was left open");
     }
 });
 
@@ -196,7 +237,7 @@ Part("many connections", () =>
 {
     Parallel.For(0, 100, new ParallelOptions { MaxDegreeOfParallelism = 90 }, i =>
     {
-        for (var n = 0; n < 10; n++) { using var c = Open(";Max Pool Size=90"); Same(One(c, "SELECT @i * 2", P("@i", SqlDbType.Int, i)), 2L * i, "many"); }
+        for (var n = 0; n < 10; n++) { using var c = Open(";Max Pool Size=90"); Same(One(c, "SELECT @i * 2", P("@i", SqlDbType.Int, i)), 2 * i, "many"); }
     });
     SqlConnection.ClearAllPools();
 });
@@ -233,7 +274,7 @@ Part("timeouts and cancel", () =>
         Same(One(c, "SELECT @@SPID"), spid, "the connection after the first row");
     }
     var count = 0;
-    using (var q = Command(c, "SELECT id, n FROM big ORDER BY id")) using (var r = q.ExecuteReader()) while (r.Read()) { Same(r.GetInt64(0), (long)count, "a row"); count++; }
+    using (var q = Command(c, "SELECT id, n FROM big ORDER BY id")) using (var r = q.ExecuteReader()) while (r.Read()) { Same(r.GetInt32(0), count, "a row"); count++; }
     Same(count, 20000, "rows");
 });
 
@@ -248,7 +289,7 @@ Part("NHibernate", () =>
     using (var s = factory.OpenSession())
     using (var tx = s.BeginTransaction(IsolationLevel.ReadCommitted))
     {
-        for (var i = 1; i <= 5; i++) s.Save(new Person { Id = i, Name = "person " + i, Born = new DateTime(1990, 1, i), Balance = i * 1.5m, Boss = i > 1 ? s.Load<Person>(1L) : null });
+        for (var i = 1; i <= 5; i++) s.Save(new Person { Id = i, Name = "person " + i, Born = new DateTime(1990, 1, i), Balance = i * 1.5m, Active = i % 2 == 0, Code = new Guid(i, 2, 3, new byte[8]), Visits = i * 10, Boss = i > 1 ? s.Load<Person>(1L) : null });
         tx.Commit();
     }
     void Query(string what, Func<ISession, object?> run, object? want)
@@ -260,9 +301,11 @@ Part("NHibernate", () =>
     Query("lazy", s => s.Get<Person>(3L).Boss!.Name, "person 1");
     Query("LINQ", s => s.Query<Person>().Where(p => p.Balance > 2m && p.Name.StartsWith("person")).OrderByDescending(p => p.Born).Select(p => p.Id).ToList()[0], 5L);
     Query("Count", s => s.Query<Person>().Count(p => p.Boss != null), 4);
+    Query("bool, Guid and int", s => { var p = s.Query<Person>().Single(p => p.Active && p.Code == new Guid(4, 2, 3, new byte[8])); return (p.Id, p.Visits, p.Code); }, (4L, 40, new Guid(4, 2, 3, new byte[8])));
+    Query("sum of int", s => s.Query<Person>().Where(p => !p.Active).Sum(p => p.Visits), 90);
     Query("HQL", s => s.CreateQuery("select sum(p.Balance) from Person p where p.Born >= :from").SetDateTime("from", new DateTime(1990, 1, 4)).UniqueResult(), 13.5m);
     Query("fetch", s => s.Query<Person>().Where(p => p.Id == 2).Select(p => p.Boss!.Name).Single(), "person 1");
-    Query("SQL", s => s.CreateSQLQuery("SELECT COUNT(*) FROM Person WHERE Id > :id").SetInt64("id", 2).UniqueResult(), 3L);
+    Query("SQL", s => s.CreateSQLQuery("SELECT COUNT(*) FROM Person WHERE Id > :id").SetInt64("id", 2).UniqueResult(), 3);
     Query("change", s => { using var tx = s.BeginTransaction(); s.Get<Person>(4L).Name = "other"; s.Delete(s.Get<Person>(5L)); tx.Commit(); return s.Query<Person>().Count(p => p.Name == "other"); }, 1);
 });
 
@@ -275,6 +318,9 @@ public class Person
     public virtual string Name { get; set; } = "";
     public virtual DateTime Born { get; set; }
     public virtual decimal Balance { get; set; }
+    public virtual bool Active { get; set; }
+    public virtual Guid Code { get; set; }
+    public virtual int Visits { get; set; }
     public virtual Person? Boss { get; set; }
 }
 
@@ -286,6 +332,9 @@ public class PersonMap : ClassMapping<Person>
         Property(p => p.Name);
         Property(p => p.Born);
         Property(p => p.Balance);
+        Property(p => p.Active);
+        Property(p => p.Code);
+        Property(p => p.Visits);
         ManyToOne(p => p.Boss, m => m.Column("BossId"));
     }
 }

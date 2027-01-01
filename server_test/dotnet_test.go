@@ -30,7 +30,7 @@ func TestDotnet(t *testing.T) {
 	}
 	s, db := freshTDS(t)
 	tdsDo(t, db, "CREATE TABLE big (id INT PRIMARY KEY, n INT)")
-	tdsDo(t, db, "CREATE TABLE Person (Id INT PRIMARY KEY, Name TEXT, Born DATETIME, Balance DECIMAL(18,2), BossId INT)")
+	tdsDo(t, db, "CREATE TABLE Person (Id BIGINT PRIMARY KEY, Name NVARCHAR(100), Born DATETIME, Balance DECIMAL(18,2), Active BIT, Code UNIQUEIDENTIFIER, Visits INT, BossId BIGINT)")
 	db.Close()
 	cmd := exec.Command(sdk, filepath.Join(out, "bin", "check.dll"), strings.Replace(s.tds, ":", ",", 1))
 	b, err := cmd.CombinedOutput()

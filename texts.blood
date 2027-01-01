@@ -24,6 +24,26 @@ pub fn length(s: str) -> u64 {
     n
 }
 
+/// The characters of a text as the limits of the types count them, in UTF-16: one past the first 65,536 counts for two.
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xC0 != 0x80 { n += if s.byte(i) >= 0xF0 { 2 } else { 1 } } }
+    n
+}
+
+/// What fits of a text in `n` of these.
+pub fn left_units(s: str, n: u64) -> str {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < s.len() {
+        let size: u64 = if s.byte(at) >= 0xF0 { 2 } else { 1 }
+        if used + size > n { break }
+        used += size
+        at = after(s, at)
+    }
+    s[0..at].clone()
+}
+
 pub fn left(s: str, n: u64) -> str { s[0..bytes_of(s, n)].clone() }
 
 /// `n` characters from the one at `start`, which can be before the first: those also count.

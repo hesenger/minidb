@@ -315,7 +315,7 @@ func TestBackupToABucket(t *testing.T) {
 	b := newBucket(t)
 	s := start(t, t.TempDir())
 	exec1(t, s, "main", "CREATE DATABASE x")
-	exec1(t, s, "x", "CREATE TABLE big (id INT PRIMARY KEY, x TEXT)")
+	exec1(t, s, "x", "CREATE TABLE big (id BIGINT PRIMARY KEY, x TEXT)")
 	fill(t, s, 0, 20)
 	for w := range 4 {
 		exec1(t, s, "x", fmt.Sprintf("CREATE TABLE w%d (n INT PRIMARY KEY, x TEXT)", w))

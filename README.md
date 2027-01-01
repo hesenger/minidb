@@ -38,6 +38,46 @@ CREATE DATABASE copy FROM '/path/a.db'; -- a copy of a file no one has open
 DROP DATABASE copy;                     -- for good, when no client is connected to it
 ```
 
+### Types
+
+Inside there are five, and the other names are one of them with a limit. The name stays with the column, and each protocol tells the client what was declared: a column `INT` is read with `GetInt32`, and one `BIGINT` with `GetInt64`.
+
+| Inside | Names |
+| --- | --- |
+| an integer of 64 bits | `BIGINT`, `INT` or `INTEGER`, `SMALLINT`, `TINYINT` (0 to 255), `BIT` or `BOOLEAN` |
+| a decimal, exact, up to 18 digits | `DECIMAL(p,s)` or `NUMERIC(p,s)`, and `MONEY`, with 4 digits after the point |
+| a text | `TEXT`, `VARCHAR(n)`, `NVARCHAR(n)`, `CHAR(n)`, `NCHAR(n)`, and `UNIQUEIDENTIFIER` or `UUID` |
+| a date with time | `DATETIME`, `DATETIME2`, `TIMESTAMP`, and `SMALLDATETIME`, to the nearest minute |
+| a date | `DATE` |
+
+- **The limits hold when a row is written**: an `INT` refuses what needs more than 32 bits, and a `VARCHAR(50)` a text with 51 characters, also when the last ones are spaces. Nothing is cut. `CAST` to a shorter text cuts it, as in SQL Server
+- A text counts as in UTF-16, so that what fits here fits there: an emoji is two. `VARCHAR` holds any character. Without a size it is an error in a column and 30 in `CAST`. `CHAR(n)` is filled with spaces
+- A `UNIQUEIDENTIFIER` is kept in small letters with dashes, however it was written. It sorts as a text, which is not the order of SQL Server
+- A `BIT` is 0 or 1, and also takes the texts `'true'` and `'false'`. Another number is an error, except in `CAST`, where it is 1
+- `TIMESTAMP` is a date with time, as in Postgres. In SQL Server it is the version of a row, and here `ROWVERSION` is an error
+- `FLOAT`, `REAL`, and the types with a time zone are refused, because they lose something without a word. There is no type for bytes yet
+- An `INT` of a table from before the names keeps its 64 bits and is told to clients as a `BIGINT`. In `sys_tables` that one is `INT`, and one of now is `INTEGER`
+
+**What an expression is**: a column, a `CAST`, and the `MIN`, `MAX` or subquery of one have its type. An integer worked out from others, with `+`, `SUM` or `ABS`, is an `INT`, or a `BIGINT` when one of them is; `COUNT`, `LEN`, `YEAR` and the like are an `INT`, and so is a number in the text that fits. In `CASE`, `COALESCE` and `UNION`, equal types stay, and different integers follow the same rule. Any other text is `NVARCHAR(MAX)`, any other decimal `DECIMAL(p,s)`, and any other date with time `DATETIME`. An `INT` that comes out with more than 32 bits is an error: `SUM(CAST(n AS BIGINT))`.
+
+### One behaviour
+
+There is one SQL for both protocols. It is neither the one of SQL Server nor the one of Postgres, but what differs without an error is here:
+
+| | minidb | SQL Server | Postgres |
+| --- | --- | --- | --- |
+| `NULL` in `ORDER BY` | the least: first, and last with `DESC` | the same | the greatest |
+| `NULL` in a unique index | one row | the same | any number |
+| An error in a transaction | undoes all of it when the statement changes rows | only the statement, unless `XACT_ABORT` is on | refuses all until `ROLLBACK` |
+| Capitals and accents in texts | always count | depends on the collation, and often capitals do not | always count |
+| Spaces at the end of a text | do not count when comparing, and `LEN` leaves them out | the same | count, except in `CHAR` |
+| The order of texts | by the code of each character | by the collation | by the collation |
+| `7 / 2` | 3 | the same | the same |
+| `+` between texts, with a `NULL` | `NULL` | the same | does not exist |
+| A text with a number or a date | becomes one, or is an error | the same | an error |
+| A `DECIMAL` with more digits than the column | is an error when it is not exact | is rounded | is rounded |
+| A moment with a fraction of a second | is cut | `DATETIME` rounds to 1/300 | is kept |
+
 Each database has a data file in the folder and its own locks. They share one log, in `log/`. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./minidb data 5433 512`.
 
 ## Clients of SQL Server
@@ -57,7 +97,7 @@ There is no encryption. In SqlClient `Encrypt=false` and `Encrypt=Optional` work
 
 These have 100 clients of their own, as many as a pool of SqlClient, apart from the 60 of Postgres. A node that follows passes them to the one that leads, which also needs `--tds`.
 
-**What works**: batches with several statements, parameters with names and declared types, prepared statements, cancel and `CommandTimeout`, transactions from the driver or in the text, `@@TRANCOUNT`, `@@ROWCOUNT`, `@@SPID` and a few more, and the reset of the connections of a pool. `INT` arrives as `bigint`, `TEXT` as `nvarchar(max)`, and `DECIMAL`, `DATE` and `DATETIME` as what they are.
+**What works**: batches with several statements, parameters with names and declared types, prepared statements, cancel and `CommandTimeout`, transactions from the driver or in the text, `@@TRANCOUNT`, `@@ROWCOUNT`, `@@SPID` and a few more, and the reset of the connections of a pool. Each column arrives as it was declared, except that `VARCHAR` arrives as `nvarchar` and `CHAR` as `nchar`, which have room for every character, `TEXT` as `nvarchar(max)`, and `TIMESTAMP` as `datetime2`.
 
 **What is different**:
 
@@ -68,7 +108,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - A `DATETIME` has whole seconds: the fraction of a parameter is cut. One before 1753 cannot be answered
 - Numbers have up to 18 digits
 
-**What is refused**, with an error that says so: procedures, `EXEC`, `DECLARE`, `IF` and the rest of T-SQL that is not a query, `OUTPUT`, tables, `VARBINARY`, `TIME`, `XML` and `UNIQUEIDENTIFIER` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+**What is refused**, with an error that says so: procedures, `EXEC`, `DECLARE`, `IF` and the rest of T-SQL that is not a query, `OUTPUT`, tables, `VARBINARY`, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
 
 **`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how minidb always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
 
@@ -153,6 +193,8 @@ Stop the server, put the new program in its place, and start it. **Update one ve
 - **Indexes** in a format that is not the one of the program are made again from the data, when the database opens. `sys_events` says so, and how long it took.
 - **Backups**: a restore refuses one of another format before it writes anything, and says which version made it. Restore with that version, and then update one at a time. After an update that changes the format, the server makes a new full backup at once. The older ones still need an older program, so keep it with them.
 
+- **Clusters**: change the nodes one at a time, and create no tables until all of them have the new program. The one before cannot read the names of types that it does not know: it keeps them, and reads them once it is updated.
+
 There are no releases yet, so a version is a commit, and what counts is whether it changed a format.
 
 ## SQL
@@ -169,7 +211,7 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 - Texts: `+`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LEN`, `REPLACE`, `TRIM`, `LTRIM`, `RTRIM`, `UPPER`, `LOWER`, `CHARINDEX`, `CHAR`, `REPLICATE`, `TRANSLATE`
 - Dates: `DATEADD`, `DATEDIFF` and `DATEPART` of years, months, days, hours, minutes and seconds, `YEAR`, `MONTH`, `DAY`, `DATEFROMPARTS`, and `GETDATE` and `GETUTCDATE`, which both give UTC
 - `FORMAT` with the cultures `en-US` and `pt-BR`, and only these patterns: `dd`, `MM`, `MMMM`, `yyyy`, `HH`, `mm` and `ss` in a date, and `000`, `N0`, `N2` and, in `pt-BR`, `C` for a number
-- Types `INT`, `DECIMAL(p,s)` (exact, up to 18 digits), `DATE`, `DATETIME` (whole seconds without a time zone: a fraction is cut, towards the past), `TEXT`, and `PRIMARY KEY` on one or several columns
+- The types below, and `PRIMARY KEY` on one or several columns
 - Parameters `?`, `$1` and `@P0`, which is the first. One that the client sends without a type is of the type it is used with, so with a text it is a text: to compare a date there, the client says that it is one, or the statement does, with `CAST(@P0 AS DATE)`
 - Values of different types are compared as in SQL Server: a text with a date or a number becomes one, and it is an error when it cannot. An index serves when its column is the one that stays as it is. Dates with numbers are always an error
 - Names can be in `[brackets]`. A database has no schemas: in `shop.sale`, `shop` is ignored. The hints that only say how to read a table, such as `WITH (NOLOCK)` and `OPTION (RECOMPILE)`, are ignored too
@@ -177,9 +219,7 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 What is not supported is an error that says its name, and is never ignored. Where the meaning follows SQL Server, these differ:
 
 - `DECIMAL` has 18 digits instead of 38. So `/` and `*` can give fewer decimals, never less than 6, and a result with more than 18 digits is an error
-- `INT` has 64 bits. Only `CAST(.. AS INT)` checks for 32
 - Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
-- Capitals and accents count when texts are compared, searched and sorted
 
 Not there yet: `APPLY`, `EXCEPT`, windows, subqueries in `UPDATE` and `DELETE`, `ALTER TABLE`, users.
 
@@ -229,6 +269,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `calls.blood`, `texts.blood`: the functions
 - `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
+- `types.blood`: the names of the types and their limits
 - `sql.blood`, `plan.blood`, `filter.blood`, `report.blood`: the parser, what a `SELECT` has to do, `WHERE` and totals
 
 Joined tables, except the first, and groups are held in memory without a limit.

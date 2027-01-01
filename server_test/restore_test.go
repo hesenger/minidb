@@ -378,9 +378,9 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	bad := copyFolder(t, place)
 	file := filepath.Join(bad, h, "log", log[len(log)-1])
 	b, _ = os.ReadFile(file)
-	b[14] = '3'
+	b[14] = '4'
 	os.WriteFile(file, b, 0o644)
-	refused(t, "with format 3 of the backups", k, bad)
+	refused(t, "with format 4 of the backups", k, bad)
 }
 
 // The program restores what the version before backed up. Updated, a server goes on in the same
@@ -418,7 +418,7 @@ func TestBackupOfTheVersionBefore(t *testing.T) {
 	now := names(t, filepath.Join(place, h[0], "full"))
 	made := 0
 	for _, n := range now {
-		if strings.HasSuffix(n, "-2-"+version(t)) {
+		if strings.HasSuffix(n, "-3-"+version(t)) {
 			made++
 		}
 	}

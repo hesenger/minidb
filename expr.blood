@@ -7,7 +7,7 @@ pub struct Binder {
     /// The query being read, and before it the ones it is inside of.
     pub levels: Vec<Level>
     /// The type that the statement gives to each parameter.
-    pub params: Vec<Option<minidb.sql.Type>>
+    pub params: Vec<Option<minidb.sql.Column>>
     /// Where totals cannot be, for the error, or empty.
     pub place: str
     /// The tables that the statement reads, and its subqueries so far. Without the first, it is not
@@ -28,15 +28,44 @@ pub fn binder(scope: Vec<minidb.filter.Source>, place: str) -> Binder {
 
 /// The column `c` as the query of this level sees it. The names of the query come before the ones outside.
 fn Binder.name(mut b: Binder, c: minidb.sql.ColumnRef, level: u64) -> minidb.sql.Expr fails { minidb.store.Error } {
-    if minidb.filter.find(b.levels[level].scope, c)? is .Some(at) { return make(.Column(at), [], minidb.filter.column_at(b.levels[level].scope, at).kind) }
+    if minidb.filter.find(b.levels[level].scope, c)? is .Some(at) { return column(at, minidb.filter.column_at(b.levels[level].scope, at)) }
     for s in b.levels[level].scope { if s.alias == c.table { fail minidb.filter.no_column(c) } }
     if level == 0 { fail minidb.filter.no_column(c) }
     let e = b.name(c, level - 1)?
-    let kind = e.kind
+    let (kind, named) = (e.kind, e.named)
     let found = b.levels[level].outer.find_index { o => o == e }
-    if found is .Some(at) { return make(.Outer(at), [], kind) }
+    if found is .Some(at) { return minidb.sql.Expr { what: .Outer(at), args: [], kind, named } }
     b.levels[level].outer.push(move e)
-    make(.Outer(b.levels[level].outer.len() - 1), [], kind)
+    minidb.sql.Expr { what: .Outer(b.levels[level].outer.len() - 1), args: [], kind, named }
+}
+
+pub fn column(at: u64, c: minidb.sql.Column) -> minidb.sql.Expr { minidb.sql.Expr { what: .Column(at), args: [], kind: c.kind, named: c.named } }
+
+/// What a client is told that the type of an expression is. A column, a parameter and a `CAST` are what
+/// they say. Integers worked out from others have 64 bits when one of them has, and 32 otherwise.
+pub fn name_of(e: minidb.sql.Expr) -> minidb.sql.Alias {
+    if e.named != .Plain { return e.named }
+    match e.what {
+        .Convert { to } => to
+        // As in SQL Server, a NULL alone is an INT.
+        .Value(.Null) => if e.kind is .Int { .Int } else { .Plain }
+        .Total(.Min) | .Total(.Max) => name_of(e.args[0])
+        .Total(.Count) => .Int
+        .Total(.Sum) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) => minidb.sql.calculated(names_of(e.args, e.kind), e.kind)
+        .Call(_) => if e.kind is .Int { .Int } else { .Plain }
+        .Coalesce | .Isnull => minidb.sql.together(names_of(e.args, e.kind), e.kind)
+        .Case => {
+            let values: Vec<minidb.sql.Expr> = []
+            for i in 0..e.args.len() { if i % 2 == 1 || i + 1 == e.args.len() { values.push(e.args[i].clone()) } }
+            minidb.sql.together(names_of(values, e.kind), e.kind)
+        }
+        _ => .Plain
+    }
+}
+
+/// The ones of some values, without the nulls, that are or become of the type `kind`.
+pub fn names_of(es: Vec<minidb.sql.Expr>, kind: minidb.sql.Type) -> Vec<minidb.sql.Alias> {
+    [if e.kind == kind { name_of(e) } else { minidb.sql.Alias.Plain } for e in es if !is_null(e)]
 }
 
 pub fn make(move what: minidb.sql.What, move args: Vec<minidb.sql.Expr>, kind: minidb.sql.Type = .Int) -> minidb.sql.Expr {
@@ -96,7 +125,11 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
     let out = match e.what {
         .Name(c) => b.name(c, b.levels.len() - 1)?
         .Subquery { how, of } => minidb.plan.subquery(mut b, how, of[0], e.args)?
-        .Value(v) => constant(v.clone(), type_of(v))
+        .Value(v) => {
+            let c = constant(v.clone(), type_of(v))
+            if v is .Int(_) { c.named = if minidb.convert.limited(v.clone(), .Int) is .Some(_) { .Int } else { .BigInt } }
+            c
+        }
         .Param { .. } => b.param(e, .Text)?
         .Add | .Subtract | .Multiply | .Divide | .Modulo => {
             let args = b.alike(e.args)?
@@ -155,6 +188,12 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
 /// What a parameter is worth where a value of type `kind` goes.
 pub fn Binder.param(mut b: Binder, e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
     let .Param { n, v } = e.what else { return b.value(e)? }
+    let out = b.given(n, v, kind)?
+    out.named = e.named
+    out
+}
+
+fn Binder.given(mut b: Binder, n: u64, v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
     b.seen(n, kind)
     // A date is not a text, nor one with time only a day, so the others change and not this one.
     if !(v is .Null | .Text(_)) && rank(type_of(v)) > rank(kind) && !minidb.numbers.is_number(kind) { return constant(v.clone(), type_of(v)) }
@@ -163,9 +202,14 @@ pub fn Binder.param(mut b: Binder, e: minidb.sql.Expr, kind: minidb.sql.Type) ->
     constant(if v is .Text(_) | .Decimal { .. } && kind is .Decimal { .. } | .Int { fail .Sql("parameter $n does not fit ${minidb.sql.show_type(kind)}; use CAST") } else { minidb.convert.to(v, kind)? }, kind)
 }
 
-fn Binder.seen(mut b: Binder, n: u64, kind: minidb.sql.Type) {
+fn Binder.seen(mut b: Binder, n: u64, kind: minidb.sql.Type, named: minidb.sql.Alias = .Plain) {
     while b.params.len() < n { b.params.push(.None) }
-    b.params[n - 1] = if b.params[n - 1] is .Some(k) { .Some(stronger(k, kind)) } else { .Some(kind) }
+    let c = minidb.sql.Column { name: "", kind, named }
+    if b.params[n - 1] is .Some(other) {
+        c.kind = stronger(other.kind, kind)
+        if named is .Plain { c.named = other.named }
+    }
+    b.params[n - 1] = .Some(c)
 }
 
 /// Values that must have one type between them, still each with its own. `NULL` and the parameters
@@ -263,7 +307,7 @@ fn Binder.cases(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { mi
 /// `e` as a value of type `kind`.
 pub fn converted(move e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr {
     if e.kind == kind { return e }
-    folded(make(.Convert { size: 0, fixed: false }, [move e], kind))
+    folded(make(.Convert { to: .Plain }, [move e], kind))
 }
 
 fn Binder.total(mut b: Binder, e: minidb.sql.Expr, total: minidb.sql.Total) -> minidb.sql.Expr fails { minidb.store.Error } {
@@ -296,7 +340,12 @@ fn Binder.matched(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Exp
         let last = out.len() - 1
         if !(e.what is .Param { .. }) && !is_null(out[last]) { kind = .Some(if kind is .Some(k) { stronger(k, out[last].kind) } else { out[last].kind }) }
     }
-    for e in es { if e.what is .Param { n, .. } { b.seen(n, kind ?? .Text) } }
+    // A client only has to know of the ones that it sends in a way of their own.
+    let named: minidb.sql.Alias = .Plain
+    for a in out { if name_of(a) is .Bit | .Uuid { named = name_of(a) } }
+    for e in es { if e.what is .Param { n, .. } { b.seen(n, kind ?? .Text, named) } }
+    // An identifier is kept in one way, and can be written in others.
+    if named is .Uuid { for i in 0..out.len() { if out[i].what is .Value(.Text(s)) { if minidb.convert.uuid(s) is .Some(u) { out[i] = constant(.Text(u), .Text) } } } }
     for a in out { if !is_null(a) { kind = .Some(if kind is .Some(k) { stronger(k, a.kind) } else { a.kind }) } }
     let .Some(k) = kind else { return out }
     if k is .Text { return out }
@@ -390,7 +439,7 @@ fn folded(move e: minidb.sql.Expr) -> minidb.sql.Expr {
     for a in e.args { if !(a.what is .Value(_) | .Known(_)) { return e } }
     let none = minidb.cells.new([], [])
     let out = try {
-        if is_condition(e) { make(.Known(truth(e, none)?), []) } else { constant(value(e, none)?, e.kind) }
+        if is_condition(e) { make(.Known(truth(e, none)?), []) } else { let c = constant(value(e, none)?, e.kind); c.named = name_of(e); c }
     } catch { _ => return e }
     out
 }
@@ -529,11 +578,7 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
             }
             .Null
         }
-        .Convert { size, fixed } => {
-            let v = value(e.args[0], row)?
-            let out = minidb.convert.to(v, e.kind)?
-            if size == 0 { out } else { minidb.convert.within(v, move out, size, fixed)? }
-        }
+        .Convert { to } => minidb.convert.cast(value(e.args[0], row)?, e.kind, to)?
         _ => fail not_ready()
     }
 }

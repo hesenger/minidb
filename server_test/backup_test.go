@@ -59,7 +59,7 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const magic, header = "minidb backup 2\n", 41
+	const magic, header = "minidb backup 3\n", 41
 	if len(sealed) < header+16 || string(sealed[:len(magic)]) != magic {
 		t.Fatalf("%s is not of a backup", name)
 	}
@@ -175,7 +175,7 @@ func (k keys) restored(t *testing.T, place, history string, i int) string {
 		case "database":
 			file, part = w[1], 0
 		case "part":
-			b := k.open(t, place, fmt.Sprintf("%s/data/%020d-2/%s-%08d-%s", history, from, file, part, w[1]))
+			b := k.open(t, place, fmt.Sprintf("%s/data/%020d-3/%s-%08d-%s", history, from, file, part, w[1]))
 			f, err := os.OpenFile(filepath.Join(folder, file+".db"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 			if err != nil {
 				t.Fatal(err)
@@ -396,7 +396,7 @@ func TestBackupAfterKills(t *testing.T) {
 	t.Parallel()
 	s := start(t, t.TempDir())
 	exec1(t, s, "main", "CREATE DATABASE x")
-	exec1(t, s, "x", "CREATE TABLE big (id INT PRIMARY KEY, x TEXT)")
+	exec1(t, s, "x", "CREATE TABLE big (id BIGINT PRIMARY KEY, x TEXT)")
 	fill(t, s, 0, 12)
 	for w := range 4 {
 		exec1(t, s, "x", fmt.Sprintf("CREATE TABLE w%d (n INT PRIMARY KEY, x TEXT)", w))

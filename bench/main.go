@@ -232,7 +232,7 @@ func fill(db *sql.DB, driver string) {
 	c := connect(db, driver, 0)
 	defer c.Close()
 	for _, table := range []string{"t", "u"} {
-		_, err := c.ExecContext(ctx, "CREATE TABLE "+table+" (id INT PRIMARY KEY, v INT, filler TEXT)")
+		_, err := c.ExecContext(ctx, "CREATE TABLE "+table+" (id BIGINT PRIMARY KEY, v INT, filler TEXT)")
 		check(err)
 		for from := 0; from < rows; from += 1000 {
 			values := make([]string, 1000)

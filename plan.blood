@@ -85,7 +85,7 @@ pub fn of(mut b: minidb.expr.Binder, q: minidb.sql.Query, move outer: Vec<minidb
         for s in scope {
             for i in 0..s.columns.len() {
                 names.push(s.columns[i].name.clone())
-                outputs.push(minidb.sql.Expr { what: .Column(s.offset + i), args: [], kind: s.columns[i].kind })
+                outputs.push(minidb.expr.column(s.offset + i, s.columns[i]))
             }
         }
     }
@@ -161,8 +161,10 @@ fn derived(mut b: minidb.expr.Binder, s: minidb.sql.Source, left: bool) -> From 
             kind = .Some(if kind is .Some(k) { minidb.expr.stronger(k, p.outputs[i].kind) } else { p.outputs[i].kind })
         }
         let of = kind ?? .Int
+        let names: Vec<minidb.sql.Alias> = []
+        for p in sub.parts { if !minidb.expr.is_plain_null(p.outputs[i]) { names.push(minidb.expr.names_of([p.outputs[i].clone()], of).get_cloned(0) ?? .Plain) } }
         for k in 0..sub.parts.len() { sub.parts[k].outputs[i] = minidb.expr.converted(sub.parts[k].outputs[i].clone(), of) }
-        columns.push(minidb.sql.Column { name: sub.parts[0].names[i].clone(), kind: of })
+        columns.push(minidb.sql.Column { name: sub.parts[0].names[i].clone(), kind: of, named: minidb.sql.together(names, of) })
     }
     if !s.titles.is_empty() {
         if s.titles.len() != columns.len() { fail .Sql("${s.titles.len()} names for the ${columns.len()} columns of ${s.alias}") }
@@ -177,6 +179,7 @@ pub fn subquery(mut b: minidb.expr.Binder, how: minidb.sql.How, q: minidb.sql.Qu
     if b.tables is .None { fail .Sql("subqueries are only supported in SELECT") }
     let (p, args) = of_one(mut b, q)?
     let kind: minidb.sql.Type = .Int
+    let named: minidb.sql.Alias = .Plain
     if how == .Exists {
         // It is enough to know that there is a row.
         if !p.distinct && !p.grouped { p.outputs = [minidb.expr.constant(.Int(1), .Int)]; p.names = [""]; p.order = [] }
@@ -185,6 +188,7 @@ pub fn subquery(mut b: minidb.expr.Binder, how: minidb.sql.How, q: minidb.sql.Qu
         if p.outputs.len() != 1 { fail .Sql("a subquery here answers one column, not ${p.outputs.len()}") }
         if p.limit is .None && how == .In { p.order = [] }
         kind = p.outputs[0].kind
+        if how == .Value { named = minidb.expr.name_of(p.outputs[0]) }
     }
     if how == .In {
         let left = b.param(of[0], kind)?
@@ -199,7 +203,7 @@ pub fn subquery(mut b: minidb.expr.Binder, how: minidb.sql.How, q: minidb.sql.Qu
     }
     let tied = tie(p, how)
     b.subs.push(Sub { how, parts: [move p], all: [true], tied: move tied })
-    minidb.expr.make(.Answer { n: b.subs.len() - 1, how }, move args, kind)
+    minidb.sql.Expr { what: .Answer { n: b.subs.len() - 1, how }, args: move args, kind, named }
 }
 
 fn of_one(mut b: minidb.expr.Binder, q: minidb.sql.Query) -> (Plan, Vec<minidb.sql.Expr>) fails { minidb.store.Error } { of(mut b, q, [])? }
@@ -352,13 +356,13 @@ fn has_total(e: minidb.sql.Expr) -> bool {
 /// Turns an expression over the joined row into one over the columns of a group.
 fn Plan.over_groups(mut p: Plan, move e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
     let key = p.keys.find_index { k => k == e }
-    if key is .Some(i) { return minidb.sql.Expr { what: .Column(i), args: [], kind: e.kind } }
+    if key is .Some(i) { return minidb.sql.Expr { what: .Column(i), args: [], kind: e.kind, named: minidb.expr.name_of(e) } }
     if e.what is .Total(_) {
         let at = p.totals.find_index { t => t == e }
         let i = at ?? p.totals.len()
-        let kind = e.kind
+        let (kind, named) = (e.kind, minidb.expr.name_of(e))
         if at is .None { p.totals.push(move e) }
-        return minidb.sql.Expr { what: .Column(p.keys.len() + i), args: [], kind }
+        return minidb.sql.Expr { what: .Column(p.keys.len() + i), args: [], kind, named }
     }
     if e.what is .Column(at) { fail .Sql("column ${minidb.filter.column_at(p.scope, at).name} must be in GROUP BY") }
     for i in 0..e.args.len() { e.args[i] = p.over_groups(e.args[i].clone())? }

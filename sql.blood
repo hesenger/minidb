@@ -14,6 +14,8 @@ pub struct Column {
     /// The place in the `PRIMARY KEY`, from 1, or 0 when it is not in it. Its columns are never null
     /// and never repeat together.
     pub key: u64 = 0
+    /// What its type was called.
+    pub named: Alias = .Plain
 }
 
 @derive(Copy, Eq)
@@ -376,15 +378,6 @@ fn Parser.size(mut p: Parser) -> u64 fails { minidb.store.Error } {
     fail p.fail_at("a size")
 }
 
-fn Parser.column_type(mut p: Parser) -> Type fails { minidb.store.Error } {
-    if p.take("int") { return .Int }
-    if p.take("text") { return .Text }
-    if p.take("date") { return .Date }
-    if p.take("datetime") { return .DateTime }
-    if p.take("decimal") { return p.digits()? }
-    fail p.fail_at("INT, TEXT, DATE, DATETIME or DECIMAL")
-}
-
 /// The `(p,s)` of a decimal: 18 and 0 unless it says.
 fn Parser.digits(mut p: Parser) -> Type fails { minidb.store.Error } {
     if !p.take("(") { return .Decimal { precision: minidb.row.MAX_DIGITS, scale: 0 } }
@@ -397,19 +390,20 @@ fn Parser.digits(mut p: Parser) -> Type fails { minidb.store.Error } {
     .Decimal { precision, scale }
 }
 
-fn Parser.columns(mut p: Parser) -> Vec<Column> fails { minidb.store.Error } {
+/// `stored` is for the ones that the catalog has.
+fn Parser.columns(mut p: Parser, stored: bool) -> Vec<Column> fails { minidb.store.Error } {
     let out: Vec<Column> = []
     while true {
         if p.key_list(mut out)? { if p.take(",") { continue } else { break } }
         let name = p.name()?
-        let kind = p.column_type()?
+        let (kind, named) = p.named_type(stored, false)?
         for c in out { if c.name == name { fail bad("column $name appears twice") } }
         let key = p.take("primary")
         if key {
             p.expect("key")?
             if !key_of(out).is_empty() { fail bad("there are two primary keys; one of several columns is PRIMARY KEY (a, b)") }
         }
-        out.push(Column { name: move name, kind, key: if key { 1 } else { 0 } })
+        out.push(Column { name: move name, kind, key: if key { 1 } else { 0 }, named })
         if !p.take(",") { break }
     }
     out
@@ -779,7 +773,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
         if !p.take("table") { return .CreateIndex(p.index()?) }
         let table = p.table()?
         p.expect("(")?
-        let columns = p.columns()?
+        let columns = p.columns(false)?
         p.expect(")")?
         return .Create { table: move table, columns: move columns }
     }
@@ -895,7 +889,7 @@ pub fn show_columns(columns: Vec<Column>) -> str {
     let parts: Vec<str> = []
     let key = key_of(columns)
     for c in columns {
-        let kind = show_type(c.kind)
+        let kind = show_named(c.kind, c.named)
         parts.push(if c.key == 1 && key.len() == 1 { "${show_name(c.name)} $kind PRIMARY KEY" } else { "${show_name(c.name)} $kind" })
     }
     if key.len() > 1 { parts.push("PRIMARY KEY (${std.text.join([show_name(columns[i].name) for i in key], ", ")})") }
@@ -904,5 +898,5 @@ pub fn show_columns(columns: Vec<Column>) -> str {
 
 pub fn parse_columns(text: str) -> Vec<Column> fails { minidb.store.Error } {
     let p = Parser.new(text, [], false)?
-    p.columns()?
+    p.columns(true)?
 }

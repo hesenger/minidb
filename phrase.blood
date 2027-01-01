@@ -25,9 +25,8 @@ pub enum What {
     Call { f: minidb.calls.Function }
     /// The first argument that is not null. `Isnull` has two, and the type of the first one.
     Coalesce, Isnull
-    /// To the type of the expression. `size` is the most characters of a text or the bits of an
-    /// `INT`, or 0 without a limit, and a text that is `fixed` always has that many.
-    Convert { size: u64, fixed: bool }
+    /// To its type, with the limit of a name.
+    Convert { to: Alias }
     /// Without an argument it is `COUNT(*)`.
     Total { total: Total }
     /// The sum and the count of the same.
@@ -69,6 +68,9 @@ pub struct Expr {
     pub args: Vec<Expr>
     /// The type of its value, which only `minidb.expr` knows. Conditions have none.
     pub kind: Type = .Int
+    /// What the type of a column, a parameter or a number that was written is called. What the others
+    /// are follows from these, in `minidb.expr.name_of`.
+    pub named: Alias = .Plain
 }
 
 pub fn expr(move what: What, move args: Vec<Expr>) -> Expr { Expr { what: move what, args: move args } }
@@ -311,34 +313,8 @@ fn Parser.cases(mut p: Parser) -> Expr fails { minidb.store.Error } {
 
 /// Reads a type and converts `of` to it.
 fn Parser.conversion(mut p: Parser, move of: Expr) -> Expr fails { minidb.store.Error } {
-    let name = p.name()?
-    let (kind, size, fixed): (Type, u64, bool) = match name {
-        "int" | "integer" => (Type.Int, 32u64, false)
-        "bigint" => (.Int, 0, false)
-        "smallint" => (.Int, 16, false)
-        "date" => (.Date, 0, false)
-        "datetime" | "datetime2" => (.DateTime, 0, false)
-        "text" => (.Text, 0, false)
-        // 30 is what SQL Server takes when a conversion does not say.
-        "varchar" | "nvarchar" => (.Text, p.length()?, false)
-        "char" | "nchar" => (.Text, p.length()?, true)
-        "decimal" | "numeric" => (p.digits()?, 0, false)
-        _ => fail bad("type $name is not supported")
-    }
-    if kind is .DateTime && p.take("(") { let _ = p.size()?; p.expect(")")? }
-    Expr { what: .Convert { size, fixed }, args: [move of], kind }
-}
-
-/// The `(n)` or `(MAX)` of a text, which is 0.
-fn Parser.length(mut p: Parser) -> u64 fails { minidb.store.Error } {
-    if !p.take("(") { return 30 }
-    let n: u64 = if p.take("max") { 0 } else {
-        let n = p.size()?
-        if n == 0 { fail bad("a text of 0 characters") }
-        n
-    }
-    p.expect(")")?
-    n
+    let (kind, named) = p.named_type(false, true)?
+    Expr { what: .Convert { to: named }, args: [move of], kind }
 }
 
 fn total_named(s: str) -> Option<Total> {

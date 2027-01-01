@@ -9,6 +9,7 @@ pub struct Given {
     pub value: minidb.row.Value
     /// The type that the client declared, which a `NULL` also has.
     pub kind: Option<Type>
+    pub named: Alias = .Plain
     /// What it is when it is stored or converted, for a time that came with its zone: there it is the
     /// time of that place, and when it is compared it is the moment, in UTC.
     pub local: minidb.row.Value
@@ -27,8 +28,8 @@ fn Batch.stored(b: Batch, n: u64) -> minidb.row.Value fails { minidb.store.Error
 
 fn Batch.typed(b: Batch, n: u64) -> Expr fails { minidb.store.Error } {
     let v = b.given[n - 1].value.clone()
-    if v is .Null { if b.given[n - 1].kind is .Some(kind) { return Expr { what: .Convert { size: 0, fixed: false }, args: [expr(.Value(.Null), [])], kind } } }
-    expr(.Param { n, v: move v }, [])
+    if v is .Null { if b.given[n - 1].kind is .Some(kind) { return Expr { what: .Convert { to: .Plain }, args: [expr(.Value(.Null), [])], kind, named: b.given[n - 1].named } } }
+    Expr { what: .Param { n, v: move v }, args: [], named: b.given[n - 1].named }
 }
 
 /// What `CAST` and `CONVERT` take.

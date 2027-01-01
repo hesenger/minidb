@@ -178,7 +178,7 @@ func cluster(program string, megabytes int) {
 	b := &node{number: "2", program: program, folder: filepath.Join(folder, "b"), address: freeAddress()}
 	atQuit = append(atQuit, func() { a.kill(); b.kill(); os.RemoveAll(folder) })
 	a.start()
-	a.run("CREATE TABLE t (id INT PRIMARY KEY, x TEXT)", "CREATE TABLE big (id INT PRIMARY KEY, x TEXT)")
+	a.run("CREATE TABLE t (id INT PRIMARY KEY, x TEXT)", "CREATE TABLE big (id BIGINT PRIMARY KEY, x TEXT)")
 	rates := func(what string, nodes ...*node) {
 		fmt.Printf("%-44s %8.0f/s %8.0f/s\n", what, measure(1, nodes...), measure(16, nodes...))
 	}

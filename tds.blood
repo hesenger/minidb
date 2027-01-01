@@ -283,7 +283,7 @@ fn Kind.of(k: Kind) -> Option<minidb.sql.Type> {
         0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x26 | 0x68 => .Some(.Int)
         0x3A | 0x3D | 0x6F | 0x2A | 0x2B => .Some(.DateTime)
         0x28 => .Some(.Date)
-        0xA7 | 0xAF | 0xE7 | 0xEF | 0x23 | 0x63 => .Some(.Text)
+        0x24 | 0xA7 | 0xAF | 0xE7 | 0xEF | 0x23 | 0x63 => .Some(.Text)
         0x6A | 0x6C | 0x3C | 0x7A | 0x6E => .Some(.Decimal { precision: 18, scale: std.num.min(if k.id == 0x6A || k.id == 0x6C { k.scale } else { 4 }, 18) })
         _ => .None
     }
@@ -381,7 +381,10 @@ fn read_value(mut f: Input, k: Kind) -> (minidb.row.Value, i64) fails { Fault } 
             if offset < -840 || offset > 840 || !minidb.dates.is_day(minidb.dates.day_of(seconds + offset * 60)) { fail wrong }
             (.DateTime(seconds), offset)
         }
-        0x24 => fail unsupported("parameters of type UNIQUEIDENTIFIER")
+        0x24 => {
+            if size != 16 { fail wrong }
+            (.Text(minidb.convert.uuid_of(swapped(f.take(16)?.view_of().to_vec()).view_of())), 0)
+        }
         _ => fail .Broken("there is no type ${k.id}")
     }
 }
@@ -636,7 +639,13 @@ pub fn push_output(mut out: std.bytes.Bytes, i: u64, name: str, n: u32) {
 }
 
 /// The columns of an answer. `titles` has their names as they were written, or nothing.
-pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>, kinds: Vec<minidb.sql.Type>) {
+/// The bytes of an integer with this name.
+fn width(named: minidb.sql.Alias) -> u8 { match named { .Int => 4, .SmallInt => 2, .TinyInt | .Bit => 1, _ => 8 } }
+
+/// Whether a text goes with its size and not in pieces.
+fn is_short(named: minidb.sql.Alias) -> bool { named.size() > 0 && named.size() <= 4000 }
+
+pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>, kinds: Vec<minidb.sql.Type>, named: Vec<minidb.sql.Alias>) {
     out.push_byte(0x81)
     out.push_u16_le(kinds.len().to_u16())
     for i in 0..kinds.len() {
@@ -644,17 +653,29 @@ pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>,
         // It can be null, and it is not known whether it can be changed.
         out.push_u16_le(9)
         match kinds[i] {
-            .Int => out.push_bytes([0x26, 8])
+            .Int => out.push_bytes(if named[i] is .Bit { [0x68, 1] } else { [0x26, width(named[i])] })
+            .Decimal { .. } if named[i] is .Money => out.push_bytes([0x6E, 8])
             .Decimal { precision, scale } => out.push_bytes([0x6A, if precision <= 9 { 5 } else { 9 }, precision.to_u8(), scale.to_u8()])
             .Date => out.push_byte(0x28)
-            .DateTime => out.push_bytes([0x6F, 8])
-            .Text => { out.push_bytes([0xE7, 0xFF, 0xFF]); out.push_bytes(COLLATION) }
+            .DateTime => match named[i] {
+                // Without digits of a second.
+                .DateTime2 | .Timestamp => out.push_bytes([0x2A, 0])
+                .SmallDateTime => out.push_bytes([0x6F, 4])
+                _ => out.push_bytes([0x6F, 8])
+            }
+            .Text if named[i] is .Uuid => out.push_bytes([0x24, 16])
+            .Text => {
+                // Never VARCHAR, which has no room for every character.
+                out.push_byte(if named[i] is .Char(_) | .NChar(_) { 0xEF } else { 0xE7 })
+                out.push_u16_le(if is_short(named[i]) { (named[i].size() * 2).to_u16() } else { 0xFFFF })
+                out.push_bytes(COLLATION)
+            }
         }
         push_short(mut out, if titles.len() == kinds.len() { titles[i] } else { names[i] })
     }
 }
 
-pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, kinds: Vec<minidb.sql.Type>) fails { minidb.store.Error } {
+pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, kinds: Vec<minidb.sql.Type>, named: Vec<minidb.sql.Alias>) fails { minidb.store.Error } {
     let nulls: u64 = 0
     for v in values { if v is .Null { nulls += 1 } }
     if nulls == 0 { out.push_byte(0xD1) } else {
@@ -669,13 +690,27 @@ pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, kinds: 
             out.push_byte(bits)
         }
     }
-    for i in 0..values.len() { push_value(mut out, values[i], kinds[i])? }
+    for i in 0..values.len() { push_value(mut out, values[i], kinds[i], named[i])? }
 }
 
-fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Type) fails { minidb.store.Error } {
+fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Type, named: minidb.sql.Alias) fails { minidb.store.Error } {
     match (v, kind) {
         (.Null, _) => {}
-        (.Int(n), .Int) => { out.push_byte(8); out.push_u64_le(n.to_u64()) }
+        (.Int(n), .Int) => {
+            let size = width(named)
+            out.push_byte(size)
+            for i in 0..size { out.push_byte((n >> (i * 8).to_i64() & 0xFF).to_u8()) }
+        }
+        (.Text(s), .Text) if named is .Uuid => {
+            out.push_byte(16)
+            out.push_bytes(swapped(minidb.convert.uuid_bytes(s)).view_of())
+        }
+        (.Text(s), .Text) if is_short(named) => {
+            let at = out.len()
+            out.push_u16_le(0)
+            push_utf16(mut out, s)
+            out.put_u16_le(at, (out.len() - at - 2).to_u16())
+        }
         (.Text(s), .Text) => {
             // All of it in one piece, or none when it is empty.
             let at = out.len()
@@ -689,6 +724,18 @@ fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Ty
             out.push_u32_le(0)
         }
         (.Date(days), .Date) => { out.push_byte(3); out.push_u24_le((days + YEAR_1).to_u32()) }
+        (.DateTime(t), .DateTime) if named is .DateTime2 | .Timestamp => {
+            let days = minidb.dates.day_of(t)
+            out.push_byte(6)
+            out.push_u24_le((t - days * minidb.dates.DAY).to_u32())
+            out.push_u24_le((days + YEAR_1).to_u32())
+        }
+        (.DateTime(t), .DateTime) if named is .SmallDateTime => {
+            let days = minidb.dates.day_of(t)
+            out.push_byte(4)
+            out.push_u16_le((days + YEAR_1900).to_u16())
+            out.push_u16_le(((t - days * minidb.dates.DAY) / 60).to_u16())
+        }
         (.DateTime(t), .DateTime) => {
             let days = minidb.dates.day_of(t)
             if days < FIRST_DATETIME { fail .Sql("${minidb.row.show(v)} is before 1753, where the DATETIME of SQL Server begins") }
@@ -698,12 +745,22 @@ fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Ty
         }
         (.Decimal { units, scale: from }, .Decimal { precision, scale }) => {
             let n = if from == scale { units } else { minidb.numbers.rescale(units, from, scale)? }
+            if named is .Money {
+                // The half worth more goes first.
+                out.push_byte(8)
+                out.push_u32_le((n.to_u64() >> 32).to_u32())
+                out.push_u32_le((n.to_u64() & 0xFFFFFFFF).to_u32())
+                return
+            }
             let size = if n < 0 { (-n).to_u64() } else { n.to_u64() }
             let short = precision <= 9 && size <= 0xFFFFFFFF
             out.push_byte(if short { 5 } else { 9 })
             out.push_byte(if n < 0 { 0 } else { 1 })
             if short { out.push_u32_le(size.to_u32()) } else { out.push_u64_le(size) }
         }
-        _ => push_value(mut out, minidb.convert.to(v, kind)?, kind)?
+        _ => push_value(mut out, minidb.convert.to(v, kind)?, kind, named)?
     }
 }
+
+/// The first three numbers of an identifier go the other way around.
+fn swapped(move b: Vec<u8>) -> Vec<u8> { [b[i] for i in [3u64, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]] }

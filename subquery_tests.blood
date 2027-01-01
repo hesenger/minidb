@@ -109,7 +109,7 @@ test "subqueries in from, union and with" {
             ("WITH city AS (SELECT id FROM x.city WHERE id > 1) SELECT id FROM city", "2;3"), ("WITH a AS (SELECT id FROM city UNION ALL SELECT id FROM a) SELECT id FROM a", "error: WITH a, which reads itself, is not supported"), ("WITH a AS (SELECT 1 AS b) SELECT id FROM city WHERE id IN (SELECT b FROM a)", "1")
         ]) == ""
         assert all(db, "WITH a AS (SELECT id FROM sale WHERE amount > @P1) SELECT id FROM a WHERE id < @P0", [.Int(5), .Int(5)]) == "1;2"
-        let kinds = [minidb.sql.show_type(k) for k in minidb.param_kinds(db, minidb.sql.prepare("SELECT id FROM (SELECT id FROM sale WHERE amount > @P1) t WHERE id IN (SELECT units FROM sale WHERE at < @P0)")?)?]
+        let kinds = [minidb.sql.show_type(k.kind) for k in minidb.param_kinds(db, minidb.sql.prepare("SELECT id FROM (SELECT id FROM sale WHERE amount > @P1) t WHERE id IN (SELECT units FROM sale WHERE at < @P0)")?)?]
         assert std.text.join(kinds, ";") == "DATETIME;DECIMAL(10,2)"
         // Many levels, but not without end.
         let deep = "SELECT id FROM city"
