@@ -81,7 +81,7 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 - **Catching up under load.** With commits that never stop, and a disk that is farther than one takes, a node would always be a little behind. So when little is missing and the node could be in sync, new commits wait for a moment, 0.5 seconds at most and not again for 2 seconds.
 - **Going on from where two logs part.** Each start of the leader gives its entries a new number, the epoch of the cluster and a count of the starts. Two logs with the same number, epoch and checksum in an entry are the same up to it, so a node says its last one, and goes back until both agree. What it has after that was never confirmed, and is cut. If its data files already have some of it, it refuses and says so, because that was confirmed: the leader was put back from an old copy of its folder. Do not do that while another node has more.
 - **What a follower does.** It writes the entries, answers, and makes the same changes in its databases when they are confirmed. It goes over them again after a crash, and a page that already has one is left as it is. A database that is damaged there stops alone, and the log keeps what it lacks.
-- **A full copy** is for a node that the log cannot bring up to date: the log of the leader does not go back to where that node is, a database in it began as a copy of a file, or the node has commits that the leader never had. The data files go through the link as they were at one moment for each, with the log since before the first of them. So nothing waits: when a checkpoint is about to change a page that was not sent yet, the page of before goes first to `shelf.pages`, in the folder of the leader. There is one copy at a time. While clients write it rests three times as long as it works, so that it takes longer and commits hardly notice; with no one writing it goes as fast as it can. Indexes do not go, because the node makes its own when it opens.
+- **A full copy** is for a node that the log cannot bring up to date: the log of the leader does not go back to where that node is, a database in it began as a copy of a file, or the node has commits that the leader never had. The data files go through the link as they were at one moment for each, with the log since before the first of them. So nothing waits: when a checkpoint is about to change a page that was not sent yet, the page of before goes first to `shelf.pages`, in the folder of the leader. There is one copy at a time. While clients write it rests three times as long as it works, so that it takes longer and takes less from the commits; with no one writing it goes as fast as it can. Indexes do not go, because the node makes its own when it opens.
 - **Until all of a copy is there, nothing changes** in the node that gets it. It goes to `copy/` and, if it is cut, begins again. Only when it is whole, and on the disk, the node starts its program again and puts it in place. What the node had goes to `before-ENTRY/` in its folder, which is a folder that a server alone can open. Nobody removes it but a person, and until then there is an alert. So a copy takes the room of the databases twice, or three times in a node that had some. The leader also needs room for the pages that change meanwhile, at most the size of its largest database; if its disk fills, the copy ends and gives that room back.
 - **A copy that fails**, as when the disk is full, is removed at once, and an alert says why. The next try comes after 3 seconds, then 6, and so on up to a minute.
 - **`CREATE DATABASE ... FROM` in a cluster** sends the file through the log, 1 MB at a time, so that every node has it. It needs every node connected, and able to read those entries.
@@ -115,6 +115,30 @@ So that this is always possible, every step below obeys:
 - A new format of the log or of the messages is only used when every member understands it, which is what `format` in the state says.
 - The commit says whether the version before can open the files again.
 
+## Measured
+
+With `bench cluster 1000` on 2027-01-01, on one Mac with other programs running. Both nodes share its disk and there is no network between them, so two machines will be different. Two of them were not measured yet.
+
+| `INSERT` of one row | 1 client | 16 clients |
+|---|---:|---:|
+| A server alone | 373/s | 2,706/s |
+| Two nodes | 216/s | 1,572/s |
+| Two nodes, by the one that follows | 227/s | 2,112/s |
+| Two nodes and an arbiter | 189/s | 2,444/s |
+
+The numbers of two nodes vary by a third from one run to the next.
+
+| The longest time without a commit, in 10 times, with 16 clients | half | worst |
+|---|---:|---:|
+| Handing over | 0.16 s | 0.26 s |
+| The one that follows is left out and killed | 0.01 s | 0.01 s |
+| The one that follows is killed | 1.54 s | 1.55 s |
+| The one that leads is killed | 4.09 s | 4.12 s |
+
+A node that joined got 1,000 MB in 13 seconds, and was in sync 1.5 seconds later. Meanwhile commits went from 3,652 to 2,801 a second, and never stopped for more than 0.02 seconds.
+
+`go run . -random 40m -seed 4000` in `lab/` did 41 runs, in which nodes were killed, paused, updated, removed and joined, and the arbiter went away, while clients moved money. All 1,310,706 confirmed transfers were there in the end, and on the disk of each node. With a fault planted, a leader that confirms without the other disk, it stopped in the first run. Before, a run in which everything was left to chance did not find that fault in some seven minutes, so now it often makes the leader go while the other lacks commits. It does not try a power failure, a slow network, or a disk that returns other bytes than it was given.
+
 ## Steps
 
 Each is a commit, or a few, that could go to production.
@@ -129,4 +153,4 @@ Each is a commit, or a few, that could go to production.
 - [x] 8. **Passing connections** to the leader.
 - [x] 9. **Nodes that come and go**, with the copy over the network.
 - [x] 10. **Updating without stopping**, as a scenario of the lab that goes from one version to the next under load.
-- [ ] 11. **Measuring** commits, takeover and joining, and a long random run of everything.
+- [x] 11. **Measuring** commits, takeover and joining, and a long random run of everything.

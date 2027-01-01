@@ -179,6 +179,18 @@ func (l *Lab) forget() error {
 	return l.bank.Forget()
 }
 
+// sweep removes the files of every time before this one.
+func (l *Lab) sweep() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.runs {
+		if err := os.RemoveAll(filepath.Join(l.folder, strconv.Itoa(i))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // member is a row of sys_nodes.
 type member struct {
 	Node   int
@@ -242,7 +254,7 @@ func (l *Lab) version(which string) error {
 	switch which {
 	case "older":
 		var err error
-		if program, err = buildOlder(filepath.Dir(l.program), l.olderCommit); err != nil {
+		if program, err = buildOlder("..", l.olderCommit); err != nil {
 			return err
 		}
 	case "this":

@@ -13,4 +13,7 @@ require (
 	github.com/jackc/puddle/v2 v2.2.4 // indirect
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
+	minidb/arbiter/standin v0.0.0
 )
+
+replace minidb/arbiter/standin => ../arbiter/standin

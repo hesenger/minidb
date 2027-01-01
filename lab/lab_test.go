@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -73,6 +74,22 @@ func TestUpdates(t *testing.T) {
 				}
 			}()
 			if err := l.Run(string(text)); err != nil {
+				for _, e := range l.view().Events {
+					t.Logf("%6.2fs %-5s %s", e.At, e.Kind, e.Text)
+				}
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A little of what `go run . -random 1h` does.
+func TestRandom(t *testing.T) {
+	for _, seed := range []uint64{1, 2, 3} {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			l := testLab(t)
+			if err := l.Random(context.Background(), seed, 15*time.Second); err != nil {
 				for _, e := range l.view().Events {
 					t.Logf("%6.2fs %-5s %s", e.At, e.Kind, e.Text)
 				}

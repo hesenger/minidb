@@ -174,9 +174,10 @@ All data in the tests is made up when they run.
 ```sh
 blood build minidb.sim.main -o sim --release   # for the simulator in the page
 cd lab && go run .                              # http://127.0.0.1:7070
+cd lab && go run . -random 1h                   # no page: anything happens, for an hour
 ```
 
-A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients, an arbiter that goes away or whose answers get lost, handing over and promoting. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
+A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients, an arbiter that goes away or whose answers get lost, handing over, promoting, and updating from an earlier commit. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
 
 It also opens what a node has on its disk as if the others were gone, and looks for every confirmed transfer in it. Below, a run of the simulator for any seed.
 
