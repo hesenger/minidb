@@ -19,16 +19,20 @@ struct Applied {
     left: Option<u64>
     /// The first row of what it gives for values that no row has.
     nothing: Option<u64>
+    /// What was taken for the rows, and the bytes of `places`.
+    held: u64
+    keys: u64
 }
 
 fn applied(e: firecrest.sql.Expr) -> Applied {
-    Applied { n: if e.what is .Answer { n, .. } { n } else { 0 }, args: e.args.clone(), places: Map.new(), first: [], whole: false, left: .None, nothing: .None }
+    Applied { n: if e.what is .Answer { n, .. } { n } else { 0 }, args: e.args.clone(), places: Map.new(), first: [], whole: false, left: .None, nothing: .None, held: 0, keys: 0 }
 }
 
 fn Applied.find(a: Applied, key: [u8]) -> Option<u64> { if a.places.index_of_slice_opt(key) is .Some(i) { .Some(a.first[i]) } else { .None } }
 
 fn Applied.keep(mut a: Applied, key: [u8], at: u64) {
     a.places.insert(key.to_vec(), a.first.len())
+    a.keys += SEEN + key.len
     a.first.push(at)
 }
 
@@ -41,7 +45,7 @@ fn apply(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, 
     if !r.sides[t - 1].applied[0].whole {
         for v in outer { firecrest.row.push_key(mut key, v) }
         if r.sides[t - 1].applied[0].find(key.view_of()) is .Some(at) { return at }
-        if r.scan.row.count(t) > KEPT { r.forget(t) }
+        if r.scan.row.count(t) > KEPT || r.scan.row.size(t) + r.sides[t - 1].applied[0].keys > db.memory.part() / 8 { r.forget(t) }
         let .Some(tied) = subs[n].tied else { return work_out_rows(db, subs, mut memo, mut r, t, outer, key.view_of())? }
         if r.sides[t - 1].applied[0].left != .Some(0) { return work_out_rows(db, subs, mut memo, mut r, t, outer, key.view_of())? }
         r.forget(t)
@@ -76,15 +80,17 @@ fn Joined.forget(mut r: Joined, t: u64) {
     r.sides[t - 1].after.clear()
     r.sides[t - 1].applied[0].places = Map.new()
     r.sides[t - 1].applied[0].first = []
+    r.sides[t - 1].applied[0].keys = 0
 }
 
 /// Adds a row after the last one that was given for the same, and answers its place.
-fn Joined.push_row(mut r: Joined, t: u64, values: Vec<firecrest.row.Value>, last: u64) -> u64 fails { firecrest.store.Error } {
+fn Joined.push_row(mut r: Joined, t: u64, values: Vec<firecrest.row.Value>, last: u64, memory: firecrest.memory.Account) -> u64 fails { firecrest.store.Error } {
     for v in values { if v is .Text(s) { if s.len() > firecrest.row.LONGEST { fail .Sql("a text of ${s.len()} bytes in a subquery of FROM; the limit is ${firecrest.row.LONGEST}") } } }
     let at = r.scan.row.count(t)
     r.scan.row.add(t, firecrest.row.encode(values).view_of())
     r.sides[t - 1].after.push(firecrest.cells.NONE)
     if last != firecrest.cells.NONE { r.sides[t - 1].after[last] = at }
+    if at % 64 == 0 { memory.reach(mut r.sides[t - 1].applied[0].held, r.scan.row.size(t) + at * 16 + r.sides[t - 1].applied[0].keys)? }
     at
 }
 
@@ -93,10 +99,10 @@ fn Joined.push_row(mut r: Joined, t: u64, values: Vec<firecrest.row.Value>, last
 fn add_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, p: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let first = firecrest.cells.NONE
     let last = first
-    let of = begin_query(db, subs, mut memo, p, outer, firecrest.sort.MEMORY)?
+    let of = begin_query(db, subs, mut memo, p, outer)?
     defer of.close()
     while of.next(db, subs, mut memo)? is .Some(values) {
-        last = r.push_row(t, values, last)?
+        last = r.push_row(t, values, last, db.memory)?
         if first == firecrest.cells.NONE { first = last }
     }
     // Without an index for every table, each value costs as much as all of them.
@@ -114,7 +120,7 @@ fn work_out_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo
         row.outer = outer.clone()
         let values: Vec<firecrest.row.Value> = []
         for e in subs[n].parts[0].outputs { values.push(firecrest.expr.value(e, row)?) }
-        first = r.push_row(t, values, first)?
+        first = r.push_row(t, values, first, db.memory)?
     } else if subs[n].parts.len() == 1 {
         let (at, worth) = add_rows(db, subs, mut memo, mut r, t, subs[n].parts[0], outer)?
         first = at
@@ -125,11 +131,14 @@ fn work_out_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo
         let (conds, plans): (Vec<firecrest.sql.Expr>, Vec<str>) = ([], [])
         let given = [firecrest.expr.constant(v.clone(), firecrest.expr.type_of(v)) for v in outer]
         let last = first
-        for bytes in derive(db, subs, mut memo, firecrest.expr.make(.Answer { n, how: .Rows }, given), [], mut conds, [], all, mut plans, .None)? {
-            let values = firecrest.row.decode(bytes.view_of(), columns, all) catch { _ => fail firecrest.store.Error.Corrupt("a row of a subquery") }
-            last = r.push_row(t, values, last)?
+        let rows = derive(db, subs, mut memo, firecrest.expr.make(.Answer { n, how: .Rows }, given), [], mut conds, [], all, mut plans, .None)?
+        let at = firecrest.memory.reader()
+        while at.move_on(rows, db.memory)? {
+            let values = firecrest.row.decode(at.row(rows), columns, all) catch { _ => fail firecrest.store.Error.Corrupt("a row of a subquery") }
+            last = r.push_row(t, values, last, db.memory)?
             if first == firecrest.cells.NONE { first = last }
         }
+        rows.free(db.memory)
     }
     memo.depth -= 1
     r.sides[t - 1].applied[0].keep(key, first)
@@ -145,7 +154,7 @@ fn only_answers(p: firecrest.plan.Plan) -> bool {
 fn work_out_every(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, tied: firecrest.plan.Tied) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let most = subs[r.sides[t - 1].applied[0].n].parts[0].most()?
     memo.depth += 1
-    let of = begin_query(db, subs, mut memo, tied.all, [], firecrest.sort.MEMORY)?
+    let of = begin_query(db, subs, mut memo, tied.all, [])?
     defer of.close()
     // For each values, in the order of `first`, how many rows there are and the last one.
     let found: Vec<(u64, u64)> = []
@@ -163,11 +172,11 @@ fn work_out_every(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut mem
         if r.sides[t - 1].applied[0].places.index_of_slice_opt(key.view_of()) is .Some(i) {
             // They come in order, and only the first ones are answered.
             if found[i].0 == most { continue }
-            let last = r.push_row(t, values.slice(keys, values.len()), found[i].1)?
+            let last = r.push_row(t, values.slice(keys, values.len()), found[i].1, db.memory)?
             found[i] = (found[i].0 + 1, last)
             continue
         }
-        let at = r.push_row(t, values.slice(keys, values.len()), firecrest.cells.NONE)?
+        let at = r.push_row(t, values.slice(keys, values.len()), firecrest.cells.NONE, db.memory)?
         r.sides[t - 1].applied[0].keep(key.view_of(), at)
         found.push((1, at))
     }

@@ -8,15 +8,56 @@ const NOT_OPEN: u32 = 16_917
 /// It goes with the program that declares it, which is `depth` programs deep.
 struct Cursor {
     name: str, depth: u64, q: firecrest.sql.Query
-    rows: Option<Vec<Vec<firecrest.row.Value>>>
+    rows: Option<Read>
     /// The row where it is, from 1. 0 is before the first one.
     at: u64
+}
+
+/// The rows of a cursor that is open, where each one begins, and their columns.
+struct Read { pile: firecrest.memory.Pile, places: Vec<u64>, columns: Vec<firecrest.sql.Column> }
+
+/// Notes what the cursors take in memory.
+fn Session.count_cursors(s: Session, db: firecrest.store.Db) fails { firecrest.store.Error } {
+    let n: u64 = 0
+    for c in s.cursors { if c.rows is .Some(r) { n += r.pile.size() + 16 * r.places.len() } }
+    db.memory.keep(.Cursors, n)?
+}
+
+/// Closes the cursor in this place.
+fn Session.close_cursor(mut s: Session, mut db: firecrest.store.Db, i: u64) needs { std.sys.Fs } {
+    let rows = std.mem.replace(mut s.cursors[i].rows, .None)
+    if rows is .Some(r) { let pile = r.pile.clone(); pile.free(db.memory) }
+    s.count_cursors(db) catch { _ => {} }
+}
+
+/// Forgets the ones of the programs in this depth and inside it.
+fn Session.end_cursors(mut s: Session, mut db: firecrest.store.Db, depth: u64) needs { std.sys.Fs } {
+    for i in 0..s.cursors.len() { if s.cursors[i].depth >= depth { s.close_cursor(mut db, i) } }
+    s.cursors.retain { c => c.depth < depth }
 }
 
 fn Session.cursor(s: Session, name: str) -> u64 fails { Fault } {
     let i = s.cursors.len()
     while i > 0 { i -= 1; if s.cursors[i].name == name { return i } }
     fail .Refused { number: NO_CURSOR, msg: "there is no cursor $name" }
+}
+
+/// Reads all the rows of a cursor that opens.
+fn read_all(mut db: firecrest.store.Db, q: firecrest.sql.Query) -> Read needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let all = Read { pile: firecrest.memory.pile(.Connection), places: [], columns: [] }
+    errdefer all.pile.free(db.memory)
+    let held: u64 = 0
+    firecrest.store.begin(mut db)
+    defer firecrest.store.end(mut db)
+    let rows = firecrest.select(db, .Select(q.clone()))?
+    defer rows.close()
+    all.columns = [firecrest.sql.Column { name: "", kind: k } for k in rows.kinds]
+    while rows.next(db)? is .Some(values) {
+        all.places.push(all.pile.length())
+        if all.places.len() % 1024 == 0 { db.memory.reach(mut held, 16 * all.places.len())? }
+        all.pile.push(firecrest.row.encode(values).view_of(), db.memory)?
+    }
+    all
 }
 
 /// Runs a statement about a cursor.
@@ -31,27 +72,24 @@ fn run_cursor(mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databas
             let i = s.cursor(name)?
             if s.cursors[i].rows is .Some(_) { fail Fault.Refused { number: 16_905, msg: "the cursor $name is already open" } }
             if dbs.is_shared() { dbs.wait_to_answer()? }
-            let all: Vec<Vec<firecrest.row.Value>> = []
-            {
-                firecrest.store.begin(mut db)
-                defer firecrest.store.end(mut db)
-                let rows = firecrest.select(db, .Select(s.cursors[i].q.clone()))?
-                defer rows.close()
-                while rows.next(db)? is .Some(values) { all.push(values.clone()) }
-            }
+            let all = read_all(mut db, s.cursors[i].q)?
             s.cursors[i].at = 0
             s.cursors[i].rows = .Some(move all)
+            s.count_cursors(db) catch { e => { s.close_cursor(mut db, i); fail e } }
         }
         .Fetch { name, way, by, into } => {
             let i = s.cursor(name)?
             let n: i64 = if by is .Some(q) { if values_of(mut db, dbs, q)?[0] is .Int(k) { k } else { 0 } } else { 0 }
             let .Some(rows) = s.cursors[i].rows else { fail Fault.Refused { number: NOT_OPEN, msg: "the cursor $name is not open" } }
-            let (at, count) = (s.cursors[i].at.to_i64(), rows.len().to_i64())
+            let (at, count) = (s.cursors[i].at.to_i64(), rows.places.len().to_i64())
             let to = match way { .Next => at + 1, .Prior => at - 1, .First => 1, .Last => count, .Absolute => if n < 0 { count + 1 + n } else { n }, .Relative => at + n }
             s.cursors[i].at = std.num.clamp(to, 0, count + 1).to_u64()
             s.fetched = -1
             if to < 1 || to > count { return }
-            let row = rows[(to - 1).to_u64()].clone()
+            let place = firecrest.memory.reader()
+            place.go_to(rows.places[(to - 1).to_u64()])
+            if !place.move_on(rows.pile, db.memory)? { return }
+            let row = firecrest.row.decode(place.row(rows.pile), rows.columns, Vec.filled(rows.columns.len(), true)) catch { _ => fail firecrest.store.Error.Corrupt("a row of a cursor") }
             if row.len() != into.len() { fail Fault.Refused { number: 16_924, msg: "the cursor $name has ${row.len()} columns and INTO has ${into.len()} variables" } }
             for k in 0..row.len() { g.assign(into[k], row[k])? }
             s.fetched = 0
@@ -59,8 +97,8 @@ fn run_cursor(mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databas
         .Close(name) => {
             let i = s.cursor(name)?
             if s.cursors[i].rows is .None { fail Fault.Refused { number: NOT_OPEN, msg: "the cursor $name is not open" } }
-            s.cursors[i].rows = .None
+            s.close_cursor(mut db, i)
         }
-        .Deallocate(name) => { let i = s.cursor(name)?; let _ = s.cursors.try_remove(i) }
+        .Deallocate(name) => { let i = s.cursor(name)?; s.close_cursor(mut db, i); let _ = s.cursors.try_remove(i) }
     }
 }

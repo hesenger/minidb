@@ -76,7 +76,7 @@ pub struct Place { slot: u64, owner: u64 }
 @derive(Copy, Eq)
 pub enum Role { Alone, Leads, Follows }
 
-/// Opens the folder, creating it and `main` when they are not there. `memory` is for the pages.
+/// Opens the folder, creating it and `main` when they are not there. `memory` is how many bytes it may use.
 /// Clients enter after `ready`.
 pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) {
@@ -84,15 +84,18 @@ pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.F
     }
     std.sys.Fs.make_dir_all(folder)?
     let log = firecrest.wal.open(firecrest.store.log_folder("$folder/$MAIN.db"))?
+    let total = firecrest.memory.new(memory)
+    defer total.close()
     let slots = Vec.new_linear<Mutex<Option<firecrest.store.Db>>>()
     for _ in 0..SLOTS { slots.push_linear(Mutex.new(Option<firecrest.store.Db>.None)) }
     let d = Databases {
-        folder: folder.clone(), log: move log, status: firecrest.status.new(folder), stops: firecrest.stops.new(), pages: firecrest.pool.new(memory), slots: move slots, admin: firecrest.queue.new(), saving: firecrest.queue.new(), closed: Mutex.new("the server is starting"), 
+        folder: folder.clone(), log: move log, status: firecrest.status.new(folder), stops: firecrest.stops.new(), pages: firecrest.pool.new(total), slots: move slots, admin: firecrest.queue.new(), saving: firecrest.queue.new(), closed: Mutex.new("the server is starting"), 
         shared: std.sync.Atomic.new(role != .Alone), follows: std.sync.Atomic.new(role != .Alone),
         until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64), lack: Mutex.new(""), all_load: std.sync.Atomic.new(false), backed: std.sync.Atomic.new(false),
         registry: Mutex.new(Registry { making: [], known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
     }
     errdefer d.close()
+    firecrest.memory.clean(folder)?
     if d.log.is_new() {
         if role != .Follows && std.sys.Fs.exists(d.path(MAIN))? { fail .Sql("$folder has databases and no log: it is of an older version, to update one version at a time, or its log was removed") }
         d.log.begin(1)?

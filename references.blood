@@ -13,7 +13,11 @@ struct Asked {
     columns: Vec<(u64, bool)>
     /// The keys that the statement asks for, each once, and how to show them.
     keys: Map<Vec<u8>, str>
+    /// What they take.
+    size: u64 = 0
 }
+
+fn size_of_asked(all: Vec<Asked>) -> u64 { let n: u64 = 0; for a in all { n += a.size }; n }
 
 /// What the rows of `t` ask of other tables, in the rules that have a column of `touched`.
 fn asked_by(db: firecrest.store.Db, t: firecrest.indexes.Table, touched: Vec<u64>) -> Vec<Asked> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -47,6 +51,7 @@ fn Asked.add(mut a: Asked, t: firecrest.indexes.Table, values: Vec<firecrest.row
     for c in a.columns { if values[c.0] is .Null { return } }
     let key = firecrest.entries.key_of_values(values, a.columns)
     if a.keys.contains(key) { return }
+    a.size += 2 * (SEEN + key.len())
     a.keys.insert(move key, "${std.text.join([t.columns[c.0].name.clone() for c in a.columns], ", ")} ${std.text.join([firecrest.row.show(values[c.0]) for c in a.columns], ", ")}")
 }
 
@@ -89,7 +94,11 @@ struct Referring {
     columns: Vec<(u64, bool)>
     /// The keys that the statement took away.
     gone: Vec<Vec<firecrest.row.Value>>
+    /// What they take, with the map of them.
+    size: u64 = 0
 }
+
+fn size_of_referring(all: Vec<Referring>) -> u64 { let n: u64 = 0; for r in all { n += r.size }; n }
 
 /// Who refers to `t`. Newer than the statement, so that it has the rules that were made while it waited.
 fn referring_to(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Vec<Referring> fails { firecrest.store.Error } {
@@ -111,6 +120,7 @@ fn referring_to(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Vec<Refer
 fn Referring.lose(mut r: Referring, was: Vec<firecrest.row.Value>) {
     let values = [was[c.0].clone() for c in r.index.columns]
     for v in values { if v is .Null { return } }
+    r.size += 2 * firecrest.memory.of_values(values) + SEEN
     r.gone.push(move values)
 }
 

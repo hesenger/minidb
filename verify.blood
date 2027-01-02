@@ -114,7 +114,7 @@ pub fn verify(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, st
         log.begin(first.from)?
     }
     let now = {
-        let dbs = firecrest.databases.open(data, MEMORY, .Follows)?
+        let dbs = firecrest.databases.open(data, firecrest.memory.USUAL, .Follows)?
         defer dbs.close()
         let got = s.bring_log(dbs, history, first, mut goal)?
         dbs.end_alone()?

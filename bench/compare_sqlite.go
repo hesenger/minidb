@@ -444,7 +444,7 @@ var low = []limit{
 	{"subquery.blood", "TRIES", 3},
 	{"subquery.blood", "WORTH", 100},
 	{"paths.blood", "MANY", 8},
-	{"sort.blood", "MEMORY", 3000},
+	{"memory.blood", "PART", 6},
 	{"sort.blood", "CHUNK", 256},
 	{"sort.blood", "FEW", 4},
 	{"tree.blood", "LOT", 3},

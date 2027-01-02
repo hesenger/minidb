@@ -5,8 +5,6 @@
 /// The data file only gets the new versions at a checkpoint; until then they stay here.
 namespace firecrest.pool
 
-/// Unless the server is told another size.
-pub const MEMORY: u64 = 134_217_728
 /// Locks, so that clients seldom wait for each other. Neighbour pages have different ones.
 const SHARDS: u64 = 64
 /// Instead of a commit, to read the newest version of every page.
@@ -28,18 +26,18 @@ linear struct Frame {
     recent: bool
 }
 
-/// `places` says which frame has a page.
-linear struct Shard { places: Map<u64, u64>, frames: Vec<Frame>, turn: u64 }
+/// `places` says which frame has a page, and `count` how many pages there are with the old versions.
+linear struct Shard { places: Map<u64, u64>, frames: Vec<Frame>, turn: u64, count: u64, memory: firecrest.memory.Memory }
 
 /// One handle, for one database. The pages live until the last handle is closed.
-pub linear struct Pool { priv owner: u64, priv room: u64, priv shards: Vec<Shared<Mutex<Shard>>> }
+pub linear struct Pool { priv owner: u64, priv room: u64, priv shards: Vec<Shared<Mutex<Shard>>>, pub memory: firecrest.memory.Memory }
 
-/// Keeps up to `memory` bytes of pages that can be read again from the disk. The ones not saved
-/// yet and the old versions still in use stay even above it.
-pub fn new(memory: u64) -> Pool {
+/// Keeps the pages in their part of `memory`. The ones not saved yet and the old versions still in
+/// use stay even above it.
+pub fn new(memory: firecrest.memory.Memory) -> Pool {
     let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
-    for _ in 0..SHARDS { shards.push_linear(Shared.new_mutex(Shard { places: Map.new(), frames: Vec.new_linear<Frame>(), turn: 0 })) }
-    Pool { owner: 0, room: std.num.max(memory / firecrest.page.SIZE / SHARDS, 2), shards: move shards }
+    for _ in 0..SHARDS { shards.push_linear(Shared.new_mutex(Shard { places: Map.new(), frames: Vec.new_linear<Frame>(), turn: 0, count: 0, memory: memory.share() })) }
+    Pool { owner: 0, room: std.num.max(memory.pages() / firecrest.page.SIZE / SHARDS, 2), shards: move shards, memory: memory.share() }
 }
 
 /// Another handle, for the database numbered `owner`, from 1 and in 32 bits.
@@ -48,20 +46,23 @@ pub fn Pool.share(p: Pool, owner: u64) -> Pool {
     assert owner >> 32 == 0
     let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
     for i in 0..SHARDS { shards.push_linear(p.shards[i].share()) }
-    Pool { owner, room: p.room, shards: move shards }
+    Pool { owner, room: p.room, shards: move shards, memory: p.memory.share() }
 }
 
 /// Another handle for the same database.
 pub fn Pool.again(p: Pool) -> Pool { p.share(p.owner) }
 
-/// The limit it was made with.
-pub fn Pool.memory(p: Pool) -> u64 { p.room * SHARDS * firecrest.page.SIZE }
+/// What the pages may take.
+pub fn Pool.limit(p: Pool) -> u64 { p.room * SHARDS * firecrest.page.SIZE }
 
 pub fn Pool.close(move p: Pool) {
-    let Pool { shards, .. } = move p
+    let Pool { shards, memory, .. } = move p
+    memory.close()
     Vec.drain_with(move shards) { move s =>
         Shared.release_mutex_with(move s) { move shard =>
-            let Shard { frames, .. } = move shard
+            let Shard { frames, count, memory, .. } = move shard
+            memory.drop_pages(count * firecrest.page.SIZE)
+            memory.close()
             Vec.drain_with(move frames) { move f => f.release() }
         }
     }
@@ -93,8 +94,14 @@ fn Older.release(move o: Older) {
     Shared.release(move page)
 }
 
+/// Notes that there are `n` more pages.
+fn Shard.grow(mut s: Shard, n: u64) { s.count += n; s.memory.add_pages(n * firecrest.page.SIZE) }
+
+fn Shard.shrink(mut s: Shard, n: u64) { s.count -= n; s.memory.drop_pages(n * firecrest.page.SIZE) }
+
 /// Takes out frame `at`; the last one goes to its place.
 fn Shard.remove(mut s: Shard, at: u64) {
+    s.shrink(1 + s.frames[at].older.len())
     let _ = s.places.remove(s.frames[at].key)
     let f = s.frames.swap_remove(at) catch { _ => return }
     f.release()
@@ -103,9 +110,12 @@ fn Shard.remove(mut s: Shard, at: u64) {
 
 /// Makes room for one more page. Pages leave at random among the ones not read lately: a scan of
 /// more than fits would otherwise throw away each page just before needing it again.
-fn Shard.make_room(mut s: Shard, room: u64) {
-    if s.frames.len() < room { return }
+fn Shard.make_room(mut s: Shard, room: u64) { while s.count >= room { if !s.drop_one() { return } } }
+
+/// Answers `false` when no page can leave.
+fn Shard.drop_one(mut s: Shard) -> bool {
     let count = s.frames.len()
+    if count == 0 { return false }
     s.turn += 1
     let start = std.hash.mix64(s.turn) % count
     for second in [false, true] {
@@ -114,9 +124,10 @@ fn Shard.make_room(mut s: Shard, room: u64) {
             if s.frames[at].unsaved || !s.frames[at].older.is_empty() { continue }
             if s.frames[at].recent && !second { s.frames[at].recent = false; continue }
             s.remove(at)
-            return
+            return true
         }
     }
+    false
 }
 
 fn Shard.add(mut s: Shard, key: u64, room: u64, move page: std.bytes.Bytes) -> u64 {
@@ -124,6 +135,7 @@ fn Shard.add(mut s: Shard, key: u64, room: u64, move page: std.bytes.Bytes) -> u
     let at = s.frames.len()
     s.frames.push_linear(Frame { key, since: 0, page: Shared.new(move page), older: Vec.new_linear<Older>(), unsaved: false, recent: false })
     s.places.insert(key, at)
+    s.grow(1)
     at
 }
 
@@ -168,6 +180,7 @@ pub fn Pool.put(p: Pool, n: u64, since: u64, move page: std.bytes.Bytes, load: |
         let before = s.frames[place].since
         let old = std.mem.replace(mut s.frames[place].page, Shared.new(move page))
         s.frames[place].older.push_linear(Older { since: before, page: move old })
+        s.grow(1)
         s.frames[place].since = since
         s.frames[place].unsaved = true
         before
@@ -189,6 +202,7 @@ pub fn Pool.drop_older(p: Pool, n: u64, since: u64) {
             if s.frames[place].older[i].since == since {
                 let old = s.frames[place].older.remove(i) catch { _ => return }
                 old.release()
+                s.shrink(1)
                 return
             }
         }

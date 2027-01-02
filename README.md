@@ -126,7 +126,17 @@ There is one SQL for both protocols. It is neither the one of SQL Server nor the
 | A `DECIMAL` with more digits after the point than the column | is rounded, halves away from zero | the same | the same |
 | A moment with a fraction of a second | is cut | `DATETIME` rounds to 1/300 | is kept |
 
-Each database has a data file in the folder and its own locks. They share one log, in `log/`. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./firecrest data 5433 512`.
+Each database has a data file in the folder and its own locks. They share one log, in `log/`. All of them share 60 clients and the memory.
+
+## Memory
+
+`--memory MEGABYTES` is the limit for the whole server: 1024 unless it says otherwise, and at least 16. Half is for the pages, an eighth for the process itself, and the rest is for the work of the statements. What can grow is counted before it does, because a process without memory ends every client at once.
+
+- A connection may have a fourth of what is for the statements: 96 MB of the 1024. It is what its statement uses, what its transaction changed, and its temporary tables, cursors and prepared statements. Everything comes back when each of them ends, also after an error, a cancel or a lost connection
+- Sorting goes to temporary files when it needs more, and so do the rows that `INSERT .. SELECT`, `UPDATE`, `DELETE`, `SELECT .. INTO`, cursors and subqueries in `FROM` have to hold
+- Anything else that needs more ends with error 701, or `53200` in Postgres, and only that statement. An open transaction that is too large is undone. A row that it adds or changes takes some 200 bytes besides its text, and 700 with a unique key, so 96 MB are some 100,000 rows with a key: change more than that in parts
+- The temporary files may have 16 times the memory. Past that, or without room in the disk, the statement ends with error 1105. They have no names, so nothing of them stays, whatever ends the process
+- `SELECT * FROM sys_memory` has the bytes in use, the most there were, the limits, and how many statements were refused
 
 ## Clients of SQL Server
 
@@ -163,7 +173,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - `SELECT @a = ..` leaves the value of the last row, and changes nothing when there are no rows. One that builds on itself, as in `@a = @a + name`, is an error when there is more than one row: `STRING_AGG` and `SUM` say that with an order
 - With `XACT_ABORT ON`, or after a deadlock, an error inside a `TRY` leaves a transaction that can only read and end with `ROLLBACK`, and one that is still open at the end of the batch is undone, with error 3998
 - `SELECT .. INTO a` makes a table with the columns of the answer, outside a transaction, and then fills it: if that fails, the table is there and empty. No key, rule or `IDENTITY` is copied
-- `CREATE TABLE #a (..)`, `SELECT .. INTO #a`, and `DECLARE @a TABLE (..)`. Their rows stay in the memory of the connection, with no limit, and are read whole: an index of one only keeps its keys from being repeated. `ROLLBACK` undoes what a transaction did to `#a`, and also its `CREATE` and `DROP`, and nothing in `@a`. One made in a batch stays until the connection closes or goes back to its pool, and one made in a command with parameters, or in `EXEC ('text')`, goes at the end of that
+- `CREATE TABLE #a (..)`, `SELECT .. INTO #a`, and `DECLARE @a TABLE (..)`. Their rows count as [memory](#memory) of the connection, and are read whole: an index of one only keeps its keys from being repeated. `ROLLBACK` undoes what a transaction did to `#a`, and also its `CREATE` and `DROP`, and nothing in `@a`. One made in a batch stays until the connection closes or goes back to its pool, and one made in a command with parameters, or in `EXEC ('text')`, goes at the end of that
 - After `RAISERROR` outside a `TRY` the batch goes on, as in SQL Server
 
 **Procedures**: `CREATE PROCEDURE`, `CREATE OR ALTER`, `ALTER` and `DROP`, with parameters that have values of their own or are `OUTPUT`, and everything that a batch has. `EXEC` can be left out when the call is the first statement of a batch. They call each other, up to 32 deep, and themselves. The text is kept in the database as it came, and each connection reads it once until it changes; `sys.procedures` and `sys.sql_modules` show them. A mistake in the text is an error of `CREATE`, and a table that is not there is one of the call.
@@ -295,7 +305,7 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 - `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` with `OVER ([PARTITION BY ..] [ORDER BY ..])`. With an order, a total goes from the first row of the part to the last equal of this one, to this one with `ROWS UNBOUNDED PRECEDING`, or to the last of the part with `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`; there is no other frame
 - `LAG` and `LEAD`, with how many rows and what there is without one, and `FIRST_VALUE` and `LAST_VALUE`, which go as far as a total does. `IGNORE NULLS` is refused. The rows of a part wait in memory for `LAG` and `LEAD`
 - `DATEADD(MILLISECOND, ..)` takes whole seconds, as 2000, and refuses -3: a date has no parts of a second, so the last moment of a day would be another one. `sold < @day_after` says all of a day
-- Subqueries: as a value, in `IN`, `EXISTS` and `FROM`, and also reading the row outside, which in `FROM` needs `APPLY` or `LATERAL`. One runs only when a row needs it, and what it gave is remembered for the next rows with the same values. When it only compares for equality with the row outside, it uses an index for the first different values, and after some of them, or without an index, it runs once for all the rows and is kept in a hash. Any other runs for each different value outside. `EXPLAIN` says which. The rows of one in `FROM` are held in memory, only with the columns in use, after the conditions from outside that mean the same inside
+- Subqueries: as a value, in `IN`, `EXISTS` and `FROM`, and also reading the row outside, which in `FROM` needs `APPLY` or `LATERAL`. One runs only when a row needs it, and what it gave is remembered for the next rows with the same values. When it only compares for equality with the row outside, it uses an index for the first different values, and after some of them, or without an index, it runs once for all the rows and is kept in a hash. Any other runs for each different value outside. `EXPLAIN` says which. The rows of one in `FROM` are held, only with the columns in use, after the conditions from outside that mean the same inside
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `LIKE` and `PATINDEX` they do not: `'São' LIKE '%sao%'`; `ß` and `æ` are letters of their own. `LIKE .. ESCAPE '!'` is there too. `COLLATE` changes the rule of the comparison that it is in, whatever its place: one that ends in `_BIN2` makes everything count, also in `LIKE`, and one in `_CI_AI` makes capitals and accents not count, also in `=` and `IN`. `DATABASE_DEFAULT` there is as no `COLLATE`, and any other is an error. In `CREATE DATABASE`, and for a column in `CREATE TABLE`, `ALTER TABLE`, a `#temp` table or a variable that is a table, any `COLLATE` is accepted and changes nothing: texts have one rule, whatever the collation says.
 - Lists that come as texts, in `FROM`: `STRING_SPLIT(text, separator[, 1])`, whose separator is one character, and `OPENJSON(text[, path]) [WITH (id INT '$.id', rest NVARCHAR(MAX) AS JSON)]`. A number keeps the digits it was written with, names are exact, and what is not there is `NULL`. Paths with `strict` are refused
 - A list of values in XML: `DECLARE @x XML` or a parameter `XML`, which is a text, then `FROM @x.nodes('/ids/id') t(c)` and `t.c.value('@v', 'INT')`, `'.'`, `'(name)[1]'` or `'text()'`, or `@x.value('(/ids/@of)[1]', 'INT')`. A path only has names of elements, and the text is not looked at until it is read. There are no columns of `XML`, name spaces or `DOCTYPE`
@@ -369,7 +379,8 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `stops.blood`: ending a statement that runs, when its client asks for it, as drivers do for a timeout: from another connection with Postgres, and in the same one with SQL Server. Who reads or waits for a lock ends at once; a commit that began, or the making of an index, does not
 - `dml.blood`, `write.blood`, `merge.blood`, `merging.blood`: reading and running the statements that write
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins, also when `ON` is an `OR` of equalities
-- `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit
+- `sort.blood`: `ORDER BY`, going to a temporary file when the rows do not fit
+- `memory.blood`, `files.blood`: how much each connection has, and the temporary files
 - `index_file.blood`, `index_upkeep.blood`: `NAME.idx`, the indexes of each database in a file that is made again when it is missing or in doubt, and how they follow the rows. The plan is in [INDEXES.md](INDEXES.md)
 - `tree.blood`, `node.blood`, `entries.blood`: the B+ tree, its pages, and the keys as bytes whose order is the order of the values
 - `paths.blood`: which index finds the rows of a statement, if one is better than reading the table
@@ -385,7 +396,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `sql.blood`, `plan.blood`, `filter.blood`, `report.blood`, `window.blood`: the parser, what a `SELECT` has to do, `WHERE`, totals, and values over several rows
 - `subquery.blood`, `apply.blood`: subqueries that read the row outside, and what they gave before
 
-Joined tables, except the first, and groups are held in memory without a limit.
+Joined tables, except the first, groups, and the different rows of `DISTINCT` have to fit in the memory of a connection.
 
 ## Tests
 

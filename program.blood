@@ -27,15 +27,44 @@ pub struct Instr {
     /// The step of the `TRY` around it, and how many `CATCH` it is inside of.
     pub guard: Option<u64>
     pub catches: u64
-    /// What was read there, if nothing that it uses changed.
-    step: Option<Step>
+    /// What was read there, if nothing that it uses changed, or nothing: a step takes some KB.
+    step: Vec<Step>
     /// The variables that it uses, how many changes there had been, and whether it asks for the time.
     uses: Vec<u64>
     changes: u64
     clocked: bool
 }
 
-pub struct Program { p: Parser, pub code: Vec<Instr>, pub changes: u64 }
+/// What is read of more steps than these is not kept, but read again when they run.
+const STEPS: u64 = 1000
+
+/// `long` is what its long values take, and `weight` what the text does.
+pub struct Program { p: Parser, pub code: Vec<Instr>, pub changes: u64, pub long: u64 = 0, pub weight: u64 = 0 }
+
+/// What a text will take once it is read, for the long ones: each word or sign is kept apart.
+pub fn weight(text: str) -> u64 {
+    let (n, inside, word): (u64, bool, bool) = (0, false, false)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\'' { inside = !inside; n += 1; word = false; continue }
+        if inside { continue }
+        let goes_on = is_letter(c) || is_digit(c)
+        if !(goes_on && word) && c > ' ' { n += 1 }
+        word = goes_on
+    }
+    text.len() + n * WORD
+}
+
+const WORD: u64 = 150
+
+/// Shorter values are not counted, and a long one is there a few times.
+const LONG: u64 = 65_536
+const TIMES: u64 = 4
+
+fn long_of(v: firecrest.row.Value) -> u64 {
+    let n = match v { .Text(s) => s.len(), .Binary(b) => b.len(), _ => 0 }
+    if n < LONG { 0 } else { n * TIMES }
+}
 
 /// What a variable of the system is, which whoever runs the program keeps up to date. The ones that
 /// are written as functions have their parentheses in the name.
@@ -135,7 +164,7 @@ fn Parser.start_statement(mut p: Parser) {
 }
 
 fn Parser.instr(p: Parser, move act: Act, at: u64, move step: Option<Step>) -> Instr {
-    Instr { act: move act, at, line: p.lines[at], guard: p.guard, catches: p.catches, step: move step, uses: p.uses.clone(), changes: 0, clocked: p.clocked }
+    Instr { act: move act, at, line: p.lines[at], guard: p.guard, catches: p.catches, step: match move step { .Some(s) => [move s], .None => [] }, uses: p.uses.clone(), changes: 0, clocked: p.clocked }
 }
 
 fn Parser.jump(p: Parser, to: u64) -> Instr { p.instr(.Jump(to), p.at, .None) }
@@ -237,7 +266,7 @@ fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
             step = .Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: p.text.clone(), act } }
         }
     }
-    code.push(p.instr(.Do, first, .Some(move step)))
+    code.push(p.instr(.Do, first, if code.len() < STEPS { .Some(move step) } else { .None }))
     p.ended()?
 }
 
@@ -421,7 +450,7 @@ fn Parser.declare(mut p: Parser, n: u64, kind: Option<Type>, named: Alias) {
 
 /// What the step says, with the values that the variables have now.
 pub fn Program.read(mut g: Program, i: u64, now: i64) -> Step fails { firecrest.store.Error } {
-    let step = std.mem.replace(mut g.code[i].step, .None)
+    let step = (try g.code[i].step.pop()).ok()
     if step is .Some(_) {
         let same = !g.code[i].clocked || g.p.now == now
         for n in g.code[i].uses { if g.value_changed(n) > g.code[i].changes { same = false } }
@@ -444,7 +473,7 @@ pub fn Program.read(mut g: Program, i: u64, now: i64) -> Step fails { firecrest.
 }
 
 /// Keeps what was read, for the next time.
-pub fn Program.keep(mut g: Program, i: u64, move step: Step) { g.code[i].step = .Some(move step) }
+pub fn Program.keep(mut g: Program, i: u64, move step: Step) { if g.code.len() <= STEPS { g.code[i].step = [move step] } }
 
 fn Program.value_changed(g: Program, n: u64) -> u64 { if g.p.batch is .Some(b) { b.given[n - 1].changed } else { 0 } }
 
@@ -457,6 +486,7 @@ pub fn Program.number_of(g: Program, name: str) -> Option<u64> { if g.p.batch is
 pub fn Program.set(mut g: Program, n: u64, v: firecrest.row.Value) {
     g.changes += 1
     let b = std.mem.replace(mut g.p.batch, .None) ?? return
+    g.long = g.long + long_of(v) - long_of(b.given[n - 1].value)
     b.given[n - 1].value = v.clone()
     b.given[n - 1].local = v.clone()
     b.given[n - 1].changed = g.changes
@@ -465,6 +495,7 @@ pub fn Program.set(mut g: Program, n: u64, v: firecrest.row.Value) {
 
 /// Gives it one of any type, which becomes the one of the variable.
 pub fn Program.assign(mut g: Program, n: u64, v: firecrest.row.Value) fails { firecrest.store.Error } {
+    if long_of(v) > firecrest.row.LONGEST * TIMES { fail .Sql("a variable with more than ${firecrest.row.LONGEST} bytes") }
     let of = g.variable(n)
     g.set(n, if of.kind is .Some(kind) { firecrest.convert.cast(v, kind, of.named)? } else { v.clone() })
 }
@@ -574,4 +605,4 @@ fn Parser.raise(mut p: Parser) -> Step fails { firecrest.store.Error } {
 }
 
 /// The tables and functions of a program that is one query.
-pub fn Program.reads(g: Program) -> Vec<str> { if g.code[0].step is .Some(.Run { stmt: .Select(q) }) { q.reads.clone() } else { [] } }
+pub fn Program.reads(g: Program) -> Vec<str> { if g.code[0].step.is_empty() { return [] }; if g.code[0].step[0] is .Run { stmt: .Select(q) } { q.reads.clone() } else { [] } }

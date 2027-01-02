@@ -1,0 +1,209 @@
+/// The temporary files of the statements, and rows that go to one when there is no more memory.
+///
+/// A file loses its name as soon as it is made, so it vanishes with the process, whatever ends it. Each
+/// has a number in the account of its connection, and the ones of a statement are closed when it
+/// ends, however it ends.
+namespace firecrest.memory
+
+/// Before `.`, the name of a temporary file, beside the database.
+const NAMED: str = ".temporary-"
+/// Written, and read, at a time.
+const PIECE: u64 = 65_536
+
+/// What ends before what is temporary: the statement, the answer of one that changes rows, which is sent
+/// after it, or the connection.
+@derive(Copy, Eq)
+pub enum Life { Statement, Answer, Connection }
+
+/// The place of a file is its number less one. With the size of each, and how long it lasts.
+linear struct Files { open: Vec<Option<std.os.Fd>>, sizes: Vec<(u64, Life)> }
+
+fn no_files() -> Shared<Mutex<Files>> { Shared.new_mutex(Files { open: Vec.new_linear<Option<std.os.Fd>>(), sizes: [] }) }
+
+/// Removes the ones that a process left in a folder, if it ended just after making one.
+pub fn clean(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(folder)? { if e.name.contains(NAMED) { std.sys.Fs.remove("$folder/${e.name}")? } }
+}
+
+/// Makes a file with a name that nothing else has, and takes the name from it.
+pub fn make_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = "$path$NAMED${std.sync.next_unique_id()}"
+    let fd = std.sys.Fs.open(name, .ReadWriteCreateNew)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(name)?
+    fd
+}
+
+/// Makes a file and answers its number.
+pub fn Account.new_file(a: Account, life: Life) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let made: Option<std.os.Fd> = .Some(make_file(a.path)?)
+    Shared.with(a.own) { o => let _ = o.files.fetch_add(1, .Relaxed) }
+    Shared.with_mutex(a.files) { mut f =>
+        let free: Option<u64> = .None
+        for i in 0..f.open.len() { if f.open[i] is .None { free = .Some(i); break } }
+        let .Some(i) = free else { f.open.push_linear(move made); f.sizes.push((0, life)); return f.open.len() }
+        close(std.mem.replace(mut f.open[i], move made))
+        f.sizes[i] = (0, life)
+        i + 1
+    }
+}
+
+fn close(move f: Option<std.os.Fd>) needs { std.sys.Fs } { match move f { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} } }
+
+/// Closes the file in a place, and answers how long it was.
+fn Files.end(mut f: Files, i: u64) -> u64 needs { std.sys.Fs } {
+    close(std.mem.replace(mut f.open[i], .None))
+    std.mem.replace(mut f.sizes[i].0, 0)
+}
+
+/// Adds to the end of a file, and answers where that is.
+pub fn Account.append(a: Account, file: u64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    a.write_more(bytes.len)?
+    Shared.with_mutex(a.files) { mut f =>
+        let at = f.sizes[file - 1].0
+        if f.open[file - 1] is .Some(fd) { write(fd, at, bytes) catch { e => { a.wrote(bytes.len); fail e } } }
+        f.sizes[file - 1].0 += bytes.len
+        at
+    }
+}
+
+/// Writes to a temporary file. A disk without room ends only the statement.
+pub fn write(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let _ = std.sys.Fs.write_at(fd, at, bytes) catch {
+        e => { if e.kind == .Other(std.os.ENOSPC) { fail firecrest.store.Error.Numbered { number: 1105, code: "53100", msg: "the disk has no room for the temporary files of the statement" } }; fail e }
+    }
+}
+
+pub fn Account.read(a: Account, file: u64, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    Shared.with_mutex(a.files) { mut f =>
+        if f.open[file - 1] is .Some(fd) { std.sys.Fs.read_exact_at(fd, at, size)? } else { fail firecrest.store.Error.Corrupt("a temporary file is closed") }
+    }
+}
+
+/// Closes a file before its statement ends.
+pub fn Account.close_file(a: Account, file: u64) needs { std.sys.Fs } {
+    if file == 0 { return }
+    Shared.with(a.own) { o => let _ = o.files.fetch_sub(1, .Relaxed) }
+    a.wrote(Shared.with_mutex(a.files) { mut f => f.end(file - 1) })
+}
+
+/// Closes the files that do not last more than this.
+fn Account.close_files(a: Account, life: Life) needs { std.sys.Fs } {
+    let open = Shared.with(a.own) { o => o.files.load(.Relaxed) }
+    if open == 0 { return }
+    let (gone, count): (u64, u64) = (0, 0)
+    Shared.with_mutex(a.files) { mut f =>
+        for i in 0..f.open.len() {
+            if f.open[i] is .Some(_) && (life == .Connection || f.sizes[i].1 == .Statement || f.sizes[i].1 == life) { gone += f.end(i); count += 1 }
+        }
+    }
+    a.wrote(gone)
+    Shared.with(a.own) { o => let _ = o.files.fetch_sub(count, .Relaxed) }
+}
+
+/// Rows one after the other, each after its length. They are in memory until there is no more for
+/// them, and then in a file, except the last ones.
+pub struct Pile {
+    text: std.bytes.Bytes
+    /// What was taken for the rows in memory.
+    held: u64
+    /// The file, or 0, and how much of it there is.
+    file: u64
+    written: u64
+    /// How many rows there are.
+    pub count: u64
+    /// When it outlives the statement only a little of it is in memory, and who has it counts that.
+    life: Life
+    /// Whether the file is of another one, which has the same rows.
+    lent: bool
+}
+
+pub fn pile(life: Life = .Statement) -> Pile { Pile { text: std.bytes.Bytes.new(), held: 0, file: 0, written: 0, count: 0, life, lent: false } }
+
+/// What it takes in memory: a list that grows can have twice what is in it.
+pub fn Pile.size(p: Pile) -> u64 { 2 * p.text.len() }
+
+/// How long it is, which is where the next row begins.
+pub fn Pile.length(p: Pile) -> u64 { p.written + p.text.len() }
+
+pub fn Pile.push(mut p: Pile, row: [u8], a: Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    p.text.push_u32_le(row.len.to_u32())
+    p.text.push_bytes(row)
+    p.count += 1
+    if p.size() > p.held && !p.grow(a) { p.flush(a)? }
+}
+
+fn Pile.grow(mut p: Pile, a: Account) -> bool {
+    if p.life != .Statement { return p.size() <= a.little() }
+    // The rest is for what is done with the rows.
+    while p.size() > p.held { if !a.grow(mut p.held, a.part() / 4) { return false } }
+    true
+}
+
+/// Writes the rows that are in memory.
+fn Pile.flush(mut p: Pile, a: Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if p.text.is_empty() { return }
+    if p.file == 0 { p.file = a.new_file(p.life)? }
+    let _ = a.append(p.file, p.text.view_of())?
+    p.written += p.text.len()
+    p.text.clear()
+}
+
+/// Gives back what it has. It must not be used after that.
+pub fn Pile.free(mut p: Pile, a: Account) needs { std.sys.Fs } {
+    a.give(p.held)
+    if !p.lent { a.close_file(p.file) }
+    p = pile(p.life)
+}
+
+/// Another pile with the same rows, which ends before this one. No more rows can come to this one.
+pub fn Pile.lend(mut p: Pile, a: Account) -> Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !a.try_take(p.size()) { p.flush(a)? }
+    Pile { text: p.text.clone(), held: p.size(), file: p.file, written: p.written, count: p.count, life: p.life, lent: true }
+}
+
+/// A pile of these rows.
+pub fn pile_of(rows: Vec<Vec<u8>>, a: Account) -> Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let p = pile()
+    for r in rows { p.push(r.view_of(), a)? }
+    p
+}
+
+/// A place among the rows of a pile, to read them in order.
+pub struct Reader { next: u64, from: u64, buffer: std.bytes.Bytes, row: u64, size: u64 }
+
+pub fn reader() -> Reader { Reader { next: 0, from: 0, buffer: std.bytes.Bytes.new(), row: 0, size: 0 } }
+
+/// Moves to the next row, or answers `false` at the end.
+pub fn Reader.move_on(mut r: Reader, p: Pile, a: Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if r.next >= p.written {
+        let at = r.next - p.written
+        if at == p.text.len() { return false }
+        r.size = std.bytes.load_u32_le(p.text.view_of(), at).to_u64()
+        r.row = at + 4
+    } else {
+        r.fetch(p, a, 4)?
+        r.size = std.bytes.load_u32_le(r.buffer.view_of(), r.next - r.from).to_u64()
+        r.fetch(p, a, 4 + r.size)?
+        r.row = r.next - r.from + 4
+    }
+    r.next += 4 + r.size
+    true
+}
+
+/// Makes sure that the `n` bytes that come next are in the buffer.
+fn Reader.fetch(mut r: Reader, p: Pile, a: Account, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if r.next + n <= r.from + r.buffer.len() { return }
+    r.buffer.clear()
+    r.from = r.next
+    r.buffer.push_bytes(a.read(p.file, r.next, std.num.min(std.num.max(n, PIECE), p.written - r.next))?.view_of())
+    if r.buffer.len() < n { fail .Corrupt("a temporary file was cut short") }
+}
+
+/// The row where it stands.
+pub fn Reader.row(r: Reader, p: Pile) -> [u8] { if r.next > p.written { p.text.view_range(r.row, r.row + r.size) } else { r.buffer.view_range(r.row, r.row + r.size) } }
+
+/// Where the next row begins, to come back to it with `go_to`.
+pub fn Reader.place(r: Reader) -> u64 { r.next }
+
+pub fn Reader.go_to(mut r: Reader, place: u64) { r.next = place }

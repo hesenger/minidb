@@ -10,7 +10,6 @@
 /// none of the entries of the backup, so it never goes on with the history that it came from.
 namespace firecrest.restore
 
-const MEMORY: u64 = 128 * 1_048_576
 /// How long until it says again how far it is, in milliseconds.
 const QUIET: u64 = 10_000
 
@@ -406,7 +405,7 @@ fn Source.bring(s: Source, folder: str, asked: str, history: str, full: firecres
         if log.is_new() { log.begin(full.from)? }
     }
     let now = {
-        let dbs = firecrest.databases.open(data, MEMORY, .Follows)?
+        let dbs = firecrest.databases.open(data, firecrest.memory.USUAL, .Follows)?
         defer dbs.close()
         let goal = no_goal(full.to)
         let got = s.bring_log(dbs, history, full, mut goal)?

@@ -32,9 +32,9 @@ func (s *server) tdsDB(t *testing.T, more string) *sql.DB {
 	return db
 }
 
-func freshTDS(t *testing.T) (*server, *sql.DB) {
+func freshTDS(t *testing.T, args ...string) (*server, *sql.DB) {
 	t.Helper()
-	s := start(t, t.TempDir(), "--tds", "0")
+	s := start(t, t.TempDir(), append([]string{"--tds", "0"}, args...)...)
 	c := s.on(t, "main")
 	if _, err := c.Exec(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)

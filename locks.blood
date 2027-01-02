@@ -95,6 +95,9 @@ pub fn Locks.close(move l: Locks) {
     Shared.release(move stops)
 }
 
+/// How many it has.
+pub fn Locks.count(l: Locks) -> u64 { l.mine.len() }
+
 /// Whether the statement of this handle has to end.
 @inline
 pub fn Locks.is_stopped(l: Locks) -> bool { Shared.with(l.stops) { s => s[l.me].load(.Relaxed) == 1 } }

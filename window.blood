@@ -212,11 +212,13 @@ pub linear struct Windows {
     /// Whether all the rows went in.
     pub complete: bool
     path: str
-    memory: u64
+    memory: firecrest.memory.Account
     sorter: firecrest.sort.Sorter
     /// Rows that are ready, and the next one of them.
     ready: Vec<Vec<firecrest.row.Value>>
     at: u64
+    /// What was taken for them.
+    held: u64
     /// The row after them, which was read already.
     after: Option<Vec<firecrest.row.Value>>
     part: Vec<u8>
@@ -235,7 +237,7 @@ pub fn inputs(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Expr> {
     out
 }
 
-pub fn start(path: str, p: firecrest.plan.Plan, memory: u64) -> Windows {
+pub fn start(path: str, p: firecrest.plan.Plan, memory: firecrest.memory.Account) -> Windows {
     let given = inputs(p)
     let row = firecrest.cells.new([], [])
     let columns: Vec<firecrest.sql.Column> = []
@@ -259,8 +261,8 @@ pub fn start(path: str, p: firecrest.plan.Plan, memory: u64) -> Windows {
     let order = if groups.is_empty() { [] } else { sorted_by(windows[groups[0][0]]) }
     let all: Vec<u64> = [i for i in 0..columns.len()]
     Windows {
-        row: move row, windows: move windows, columns: columns.clone(), given: given.len(), picked: move picked, groups: move groups, now: 0, complete: false, path: path.clone(), memory,
-        sorter: firecrest.sort.new(path, columns, all, order, std.u64.MAX, memory), ready: [], at: 0, after: .None, part: [], place: [], seen: 0, rank: 0, dense: 0, so_far: []
+        row: move row, windows: move windows, columns: columns.clone(), given: given.len(), picked: move picked, groups: move groups, now: 0, complete: false, path: path.clone(), memory: memory.share(),
+        sorter: firecrest.sort.new(path, columns, all, order, std.u64.MAX, memory.share()), ready: [], at: 0, held: 0, after: .None, part: [], place: [], seen: 0, rank: 0, dense: 0, so_far: []
     }
 }
 
@@ -288,8 +290,10 @@ fn sorted_by(w: firecrest.sql.Expr) -> Vec<(u64, bool)> {
 }
 
 pub fn Windows.close(move w: Windows) needs { std.sys.Fs } {
-    let Windows { sorter, .. } = move w
+    let Windows { sorter, memory, held, .. } = move w
+    memory.give(held)
     sorter.close()
+    memory.close()
 }
 
 /// Adds the row that `from` stands on, with the values of `inputs` in these columns.
@@ -304,7 +308,7 @@ pub fn Windows.finish(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoErr
     w.complete = true
     while w.now + 1 < w.groups.len() {
         let all: Vec<u64> = [i for i in 0..w.columns.len()]
-        let next = firecrest.sort.new(w.path, w.columns, all, sorted_by(w.windows[w.groups[w.now + 1][0]]), std.u64.MAX, w.memory)
+        let next = firecrest.sort.new(w.path, w.columns, all, sorted_by(w.windows[w.groups[w.now + 1][0]]), std.u64.MAX, w.memory.share())
         errdefer next.close()
         while w.step()? { next.add(w.row)? }
         next.finish()?
@@ -336,6 +340,8 @@ fn Windows.step(mut w: Windows) -> bool needs { std.sys.Fs } fails { std.sys.IoE
 fn Windows.gather(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     w.ready = []
     w.at = 0
+    w.memory.give(w.held)
+    w.held = 0
     let mine = w.groups[w.now].clone()
     let (parts, order) = by_of(w.windows[mine[0]])
     // A total goes up to the equals of a row, so the row waits for them, or for the whole part.
@@ -387,6 +393,7 @@ fn Windows.gather(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, 
                 .Lag | .Lead => {}
             }
         }
+        if waits || long { w.memory.add(mut w.held, firecrest.memory.of_values(values))? }
         w.ready.push(move values)
         if !waits && !long { return }
     }

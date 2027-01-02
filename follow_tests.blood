@@ -57,7 +57,7 @@ fn found() -> str needs { std.sys.Fs, std.sys.Clock } {
         d.follow(mut reader)?
         d.ready()?
         "${ids(d, "main", "m")?} ${ids(d, "x", "u")?} ${ids(d, "main", "sys_databases")?} ${std.sys.Fs.exists("/b/gone.db")?}"
-    } catch { std.sys.IoError { path, kind } => "$path $kind", firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, firecrest.databases.Refused { code, msg } => "$code $msg", _ => "other" }
+    } catch { std.sys.IoError { path, kind } => "$path $kind", firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } | firecrest.store.Error.Numbered { msg: m, .. } => m, firecrest.databases.Refused { code, msg } => "$code $msg", _ => "other" }
 }
 
 fn ids(d: firecrest.databases.Databases, name: str, table: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
@@ -105,7 +105,7 @@ test "a follower that loses power at any moment goes on from there" {
 /// not, change more than once, and the file grows.
 fn read_frozen() -> str needs { std.sys.Fs, std.sys.Clock } {
     try {
-        let d = firecrest.databases.open("/c", 1_048_576, .Alone)?
+        let d = firecrest.databases.open("/c", 134_217_728, .Alone)?
         defer d.close()
         d.ready()?
         say(d, "main", ["+x", "+y"])?
@@ -146,7 +146,7 @@ fn read_frozen() -> str needs { std.sys.Fs, std.sys.Clock } {
         if d.log.shelf.read(0, gone)?.view_of() != other.view_of() { return "it reads the other" }
         d.log.shelf.end(0)
         "${first < before.len()} ${got.view_of() == before.view_of()} ${std.sys.Fs.exists("/c/shelf.pages")?}"
-    } catch { std.sys.IoError { path, kind } => "$path $kind", firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, firecrest.databases.Refused { code, msg } => "$code $msg", _ => "other" }
+    } catch { std.sys.IoError { path, kind } => "$path $kind", firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } | firecrest.store.Error.Numbered { msg: m, .. } => m, firecrest.databases.Refused { code, msg } => "$code $msg", _ => "other" }
 }
 
 fn checkpoint(d: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {

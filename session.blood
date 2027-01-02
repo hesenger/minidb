@@ -47,6 +47,11 @@ const MERGE: u64 = 279
 const DELETE: u64 = 0xC4
 const UPDATE: u64 = 0xC5
 
+/// What is smaller than this is not counted by itself.
+pub const LARGE: u64 = 65_536
+/// What a message takes, and what is read from it, for each byte.
+pub const READ: u64 = 5
+
 /// The client left or its socket failed.
 @derive(Copy)
 struct Left {}
@@ -96,13 +101,22 @@ pub struct Session {
     quiet: bool
     /// The rows of an `INSERT .. EXEC`, which do not go to the client while it runs.
     kept: Option<Vec<Vec<firecrest.row.Value>>> = .None
+    /// What they take.
+    size: u64 = 0
     /// Whether the last statement said that others follow.
     goes_on: bool
     prepared: Map<u64, Prepared>
+    /// What they take, and then what the procedures do, and the long values of variables.
+    texts: u64 = 0
+    read: u64 = 0
+    long: u64 = 0
+    /// What the long texts that run take.
+    weight: u64 = 0
     handles: u64
 }
 
-struct Message { kind: u8, status: u8, body: std.bytes.Bytes }
+/// `over` is whether there was no memory for it. Then its bytes were read and thrown away.
+struct Message { kind: u8, status: u8, body: std.bytes.Bytes, over: bool = false }
 
 /// What to tell the client.
 struct Told {
@@ -121,21 +135,25 @@ fn wait_for(sock: std.os.Fd, mut s: Session, n: u64) needs { std.sys.Net } fails
     }
 }
 
-/// Reads the packets of one message. A cancel can come in place of the rest of it.
-fn read_message(sock: std.os.Fd, mut s: Session, most: u64) -> Message needs { std.sys.Net } fails { Left, Fault } {
+/// Reads the packets of one message. A cancel can come in place of the rest of it. `room` answers whether
+/// there is memory for one of this size.
+fn read_message(sock: std.os.Fd, mut s: Session, most: u64, room: |u64| -> bool) -> Message needs { std.sys.Net } fails { Left, Fault } {
     let m = Message { kind: 0, status: 0, body: std.bytes.Bytes.new() }
     let first = true
+    let length: u64 = 0
     while true {
         wait_for(sock, mut s, HEADER)?
         let (kind, status) = (s.input.view_of()[0], s.input.view_of()[1])
         let size = std.bytes.load_u16_be(s.input.view_of(), 2).to_u64()
         if size < HEADER { fail .Broken("a packet of $size bytes") }
         if !(kind is SQL_BATCH | RPC | ATTENTION | TRANSACTION | LOGIN7 | PRELOGIN | 7) { fail .Broken("there is no message $kind") }
-        if first || kind == ATTENTION { m = Message { kind, status, body: std.bytes.Bytes.new() } } else if kind != m.kind { fail .Broken("the packets of two messages are mixed") }
+        if first || kind == ATTENTION { m = Message { kind, status, body: std.bytes.Bytes.new() }; length = 0 } else if kind != m.kind { fail .Broken("the packets of two messages are mixed") }
         first = false
-        if m.body.len() + size > most { fail .Broken("a message is longer than $most bytes") }
+        if length + size > most { fail .Broken("a message is longer than $most bytes") }
         wait_for(sock, mut s, size)?
-        m.body.push_bytes(s.input.view_range(HEADER, size))
+        if length / LARGE < (length + size) / LARGE && !m.over && !room(length + size) { m.over = true; m.body = std.bytes.Bytes.new() }
+        if !m.over { m.body.push_bytes(s.input.view_range(HEADER, size)) }
+        length += size
         s.input.consume(size)
         if status & IGNORE != 0 { m.status |= IGNORE }
         if status & LAST != 0 || kind == ATTENTION { return m }
@@ -179,14 +197,14 @@ fn reply(sock: std.os.Fd, mut s: Session, db: firecrest.store.Db, last: bool) ne
 
 /// Until the login of the client, which says the database.
 fn greet(sock: std.os.Fd, mut s: Session) -> Login needs { std.sys.Net, std.tasks.Tasks } fails { Left, Fault } {
-    let hello = read_message(sock, mut s, MAX_LOGIN)?
+    let hello = read_message(sock, mut s, MAX_LOGIN) { _ => true }?
     if hello.kind != PRELOGIN { fail .Broken("not a client of SQL Server") }
     let wanted = read_prelogin(mut Input.of(move hello.body))?
     push_prelogin(mut s.output)
     send(sock, mut s, true)?
     // It knows by now that there is no encryption, and says so itself.
     if !wanted.accepts_clear() { fail Left {} }
-    let m = read_message(sock, mut s, MAX_LOGIN)?
+    let m = read_message(sock, mut s, MAX_LOGIN) { _ => true }?
     if m.kind != LOGIN7 { fail .Broken("a login should come here") }
     read_login(mut Input.of(move m.body))?
 }
@@ -223,6 +241,8 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
     db.locks.release_named()
     db.tx.end_temps(0)
     s.prepared = Map.new()
+    s.texts = 0
+    db.memory.keep(.Statements, s.read) catch { _ => {} }
     db.numbers = firecrest.store.Numbers { last: .None, scope: .None, given: 0 }
     // As SQL Server, which waits for as long as the client does.
     db.locks.timeout = 0
@@ -322,7 +342,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
         _ => {
             let done = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; firecrest.touched(0) } else if s.open > 0 { firecrest.changed(mut db, stmt)? } else { let done = firecrest.save(mut db, stmt, false, true)?; dbs.tidy()?; done }
             given = done.given.clone()
-            if !done.columns.is_empty() { let _ = send_rows(sock, mut s, db, firecrest.answered(db, done)?)? }
+            if !done.columns.is_empty() { let _ = send_rows(sock, mut s, db, firecrest.answered(db, mut done)?)? }
             command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, .Merge { .. } => MERGE, _ => 0 }
             if command != 0 { count = .Some(done.count) }
         }
@@ -339,7 +359,7 @@ fn send_rows(sock: std.os.Fd, mut s: Session, db: firecrest.store.Db, move rows:
     if s.kept is .Some(_) {
         let all = std.mem.replace(mut s.kept, .None) ?? []
         let before = all.len()
-        while rows.next(db)? is .Some(values) { all.push(values.clone()) }
+        while rows.next(db)? is .Some(values) { s.size += firecrest.memory.of_values(values); db.memory.keep(.Rows, s.size)?; all.push(values.clone()) }
         let n = all.len() - before
         s.kept = .Some(move all)
         return n
@@ -405,11 +425,19 @@ fn text_at(c: Call, i: u64) -> str fails { Fault } {
 
 fn handle_at(c: Call, i: u64) -> Option<u64> { if i < c.given.len() { if c.given[i].value is .Int(n) { if n > 0 { return .Some(n.to_u64()) } } }; .None }
 
-fn Session.prepare(mut s: Session, text: str, declared: str) -> u64 fails { Fault } {
+fn Session.prepare(mut s: Session, db: firecrest.store.Db, text: str, declared: str) -> u64 fails { Fault, firecrest.store.Error } {
     if s.prepared.len() >= MAX_PREPARED { fail unsupported("more than $MAX_PREPARED prepared statements in a connection") }
+    db.memory.keep(.Statements, s.texts + text.len() + declared.len() + s.read)?
+    s.texts += text.len() + declared.len()
     s.handles += 1
     s.prepared.insert(s.handles, Prepared { text: text.clone(), declared: declared.clone() })
     s.handles
+}
+
+fn Session.unprepare(mut s: Session, db: firecrest.store.Db, handle: u64) {
+    let p = s.prepared.remove(handle) ?? return
+    s.texts -= p.text.len() + p.declared.len()
+    db.memory.keep(.Statements, s.texts + s.read) catch { _ => {} }
 }
 
 /// Runs one call, and answers what it returns, and what goes back in each parameter.
@@ -426,8 +454,9 @@ fn run_call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
             // Its text is read now, to say what is wrong with it.
             let declarations = text_at(c, 1)?
             let text = text_at(c, 2)?
-            let _ = read_program(text, [firecrest.sql.Given { name: d.name.clone(), value: .Null, kind: if d.kind is .Some(e) { .Some(e.kind) } else { .None }, local: .Null, is_table: d.table.contains(".") } for d in firecrest.sql.declared(declarations)?], dbs.status.seed())?
-            (0, [handle_out(s.prepare(text, declarations)?)])
+            let g = read_program(mut s, db, text, [firecrest.sql.Given { name: d.name.clone(), value: .Null, kind: if d.kind is .Some(e) { .Some(e.kind) } else { .None }, local: .Null, is_table: d.table.contains(".") } for d in firecrest.sql.declared(declarations)?], dbs.status.seed())?
+            s.weight -= g.weight
+            (0, [handle_out(s.prepare(db, text, declarations)?)])
         }
         12 => {
             let n = handle_at(c, 0) ?? 0
@@ -436,16 +465,16 @@ fn run_call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
             (status, after(1, outs))
         }
         13 => {
-            if handle_at(c, 0) is .Some(old) { let _ = s.prepared.remove(old) }
+            if handle_at(c, 0) is .Some(old) { s.unprepare(db, old) }
             let declarations = text_at(c, 1)?
             let text = text_at(c, 2)?
-            let n = s.prepare(text, declarations)?
+            let n = s.prepare(db, text, declarations)?
             let (status, outs) = run_with(sock, mut s, mut db, dbs, place, text, declarations, c.given.slice(3, c.given.len()))?
             let all = after(3, outs)
             all[0] = handle_out(n)
             (status, move all)
         }
-        15 => { if handle_at(c, 0) is .Some(n) { let _ = s.prepared.remove(n) }; (0, []) }
+        15 => { if handle_at(c, 0) is .Some(n) { s.unprepare(db, n) }; (0, []) }
         _ => fail Fault.Refused { number: NO_PROCEDURE, msg: "there is no procedure number ${c.number}" }
     }
 }
@@ -468,7 +497,7 @@ fn read(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecr
     if !ended && transaction != 0 && (s.open == 0 || transaction != s.transaction) { fail Fault.Refused { number: TRANSACTION_ENDED, msg: "the transaction of this request has ended" } }
     if kind == RPC { return read_calls(mut f)? }
     if kind == SQL_BATCH {
-        let g = read_program(f.batch()?, [], dbs.status.seed())?
+        let g = read_program(mut s, db, f.batch()?, [], dbs.status.seed())?
         let _ = run_program(sock, mut s, mut db, dbs, place, mut g, 0xFD)?
         return []
     }
@@ -520,7 +549,13 @@ fn answer(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
     // Its cancel can be here already.
     if !s.input.is_empty() { db.locks.stop(db.locks.me, true) }
     s.ends = false
-    let Message { kind, body, .. } = move m
+    let Message { kind, body, over, .. } = move m
+    if over {
+        let t = s.settle(mut db, told_plain(701, 17, "there is no memory for a statement of this size; --memory of the server sets it"))
+        let _ = tell(mut s, mut db, t)
+        push_done(mut s.output, if kind == RPC { 0xFE } else { 0xFD }, s.status(ERROR), 0, 0)
+        return
+    }
     let f = Input.of(move body)
     let calls: Vec<Call> = []
     let told: Option<Told> = try { calls = read(sock, mut s, mut db, dbs, place, kind, mut f, ended)?; .None } catch {
@@ -575,7 +610,7 @@ fn answer(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
 fn talk(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Left, Fault } {
     while true {
-        let m = read_message(sock, mut s, MAX_MESSAGE)?
+        let m = read_message(sock, mut s, MAX_MESSAGE) { n => (try db.memory.keep(.Message, n * READ)).ok() is .Some(_) }?
         if m.status & IGNORE != 0 { push_done(mut s.output, 0xFD, s.status(ERROR), 0, 0) } else {
             match m.kind {
                 // Nothing runs any more, and the client waits to hear it.
@@ -586,6 +621,10 @@ fn talk(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecr
             }
         }
         reply(sock, mut s, db, true)?
+        db.memory.keep(.Message, 0) catch { _ => {} }
+        s.weight = 0
+        db.memory.keep(.Texts, 0) catch { _ => {} }
+        firecrest.store.count_less(db)
     }
 }
 

@@ -47,7 +47,15 @@ pub fn drawn(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Option<fir
             if t.columns[i].preset is .Some(d) { if d.sequence()? is .Some(name) { draws.push((targets.len() + extra.len(), name.clone())); extra.push(i) } }
         }
         if draws.is_empty() { return .None }
-        rows = if source is .Some(q) { rows_from(db, q, [t.columns[i].clone() for i in targets])? } else { values.clone() }
+        if source is .Some(q) {
+            let given = rows_from(db, q, [t.columns[i].clone() for i in targets])?
+            let held: u64 = 0
+            while true {
+                let some = given.next(db)?
+                if some.is_empty() { break }
+                for row in some { db.memory.add(mut held, firecrest.memory.of_values(row))?; rows.push(row.clone()) }
+            }
+        } else { rows = values.clone() }
         // The statement itself says what is wrong.
         for r in rows { if r.len() != targets.len() { return .None } }
         // The place in the order of the rows, as the query numbers them.

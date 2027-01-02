@@ -21,6 +21,8 @@ pub struct Writes {
     pub added: Vec<Option<Vec<u8>>>
     /// Keys of the unique indexes that this transaction added, or removed.
     pub keys: Map<Vec<u8>, bool>
+    /// What all of it takes.
+    size: u64
 }
 
 /// A table that only this connection sees. All of its rows are in `Writes.added`. It goes when the
@@ -57,8 +59,13 @@ pub struct Tx {
     priv numbered: u64
     /// How to undo what it did to the rows and keys, the oldest first.
     priv journal: Vec<Undo>
+    /// The temporary tables that it dropped, with their rows, as `Dropped` says.
+    priv gone: Vec<(Temp, Writes)>
     /// Where the last mark was put.
     priv marked: u64
+    /// What the rows and keys take, and what the journal does.
+    priv live: u64
+    priv past: u64
 }
 
 /// The numbers of a table that this transaction truncated. Until the commit, `next` is only for it.
@@ -75,13 +82,30 @@ enum Before {
     Key { key: Vec<u8>, was: Option<bool> }
     /// A temporary table that was made, or that was dropped.
     Made
-    Dropped { temp: Temp, rows: Writes }
+    Dropped
     /// What `again` had of the table, or for a temporary one the next number of its `IDENTITY`.
     Again { was: Option<Again> }
     Next { was: Option<i64> }
 }
 
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], dropped: .None, temps: [], again: [], numbered: 0, journal: [], marked: 0 } }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], dropped: .None, temps: [], again: [], numbered: 0, journal: [], gone: [], marked: 0, live: 0, past: 0 } }
+
+/// What it takes in memory.
+pub fn Tx.size(t: Tx) -> u64 { t.live + t.past }
+
+/// The part of it that a commit takes.
+pub fn Tx.committed(t: Tx) -> u64 {
+    let n: u64 = 0
+    for w in t.tables { if w.table < TEMP { n += w.size } }
+    n
+}
+
+/// What a row takes, with its place in the lists, and a key. Then a line of the journal besides what is in it.
+fn of_row(row: Option<Vec<u8>>) -> u64 { if row is .Some(r) { ROW + r.len() } else { ROW } }
+
+const ROW: u64 = 80
+const KEY: u64 = 100
+const LINE: u64 = 120
 
 pub fn Tx.is_empty(t: Tx) -> bool {
     if !t.created.is_empty() || t.index is .Some(_) || !t.altered.is_empty() || t.dropped is .Some(_) || !t.again.is_empty() { return false }
@@ -102,6 +126,7 @@ pub fn Tx.take(mut t: Tx) -> Tx {
     let (kept, rest): (Vec<Writes>, Vec<Writes>) = ([], [])
     let written = std.mem.replace(mut all.tables, [])
     for w in move written { if w.table >= TEMP { kept.push(move w) } else { rest.push(move w) } }
+    for w in kept { t.live += w.size }
     t.tables = move kept
     all.tables = move rest
     all
@@ -110,17 +135,19 @@ pub fn Tx.take(mut t: Tx) -> Tx {
 /// Forgets how to undo what was done.
 pub fn Tx.settle(mut t: Tx) {
     t.journal.clear()
+    t.gone.clear()
     t.marked = 0
+    t.past = 0
     for i in 0..t.tables.len() {
         if t.tables[i].table < TEMP { continue }
         // What was deleted at the end takes no more room.
-        while !t.tables[i].added.is_empty() && t.tables[i].added[t.tables[i].added.len() - 1] is .None { let n = t.tables[i].added.len(); t.tables[i].added.truncate(n - 1) }
+        while !t.tables[i].added.is_empty() && t.tables[i].added[t.tables[i].added.len() - 1] is .None { let n = t.tables[i].added.len(); t.tables[i].added.truncate(n - 1); t.tables[i].size -= ROW; t.live -= ROW }
     }
 }
 
 /// Undoes all. Only the variables that are tables stay as they are.
 pub fn Tx.undo(mut t: Tx) {
-    let dropped = t.journal.find_index { u => u.was is .Dropped { .. } }
+    let dropped = t.journal.find_index { u => u.was is .Dropped }
     if t.temps.is_empty() && dropped is .None {
         let numbered = t.numbered
         t = new()
@@ -134,6 +161,7 @@ pub fn Tx.undo(mut t: Tx) {
 /// Takes out what was written in a table.
 fn Tx.forget(mut t: Tx, table: u64) -> Option<Writes> {
     let at = t.find(table) ?? return .None
+    t.live -= t.tables[at].size
     (try t.tables.swap_remove(at)).ok()
 }
 
@@ -156,7 +184,9 @@ pub fn Tx.drop_temp(mut t: Tx, i: u64) {
     let temp = t.temps.try_remove(i) ?? return
     let first = temp.table.first
     let rows = t.forget(first) ?? return
-    t.journal.push(Undo { table: first, was: .Dropped { temp: move temp, rows: move rows } })
+    t.past += rows.size
+    t.gone.push((move temp, move rows))
+    t.journal.push(Undo { table: first, was: .Dropped })
 }
 
 /// Drops the ones of the programs in this depth and inside it, for good.
@@ -185,7 +215,7 @@ pub fn Tx.back_to(mut t: Tx, mark: u64, variables: bool = true) {
                 }
                 continue
             }
-            .Dropped { temp, rows } => { t.temps.push(move temp); t.tables.push(move rows); continue }
+            .Dropped => { let (temp, rows) = t.gone.pop() ?? return; t.past -= rows.size; t.live += rows.size; t.temps.push(move temp); t.tables.push(move rows); continue }
             .Again { was } => {
                 t.again.retain { a => a.table != table }
                 if was is .Some(a) { t.again.push(Again { table, next: a.next, was: a.was }) }
@@ -199,18 +229,36 @@ pub fn Tx.back_to(mut t: Tx, mark: u64, variables: bool = true) {
         if kept { continue }
         let i = t.on(table)
         match move was {
-            .Added(rows) => t.tables[i].added.truncate(t.tables[i].added.len() - rows)
-            .Key { key, was } => if was is .Some(had) { t.tables[i].keys.insert(move key, had) } else { let _ = t.tables[i].keys.remove(key) }
-            .Row { page, slot, row } => t.tables[i].restore(page, slot, move row)
+            .Added(rows) => {
+                let n = t.tables[i].added.len() - rows
+                for k in n..n + rows { t.shrink(i, of_row(t.tables[i].added[k])) }
+                t.tables[i].added.truncate(n)
+            }
+            .Key { key, was } => {
+                t.past -= std.num.min(t.past, LINE + key.len())
+                if was is .Some(had) { t.tables[i].keys.insert(move key, had) } else { t.shrink(i, KEY + key.len()); let _ = t.tables[i].keys.remove(key) }
+            }
+            .Row { page, slot, row } => {
+                t.shrink(i, of_row(t.tables[i].now(page, slot)))
+                if row is .Some(before) { let n = of_row(before); t.past -= std.num.min(t.past, n); t.grow(i, n) }
+                t.past -= std.num.min(t.past, LINE)
+                t.tables[i].restore(page, slot, move row)
+            }
             _ => {}
         }
     }
     t.marked = mark
 }
 
+/// What is in the table in this place takes `n` bytes more.
+fn Tx.grow(mut t: Tx, i: u64, n: u64) { t.live += n; t.tables[i].size += n }
+
+fn Tx.shrink(mut t: Tx, i: u64, n: u64) { t.live -= n; t.tables[i].size -= n }
+
 /// Adds a row to the table that begins in page `table`.
 pub fn Tx.add(mut t: Tx, table: u64, move row: Vec<u8>) {
     let i = t.on(table)
+    t.grow(i, ROW + row.len())
     t.tables[i].added.push(.Some(move row))
     // The ones that come together are one line of the journal.
     let last = t.journal.len()
@@ -221,7 +269,10 @@ pub fn Tx.add(mut t: Tx, table: u64, move row: Vec<u8>) {
 /// Notes the new contents of a row, or that it was deleted.
 pub fn Tx.set(mut t: Tx, table: u64, page: u64, slot: u64, move row: Option<Vec<u8>>) {
     let i = t.on(table)
+    t.grow(i, of_row(row))
     let was = t.tables[i].set(page, slot, move row)
+    t.past += LINE
+    if was is .Some(before) { let n = of_row(before); t.shrink(i, n); t.past += n }
     t.journal.push(Undo { table, was: .Row { page, slot, row: move was } })
 }
 
@@ -243,6 +294,8 @@ pub fn Tx.start_temp_again(mut t: Tx, i: u64) {
 pub fn Tx.set_key(mut t: Tx, table: u64, move key: Vec<u8>, is_there: bool) {
     let i = t.on(table)
     let was = (try t.tables[i].keys.get(key)).ok()
+    t.past += LINE + key.len()
+    if was is .None { t.grow(i, KEY + key.len()) }
     t.journal.push(Undo { table, was: .Key { key: key.clone(), was } })
     t.tables[i].keys.insert(move key, is_there)
 }
@@ -253,7 +306,7 @@ pub fn Tx.find(t: Tx, table: u64) -> Option<u64> { t.tables.find_index { w => w.
 /// Where the changes to a table are.
 pub fn Tx.on(mut t: Tx, table: u64) -> u64 {
     if t.find(table) is .Some(i) { return i }
-    t.tables.push(Writes { table, changes: [], places: Map.new(), added: [], keys: Map.new() })
+    t.tables.push(Writes { table, changes: [], places: Map.new(), added: [], keys: Map.new(), size: 0 })
     t.tables.len() - 1
 }
 

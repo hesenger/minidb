@@ -26,13 +26,27 @@ struct Seen {
     /// What it gives for values that no row has.
     nothing: Option<firecrest.row.Value>
     /// The rows of a table that nothing outside changes.
-    rows: Option<Vec<Vec<u8>>>
+    rows: Option<firecrest.memory.Pile>
+    /// What was taken for it, besides the rows.
+    held: u64
 }
 
 pub struct Memo { priv seen: Vec<Seen>, priv depth: u64 }
 
 fn memo_for(subs: Vec<firecrest.plan.Sub>) -> Memo {
-    Memo { seen: [Seen { keys: Map.new(), given: [], values: Map.new(), whole: false, left: .None, nothing: .None, rows: .None } for s in subs], depth: 0 }
+    Memo { seen: [Seen { keys: Map.new(), given: [], values: Map.new(), whole: false, left: .None, nothing: .None, rows: .None, held: 0 } for s in subs], depth: 0 }
+}
+
+fn Memo.free(m: Memo, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    for s in m.seen { a.give(s.held); if s.rows is .Some(rows) { let own = rows.clone(); own.free(a) } }
+}
+
+/// Forgets what a subquery gave for values of the row outside.
+fn Seen.forget(mut s: Seen, a: firecrest.memory.Account) {
+    s.keys = Map.new()
+    s.given = []
+    s.values = Map.new()
+    a.give(std.mem.replace(mut s.held, 0))
 }
 
 /// Whether the row passes, working out what its subqueries give.
@@ -68,6 +82,7 @@ fn answer(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
     if !memo.seen[n].whole {
         for v in outer { firecrest.row.push_key(mut key, v) }
         if memo.seen[n].keys.index_of_slice_opt(key.view_of()) is .None {
+            if memo.seen[n].held > db.memory.part() / 8 { memo.seen[n].forget(db.memory) }
             if subs[n].tied is .Some(t) && memo.seen[n].left == .Some(0) { work_out_all(db, subs, mut memo, n, t)? } else { work_out(db, subs, mut memo, n, outer, key.view_of())? }
         }
     }
@@ -103,7 +118,7 @@ fn without_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo:
     // A total over nothing is a row too.
     let none = p.clone()
     none.conds.parts = [firecrest.expr.make(.Known(.Some(false)), [])]
-    let r = begin_query(db, subs, mut memo, none, [], firecrest.sort.MEMORY)?
+    let r = begin_query(db, subs, mut memo, none, [])?
     defer r.close()
     let v: firecrest.row.Value = if subs[n].how == .Value { .Null } else { .Int(0) }
     if r.next(db, subs, mut memo)? is .Some(values) { v = if subs[n].how == .Value { values[0].clone() } else { .Int(1) } }
@@ -117,12 +132,13 @@ fn work_out(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Mem
     memo.depth += 1
     if subs[n].own is .Some(f) {
         let value = run_function(db, f.0, outer, f.1)?
+        db.memory.add(mut memo.seen[n].held, SEEN + 64 + key.len)?
         memo.seen[n].keys.insert(key.to_vec(), memo.seen[n].given.len())
         memo.seen[n].given.push(Given { value: move value, many: false, null: false })
         memo.depth -= 1
         return
     }
-    let r = begin_query(db, subs, mut memo, subs[n].parts[0], outer, firecrest.sort.MEMORY)?
+    let r = begin_query(db, subs, mut memo, subs[n].parts[0], outer)?
     defer r.close()
     let g = Given { value: if how == .Value { .Null } else { .Int(0) }, many: false, null: false }
     let count: u64 = 0
@@ -139,8 +155,11 @@ fn work_out(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Mem
         let found = std.bytes.Bytes.new()
         found.push_bytes(key)
         firecrest.row.push_key(mut found, values[0])
+        if memo.seen[n].values.index_of_slice_opt(found.view_of()) is .Some(_) { continue }
+        db.memory.add(mut memo.seen[n].held, SEEN + found.len())?
         memo.seen[n].values.insert(found.into_vec(), true)
     }
+    db.memory.add(mut memo.seen[n].held, SEEN + 64 + key.len)?
     memo.seen[n].keys.insert(key.to_vec(), memo.seen[n].given.len())
     memo.seen[n].given.push(move g)
     memo.depth -= 1
@@ -155,12 +174,10 @@ fn work_out(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Mem
 /// Runs subquery `n` once for every row outside.
 fn work_out_all(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, n: u64, t: firecrest.plan.Tied) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let how = subs[n].how
-    memo.seen[n].keys = Map.new()
-    memo.seen[n].given = []
-    memo.seen[n].values = Map.new()
+    memo.seen[n].forget(db.memory)
     memo.seen[n].whole = true
     memo.depth += 1
-    let r = begin_query(db, subs, mut memo, t.all, [], firecrest.sort.MEMORY)?
+    let r = begin_query(db, subs, mut memo, t.all, [])?
     defer r.close()
     let key = std.bytes.Bytes.new()
     while r.next(db, subs, mut memo)? is .Some(values) {
@@ -179,12 +196,15 @@ fn work_out_all(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo:
             // With TOP 1 they come in order, and the first is the one.
             if how == .Value && subs[n].parts[0].limit is .None { memo.seen[n].given[at].many = true }
         } else {
+            db.memory.add(mut memo.seen[n].held, SEEN + 64 + key.len())?
             memo.seen[n].keys.insert(key.view_of().to_vec(), at)
             memo.seen[n].given.push(Given { value: if how == .Value { v.clone() } else { .Int(1) }, many: false, null: false })
         }
         if how != .In { continue }
         if v is .Null { memo.seen[n].given[at].null = true; continue }
         firecrest.row.push_key(mut key, v)
+        if memo.seen[n].values.index_of_slice_opt(key.view_of()) is .Some(_) { continue }
+        db.memory.add(mut memo.seen[n].held, SEEN + key.len())?
         memo.seen[n].values.insert(key.view_of().to_vec(), true)
     }
     memo.depth -= 1
@@ -193,18 +213,18 @@ fn work_out_all(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo:
 /// The rows of a subquery in `FROM`, stored as the ones of a table. `conds` are conditions on them,
 /// and the ones that can be tested inside leave it. What is not `needed` is answered as `NULL`.
 /// `plans` is for how each table inside is read, and `wish` says that only some of the rows are of use.
-fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr, outer: Vec<firecrest.row.Value>, mut conds: Vec<firecrest.sql.Expr>, wanted: Vec<firecrest.sql.Expr>, needed: Vec<bool>, mut plans: Vec<str>, wish: Option<firecrest.window.Wish>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr, outer: Vec<firecrest.row.Value>, mut conds: Vec<firecrest.sql.Expr>, wanted: Vec<firecrest.sql.Expr>, needed: Vec<bool>, mut plans: Vec<str>, wish: Option<firecrest.window.Wish>) -> firecrest.memory.Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if e.what is .Listed(of) {
         let row = firecrest.cells.new([], [])
         row.outer = outer.clone()
         let args: Vec<firecrest.row.Value> = []
         for a in e.args { args.push(firecrest.expr.value(a, row) catch { firecrest.store.Error.Unanswered { .. } => fail .Sql("a subquery cannot be an argument of a function in FROM"), e => fail e }) }
-        return [firecrest.row.encode(r) for r in firecrest.listed.rows(of, args)?]
+        return firecrest.memory.pile_of([firecrest.row.encode(r) for r in firecrest.listed.rows(of, args)?], db.memory)?
     }
     let .Answer { n, .. } = e.what else { fail firecrest.store.Error.Sql("a table was not prepared") }
     let parts = subs[n].parts.clone()
     // A row that was given in the place of its table.
-    if parts.is_empty() { if memo.seen[n].rows is .Some(rows) { return rows.clone() } }
+    if parts.is_empty() && memo.seen[n].rows is .Some(_) { return memo.lend(n, db.memory)? }
     if subs[n].loops is .Some(last) { return read_again(db, subs, mut memo, e, last, outer, mut plans)? }
     let inside = false
     let others: Vec<firecrest.sql.Expr> = []
@@ -214,7 +234,7 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
     let apart = false
     for i in 1..parts.len() { if !subs[n].all[i] { apart = true } }
     if wish is .Some(w) { if conds.is_empty() && !apart { for i in 0..parts.len() { firecrest.window.cap(mut parts[i], w.order, w.most) }; inside = true } }
-    if memo.seen[n].rows is .Some(rows) { if !inside { return rows.clone() } }
+    if !inside && memo.seen[n].rows is .Some(_) { return memo.lend(n, db.memory)? }
     let used = needed.clone()
     for c in conds { need(mut used, c) }
     let row = firecrest.cells.new([], [])
@@ -224,13 +244,14 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
     // A UNION without ALL compares whole rows.
     let whole = false
     for i in 1..parts.len() { if !subs[n].all[i] { whole = true } }
-    let out: Vec<Vec<u8>> = []
+    let out = firecrest.memory.pile()
     let met: Set<Vec<u8>> = Set.new()
+    let held: u64 = 0
     for i in 0..parts.len() {
         if !whole && !parts[i].distinct {
             for c in 0..used.len() { if !used[c] { parts[i].outputs[c] = firecrest.expr.constant(.Null, parts[i].outputs[c].kind) } }
         }
-        let r = begin_query(db, subs, mut memo, parts[i], values, firecrest.sort.MEMORY)?
+        let r = begin_query(db, subs, mut memo, parts[i], values)?
         defer r.close()
         for line in r.source.plans { plans.push("  $line") }
         // What comes before a UNION without ALL is not repeated either.
@@ -238,9 +259,15 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
         for k in i..parts.len() { if k > 0 && !subs[n].all[k] { once = true } }
         if i > 0 && !subs[n].all[i] {
             let before = move out
-            out = []
+            out = firecrest.memory.pile()
             met = Set.new()
-            for bytes in before { if met.insert(key_of_row(r.columns, bytes)?) { out.push(bytes.clone()) } }
+            let at = firecrest.memory.reader()
+            while at.move_on(before, db.memory)? {
+                let of = key_of_row(r.columns, at.row(before))?
+                db.memory.add(mut held, SEEN + of.len())?
+                if met.insert(move of) { out.push(at.row(before), db.memory)? }
+            }
+            before.free(db.memory)
         }
         if i < subs[n].meets.len() && subs[n].meets[i] != .Union {
             let here: Set<Vec<u8>> = Set.new()
@@ -248,15 +275,18 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
             while r.next(db, subs, mut memo)? is .Some(found) {
                 key.clear()
                 for v in found { firecrest.row.push_key(mut key, v) }
+                db.memory.add(mut held, SEEN + key.len())?
                 here.insert(key.view_of().to_vec())
             }
             let before = move out
-            out = []
+            out = firecrest.memory.pile()
             met = Set.new()
-            for bytes in before {
-                let of = key_of_row(r.columns, bytes)?
-                if here.contains(of) == (subs[n].meets[i] == .Intersect) { met.insert(move of); out.push(bytes.clone()) }
+            let at = firecrest.memory.reader()
+            while at.move_on(before, db.memory)? {
+                let of = key_of_row(r.columns, at.row(before))?
+                if here.contains(of) == (subs[n].meets[i] == .Intersect) { met.insert(move of); out.push(at.row(before), db.memory)? }
             }
+            before.free(db.memory)
             continue
         }
         while r.next(db, subs, mut memo)? is .Some(found) {
@@ -264,21 +294,32 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
             if once {
                 let key = std.bytes.Bytes.new()
                 for v in found { firecrest.row.push_key(mut key, v) }
+                let size = key.len()
                 if !met.insert(key.into_vec()) { continue }
+                db.memory.add(mut held, SEEN + size)?
             }
-            out.push(firecrest.row.encode(found))
+            out.push(firecrest.row.encode(found).view_of(), db.memory)?
         }
     }
     // Inside a subquery that runs again and again, this does not.
-    if memo.depth > 0 && !inside && e.args.is_empty() { memo.seen[n].rows = .Some(out.clone()) }
+    db.memory.give(held)
+    if memo.depth > 0 && !inside && e.args.is_empty() { memo.seen[n].rows = .Some(move out); return memo.lend(n, db.memory)? }
+    out
+}
+
+/// The rows that are remembered of subquery `n`.
+fn Memo.lend(mut m: Memo, n: u64, a: firecrest.memory.Account) -> firecrest.memory.Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let own = std.mem.replace(mut m.seen[n].rows, .None) ?? firecrest.memory.pile()
+    let out = own.lend(a)?
+    m.seen[n].rows = .Some(move own)
     out
 }
 
 /// The rows of a `WITH` that reads itself: the ones of its first part, and then what the others give for
 /// the last ones, until they give nothing.
-fn read_again(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr, itself: u64, outer: Vec<firecrest.row.Value>, mut plans: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+fn read_again(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr, itself: u64, outer: Vec<firecrest.row.Value>, mut plans: Vec<str>) -> firecrest.memory.Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let .Answer { n, .. } = e.what else { fail firecrest.store.Error.Sql("a table was not prepared") }
-    if memo.seen[n].rows is .Some(rows) { return rows.clone() }
+    if memo.seen[n].rows is .Some(_) { return memo.lend(n, db.memory)? }
     let row = firecrest.cells.new([], [])
     row.outer = outer.clone()
     let values: Vec<firecrest.row.Value> = []
@@ -286,36 +327,45 @@ fn read_again(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: M
     // UNION without ALL leaves out the rows that there were already, and so may end where ALL does not.
     let once = subs[n].all.contains(false)
     let met: Set<Vec<u8>> = Set.new()
-    let out: Vec<Vec<u8>> = []
+    let out = firecrest.memory.pile()
+    let held: u64 = 0
     let times: u64 = 0
     memo.depth += 1
     while true {
-        let found: Vec<Vec<u8>> = []
+        let found = firecrest.memory.pile()
         for i in (if times == 0 { 0u64 } else { 1 })..(if times == 0 { 1 } else { subs[n].parts.len() }) {
-            let r = begin_query(db, subs, mut memo, subs[n].parts[i], values, firecrest.sort.MEMORY)?
+            let r = begin_query(db, subs, mut memo, subs[n].parts[i], values)?
             defer r.close()
             if times < 2 { for line in r.source.plans { plans.push("  $line") } }
             while r.next(db, subs, mut memo)? is .Some(given) {
                 for v in given { if v is .Text(s) { if s.len() > firecrest.row.LONGEST { fail .Sql("a text of ${s.len()} bytes in a subquery of FROM; the limit is ${firecrest.row.LONGEST}") } } }
                 let bytes = firecrest.row.encode(given)
-                if once { if !met.insert(key_of_row(r.columns, bytes)?) { continue } }
-                found.push(move bytes)
+                if once {
+                    let key = key_of_row(r.columns, bytes.view_of())?
+                    let size = key.len()
+                    if !met.insert(move key) { continue }
+                    db.memory.add(mut held, SEEN + size)?
+                }
+                found.push(bytes.view_of(), db.memory)?
             }
         }
-        if found.is_empty() { break }
+        if found.count == 0 { break }
         if times > subs[n].again && subs[n].again > 0 { fail .Sql("a WITH read itself more than ${subs[n].again} times; if it ends, OPTION (MAXRECURSION n) lets it go on, and 0 is without a limit") }
-        for bytes in found { out.push(bytes.clone()) }
-        memo.seen[itself].rows = .Some(move found)
+        let at = firecrest.memory.reader()
+        while at.move_on(found, db.memory)? { out.push(at.row(found), db.memory)? }
+        let last = std.mem.replace(mut memo.seen[itself].rows, .Some(move found))
+        if last is .Some(rows) { let own = rows.clone(); own.free(db.memory) }
         times += 1
     }
     memo.depth -= 1
-    if memo.depth > 0 && e.args.is_empty() { memo.seen[n].rows = .Some(out.clone()) }
+    db.memory.give(held)
+    if memo.depth > 0 && e.args.is_empty() { memo.seen[n].rows = .Some(move out); return memo.lend(n, db.memory)? }
     out
 }
 
-fn key_of_row(columns: Vec<firecrest.sql.Column>, bytes: Vec<u8>) -> Vec<u8> fails { firecrest.store.Error } {
+fn key_of_row(columns: Vec<firecrest.sql.Column>, bytes: [u8]) -> Vec<u8> fails { firecrest.store.Error } {
     let key = std.bytes.Bytes.new()
-    let values = firecrest.row.decode(bytes.view_of(), columns, Vec.filled(columns.len(), true)) catch { _ => fail firecrest.store.Error.Corrupt("a row of a subquery") }
+    let values = firecrest.row.decode(bytes, columns, Vec.filled(columns.len(), true)) catch { _ => fail firecrest.store.Error.Corrupt("a row of a subquery") }
     for v in values { firecrest.row.push_key(mut key, v) }
     key.into_vec()
 }

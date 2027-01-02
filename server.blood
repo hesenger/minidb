@@ -47,6 +47,9 @@ struct Client {
     number: u64
     /// For the procedures that it calls.
     calls: firecrest.tds.Session
+    /// What the statements and the portals take.
+    texts: u64 = 0
+    bound: u64 = 0
 }
 
 fn receive(sock: std.os.Fd, mut c: Client) needs { std.sys.Net } fails { Gone } {
@@ -77,6 +80,17 @@ fn take(sock: std.os.Fd, mut c: Client, n: u64) -> firecrest.wire.Fields needs {
     let f = firecrest.wire.Fields.of(c.input.view_range(0, n))
     c.input.consume(n)
     f
+}
+
+/// Throws away the next `n` bytes that come.
+fn skip(sock: std.os.Fd, mut c: Client, n: u64) needs { std.sys.Net } fails { Gone } {
+    let left = n
+    while left > 0 {
+        if c.input.is_empty() { receive(sock, mut c)? }
+        let some = std.num.min(left, c.input.len())
+        c.input.consume(some)
+        left -= some
+    }
 }
 
 /// Reads up to the end of the startup message and answers the database asked for, `main` unless
@@ -198,6 +212,8 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
     db.locks.stop(db.locks.me, false)
     dbs.stops.runs(c.number, true)
     defer dbs.stops.runs(c.number, false)
+    if p.text.len() >= firecrest.tds.LARGE { db.memory.keep(.Texts, firecrest.sql.weight(p.text))? }
+    defer db.memory.keep(.Texts, 0) catch { _ => {} }
     let now = firecrest.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
     let stmt = firecrest.sql.parse(p.text, p.params, now, dbs.status.seed(), db.numbers.scope)?
     db.now = now
@@ -236,7 +252,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
             let done = save(c, dbs, mut db, stmt)?
             if !done.columns.is_empty() {
                 if described { firecrest.wire.push_columns(mut c.output, done.columns, p.formats) }
-                let _ = send_rows(sock, mut c, db, firecrest.answered(db, done)?, p, described)?
+                let _ = send_rows(sock, mut c, db, firecrest.answered(db, mut done)?, p, described)?
             }
             "${match stmt { .Insert { .. } => "INSERT 0", .Update(_) => "UPDATE", .Merge(_) => "MERGE", _ => "DELETE" }} ${done.count}"
         }
@@ -281,9 +297,16 @@ fn parse(mut c: Client, mut db: firecrest.store.Db, mut f: firecrest.wire.Fields
         columns = firecrest.answer_columns(db, prepared.stmt)?
     }
     if !name.is_empty() && c.statements.contains(name) { fail firecrest.store.Error.Sql("statement $name already exists") }
+    forget_statement(mut c, name)
+    db.memory.keep(.Bound, c.texts + text.len() + c.bound)?
+    c.texts += text.len()
     c.statements.insert(move name, Statement { text: move text, oids: move oids, typed: move typed, columns: move columns })
     firecrest.wire.push_empty(mut c.output, '1')
 }
+
+fn forget_statement(mut c: Client, name: str) { if c.statements.remove(name) is .Some(s) { c.texts -= s.text.len() } }
+
+fn forget_portal(mut c: Client, name: str) { if c.portals.remove(name) is .Some(p) { c.bound -= p.text.len() + firecrest.memory.of_values(p.params) } }
 
 fn formats(mut f: firecrest.wire.Fields) -> Vec<u64> fails { firecrest.wire.Fault } {
     let out: Vec<u64> = []
@@ -295,7 +318,7 @@ fn check_formats(given: Vec<u64>, wanted: u64) fails { firecrest.wire.Fault } {
     if given.len() > 1 && given.len() != wanted { fail .Protocol("$wanted columns or parameters but ${given.len()} formats") }
 }
 
-fn bind(mut c: Client, mut f: firecrest.wire.Fields) fails { firecrest.store.Error, firecrest.wire.Fault } {
+fn bind(mut c: Client, db: firecrest.store.Db, mut f: firecrest.wire.Fields) fails { firecrest.store.Error, firecrest.wire.Fault } {
     let name = f.text()?
     let of = f.text()?
     let s = c.statements.get(of) ?? fail firecrest.store.Error.Sql("no statement $of")
@@ -312,6 +335,10 @@ fn bind(mut c: Client, mut f: firecrest.wire.Fields) fails { firecrest.store.Err
     }
     let wanted = formats(mut f)?
     check_formats(wanted, s.columns.len())?
+    forget_portal(mut c, name)
+    let size = s.text.len() + firecrest.memory.of_values(params)
+    db.memory.keep(.Bound, c.texts + c.bound + size)?
+    c.bound += size
     c.portals.insert(move name, Portal { text: s.text.clone(), params: move params, columns: s.columns.clone(), formats: move wanted })
     firecrest.wire.push_empty(mut c.output, '2')
 }
@@ -341,7 +368,7 @@ fn answer(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firec
             run(sock, mut c, mut db, dbs, place, p, true)?
         }
         'P' => parse(mut c, mut db, mut f)?
-        'B' => bind(mut c, mut f)?
+        'B' => bind(mut c, db, mut f)?
         'D' => describe(mut c, mut f)?
         'E' => {
             let name = f.text()?
@@ -352,7 +379,8 @@ fn answer(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firec
         'C' => {
             let what = f.byte()?
             let name = f.text()?
-            if what == 'P' { let _ = c.portals.remove(name) } else { let _ = c.statements.remove(name) }
+            if what == 'P' { forget_portal(mut c, name) } else { forget_statement(mut c, name) }
+            db.memory.keep(.Bound, c.texts + c.bound) catch { _ => {} }
             firecrest.wire.push_empty(mut c.output, '3')
         }
         _ => fail .Protocol("unknown message $kind")
@@ -368,7 +396,10 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecre
         let kind = head.byte()?
         let size = head.int32()?.to_u64()
         if size < 4 || size > MAX_MESSAGE { fail .Protocol("message of $size bytes") }
-        let body = take(sock, mut c, size - 4)?
+        let fits = size < firecrest.tds.LARGE || (try db.memory.keep(.Message, size * firecrest.tds.READ)).ok() is .Some(_)
+        defer { db.memory.keep(.Message, 0) catch { _ => {} }; firecrest.store.count_less(db) }
+        if !fits { skip(sock, mut c, size - 4)? }
+        let body = if fits { take(sock, mut c, size - 4)? } else { firecrest.wire.Fields.of(c.input.view_range(0, 0)) }
         if kind == 'X' { return }
         if kind == 'S' {
             skipping = false
@@ -379,6 +410,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecre
         if kind == 'H' { reply(sock, mut c, db)?; continue }
         if skipping { continue }
         let failed: Option<(str, str)> = try {
+            if !fits { fail firecrest.store.Error.Numbered { number: 701, code: "53200", msg: "there is no memory for a message of $size bytes; --memory of the server sets it" } }
             answer(sock, mut c, mut db, dbs, place, kind, mut body)?
             .None
         } catch {
@@ -546,7 +578,7 @@ fn listen_too(port: Option<u16>) -> Vec<std.os.Fd> needs { std.sys.Net, std.task
 fn close_all(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } { for l in move listeners { std.sys.Net.close_quiet(move l) } }
 
 /// Serves the databases in `folder` on `127.0.0.1:port` until the process ends. Killing it is
-/// safe: opening a database replays its log. `memory` is for the pages of all of them.
+/// safe: opening a database replays its log. `memory` is for all of it, in bytes.
 /// Clients of SQL Server are served on the port `tds`, if it is given. `environment` is to start again
 /// with.
 pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, firecrest.store.Error } {
@@ -570,7 +602,7 @@ pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, environment:
     let clients = std.sync.Atomic.new(0u64)
     let others_clients = std.sync.Atomic.new(0u64)
     // When it loses the lead it starts again, in the same place.
-    let args: Vec<str> = [folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "${memory / 1_048_576}"]
+    let args: Vec<str> = [folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "--memory", "${memory / 1_048_576}"]
     let tds_port = if others.is_empty() { 0 } else { std.sys.Net.local_port(others[0]) ?? 0 }
     if tds_port > 0 { args.push("--tds"); args.push("$tds_port") }
     cluster.starts_again_with(args, environment)

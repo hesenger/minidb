@@ -4,8 +4,6 @@ namespace firecrest.store
 
 /// The tree that says where the others are: what `firecrest.indexes` describes, and then the root.
 const DIRECTORY: u64 = INDEX + 1
-/// Memory to sort the entries of a new index.
-const BUILDING: u64 = 33_554_432
 
 /// An entry to take out of a tree or to put in.
 struct Entry { root: u64, bytes: Vec<u8> }
@@ -81,7 +79,7 @@ fn build_all(mut db: Db, mut c: firecrest.indexes.Catalog) needs { std.sys.Fs } 
 /// Makes the tree of an index from the rows there are, and answers its root. When `strict`, fails if
 /// a unique one would have a key twice.
 fn build(mut db: Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, strict: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let sorter = firecrest.sort.new(db.path, [], [], [], std.u64.MAX, BUILDING)
+    let sorter = firecrest.sort.new(db.path, [], [], [], std.u64.MAX, db.memory.share())
     defer sorter.close()
     let n = t.first
     while n != 0 {

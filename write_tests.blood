@@ -8,7 +8,7 @@ fn done(mut db: firecrest.store.Db, text: str, params: Vec<firecrest.row.Value> 
         if stmt is .Select(_) { return firecrest.expr_tests.all(db, text, params) }
         let c = firecrest.save(mut db, stmt)?
         if c.columns.is_empty() { return "${c.count}" }
-        let rows = firecrest.answered(db, c)?
+        let rows = firecrest.answered(db, mut c)?
         defer rows.close()
         let out: Vec<str> = []
         while rows.next(db)? is .Some(values) { out.push(std.text.join([firecrest.row.show(v) for v in values], "|")) }
