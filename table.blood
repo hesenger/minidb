@@ -1292,7 +1292,7 @@ fn targets_of(t: firecrest.indexes.Table, columns: Vec<str>) -> Vec<u64> fails {
 fn insert(mut db: firecrest.store.Db, name: str, alias: str, columns: Vec<str>, given: Vec<Vec<firecrest.row.Value>>, source: Option<firecrest.sql.Query>, answer: firecrest.sql.Answer) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, name)?
     let targets = targets_of(t, columns)?
-    let tell = told(t, alias, answer, false, true)?
+    let tell = told(t, alias, answer, false, true, goes_to(db, answer)?)?
     let out = tell.begin()
     // All of it is read before the first row is written, which may be of the same table.
     let rows = if source is .Some(q) { rows_from(db, q, [t.columns[i].clone() for i in targets])? } else { given.clone() }
@@ -1302,7 +1302,7 @@ fn insert(mut db: firecrest.store.Db, name: str, alias: str, columns: Vec<str>, 
     let asked = asked_by(db, t, [i for i in 0..t.columns.len()])?
     let complete: Vec<Vec<firecrest.row.Value>> = []
     for values in rows {
-        if values.len() != targets.len() { fail .Sql("${targets.len()} columns but ${values.len()} values") }
+        if values.len() != targets.len() { fail .Numbered { number: 213, code: "42601", msg: "${targets.len()} columns but ${values.len()} values" } }
         let full: Vec<firecrest.row.Value> = Vec.filled(t.columns.len(), .Null)
         for i in 0..values.len() {
             full[targets[i]] = stored(t.columns[targets[i]], values[i])?
@@ -1320,6 +1320,7 @@ fn insert(mut db: firecrest.store.Db, name: str, alias: str, columns: Vec<str>, 
     add_keys(mut db, t, keys)?
     check_asked(mut db, t, asked)?
     for bytes in move ready { db.tx.add(t.first, move bytes) }
+    keep_answer(mut db, answer, mut out)?
     out
 }
 

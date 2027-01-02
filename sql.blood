@@ -897,7 +897,8 @@ fn Parser.joins(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {
         let source = p.source()?
         if right && source.lateral { fail bad("LATERAL does not go with RIGHT or FULL JOIN") }
         p.expect("on")?
-        let on = p.expr()?
+        // `LATERAL (..) ON true` is how a subquery that has its conditions inside is joined.
+        let on = if p.take("true") { expr(.Compare(.Eq), [expr(.Value(.Int(1)), []), expr(.Value(.Int(1)), [])]) } else { p.expr()? }
         out.push(Join { source: move source, left, on: move on, right })
     }
     out

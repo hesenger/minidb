@@ -262,8 +262,8 @@ fn undone() -> Fault { .Refused { number: UNDONE, msg: "after the error before t
 
 fn outside() -> Fault { .Refused { number: OTHER, msg: "tables, views, indexes, procedures and databases are created and dropped outside a transaction" } }
 
-/// Runs a statement that is not about the program itself.
-fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64)
+/// Runs a statement that is not about the program itself. Answers the values that it gives to variables.
+fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64) -> Vec<(u64, firecrest.row.Value)>
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
     let stmt = match step {
         .Run { stmt } => stmt.clone()
@@ -283,9 +283,10 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
             }
             s.rows = 0
             s.done(token, more, 0, 0)
-            return
+            return []
         }
     }
+    let given: Vec<(u64, firecrest.row.Value)> = []
     if s.failed && !(stmt is .Select(_)) { fail undone() }
     // These take effect at once, so they cannot be undone with the rest.
     if s.open > 0 && firecrest.server.is_lasting(stmt) { fail outside() }
@@ -308,6 +309,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
         .SetIdentityInsert { table, on } => firecrest.give_numbers(mut db, table, on)?
         _ => {
             let done = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; firecrest.touched(0) } else if s.open > 0 { firecrest.changed(mut db, stmt)? } else { let done = firecrest.save(mut db, stmt)?; dbs.tidy()?; done }
+            given = done.given.clone()
             if !done.columns.is_empty() { let _ = send_rows(sock, mut s, db, firecrest.answered(db, done)?)? }
             command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, _ => 0 }
             if command != 0 { count = .Some(done.count) }
@@ -315,6 +317,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
     }
     s.rows = count ?? 0
     s.done(token, more | (if count is .Some(_) && !s.nocount { COUNT } else { 0 }), command, if s.nocount { 0 } else { s.rows })
+    given
 }
 
 /// Sends the rows with their columns, and answers how many there were.

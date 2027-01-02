@@ -6,7 +6,10 @@
 namespace firecrest
 
 /// What a statement that changes rows did: how many, and what it answers of them, if anything.
-pub struct Changed { pub count: u64, pub columns: Vec<firecrest.sql.Column>, pub titles: Vec<str>, rows: Vec<Vec<u8>> }
+pub struct Changed { pub count: u64, pub columns: Vec<firecrest.sql.Column>, pub titles: Vec<str>, rows: Vec<Vec<u8>>
+    /// The variables that it gives a value to, by their numbers.
+    pub given: Vec<(u64, firecrest.row.Value)> = []
+}
 
 pub fn touched(count: u64) -> Changed { Changed { count, columns: [], titles: [], rows: [] } }
 
@@ -21,7 +24,7 @@ pub fn answered(db: firecrest.store.Db, c: Changed) -> Rows needs { std.sys.Fs }
 /// `OUTPUT` has them twice: as they are, and then as they were.
 struct Told { columns: Vec<firecrest.sql.Column>, titles: Vec<str>, row: firecrest.cells.Row, shape: firecrest.plan.Shape, width: u64, twice: bool }
 
-fn told(t: firecrest.indexes.Table, alias: str, a: firecrest.sql.Answer, old: bool, new: bool) -> Told fails { firecrest.store.Error } {
+fn told(t: firecrest.indexes.Table, alias: str, a: firecrest.sql.Answer, old: bool, new: bool, goes: Vec<Option<firecrest.sql.Column>>) -> Told fails { firecrest.store.Error } {
     let scope: Vec<firecrest.filter.Source> = []
     let width = t.columns.len()
     let twice = old && new && !a.returning
@@ -30,12 +33,31 @@ fn told(t: firecrest.indexes.Table, alias: str, a: firecrest.sql.Answer, old: bo
         if old { scope.push(firecrest.filter.Source { alias: "deleted", columns: t.columns.clone(), offset: if new { width } else { 0 } }) }
     }
     let b = firecrest.expr.binder(scope, if a.returning { "RETURNING" } else { "OUTPUT" })
-    let (names, titles, outputs) = firecrest.plan.answers(mut b, a.outputs, scope, [[] for s in scope], [])?
+    let (names, titles, outputs) = firecrest.plan.answers(mut b, a.outputs, scope, [[] for s in scope], goes)?
     let row = firecrest.cells.new([], [])
     for s in scope { for c in s.columns { let _ = row.compute(c.kind) } }
     let shape = firecrest.plan.shape(mut row, outputs)
     let columns = [firecrest.sql.Column { name: names[i].clone(), kind: outputs[i].kind, named: firecrest.expr.name_of(outputs[i]) } for i in 0..names.len()]
     Told { columns: move columns, titles: move titles, row: move row, shape: move shape, width, twice }
+}
+
+/// The columns that take what it answers, when it goes to a table.
+fn goes_to(db: firecrest.store.Db, a: firecrest.sql.Answer) -> Vec<Option<firecrest.sql.Column>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if a.into.is_empty() { return [] }
+    let t = open_writable(db, a.into)?
+    [.Some(t.columns[i].clone()) for i in targets_of(t, a.columns)?]
+}
+
+/// Puts what a statement answers in the table of `OUTPUT .. INTO`.
+fn keep_answer(mut db: firecrest.store.Db, a: firecrest.sql.Answer, mut out: Changed) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if a.into.is_empty() { return }
+    let needed: Vec<bool> = Vec.filled(out.columns.len(), true)
+    let rows: Vec<Vec<firecrest.row.Value>> = []
+    for bytes in out.rows { rows.push(firecrest.row.decode(bytes.view_of(), out.columns, needed) catch { _ => fail firecrest.store.Error.Corrupt("a row of OUTPUT") }) }
+    let _ = insert(mut db, a.into, a.into, a.columns, rows, .None, firecrest.sql.no_answer())?
+    out.columns = []
+    out.titles = []
+    out.rows = []
 }
 
 /// What it answers of a row that is `now`, and was `before` if that is asked too.
@@ -52,10 +74,12 @@ fn Told.begin(t: Told) -> Changed { Changed { count: 0, columns: t.columns.clone
 
 /// What a statement that writes answers of each row, and the types of its parameters.
 fn answer_of(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if stmt is .Insert { answer, .. } { if !answer.into.is_empty() { return [] } }
+    if stmt is .Update(w) | .Delete(w) { if !w.answer.into.is_empty() { return [] } }
     match stmt {
-        .Insert { table, alias, answer, .. } => told(open_table(db, table)?, alias, answer, false, true)?.columns.clone()
-        .Update(w) => told(open_table(db, w.table)?, w.alias, w.answer, true, true)?.columns.clone()
-        .Delete(w) => told(open_table(db, w.table)?, w.alias, w.answer, true, false)?.columns.clone()
+        .Insert { table, alias, answer, .. } => told(open_table(db, table)?, alias, answer, false, true, [])?.columns.clone()
+        .Update(w) => told(open_table(db, w.table)?, w.alias, w.answer, true, true, [])?.columns.clone()
+        .Delete(w) => told(open_table(db, w.table)?, w.alias, w.answer, true, false, [])?.columns.clone()
         _ => []
     }
 }
@@ -64,14 +88,19 @@ fn answer_of(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Vec<firecrest.
 /// columns, and the new values.
 struct Finding { t: firecrest.indexes.Table, plan: firecrest.plan.Plan, subs: Vec<firecrest.plan.Sub>, params: Vec<Option<firecrest.sql.Column>>, targets: Vec<u64>, at: u64 }
 
+fn check_set(e: firecrest.sql.Expr) fails { firecrest.store.Error } {
+    if firecrest.expr.has(e, { w => w is .Total(_) | .Average | .Window { .. } }) { fail .Sql("SET cannot have a total or OVER, except in a subquery") }
+}
+
 fn finding(db: firecrest.store.Db, w: firecrest.sql.Write) -> Finding needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, w.table)?
     let q = w.q.clone()
     q.outputs = []
     let targets: Vec<u64> = []
     let goes: Vec<Option<firecrest.sql.Column>> = []
+    for g in w.gives { if g.1 is .Value(of) { check_set(of)? } }
     for s in w.sets {
-        if firecrest.expr.has(s.value, { e => e is .Total(_) | .Average | .Window { .. } }) { fail .Sql("SET cannot have a total or OVER, except in a subquery") }
+        check_set(s.value)?
         let i = column_index(t, s.column)?
         if targets.contains(i) { fail .Sql("column ${s.column} appears twice") }
         targets.push(i)
@@ -79,6 +108,7 @@ fn finding(db: firecrest.store.Db, w: firecrest.sql.Write) -> Finding needs { st
         q.outputs.push(firecrest.sql.Output { item: s.value.clone(), name: "" })
     }
     check_targets(t, targets, false)?
+    for g in w.gives { if g.1 is .Value(of) { goes.push(.None); q.outputs.push(firecrest.sql.Output { item: of.clone(), name: "" }) } }
     let (p, b) = prepared(db, q, goes)?
     let outputs: Vec<firecrest.sql.Expr> = [firecrest.expr.make(.Place(w.at), [])]
     for i in 0..t.columns.len() { outputs.push(firecrest.expr.column(p.scope[w.at].offset + i, t.columns[i])) }
@@ -184,7 +214,7 @@ fn Finding.claim(f: Finding, mut db: firecrest.store.Db, place: u64, bytes: Vec<
 fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let f = finding(db, w)?
     let t = f.t.clone()
-    let tell = told(t, w.alias, w.answer, true, true)?
+    let tell = told(t, w.alias, w.answer, true, true, goes_to(db, w.answer)?)?
     let out = tell.begin()
     let kinds = columns_of(f.plan).slice(1, f.plan.outputs.len())
     let (places, rows) = f.all(db)?
@@ -214,18 +244,26 @@ fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
         for k in 0..asked.len() { asked[k].add(t, values) }
         db.tx.set(t.first, c.page, c.slot, .Some(encode(values, [k.clone() for k in c.apart if !targets.contains(k.column)])?))
         tell.add(mut out, values, was)?
+        if w.gives.is_empty() { continue }
+        let more = t.columns.len() + f.targets.len()
+        out.given = []
+        for g in w.gives {
+            out.given.push((g.0, match g.1 { .Set(i) => values[f.targets[i]].clone(), .Value(_) => c.values[more].clone() }))
+            if g.1 is .Value(_) { more += 1 }
+        }
     }
     // After all the old ones left.
     add_keys(mut db, t, keys)?
     check_asked(mut db, t, asked)?
     check_gone(mut db, t, referring)?
+    keep_answer(mut db, w.answer, mut out)?
     out
 }
 
 fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let f = finding(db, w)?
     let t = f.t.clone()
-    let tell = told(t, w.alias, w.answer, true, false)?
+    let tell = told(t, w.alias, w.answer, true, false, goes_to(db, w.answer)?)?
     let out = tell.begin()
     let keys = new_keys(t)
     // Only the keys are needed of each row, unless it is answered.
@@ -244,6 +282,7 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
         tell.add(mut out, c.values, [])?
     }
     check_gone(mut db, t, referring)?
+    keep_answer(mut db, w.answer, mut out)?
     out
 }
 
@@ -251,7 +290,7 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
 fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecrest.sql.Column>) -> Vec<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let goes: Vec<Option<firecrest.sql.Column>> = [.Some(c.clone()) for c in columns]
     let (p, b) = prepared(db, q, goes)?
-    if p.outputs.len() != columns.len() { fail .Sql("${columns.len()} columns but ${p.outputs.len()} values") }
+    if p.outputs.len() != columns.len() { fail .Numbered { number: 213, code: "42601", msg: "${columns.len()} columns but ${p.outputs.len()} values" } }
     let memo = memo_for(b.subs)
     let r = begin_query(db, b.subs, mut memo, p, [], firecrest.sort.MEMORY)?
     defer r.close()

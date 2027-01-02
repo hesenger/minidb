@@ -217,7 +217,7 @@ func (r random) body(t string) string {
 	case 0:
 		return "SELECT k AS id, k, MAX(v) AS v, MIN(d) AS d, MAX(s) AS s FROM " + t + " q" + where + " GROUP BY k"
 	case 1:
-		return "SELECT id, k, v, d, s FROM " + t + " q" + where + " UNION " + r.choice("", "ALL ") + "SELECT id, k, v, d, s FROM " + other
+		return "SELECT id, k, v, d, s FROM " + t + " q" + where + r.choice(" UNION ", " UNION ALL ", " EXCEPT ", " INTERSECT ") + "SELECT id, k, v, d, s FROM " + other
 	case 2:
 		return "SELECT DISTINCT k + 1 AS id, k, v, d, s FROM " + t + " q" + where
 	case 3:
@@ -261,6 +261,9 @@ func (r random) condition(tables []string, depth int) string {
 
 // query also says whether the first column defines the order of the rows.
 func (r random) query() (sql string, ordered bool) {
+	if r.chance(0.05) {
+		return r.again(), false
+	}
 	used, sql := []string{"a"}, " FROM "+r.source("a")
 	for _, t := range r.sample([]string{"b", "c"}, r.between(0, 2)) {
 		c := r.choice(columns...)
@@ -276,7 +279,7 @@ func (r random) query() (sql string, ordered bool) {
 			}
 			on = "(" + strings.Join(parts, " OR ") + ")"
 		}
-		sql += " " + r.choice("JOIN", "LEFT JOIN") + " " + r.source(t) + " ON " + on
+		sql += " " + r.choice("JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN") + " " + r.source(t) + " ON " + on
 		used = append(used, t)
 		if r.chance(0.3) {
 			sql += " AND " + r.condition(used, 1)
@@ -299,7 +302,7 @@ func (r random) query() (sql string, ordered bool) {
 			return "SELECT COUNT(*)" + sql, false
 		}
 		t := r.choice(used...)
-		totals := fmt.Sprintf("COUNT(*), SUM(%s.v), MIN(%s.d), MAX(%s.s), COUNT(%s.k), SUM(%s)", t, t, t, t, r.whole(used, 0))
+		totals := fmt.Sprintf("COUNT(*), SUM(%s.v), MIN(%s.d), MAX(%s.s), COUNT(%s.k), SUM(%s), COUNT(DISTINCT %s.%s)", t, t, t, t, r.whole(used, 0), t, r.choice(columns...))
 		if group == "" {
 			return "SELECT " + totals + sql, false
 		}
@@ -345,6 +348,14 @@ func (r random) query() (sql string, ordered bool) {
 		return "SELECT " + strings.Join(by, ", ") + sql + " ORDER BY " + by[0] + r.choice("", " DESC") + ", " + strings.Join(by, r.choice("", " DESC")+", ") + r.choice("", " DESC") + " LIMIT " + strconv.Itoa(r.between(0, 5)) + r.choice("", " OFFSET "+strconv.Itoa(r.between(0, 5))), true
 	}
 	return "SELECT " + strings.Join(refs, ", ") + sql, false
+}
+
+// again is a query that reads its own rows, for some steps.
+func (r random) again() string {
+	c, d := r.choice("id", "k"), r.choice("id", "k")
+	first := "SELECT id, k, s, 1 AS n FROM a WHERE " + r.condition([]string{"a"}, 1)
+	next := fmt.Sprintf("SELECT t.id, t.k, t.s, w.n + 1 FROM w %s %s t ON t.%s = w.%s WHERE w.n < %d", r.choice("JOIN", "LEFT JOIN"), r.choice("a", "b", "c"), c, d, r.between(1, 3))
+	return "WITH RECURSIVE w (id, k, s, n) AS (" + first + " UNION ALL " + next + ") " + r.choice("SELECT id, k, s, n FROM w", "SELECT n, COUNT(*), COUNT(DISTINCT s) FROM w GROUP BY n", "SELECT w.n, b.v FROM w JOIN b ON b.id = w.k")
 }
 
 // window asks for values over several rows. The order of a number has every table's id, because equal

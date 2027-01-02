@@ -65,3 +65,23 @@ func TestCounter(t *testing.T) {
 	do(t, a, "COMMIT", "COMMIT")
 	none("DELETE 0")
 }
+
+// What a statement answers can go to a table, and what it gives a row to a variable.
+func TestWriteInto(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE counter (name VARCHAR(20) PRIMARY KEY, n INT)")
+	next := `DECLARE @r TABLE (n BIGINT);
+		UPDATE counter WITH (ROWLOCK, HOLDLOCK) SET n = n + 1 OUTPUT inserted.n INTO @r WHERE name = @p1;
+		IF @@ROWCOUNT = 0 INSERT INTO counter (name, n) OUTPUT inserted.n INTO @r VALUES (@p1, 1);
+		SELECT n FROM @r`
+	tdsIs(t, ask(t, db, next, "item"), "1")
+	tdsIs(t, ask(t, db, next, "item"), "2")
+	tdsIs(t, ask(t, db, "DECLARE @v BIGINT, @was INT; UPDATE counter SET @v = n = n + 1, @was = n WHERE name = 'item'; SELECT @v, @was, @@ROWCOUNT"), "3|2|1")
+	tdsIs(t, ask(t, db, "DECLARE @v INT = 7; UPDATE counter SET @v = n + 1 WHERE name = 'none'; SELECT @v"), "7")
+	// The columns in another order, and a table that stays, with the key of the row.
+	tdsDo(t, db, "CREATE TABLE gone (n INT, name VARCHAR(20), id INT)")
+	tdsIs(t, ask(t, db, "DELETE FROM counter OUTPUT deleted.name, deleted.n INTO gone (name, n) WHERE n = 3; SELECT @@ROWCOUNT; SELECT n, name, id FROM gone"), "1\n--\n3|item|<nil>")
+	tdsIs(t, ask(t, db, "CREATE TABLE #made (n INT); INSERT INTO counter OUTPUT inserted.n INTO #made SELECT 'a', 1 UNION ALL SELECT 'b', 2; SELECT SUM(n) FROM #made"), "3")
+	tdsRefused(t, db, 213, "DECLARE @r TABLE (n INT); DELETE FROM counter OUTPUT deleted.n, deleted.name INTO @r")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM counter"), "2")
+}

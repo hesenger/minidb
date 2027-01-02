@@ -101,10 +101,8 @@ func TestExpressions(t *testing.T) {
 func TestQueryNotSupported(t *testing.T) {
 	c := shop(t)
 	for q, want := range map[string]string{
-		"SELECT id FROM sale EXCEPT SELECT id FROM customer":      "EXCEPT is not supported",
-		"SELECT id FROM customer c OUTER APPLY (SELECT 1 AS a) t": "OUTER APPLY is not supported",
-		"SELECT COUNT(DISTINCT customer) FROM sale":               "count with DISTINCT is not supported",
-		"SELECT FORMAT(at, 'ddd') FROM sale":                      "FORMAT does not support the pattern ddd",
+		"SELECT SQRT(units) FROM sale":       "SQRT is not supported",
+		"SELECT FORMAT(at, 'ddd') FROM sale": "FORMAT does not support the pattern ddd",
 	} {
 		if _, err := c.Prepare(ctx, "", q); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, and not %q", q, err, want)
@@ -224,4 +222,28 @@ func TestQueryParameterTypes(t *testing.T) {
 	if r.Err != nil || r.FieldDescriptions[0].DataTypeOID != 1082 || string(r.Rows[0][0]) != "2026-03-10" {
 		t.Errorf("%v %v", r, r.Err)
 	}
+}
+
+// Both protocols, and a statement that is prepared once and runs again with other values.
+func TestQueryJoinsAndRows(t *testing.T) {
+	s, tds := freshTDS(t)
+	c := s.on(t, "x")
+	answer(t, c, "CREATE TABLE shop (id INT PRIMARY KEY, name VARCHAR(20), above INT)")
+	answer(t, c, "INSERT INTO shop VALUES (1, 'all', NULL), (2, 'north', 1), (3, 'south', 1), (4, 'pier', 2)")
+	answer(t, c, "CREATE TABLE sale (id INT PRIMARY KEY, shop INT, amount DECIMAL(9, 2))")
+	answer(t, c, "INSERT INTO sale VALUES (1, 2, 5), (2, 2, 7), (3, 4, 1.5), (4, 9, 2)")
+	for _, last := range []string{
+		"SELECT s.name, l.id, l.amount FROM shop s OUTER APPLY (SELECT TOP 1 id, amount FROM sale WHERE shop = s.id ORDER BY id DESC) l WHERE s.id > @p1 ORDER BY s.id",
+		"SELECT s.name, l.id, l.amount FROM shop s LEFT JOIN LATERAL (SELECT id, amount FROM sale WHERE shop = s.id ORDER BY id DESC LIMIT 1) l ON true WHERE s.id > @p1 ORDER BY s.id",
+	} {
+		tdsIs(t, ask(t, tds, last, 1), "north|2|7.00\nsouth|<nil>|<nil>\npier|3|1.50")
+		tdsIs(t, ask(t, tds, last, 3), "pier|3|1.50")
+	}
+	const below = "WITH RECURSIVE w (id, path) AS (SELECT id, CAST(name AS VARCHAR(200)) FROM shop WHERE id = $1 UNION ALL SELECT s.id, CAST(w.path + '/' + s.name AS VARCHAR(200)) FROM shop s JOIN w ON s.above = w.id) SELECT path FROM w ORDER BY path"
+	expect(t, c, "all;all/north;all/north/pier;all/south", below, 1)
+	expect(t, c, "north;north/pier", below, 2)
+	expect(t, c, "<nil>|4;south|<nil>;all|<nil>", "SELECT s.name, l.id FROM shop s FULL JOIN sale l ON l.shop = s.id WHERE s.id IS NULL OR l.id IS NULL ORDER BY l.id DESC, s.id DESC")
+	tdsIs(t, ask(t, tds, "SELECT shop, SUM(amount), GROUPING(shop) FROM sale GROUP BY ROLLUP (shop) ORDER BY GROUPING(shop), shop"), "2|12.00|0\n4|1.50|0\n9|2.00|0\n<nil>|15.50|1")
+	tdsIs(t, ask(t, tds, "SELECT shop FROM sale EXCEPT SELECT id FROM shop; SELECT COUNT(DISTINCT shop), STRING_AGG(CAST(id AS VARCHAR(10)), ',') WITHIN GROUP (ORDER BY id DESC) FROM sale"), "9\n--\n3|4,3,2,1")
+	tdsIs(t, ask(t, tds, "SELECT STUFF((SELECT ', ' + name FROM shop WHERE above = 1 ORDER BY name FOR XML PATH('')), 1, 2, '')"), "north, south")
 }
