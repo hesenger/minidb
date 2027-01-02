@@ -212,6 +212,7 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
     db.locks.release_named()
     db.tx.end_temps(0)
     s.prepared = Map.new()
+    db.numbers = firecrest.store.Numbers { last: .None, scope: .None, given: 0 }
     // As SQL Server, which waits for as long as the client does.
     db.locks.timeout = 0
 }
@@ -304,6 +305,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
         }
         .CreateDatabase { name, from } => dbs.create(place, mut db, name, from)?
         .DropDatabase(name) => dbs.drop(place, mut db, name)?
+        .SetIdentityInsert { table, on } => firecrest.give_numbers(mut db, table, on)?
         _ => {
             let done = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; firecrest.touched(0) } else if s.open > 0 { firecrest.changed(mut db, stmt)? } else { let done = firecrest.save(mut db, stmt)?; dbs.tidy()?; done }
             if !done.columns.is_empty() { let _ = send_rows(sock, mut s, db, firecrest.answered(db, done)?)? }

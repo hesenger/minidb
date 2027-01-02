@@ -1,0 +1,268 @@
+/// What a table asks of its rows: what goes after the type of a column, and the constraints. The catalog
+/// keeps it in the text of the table, in the same words.
+namespace firecrest.sql
+
+/// `DEFAULT`: what a column gets when the `INSERT` does not name it. `text` is an expression.
+@derive(Eq)
+pub struct Preset { pub name: str, pub text: str }
+
+/// `IDENTITY(from, by)`. With `open`, an `INSERT` may also give the number itself.
+@derive(Copy, Eq)
+pub struct Counter { pub from: i64, pub by: i64, pub open: bool }
+
+@derive(Eq)
+pub enum Rule {
+    /// How the primary key is called, when it was said.
+    Key { name: str }
+    /// A condition that no row may make false.
+    Check { name: str, text: str }
+    /// Each row has one in `table` with these values in the columns `to`, unless one of them is `NULL`. Without
+    /// `to` they are the ones of its primary key.
+    Reference { name: str, columns: Vec<str>, table: str, to: Vec<str> }
+}
+
+/// What the parentheses of a `CREATE TABLE` say. The `UNIQUE` ones are indexes, whose `table` is empty.
+pub struct Design { pub columns: Vec<Column>, pub rules: Vec<Rule>, pub uniques: Vec<IndexOf> }
+
+pub fn Rule.name(r: Rule) -> str { match r { .Key(name) => name.clone(), .Check { name, .. } => name.clone(), .Reference { name, .. } => name.clone() } }
+
+fn Parser.design(mut p: Parser) -> Design fails { firecrest.store.Error } {
+    let out = Design { columns: [], rules: [], uniques: [] }
+    while true {
+        if !p.constraint(mut out)? { p.column(mut out)? }
+        if !p.take(",") { break }
+        // SQL Server lets the last one have a comma after it.
+        if p.peek() == .Symbol(")") { break }
+    }
+    out
+}
+
+/// Consumes two words when both come next.
+fn Parser.pair(mut p: Parser, first: str, second: str) -> bool {
+    let start = p.at
+    if p.at + 1 < p.tokens.len() && p.take(first) && p.take(second) { return true }
+    p.at = start
+    false
+}
+
+/// A constraint that is not of one column: `[CONSTRAINT name] PRIMARY KEY (a, b)`, `UNIQUE (a)`, `CHECK (..)` or
+/// `FOREIGN KEY (a) REFERENCES b (c)`.
+fn Parser.constraint(mut p: Parser, mut out: Design) -> bool fails { firecrest.store.Error } {
+    // A column can also have one of these names.
+    let start = p.at
+    let name = ""
+    if p.take("constraint") { if p.peek() is .Word(_) | .Name(_) { name = p.name()? } }
+    if p.pair("primary", "key") { p.key_list(mut out, name)?; return true }
+    if p.pair("foreign", "key") {
+        p.expect("(")?
+        let columns = p.names()?
+        p.expect(")")?
+        p.expect("references")?
+        p.reference(mut out, name, move columns)?
+        return true
+    }
+    if p.pair("check", "(") { p.at -= 1; p.check(mut out, name)?; return true }
+    for next in ["(", "clustered", "nonclustered"] {
+        if !p.pair("unique", next) { continue }
+        if next != "(" { p.expect("(")? }
+        let columns = p.key_columns()?
+        p.expect(")")?
+        p.storage_options()?
+        out.uniques.push(IndexOf { name: move name, table: "", columns: move columns, unique: true, included: [] })
+        return true
+    }
+    p.at = start
+    false
+}
+
+fn Parser.key_list(mut p: Parser, mut out: Design, name: str) fails { firecrest.store.Error } {
+    let _ = p.take("clustered") || p.take("nonclustered")
+    p.expect("(")?
+    if !key_of(out.columns).is_empty() { fail bad("there are two primary keys") }
+    let names = p.key_columns()?
+    p.expect(")")?
+    p.storage_options()?
+    for i in 0..names.len() {
+        let at = out.columns.find_index { c => c.name == names[i].0 } ?? fail bad("no column ${names[i].0} before the primary key")
+        out.columns[at].key = i + 1
+    }
+    if !name.is_empty() { out.rules.push(.Key(name.clone())) }
+}
+
+fn Parser.check(mut p: Parser, mut out: Design, name: str) fails { firecrest.store.Error } { out.rules.push(.Check { name: name.clone(), text: p.kept_expression()? }) }
+
+/// What follows `REFERENCES`.
+fn Parser.reference(mut p: Parser, mut out: Design, name: str, move columns: Vec<str>) fails { firecrest.store.Error } {
+    // The catalog has all of its name as one.
+    let table = if p.stored { p.name()? } else { p.table()? }
+    let to: Vec<str> = []
+    if p.take("(") { to = p.names()?; p.expect(")")? }
+    if !to.is_empty() && to.len() != columns.len() { fail bad("${columns.len()} columns refer to ${to.len()}") }
+    while p.take("on") {
+        let what = if p.take("delete") { "DELETE" } else { p.expect("update")?; "UPDATE" }
+        if p.take("cascade") || p.take("set") { fail bad("ON $what only has NO ACTION: what refers to a row is not changed with it") }
+        if !p.take("restrict") { p.expect("no")?; p.expect("action")? }
+    }
+    out.rules.push(.Reference { name: name.clone(), columns: move columns, table: move table, to: move to })
+}
+
+/// `name TYPE ..`, or `name AS (..)`, and the rules that go with it.
+fn Parser.column(mut p: Parser, mut out: Design) fails { firecrest.store.Error } {
+    let name = p.name()?
+    for c in out.columns { if c.name == name { fail bad("column $name appears twice") } }
+    let c = Column { name: move name, kind: .Int }
+    if !p.take("as") {
+        // The type of a name in SQL Server, which is never null.
+        if p.peek() is .Word(s) { c.required = std.text.eq_ignore_ascii_case(s, "sysname") }
+        // As Postgres calls an integer that counts by itself.
+        let counts: Option<Alias> = if p.take("serial") { .Some(.Int) } else if p.take("bigserial") { .Some(.BigInt) } else { .None }
+        let (kind, named): (Type, Alias) = if counts is .Some(n) { (.Int, n) } else { p.named_type(p.stored, false)? }
+        if counts is .Some(_) { c.counter = .Some(Counter { from: 1, by: 1, open: true }) }
+        c.kind = kind
+        c.named = named
+        if p.take("as") { c.worked = p.kept_expression()? }
+    } else { c.worked = p.kept_expression()? }
+    while p.column_rule(mut c, mut out)? {}
+    out.columns.push(move c)
+}
+
+/// One of the things that can follow the type of a column, in any order.
+fn Parser.column_rule(mut p: Parser, mut c: Column, mut out: Design) -> bool fails { firecrest.store.Error } {
+    let name = if p.take("constraint") { p.name()? } else { "" }
+    if p.take("default") {
+        if c.preset is .Some(_) { fail bad("column ${c.name} has two defaults") }
+        c.preset = .Some(Preset { name: move name, text: p.kept_expression()? })
+        return true
+    }
+    if p.take("primary") {
+        p.expect("key")?
+        let _ = p.take("clustered") || p.take("nonclustered")
+        if !key_of(out.columns).is_empty() || c.key > 0 { fail bad("there are two primary keys; one of several columns is PRIMARY KEY (a, b)") }
+        c.key = 1
+        if !name.is_empty() { out.rules.push(.Key(move name)) }
+        p.storage_options()?
+        return true
+    }
+    if p.take("unique") {
+        let _ = p.take("clustered") || p.take("nonclustered")
+        out.uniques.push(IndexOf { name: move name, table: "", columns: [(c.name.clone(), false)], unique: true, included: [] })
+        p.storage_options()?
+        return true
+    }
+    if p.take("check") { p.check(mut out, name)?; return true }
+    let foreign = p.take("foreign")
+    if foreign { p.expect("key")? }
+    if p.take("references") { p.reference(mut out, name, [c.name.clone()])?; return true }
+    if p.take("not") { p.expect("null")?; c.required = true; return true }
+    if !name.is_empty() || foreign { fail p.fail_at("DEFAULT, PRIMARY KEY, UNIQUE, CHECK or REFERENCES") }
+    if p.take("null") { c.required = false; return true }
+    if p.take("identity") {
+        c.counter = .Some(Counter { from: 1, by: 1, open: false })
+        if p.take("(") {
+            let from = p.number()?
+            p.expect(",")?
+            c.counter = .Some(Counter { from, by: p.number()?, open: false })
+            p.expect(")")?
+        }
+        return true
+    }
+    // As Postgres says them: GENERATED ALWAYS AS IDENTITY, and GENERATED ALWAYS AS (..) STORED.
+    if p.take("generated") {
+        let open = !p.take("always")
+        if open { p.expect("by")?; p.expect("default")? }
+        p.expect("as")?
+        if p.take("identity") {
+            let n = Counter { from: 1, by: 1, open }
+            if p.take("(") {
+                while !p.take(")") {
+                    if p.take("start") { let _ = p.take("with"); n.from = p.number()? } else if p.take("increment") { let _ = p.take("by"); n.by = p.number()? } else { fail p.fail_at("START WITH or INCREMENT BY") }
+                }
+            }
+            c.counter = .Some(n)
+        } else { c.worked = p.kept_expression()?; p.expect("stored")? }
+        return true
+    }
+    // What is worked out is always kept in the row.
+    if !c.worked.is_empty() && p.take("persisted") { return true }
+    false
+}
+
+/// What follows `SET IDENTITY_INSERT`.
+fn Parser.identity_insert(mut p: Parser) -> Stmt fails { firecrest.store.Error } { .SetIdentityInsert { table: p.table()?, on: p.on()? } }
+
+/// `SCOPE_IDENTITY()`, which SQL Server says is a `NUMERIC(38,0)`.
+fn Parser.last_number(p: Parser) -> Expr {
+    Expr { what: .Convert { to: .Digits(38) }, args: [expr(.Value(if p.last is .Some(n) { .Int(n) } else { .Null }), [])], kind: .Decimal { precision: firecrest.row.MAX_DIGITS, scale: 0 }, named: .Digits(38) }
+}
+
+/// An expression, as the text that the catalog has of it.
+fn Parser.kept_expression(mut p: Parser) -> str fails { firecrest.store.Error } {
+    let start = p.at
+    // Not a condition unless it is between parentheses: what follows can be `NOT NULL`.
+    // In the catalog it always is, and was understood when it was written.
+    if p.stored { p.at = p.closes(start) + 1 } else { let _ = p.sum()? }
+    let words: Vec<str> = []
+    for t in p.tokens.slice(start, p.at) {
+        words.push(match t {
+            .Param(_) => fail bad("a table cannot keep a parameter")
+            .Symbol(s) => if s == "?" { fail bad("a table cannot keep a parameter") } else { s.clone() }
+            .Text(s) => "'${s.replace("'", "''")}'"
+            other => other.show()
+        })
+    }
+    let text = std.text.join(words, " ")
+    // Between one pair of parentheses, however many it had.
+    if p.tokens[start] == .Symbol("(") && p.closes(start) == p.at - 1 { text } else { "( $text )" }
+}
+
+/// Where the parenthesis that opens at `start` is closed.
+fn Parser.closes(p: Parser, start: u64) -> u64 {
+    let open: u64 = 0
+    for i in start..p.tokens.len() {
+        if p.tokens[i] == .Symbol("(") { open += 1 } else if p.tokens[i] == .Symbol(")") { open -= 1; if open == 0 { return i } }
+    }
+    p.tokens.len() - 1
+}
+
+/// The expression of a default or of a constraint, for a statement that began at `now`.
+pub fn parse_kept(text: str, now: i64, seed: Vec<u8>) -> Expr fails { firecrest.store.Error } {
+    let p = Parser.new(text, [], false, now, .None, seed)?
+    for t in p.tokens { if t is .Word(s) { if std.text.eq_ignore_ascii_case(s, "select") { fail bad("a subquery cannot be in a default or a constraint") } } }
+    let e = p.expr()?
+    if p.peek() != .End { fail p.fail_at("the end of the expression") }
+    e
+}
+
+/// A table as the catalog stores it: `id INTEGER PRIMARY KEY, name TEXT NOT NULL`.
+pub fn show_table(columns: Vec<Column>, rules: Vec<Rule>) -> str {
+    let parts: Vec<str> = []
+    let key = key_of(columns)
+    let named = (rules.find_index { r => r is .Key(_) }) is .Some(_)
+    for c in columns {
+        let text = "${show_name(c.name)} ${show_named(c.kind, c.named)}"
+        if !c.worked.is_empty() { text.push(" AS ${c.worked}") }
+        if c.key == 1 && key.len() == 1 && !named { text.push(" PRIMARY KEY") }
+        if c.counter is .Some(n) { text.push(if n.open { " GENERATED BY DEFAULT AS IDENTITY (START WITH ${n.from} INCREMENT BY ${n.by})" } else { " IDENTITY(${n.from}, ${n.by})" }) }
+        if c.required { text.push(" NOT NULL") }
+        if c.preset is .Some(d) { text.push(" CONSTRAINT ${show_name(d.name)} DEFAULT ${d.text}") }
+        parts.push(move text)
+    }
+    let list = std.text.join([show_name(columns[i].name) for i in key], ", ")
+    if key.len() > 1 && !named { parts.push("PRIMARY KEY ($list)") }
+    for r in rules {
+        parts.push("CONSTRAINT ${show_name(r.name())} ${match r {
+            .Key(_) => "PRIMARY KEY ($list)"
+            .Check { text, .. } => "CHECK $text"
+            .Reference { columns, table, to, .. } => "FOREIGN KEY (${show_names(columns)}) REFERENCES ${show_name(table)} (${show_names(to)})"
+        }}")
+    }
+    std.text.join(parts, ", ")
+}
+
+fn show_names(names: Vec<str>) -> str { std.text.join([show_name(n) for n in names], ", ") }
+
+pub fn parse_table(text: str) -> Design fails { firecrest.store.Error } {
+    let p = Parser.new(text, [], false)?
+    p.stored = true
+    p.design()?
+}

@@ -1,0 +1,187 @@
+/// Makes a row as its table asks: what the statement did not give, and then what has to be true of it.
+namespace firecrest
+
+/// The rules of a table, ready for the rows of one statement.
+struct Rules {
+    /// The expressions of the columns that have them, by column.
+    presets: Vec<(u64, firecrest.sql.Expr)>
+    worked: Vec<(u64, firecrest.sql.Expr)>
+    /// The names of the checks, and what is true of a row that one of them refuses.
+    checks: Vec<(str, firecrest.sql.Expr)>
+    /// The column with `IDENTITY`.
+    counted: Option<u64>
+    /// The row that is being looked at.
+    row: firecrest.cells.Row
+}
+
+fn rules_of(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Rules fails { firecrest.store.Error } {
+    let out = Rules { presets: [], worked: [], checks: [], counted: t.columns.find_index { c => c.counter is .Some(_) }, row: firecrest.cells.new([], []) }
+    for c in t.columns { let _ = out.row.compute(c.kind) }
+    for i in 0..t.columns.len() {
+        if t.columns[i].preset is .Some(d) { out.presets.push((i, kept_value(db, [], d.text)?)) }
+        if !t.columns[i].worked.is_empty() { out.worked.push((i, kept_value(db, scope_of(t), t.columns[i].worked)?)) }
+    }
+    for r in t.rules { if r is .Check { name, text } { out.checks.push((name.clone(), refusal(db, t, text)?)) } }
+    out
+}
+
+/// An expression of the catalog over the columns of `scope`.
+fn kept_value(db: firecrest.store.Db, scope: Vec<firecrest.filter.Source>, text: str) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let b = firecrest.expr.binder(scope, if scope.is_empty() { "DEFAULT" } else { "a computed column" })
+    b.value(firecrest.sql.parse_kept(text, db.now, db.status.seed())?)?
+}
+
+/// What is true of the rows that a check refuses. One that it can say nothing of, for a `NULL`, passes.
+fn refusal(db: firecrest.store.Db, t: firecrest.indexes.Table, text: str) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let b = firecrest.expr.binder(scope_of(t), "CHECK")
+    b.condition(firecrest.sql.expr(.Not, [firecrest.sql.parse_kept(text, db.now, db.status.seed())?]))?
+}
+
+/// The columns that an `INSERT` without a list gives values to.
+fn given_columns(t: firecrest.indexes.Table) -> Vec<u64> { [i for i in 0..t.columns.len() if t.columns[i].counter is .None && t.columns[i].worked.is_empty()] }
+
+/// Refuses a statement that gives a value to a column that makes its own.
+fn check_targets(t: firecrest.indexes.Table, targets: Vec<u64>, inserting: bool) fails { firecrest.store.Error } {
+    for i in targets {
+        let c = t.columns[i].clone()
+        if !c.worked.is_empty() { fail .Numbered { number: 271, code: "428C9", msg: "column ${c.name} of ${t.name} is worked out from others and cannot be changed" } }
+        if c.counter is .Some(_) && !inserting { fail .Numbered { number: 8102, code: "428C9", msg: "column ${c.name} of ${t.name} is an IDENTITY and cannot be updated" } }
+    }
+}
+
+/// Gives every new row what the statement did not say. `targets` are the columns that it says.
+fn Rules.complete(mut r: Rules, mut db: firecrest.store.Db, t: firecrest.indexes.Table, targets: Vec<u64>, mut rows: Vec<Vec<firecrest.row.Value>>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if r.counted is .Some(i) { if t.columns[i].counter is .Some(n) { number(mut db, t, i, n, targets.contains(i), mut rows)? } }
+    for k in 0..rows.len() {
+        for d in r.presets { if !targets.contains(d.0) { rows[k][d.0] = stored(t.columns[d.0], firecrest.expr.value(d.1, r.row)?)? } }
+        r.work_out(t, mut rows[k])?
+    }
+}
+
+/// Gives their value to the columns that are worked out from others.
+fn Rules.work_out(mut r: Rules, t: firecrest.indexes.Table, mut values: Vec<firecrest.row.Value>) fails { firecrest.store.Error } {
+    if r.worked.is_empty() { return }
+    r.look_at(values)
+    for w in r.worked { values[w.0] = stored(t.columns[w.0], firecrest.expr.value(w.1, r.row)?)? }
+}
+
+fn Rules.look_at(mut r: Rules, values: Vec<firecrest.row.Value>) { for i in 0..values.len() { r.row.set(i, values[i].clone()) } }
+
+/// Fails when a row, which is complete, breaks a rule that needs no other row.
+fn Rules.check(mut r: Rules, t: firecrest.indexes.Table, values: Vec<firecrest.row.Value>) fails { firecrest.store.Error } {
+    for i in 0..values.len() {
+        if t.columns[i].required && values[i] is .Null { fail firecrest.store.needs_value("column ${t.columns[i].name} of ${t.name} cannot be null") }
+    }
+    if r.checks.is_empty() { return }
+    r.look_at(values)
+    for c in r.checks {
+        if firecrest.expr.truth(c.1, r.row)? == .Some(true) { fail firecrest.store.conflict("the CHECK constraint ${c.0} of ${t.name} does not allow this row", "23514") }
+    }
+}
+
+/// Gives a number to each row, or takes note of the ones that the statement gives.
+fn number(mut db: firecrest.store.Db, t: firecrest.indexes.Table, column: u64, n: firecrest.sql.Counter, given: bool, mut rows: Vec<Vec<firecrest.row.Value>>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if rows.is_empty() { return }
+    let c = t.columns[column].clone()
+    let asked = db.numbers.given == t.first
+    if !given && asked { fail .Numbered { number: 545, code: "428C9", msg: "with IDENTITY_INSERT ON an INSERT gives the value of ${c.name}" } }
+    if given && !asked && !n.open { fail .Numbered { number: 544, code: "428C9", msg: "${c.name} of ${t.name} is an IDENTITY: it gets its value by itself unless IDENTITY_INSERT is ON" } }
+    if rows.is_empty() { return }
+    if given {
+        let furthest = firecrest.row.Value.Null
+        for row in rows {
+            let v = row[column].clone()
+            if v is .Null { fail firecrest.store.needs_value("column ${c.name} of ${t.name} cannot be null") }
+            if furthest is .Null || firecrest.row.compare(v, furthest) == (if n.by > 0 { .Some(Ordering.Greater) } else { .Some(Ordering.Less) }) { furthest = move v }
+        }
+        firecrest.store.pass_number(mut db, t.first, n, whole(furthest))?
+        db.numbers.last = .Some(whole(rows[rows.len() - 1][column]))
+        db.numbers.scope = db.numbers.last
+        return
+    }
+    let first = firecrest.store.take_numbers(mut db, t.first, n, rows.len())?
+    for i in 0..rows.len() { rows[i][column] = stored(c, .Int(first + i.to_i64() * n.by))? }
+    db.numbers.last = .Some(first + (rows.len() - 1).to_i64() * n.by)
+    db.numbers.scope = db.numbers.last
+}
+
+fn whole(v: firecrest.row.Value) -> i64 { match v { .Int(n) => n, .Decimal { units, scale } => units / firecrest.row.power(scale), _ => 0 } }
+
+/// `SET IDENTITY_INSERT table ON`, until it is `OFF`: this connection gives the numbers of that table itself.
+pub fn give_numbers(mut db: firecrest.store.Db, table: str, on: bool) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let t = open_writable(db, table)?
+    if (t.columns.find_index { c => c.counter is .Some(_) }) is .None { fail .Numbered { number: 8106, code: "42809", msg: "$table has no IDENTITY" } }
+    if on && db.numbers.given != 0 && db.numbers.given != t.first { fail .Numbered { number: 8107, code: "55000", msg: "IDENTITY_INSERT is ON for another table" } }
+    if on { db.numbers.given = t.first } else if db.numbers.given == t.first { db.numbers.given = 0 }
+}
+
+/// What a new table is, with a name for each rule and a type for what is worked out.
+fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -> firecrest.sql.Design fails { firecrest.store.Error } {
+    let d = design.clone()
+    let t = firecrest.indexes.Table { name: name.clone(), columns: d.columns.clone(), first: 0, since: 0, indexes: [] }
+    // Names of its own have no schema.
+    let (_, called) = firecrest.sql.split_key(name)
+    let used: Vec<str> = [r.name() for r in d.rules]
+    for x in d.uniques { used.push(x.name.clone()) }
+    for c in d.columns { if c.preset is .Some(p) { used.push(p.name.clone()) } }
+    for i in 0..used.len() { if !used[i].is_empty() && used.slice(0, i).contains(used[i]) { fail firecrest.store.exists("there are two constraints with the name ${used[i]}") } }
+    let counted: u64 = 0
+    for i in 0..d.columns.len() {
+        let c = d.columns[i].clone()
+        if !c.worked.is_empty() {
+            if c.preset is .Some(_) || c.counter is .Some(_) { fail .Sql("${c.name} is worked out from others, so it has no default nor IDENTITY") }
+            // One is not made from another, whose turn could come later.
+            let others = t.clone()
+            others.columns = [if o.worked.is_empty() { o.clone() } else { firecrest.sql.Column { name: "", kind: .Int } } for o in t.columns]
+            let e = kept_value(db, scope_of(others), c.worked)?
+            if firecrest.expr.has(e, { w => w is .Call(.NewId) }) || changes_with_time(c.worked)? { fail .Sql("${c.name} is kept in the row, so it cannot come from what changes, such as the time") }
+            // Without a type of its own.
+            if c.kind is .Int && c.named is .Plain {
+                d.columns[i].kind = e.kind
+                d.columns[i].named = firecrest.expr.name_of(e)
+            }
+        }
+        if c.counter is .Some(n) {
+            counted += 1
+            if counted > 1 { fail .Sql("a table has one IDENTITY at most") }
+            let fits = match c.kind { .Int => !(c.named is .Bit), .Decimal { scale, .. } => scale == 0, _ => false }
+            if !fits || n.by == 0 { fail .Sql("IDENTITY goes in a column of integers, and its step is not 0") }
+            if c.preset is .Some(_) { fail .Sql("${c.name} is an IDENTITY, so it has no default") }
+            d.columns[i].required = true
+        }
+        if c.preset is .Some(p) {
+            if p.name.is_empty() { d.columns[i].preset = .Some(firecrest.sql.Preset { name: fresh_name(mut used, "df_${called}_${c.name}"), text: p.text.clone() }) }
+            // What can never be stored is noticed now.
+            let _ = stored(c, firecrest.expr.value(kept_value(db, [], p.text)?, firecrest.cells.new([], []))?)?
+        }
+    }
+    t.columns = d.columns.clone()
+    for i in 0..d.rules.len() {
+        d.rules[i] = match d.rules[i] {
+            .Key(given) => .Key(given.clone())
+            .Check { name: given, text } => {
+                let _ = refusal(db, t, text)?
+                .Check { name: if given.is_empty() { fresh_name(mut used, "ck_$called") } else { given.clone() }, text: text.clone() }
+            }
+            .Reference { .. } => fail .Sql("FOREIGN KEY is not supported")
+        }
+    }
+    for i in 0..d.uniques.len() {
+        d.uniques[i].table = name.clone()
+        if d.uniques[i].name.is_empty() { d.uniques[i].name = fresh_name(mut used, "uq_${called}_${std.text.join([c.0.clone() for c in d.uniques[i].columns], "_")}") }
+        for c in d.uniques[i].columns { let _ = column_index(t, c.0)? }
+    }
+    d
+}
+
+/// Whether the same expression gives something else a day later.
+fn changes_with_time(text: str) -> bool fails { firecrest.store.Error } { firecrest.sql.parse_kept(text, 0, [0])? != firecrest.sql.parse_kept(text, firecrest.dates.DAY, [0])? }
+
+/// `wanted`, or with a number when another rule has it.
+fn fresh_name(mut used: Vec<str>, wanted: str) -> str {
+    let name = wanted.clone()
+    let n: u64 = 1
+    while used.contains(name) { n += 1; name = "${wanted}_$n" }
+    used.push(name.clone())
+    name
+}

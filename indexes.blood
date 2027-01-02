@@ -15,6 +15,8 @@ pub fn list_columns() -> Vec<firecrest.sql.Column> {
     ]
 }
 
+pub fn list_table() -> firecrest.tx.NewTable { firecrest.tx.NewTable { name: LIST.clone(), columns: firecrest.sql.show_table(list_columns(), []) } }
+
 /// The row of an index in the list.
 pub fn list_row(x: firecrest.sql.IndexOf) -> Vec<u8> {
     let included = std.text.join([firecrest.sql.show_name(c) for c in x.included], ", ")
@@ -79,6 +81,7 @@ pub struct Index {
 pub struct Table {
     pub name: str
     pub columns: Vec<firecrest.sql.Column>
+    pub rules: Vec<firecrest.sql.Rule> = []
     /// Its first page, which identifies it.
     pub first: u64
     pub since: u64
@@ -129,7 +132,8 @@ pub fn Catalog.stamp(mut c: Catalog, lsn: u64) {
 
 /// A table from its row in the catalog. Its primary key, if it has one, is an index without a tree.
 pub fn table(name: str, columns: str, first: u64, since: u64) -> Table fails { firecrest.store.Error } {
-    let t = Table { name: name.clone(), columns: firecrest.sql.parse_columns(columns)?, first, since, indexes: [] }
+    let design = firecrest.sql.parse_table(columns)?
+    let t = Table { name: name.clone(), columns: design.columns.clone(), rules: design.rules.clone(), first, since, indexes: [] }
     let key = firecrest.sql.key_of(t.columns)
     if !key.is_empty() { t.indexes.push(Index { name: "", columns: [(c, false) for c in key], unique: true, root: 0, since, until: ALWAYS }) }
     t

@@ -189,7 +189,8 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
     dbs.stops.runs(c.number, true)
     defer dbs.stops.runs(c.number, false)
     let now = firecrest.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
-    let stmt = firecrest.sql.parse(p.text, p.params, now, dbs.status.seed())?
+    let stmt = firecrest.sql.parse(p.text, p.params, now, dbs.status.seed(), db.numbers.scope)?
+    db.now = now
     if c.state == 'E' && !(stmt is .Commit | .Rollback) {
         fail firecrest.databases.Refused { code: "25P02", msg: "the transaction failed; it only accepts ROLLBACK" }
     }
@@ -236,6 +237,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
         .Keep { name, act, kind, text } => { firecrest.keep_module(mut db, name, act, kind, text)?; dbs.tidy()?; if kind == "P" { "CREATE PROCEDURE" } else { "CREATE FUNCTION" } }
         .DropModule { name, function, lenient } => { firecrest.drop_modules(mut db, [name.clone()], function, lenient)?; if function { "DROP FUNCTION" } else { "DROP PROCEDURE" } }
         .SetLockTimeout(ms) => { db.locks.timeout = ms; "SET" }
+        .SetIdentityInsert { table, on } => { firecrest.give_numbers(mut db, table, on)?; "SET" }
         .Begin => { c.state = 'T'; "BEGIN" }
         .Commit => finish(mut c, dbs, mut db, true)?
         .Rollback => finish(mut c, dbs, mut db, false)?

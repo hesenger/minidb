@@ -252,10 +252,16 @@ fn column_index(t: firecrest.indexes.Table, name: str) -> u64 fails { firecrest.
     fail .Missing { msg: "no column $name in ${t.name}", column: true }
 }
 
+/// A value that a column cannot have. Two numbers have an error of their own.
+fn no_room(c: firecrest.sql.Column, v: firecrest.row.Value, numbers: bool) -> firecrest.store.Error {
+    let msg = "${firecrest.row.show(v)} does not fit column ${c.name}"
+    if numbers { .Numbered { number: 8115, code: "22003", msg: move msg } } else { .Sql(move msg) }
+}
+
 /// `v` as this column stores it.
 pub fn stored(c: firecrest.sql.Column, v: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
     let plain = firecrest.convert.special(v, c.named) ?? v.clone()
-    let kept = firecrest.row.for_store(plain, c.kind) ?? fail .Sql("${firecrest.row.show(v)} does not fit column ${c.name}")
+    let kept = firecrest.convert.for_column(plain, c.kind) ?? fail no_room(c, v, plain is .Int(_) | .Decimal { .. } && firecrest.numbers.is_number(c.kind))
     firecrest.convert.limited(move kept, c.named) ?? fail .Sql("${firecrest.row.show(v)} does not fit column ${c.name}, which is ${firecrest.sql.say_named(c.kind, c.named)}")
 }
 
@@ -503,7 +509,10 @@ pub fn param_kinds(db: firecrest.store.Db, p: firecrest.sql.Prepared) -> Vec<fir
     for s in p.slots {
         out[s.param] = match s.place {
             .Column(c) => firecrest.filter.column_at(scope, firecrest.filter.resolve(scope, c)?).clone()
-            .Position(i) => if i < scope[0].columns.len() { scope[0].columns[i].clone() } else { fail .Sql("more values than columns") }
+            .Position(i) => {
+                let given = given_columns(firecrest.indexes.Table { name: "", columns: scope[0].columns.clone(), first: 0, since: 0, indexes: [] })
+                if i < given.len() { scope[0].columns[given[i]].clone() } else { fail .Sql("more values than columns") }
+            }
         }
     }
     out
@@ -1182,7 +1191,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
     firecrest.store.begin(mut db)
     defer firecrest.store.end(mut db)
     match stmt {
-        .Create { table, columns } => touched(create(mut db, table, columns)?)
+        .Create { table, design } => touched(create(mut db, table, design)?)
         .CreateIndex(x) => touched(create_index(mut db, x)?)
         .DropIndex { name, table } => {
             let t = open_table(db, table)?
@@ -1199,10 +1208,11 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
     }
 }
 
-fn create(mut db: firecrest.store.Db, name: str, columns: Vec<firecrest.sql.Column>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+fn create(mut db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if is_taken(db, name)? { fail firecrest.store.exists("table $name already exists") }
     check_schema(db, name)?
-    db.tx.created.push(firecrest.tx.NewTable { name: name.clone(), columns: firecrest.sql.show_columns(columns) })
+    let d = designed(db, name, design)?
+    db.tx.created.push(firecrest.tx.NewTable { name: name.clone(), columns: firecrest.sql.show_table(d.columns, d.rules), indexes: [firecrest.indexes.list_row(x) for x in d.uniques] })
     0
 }
 
@@ -1212,8 +1222,7 @@ fn create_index(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 nee
     if same is .Some(_) { fail .Numbered { number: 1913, code: "42P07", msg: "index ${x.name} already exists on ${x.table}" } }
     for c in x.columns { let _ = column_index(t, c.0)? }
     for c in x.included { let _ = column_index(t, c)? }
-    let list = firecrest.tx.NewTable { name: firecrest.indexes.LIST, columns: firecrest.sql.show_columns(firecrest.indexes.list_columns()) }
-    db.tx.index = .Some(.New { row: firecrest.indexes.list_row(x), list: move list })
+    db.tx.index = .Some(.New { row: firecrest.indexes.list_row(x), list: firecrest.indexes.list_table() })
     0
 }
 
@@ -1225,7 +1234,8 @@ fn targets_of(t: firecrest.indexes.Table, columns: Vec<str>) -> Vec<u64> fails {
         if targets.contains(i) { fail .Sql("column $c appears twice") }
         targets.push(i)
     }
-    if columns.is_empty() { for i in 0..t.columns.len() { targets.push(i) } }
+    if columns.is_empty() { targets = given_columns(t) }
+    check_targets(t, targets, true)?
     targets
 }
 
@@ -1238,12 +1248,19 @@ fn insert(mut db: firecrest.store.Db, name: str, alias: str, columns: Vec<str>, 
     let rows = if source is .Some(q) { rows_from(db, q, [t.columns[i].clone() for i in targets])? } else { given.clone() }
     let ready: Vec<Vec<u8>> = []
     let keys = new_keys(t)
+    let rules = rules_of(db, t)?
+    let complete: Vec<Vec<firecrest.row.Value>> = []
     for values in rows {
         if values.len() != targets.len() { fail .Sql("${targets.len()} columns but ${values.len()} values") }
         let full: Vec<firecrest.row.Value> = Vec.filled(t.columns.len(), .Null)
         for i in 0..values.len() {
             full[targets[i]] = stored(t.columns[targets[i]], values[i])?
         }
+        complete.push(move full)
+    }
+    rules.complete(mut db, t, targets, mut complete)?
+    for full in complete {
+        rules.check(t, full)?
         for k in 0..keys.len() { keys[k].add(t, full)? }
         ready.push(encode(full)?)
         tell.add(mut out, full, [])?

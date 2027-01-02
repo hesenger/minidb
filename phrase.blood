@@ -306,6 +306,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         p.expect(")")?
         return p.time()
     }
+    if name == "scope_identity" { p.expect(")")?; return p.last_number() }
     if name == "newid" || name == "gen_random_uuid" {
         p.expect(")")?
         if p.seed.is_empty() && !p.preparing { fail bad("${std.text.ascii_upper_str(name)}() is not supported here") }

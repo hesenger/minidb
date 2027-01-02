@@ -153,7 +153,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                 for i in 0..columns.len() {
                     let c = columns[i].clone()
                     let (kind, bytes, digits, scale) = firecrest.system.described(c.kind, c.named)
-                    let nullable = c.key == 0
+                    let nullable = c.key == 0 && !c.required
                     let place = i.to_i64() + 1
                     rows.push(match table {
                         "sys.known_columns" => [.Text(t.key.clone()), .Text(c.name.clone()), .Int(bytes)]
@@ -162,7 +162,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                             let counts = c.kind is .Int | .Decimal { .. } && kind != "bit"
                             [database.clone(), .Text(schema.clone()), .Text(table_name.clone()), .Text(c.name.clone()), .Int(place), .Text(if nullable { "YES" } else { "NO" }), .Text(kind), size, if counts { .Int(digits) } else { .Null }, if counts { .Int(scale) } else { .Null }]
                         }
-                        _ => { let id = firecrest.system.number_of(kind); [.Int(t.id), .Text(c.name.clone()), .Int(place), .Int(id), .Int(id), .Int(bytes), .Int(digits), .Int(scale), yes_no(nullable), .Int(0)] }
+                        _ => { let id = firecrest.system.number_of(kind); [.Int(t.id), .Text(c.name.clone()), .Int(place), .Int(id), .Int(id), .Int(bytes), .Int(digits), .Int(scale), yes_no(nullable), yes_no(!c.worked.is_empty()), yes_no(c.counter is .Some(_))] }
                     })
                 }
             }

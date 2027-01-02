@@ -78,6 +78,7 @@ fn finding(db: firecrest.store.Db, w: firecrest.sql.Write) -> Finding needs { st
         goes.push(.Some(t.columns[i].clone()))
         q.outputs.push(firecrest.sql.Output { item: s.value.clone(), name: "" })
     }
+    check_targets(t, targets, false)?
     let (p, b) = prepared(db, q, goes)?
     let outputs: Vec<firecrest.sql.Expr> = [firecrest.expr.make(.Place(w.at), [])]
     for i in 0..t.columns.len() { outputs.push(firecrest.expr.column(p.scope[w.at].offset + i, t.columns[i])) }
@@ -187,21 +188,27 @@ fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     let out = tell.begin()
     let kinds = columns_of(f.plan).slice(1, f.plan.outputs.len())
     let (places, rows) = f.all(db)?
+    let rules = rules_of(db, t)?
+    // What is worked out from others can change with them.
+    let targets = f.targets.clone()
+    for c in rules.worked { targets.push(c.0) }
     // The unique indexes that the statement may change.
     let keys = new_keys(t)
-    keys.retain { k => k.index.columns.find_index { c => f.targets.contains(c.0) } is .Some(_) }
+    keys.retain { k => k.index.columns.find_index { c => targets.contains(c.0) } is .Some(_) }
     for r in 0..places.len() {
         let .Some(c) = f.claim(mut db, places[r], rows[r].clone(), kinds)? else { continue }
         let was = c.values.slice(0, t.columns.len())
         let values = was.clone()
         for i in 0..f.targets.len() { values[f.targets[i]] = stored(t.columns[f.targets[i]], c.values[t.columns.len() + i])? }
+        rules.work_out(t, mut values)?
+        rules.check(t, values)?
         for k in 0..keys.len() {
             let before = firecrest.entries.key_of_values(was, keys[k].index.columns)
             if before == firecrest.entries.key_of_values(values, keys[k].index.columns) { continue }
             remove_key(mut db, t, keys[k].index, before.view_of())?
             keys[k].add(t, values)?
         }
-        db.tx.set(t.first, c.page, c.slot, .Some(encode(values, [k.clone() for k in c.apart if !f.targets.contains(k.column)])?))
+        db.tx.set(t.first, c.page, c.slot, .Some(encode(values, [k.clone() for k in c.apart if !targets.contains(k.column)])?))
         tell.add(mut out, values, was)?
     }
     // After all the old ones left.

@@ -659,7 +659,11 @@ fn push_kind(mut out: std.bytes.Bytes, kind: firecrest.sql.Type, named: firecres
     match kind {
         .Int => out.push_bytes(if named is .Bit { [0x68, 1] } else { [0x26, width(named)] })
         .Decimal { .. } if named is .Money => out.push_bytes([0x6E, 8])
-        .Decimal { precision, scale } => out.push_bytes([0x6A, if precision <= 9 { 5 } else { 9 }, precision.to_u8(), scale.to_u8()])
+        .Decimal { precision, scale } => {
+            // The size that SQL Server has for as many digits, also when the values are shorter.
+            let digits = if named is .Digits(most) { most } else { precision }
+            out.push_bytes([0x6A, if digits <= 9 { 5 } else if digits <= 19 { 9 } else if digits <= 28 { 13 } else { 17 }, digits.to_u8(), scale.to_u8()])
+        }
         .Date => out.push_byte(0x28)
         .DateTime => match named {
             // Without digits of a second.

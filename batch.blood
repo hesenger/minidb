@@ -61,6 +61,8 @@ fn Batch.typed(b: Batch, n: u64) -> Expr fails { firecrest.store.Error } {
     b.check(n)?
     let v = b.given[n - 1].value.clone()
     if v is .Null { if b.given[n - 1].kind is .Some(kind) { return Expr { what: .Convert { to: .Plain }, args: [expr(.Value(.Null), [])], kind, named: b.given[n - 1].named } } }
+    // A value alone does not say how many digits it could have.
+    if b.given[n - 1].named is .Digits(_) { if b.given[n - 1].kind is .Some(kind) { return Expr { what: .Convert { to: b.given[n - 1].named }, args: [expr(.Value(move v), [])], kind, named: b.given[n - 1].named } } }
     Expr { what: .Param { n, v: move v }, args: [], named: b.given[n - 1].named }
 }
 
@@ -136,6 +138,7 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
         return .Rollback
     }
     if p.take("use") { return .Use(p.name()?) }
+    if p.pair("set", "identity_insert") { return .Run { stmt: p.identity_insert()? } }
     if p.take("set") { return p.setting()? }
     if p.take("save") {
         if !p.take("tran") { p.expect("transaction")? }

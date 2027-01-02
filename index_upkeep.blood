@@ -139,10 +139,16 @@ fn plan_catalog(mut db: Db) {
     db.table = .None
 }
 
+/// The first page of a table of the system, also when the commit in progress made it, or 0.
+fn system_table(db: Db, name: str) -> u64 {
+    if !db.planned.is_empty() { if db.planned[0].named(name) is .Some(i) { return db.planned[0].tables[i].first } }
+    Shared.with_mutex(db.common) { mut c => if c.catalog.named(name) is .Some(i) { c.catalog.tables[i].first } else { 0 } }
+}
+
 /// Adds an index to the list of them, or takes it out, which the log repeats as any other row; or
 /// makes the ones of a table again, which is a commit that changes no row.
 fn make_index(mut db: Db, change: firecrest.tx.IndexChange) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let known = Shared.with_mutex(db.common) { mut c => if c.catalog.named(firecrest.indexes.LIST) is .Some(i) { c.catalog.tables[i].first } else { 0 } }
+    let known = system_table(db, firecrest.indexes.LIST)
     match change {
         .New { row, list } => {
             if known == 0 { known = add_table(mut db, list)? }

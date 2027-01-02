@@ -15,7 +15,7 @@ fn all(db: firecrest.store.Db, s: str) -> str needs { std.sys.Fs } fails { std.s
 /// What a statement answers or says.
 fn said(mut db: firecrest.store.Db, s: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     try { if s.starts_with("SELECT") { all(db, s)? } else { run(mut db, s)?; "ok" } } catch {
-        firecrest.store.Error.Sql(msg) => "error: $msg"
+        firecrest.store.Error.Sql(msg) | firecrest.store.Error.Numbered { msg, .. } => "error: $msg"
         _ => "another error"
     }
 }
@@ -43,10 +43,10 @@ test "the catalog keeps the names and the limits of the types" {
         defer firecrest.store.close(move again)
         assert all(again, "SELECT columns FROM sys_tables ORDER BY name DESC")? == "$KEPT;a INTEGER, b BIGINT, c BIT, d VARCHAR(7), e TIMESTAMP, f UNIQUEIDENTIFIER, g NCHAR(1), h DECIMAL(3,0), i DATETIME2"
         // What was kept is read as the same.
-        assert firecrest.sql.show_columns(firecrest.sql.parse_columns(KEPT)?) == KEPT
+        assert firecrest.sql.show_table(firecrest.sql.parse_table(KEPT)?.columns, []) == KEPT
         // And an INT that was there before has 64 bits and no name.
-        let old = firecrest.sql.parse_columns("id INT, t TEXT")?
-        assert old[0].named == .Plain && old[0].kind == .Int && firecrest.sql.show_columns(old) == "id INT, t TEXT"
+        let old = firecrest.sql.parse_table("id INT, t TEXT")?.columns
+        assert old[0].named == .Plain && old[0].kind == .Int && firecrest.sql.show_table(old, []) == "id INT, t TEXT"
         for c in [
             ("a FLOAT", "type FLOAT is not supported: it rounds without saying so; use DECIMAL(p,s)"), ("a real", "type REAL is not supported: it rounds without saying so; use DECIMAL(p,s)")
             ("a datetimeoffset(3)", "type DATETIMEOFFSET is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamp with time zone", "type TIMESTAMP WITH TIME ZONE is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamptz", "type TIMESTAMPTZ is not supported: there are no time zones; use DATETIME, in UTC")
@@ -64,7 +64,7 @@ test "what does not fit the name of a type is refused" {
         let cases: Vec<(str, str, str)> = [
             ("i", "2147483647", "2147483647"), ("i", "-2147483648", "-2147483648"), ("i", "2147483648", ""), ("i", "-2147483649", ""), ("b", "9223372036854775807", "9223372036854775807")
             ("s", "32767", "32767"), ("s", "32768", ""), ("s", "-32769", ""), ("y", "255", "255"), ("y", "256", ""), ("y", "-1", ""), ("f", "1", "1"), ("f", "2", ""), ("f", "'true'", "1"), ("f", "'False'", "0")
-            ("m", "12.3456", "12.3456"), ("m", "1.5", "1.5000"), ("m", "1.23456", ""), ("v", "'ação!'", "ação!"), ("v", "'abcdef'", ""), ("v", "'abcd  '", ""), ("x", "'abcdefghijkl'", "abcdefghijkl")
+            ("m", "12.3456", "12.3456"), ("m", "1.5", "1.5000"), ("m", "1.23456", "1.2346"), ("m", "-1.23455", "-1.2346"), ("v", "'ação!'", "ação!"), ("v", "'abcdef'", ""), ("v", "'abcd  '", ""), ("x", "'abcdefghijkl'", "abcdefghijkl")
             // A character past the first 65536 counts for two.
             ("n", "'a😀'", "a😀"), ("n", "'ab😀'", ""), ("c", "'ab'", "ab  "), ("c", "'abcde'", ""), ("c", "''", "    ")
             ("u", "'$id'", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"), ("u", "'{$id}'", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"), ("u", "'3F2504E0'", ""), ("u", "'3F2504E0-4F89-11D3-9A0C-0305E82C330G'", "")

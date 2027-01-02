@@ -23,6 +23,10 @@ enum Next { At(u64), Done(i64) }
 fn Session.state(s: Session, db: firecrest.store.Db, name: str) -> firecrest.row.Value {
     let n: i64 = match name {
         "@trancount" => s.open.to_i64()
+        "@identity" | "scope_identity()" => {
+            let n = if name == "@identity" { db.numbers.last } else { db.numbers.scope }
+            return if n is .Some(units) { .Decimal { units, scale: 0 } } else { .Null }
+        }
         "@rowcount" => s.rows.to_i64()
         "@error" => s.error.to_i64()
         "@spid" => (s.number & 0x7FFF).to_i64()
@@ -72,10 +76,16 @@ fn run_program(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs:
     let inside = token != 0xFD
     let (trying, caught) = (s.trying, s.caught.len())
     s.depth += 1
+    // What is inserted inside a call is not for the SCOPE_IDENTITY of who calls.
+    let scope = db.numbers.scope
+    if inside { db.numbers.scope = .None }
     // What is made in a batch stays for the connection, and the variables do not.
-    defer { db.tx.end_temps(s.depth); s.cursors.retain { c => c.depth < s.depth }; s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
+    defer { if inside { db.numbers.scope = scope }; db.tx.end_temps(s.depth); s.cursors.retain { c => c.depth < s.depth }; s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
     for t in g.tables() {
-        firecrest.create_temp(mut db, t.0, t.1, s.depth) catch { e => fail Raised { told: told_of(e) } }
+        firecrest.create_temp(mut db, t.0, t.1, s.depth) catch {
+            std.sys.IoError { path, kind } => fail Raised { told: told_plain(OTHER, 16, "$path: $kind") }
+            e => fail Raised { told: told_of(e) }
+        }
     }
     s.goes_on = true
     let states = g.states()
@@ -163,7 +173,8 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
     }
     s.error = 0
     for v in g.numbers(at) { let n = firecrest.next_number(mut db, v.1, 1)?; g.set(v.0, .Int(n)) }
-    let step = g.read(at, clock()) catch {
+    db.now = clock()
+    let step = g.read(at, db.now) catch {
         firecrest.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
         e => fail e
     }
@@ -190,8 +201,8 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
                 if s.open == 0 { db.tx.settle() }
                 s.done(token, more, 0, 0)
             }
-            .Run { stmt: .Create { table, columns } } if firecrest.is_temp(table) => {
-                firecrest.create_temp(mut db, table, columns, if token == 0xFD { 0 } else { s.depth })?
+            .Run { stmt: .Create { table, design } } if firecrest.is_temp(table) => {
+                firecrest.create_temp(mut db, table, design, if token == 0xFD { 0 } else { s.depth })?
                 if s.open == 0 { db.tx.settle() }
                 s.done(token, more, 0, 0)
             }

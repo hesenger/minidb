@@ -25,9 +25,11 @@ pub struct Writes {
 
 /// A table that only this connection sees. All of its rows are in `Writes.added`. It goes when the
 /// program in this `depth` ends, and 0 is for the connection.
-pub struct Temp { pub table: firecrest.indexes.Table, pub depth: u64 }
+/// `next` is the next number of its `IDENTITY`, once it gave one.
+pub struct Temp { pub table: firecrest.indexes.Table, pub depth: u64, pub next: Option<i64> }
 
-pub struct NewTable { pub name: str, pub columns: str }
+/// `indexes` are the rows of its `UNIQUE` constraints in the list of indexes.
+pub struct NewTable { pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [] }
 
 pub enum IndexChange {
     /// With its row in the list of indexes, and the columns of that list, which the first one creates.
@@ -128,7 +130,7 @@ pub fn Tx.add_temp(mut t: Tx, move table: firecrest.indexes.Table, depth: u64) {
     t.numbered += 1
     let _ = t.on(table.first)
     t.journal.push(Undo { table: table.first, was: .Made })
-    t.temps.push(Temp { table: move table, depth })
+    t.temps.push(Temp { table: move table, depth, next: .None })
 }
 
 pub fn Tx.drop_temp(mut t: Tx, i: u64) {

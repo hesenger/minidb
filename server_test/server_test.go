@@ -226,7 +226,7 @@ func TestErrors(t *testing.T) {
 	must(t, p, "CREATE TABLE t (id INT, amount DECIMAL(5,2))")
 	for q, want := range map[string]string{
 		"SELECT x FROM t": "42000", "SELECT * FROM nothing": "42000", "SELEC": "42000",
-		"CREATE TABLE t (id INT)": "42P07", "INSERT INTO t VALUES (1, 1.005)": "42000", "INSERT INTO t VALUES (1, 'a')": "42000",
+		"CREATE TABLE t (id INT)": "42P07", "INSERT INTO t VALUES (1, 100000000000000000)": "22003", "INSERT INTO t VALUES (1, 'a')": "42000",
 	} {
 		for _, m := range []pgx.QueryExecMode{pgx.QueryExecModeDescribeExec, pgx.QueryExecModeSimpleProtocol} {
 			if _, err := p.Exec(ctx, q, m); code(err) != want {

@@ -10,6 +10,8 @@ pub enum Alias {
     Plain
     BigInt, Int, SmallInt, TinyInt, Bit
     Money
+    /// A decimal declared with this many digits, more than any has here.
+    Digits { most: u64 }
     VarChar { size: u64 }, NVarChar { size: u64 }, Char { size: u64 }, NChar { size: u64 }
     /// The number is how many bytes fit.
     Binary { size: u64 }, VarBinary { size: u64 }
@@ -43,7 +45,7 @@ fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) f
         "smallint" | "int2" => (.Int, .SmallInt)
         "tinyint" => (.Int, .TinyInt)
         "bit" | "boolean" | "bool" => (.Int, .Bit)
-        "decimal" | "numeric" | "dec" => (p.digits()?, .Plain)
+        "decimal" | "numeric" | "dec" => p.digits()?
         "money" => (.Decimal { precision: firecrest.row.MAX_DIGITS, scale: CENTS }, .Money)
         "text" | "ntext" => (.Text, .Plain)
         "varchar" => (.Text, .VarChar(p.length(cast)?))
@@ -52,6 +54,7 @@ fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) f
             let varying = p.take("varying")
             (.Text, if varying { .VarChar(p.length(cast)?) } else { .Char(p.fixed_length(cast)?) })
         }
+        "sysname" => (.Text, .NVarChar(128))
         "char" => (.Text, .Char(p.fixed_length(cast)?))
         "nchar" => (.Text, .NChar(p.fixed_length(cast)?))
         "binary" => (.Binary, .Binary(p.fixed_length(cast)?))
@@ -117,6 +120,7 @@ pub fn show_named(kind: Type, named: Alias) -> str {
         .TinyInt => "TINYINT"
         .Bit => "BIT"
         .Money => "MONEY"
+        .Digits(most) => "DECIMAL($most,${if kind is .Decimal { scale, .. } { scale } else { 0 }})"
         .VarChar(n) => sized("VARCHAR", n)
         .NVarChar(n) => sized("NVARCHAR", n)
         .Char(n) => sized("CHAR", n)

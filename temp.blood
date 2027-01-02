@@ -5,10 +5,17 @@ namespace firecrest
 pub fn is_temp(name: str) -> bool { name.starts_with("#") || name.starts_with("@") }
 
 /// Makes one that goes when the program in this `depth` ends.
-pub fn create_temp(mut db: firecrest.store.Db, name: str, columns: Vec<firecrest.sql.Column>, depth: u64) fails { firecrest.store.Error } {
+pub fn create_temp(mut db: firecrest.store.Db, name: str, design: firecrest.sql.Design, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if name.starts_with("##") { fail .Sql("$name would be for every connection, which is not supported") }
     if db.tx.temp(name) is .Some(i) { if db.tx.temps[i].depth == depth { fail firecrest.store.exists("table $name already exists") } }
-    db.tx.add_temp(firecrest.indexes.table(name, firecrest.sql.show_columns(columns), 0, 0)?, depth)
+    let d = designed(db, name, design)?
+    let t = firecrest.indexes.table(name, firecrest.sql.show_table(d.columns, d.rules), 0, 0)?
+    for x in d.uniques {
+        let by: Vec<(u64, bool)> = []
+        for c in x.columns { by.push((column_index(t, c.0)?, c.1)) }
+        t.indexes.push(firecrest.indexes.Index { name: x.name.clone(), columns: move by, unique: true, root: 0, since: 0, until: firecrest.indexes.ALWAYS })
+    }
+    db.tx.add_temp(move t, depth)
 }
 
 /// The table, with its indexes only for who changes it: they keep a key from being repeated, and no
@@ -64,7 +71,7 @@ pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str
             if columns[i].name.is_empty() { fail .Numbered { number: 1038, code: "42601", msg: "column ${i + 1} of SELECT INTO needs a name" } }
             for k in 0..i { if columns[k].name == columns[i].name { fail .Numbered { number: 2705, code: "42701", msg: "column ${columns[i].name} appears twice in $name" } } }
         }
-        create_temp(mut db, name, columns, depth)?
+        create_temp(mut db, name, firecrest.sql.Design { columns: move columns, rules: [], uniques: [] }, depth)?
         let rows = select(db, .Select(q.clone()))?
         defer rows.close()
         while rows.next(db)? is .Some(values) { all.push(values.clone()) }

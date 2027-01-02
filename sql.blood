@@ -16,6 +16,12 @@ pub struct Column {
     pub key: u64 = 0
     /// What its type was called.
     pub named: Alias = .Plain
+    /// `NOT NULL`. The ones of the primary key never are, whether it says so or not.
+    pub required: bool = false
+    pub preset: Option<Preset> = .None
+    pub counter: Option<Counter> = .None
+    /// The expression that it is worked out from, or empty.
+    pub worked: str = ""
 }
 
 @derive(Copy, Eq)
@@ -88,7 +94,7 @@ struct Named { name: str, q: Query, titles: Vec<str> }
 pub struct IndexOf { pub name: str, pub table: str, pub columns: Vec<(str, bool)>, pub unique: bool, pub included: Vec<str> }
 
 pub enum Stmt {
-    Create { table: str, columns: Vec<Column> }
+    Create { table: str, design: Design }
     CreateIndex { index: IndexOf }
     /// `text` is the whole statement, which is what is kept of it.
     CreateView { name: str, view: Source, text: str }
@@ -122,6 +128,7 @@ pub enum Stmt {
     Rollback
     /// In milliseconds; 0 waits for as long as it takes.
     SetLockTimeout(u64)
+    SetIdentityInsert { table: str, on: bool }
 }
 
 @derive(Eq)
@@ -164,12 +171,16 @@ struct Parser {
     highest: u64
     /// Accept parameters without values.
     preparing: bool
+    /// The text is the one of a table in the catalog.
+    stored: bool
     /// Where the value being read goes.
     place: Place
     slots: Vec<Slot>
     /// What `GETDATE()` gives, the same in all of the statement.
     now: i64
     level: u64
+    /// What `SCOPE_IDENTITY()` gives.
+    last: Option<i64>
     /// The secret that `NEWID()` begins from, or empty where it cannot be used.
     seed: Vec<u8>
     /// Levels of the expression being read, and queries inside queries.
@@ -192,7 +203,7 @@ struct Parser {
     assigns: Vec<u64>
     /// Where `SELECT INTO` puts its rows, and the variables that are tables.
     into: Option<str>
-    tables: Vec<(str, Vec<Column>)>
+    tables: Vec<(str, Design)>
     clocked: bool
     /// The row of an `INSERT` that is being read, and whether a query asks for the numbers of a sequence.
     row: u64
@@ -207,8 +218,8 @@ struct Parser {
     written: str
 }
 
-fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None, seed: Vec<u8> = []) -> Parser fails { firecrest.store.Error } {
-    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, level: 0, seed: seed.clone(), depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
+fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None, seed: Vec<u8> = [], last: Option<i64> = .None) -> Parser fails { firecrest.store.Error } {
+    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, stored: false, place: .Position(0), slots: [], now, level: 0, seed: seed.clone(), last, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
     let places: Vec<u64> = []
     p.tokens = scan(text, batch is .Some(_), mut places)?
     if batch is .Some(b) { p.hold(b, text, places) }
@@ -441,53 +452,16 @@ fn Parser.size(mut p: Parser) -> u64 fails { firecrest.store.Error } {
     fail p.fail_at("a size")
 }
 
-/// The `(p,s)` of a decimal: 18 and 0 unless it says.
-fn Parser.digits(mut p: Parser) -> Type fails { firecrest.store.Error } {
-    if !p.take("(") { return .Decimal { precision: firecrest.row.MAX_DIGITS, scale: 0 } }
+/// The `(p,s)` of a decimal: 18 and 0 unless it says. It can say up to 38 digits, as in SQL Server, and a
+/// value that has more than 18 is an error when it comes.
+fn Parser.digits(mut p: Parser) -> (Type, Alias) fails { firecrest.store.Error } {
+    let most = firecrest.row.MAX_DIGITS
+    if !p.take("(") { return (.Decimal { precision: most, scale: 0 }, .Plain) }
     let precision = p.size()?
     let scale = if p.take(",") { p.size()? } else { 0 }
     p.expect(")")?
-    if precision == 0 || precision > firecrest.row.MAX_DIGITS || scale > precision {
-        fail bad("DECIMAL takes up to ${firecrest.row.MAX_DIGITS} digits, and no more decimals than digits")
-    }
-    .Decimal { precision, scale }
-}
-
-/// `stored` is for the ones that the catalog has.
-fn Parser.columns(mut p: Parser, stored: bool) -> Vec<Column> fails { firecrest.store.Error } {
-    let out: Vec<Column> = []
-    while true {
-        if p.key_list(mut out)? { if p.take(",") { continue } else { break } }
-        let name = p.name()?
-        let (kind, named) = p.named_type(stored, false)?
-        for c in out { if c.name == name { fail bad("column $name appears twice") } }
-        let key = p.take("primary")
-        if key {
-            p.expect("key")?
-            if !key_of(out).is_empty() { fail bad("there are two primary keys; one of several columns is PRIMARY KEY (a, b)") }
-        }
-        out.push(Column { name: move name, kind, key: if key { 1 } else { 0 }, named })
-        if !p.take(",") { break }
-    }
-    out
-}
-
-/// `[CONSTRAINT name] PRIMARY KEY (a, b)`, after the columns.
-fn Parser.key_list(mut p: Parser, mut columns: Vec<Column>) -> bool fails { firecrest.store.Error } {
-    // A column can also have one of these names.
-    let start = p.at
-    if p.take("constraint") { p.at += 1 }
-    if p.at + 1 >= p.tokens.len() || !p.take("primary") || !p.take("key") { p.at = start; return false }
-    p.expect("(")?
-    if !key_of(columns).is_empty() { fail bad("there are two primary keys") }
-    let names = p.names()?
-    p.expect(")")?
-    for i in 0..names.len() {
-        let at = columns.find_index { c => c.name == names[i] } ?? fail bad("no column ${names[i]} before the primary key")
-        if columns[at].key > 0 { fail bad("column ${names[i]} appears twice") }
-        columns[at].key = i + 1
-    }
-    true
+    if precision == 0 || precision > 38 || scale > std.num.min(precision, most) { fail bad("DECIMAL says up to 38 digits, and up to $most decimals, which are not more than the digits") }
+    (.Decimal { precision: std.num.min(precision, most), scale }, if precision > most { .Digits(precision) } else { .Plain })
 }
 
 /// The columns of the primary key, in its order.
@@ -866,6 +840,7 @@ fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { firecrest.store.Err
 fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     if p.transaction()? is .Some(stmt) { return stmt.clone() }
     if p.take("set") {
+        if p.take("identity_insert") { return p.identity_insert()? }
         p.expect("lock_timeout")?
         if !p.take("to") { p.expect("=")? }
         let ms = p.size()?
@@ -894,10 +869,10 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         if !p.take("table") { return .CreateIndex(p.index()?) }
         let table = p.table()?
         p.expect("(")?
-        let columns = p.columns(false)?
+        let design = p.design()?
         p.expect(")")?
         p.storage_options()?
-        return .Create { table: move table, columns: move columns }
+        return .Create { table: move table, design: move design }
     }
     if p.take("drop") {
         if p.take("index") {
@@ -943,10 +918,10 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     fail p.fail_at("CREATE, DROP, INSERT, SELECT, UPDATE or DELETE")
 }
 
-/// `now` is in seconds since 1970, for `GETDATE()`, and `seed` is for `NEWID()`.
-pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0, seed: Vec<u8> = []) -> Stmt fails { firecrest.store.Error } {
+/// `now` is in seconds since 1970, for `GETDATE()`, `seed` is for `NEWID()`, and `last` for `SCOPE_IDENTITY()`.
+pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0, seed: Vec<u8> = [], last: Option<i64> = .None) -> Stmt fails { firecrest.store.Error } {
     if makes_module(text) { let m = module(text, now, seed)?; return .Keep { name: m.name.clone(), act: m.act, kind: m.gives.code(), text: text.clone() } }
-    let p = Parser.new(text, params, false, now, .None, seed)?
+    let p = Parser.new(text, params, false, now, .None, seed, last)?
     let stmt = p.whole()?
     if p.highest < p.params.len() { fail bad("too many parameters") }
     if stmt is .CreateView { name, view, .. } { return .CreateView { name: name.clone(), view: view.clone(), text: text.clone() } }
@@ -994,21 +969,4 @@ pub fn show_name(name: str) -> str {
     let plain = !name.is_empty() && is_letter(name.byte(0)) && name != "primary" && name != "constraint"
     for i in 0..name.len() { if !is_letter(name.byte(i)) && !is_digit(name.byte(i)) || is_wide_space(name, i) { plain = false } }
     if plain { name.clone() } else { "[$name]" }
-}
-
-/// The columns as the catalog stores them: `id INT, name TEXT`.
-pub fn show_columns(columns: Vec<Column>) -> str {
-    let parts: Vec<str> = []
-    let key = key_of(columns)
-    for c in columns {
-        let kind = show_named(c.kind, c.named)
-        parts.push(if c.key == 1 && key.len() == 1 { "${show_name(c.name)} $kind PRIMARY KEY" } else { "${show_name(c.name)} $kind" })
-    }
-    if key.len() > 1 { parts.push("PRIMARY KEY (${std.text.join([show_name(columns[i].name) for i in key], ", ")})") }
-    std.text.join(parts, ", ")
-}
-
-pub fn parse_columns(text: str) -> Vec<Column> fails { firecrest.store.Error } {
-    let p = Parser.new(text, [], false)?
-    p.columns(true)?
 }

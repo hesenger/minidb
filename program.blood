@@ -42,6 +42,7 @@ pub struct Program { p: Parser, pub code: Vec<Instr>, pub changes: u64 }
 fn state_kind(name: str) -> Option<(Type, Alias)> {
     match name {
         "@trancount" | "@rowcount" | "@error" | "@spid" | "@lock_timeout" | "@max_precision" | "@fetch_status" | "@nestlevel" | "@procid" => .Some((.Int, .Int))
+        "@identity" | "scope_identity()" => .Some((.Decimal { precision: firecrest.row.MAX_DIGITS, scale: 0 }, .Digits(38)))
         "error_number()" | "error_line()" | "error_severity()" | "error_state()" | "xact_state()" => .Some((.Int, .Int))
         "@version" | "@servername" | "@language" | "error_message()" | "error_procedure()" => .Some((.Text, .Plain))
         _ => if named_lock(name) is .Some(_) { .Some((.Text, .Plain)) } else { .None }
@@ -248,7 +249,7 @@ fn Parser.declaration(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.sto
     if p.take("cursor") { fail bad("variables for cursors are not supported; write DECLARE name CURSOR") }
     if p.take("table") {
         p.expect("(")?
-        p.tables.push(("@$name", p.columns(false)?))
+        p.tables.push(("@$name", p.design()?))
         p.expect(")")?
         p.declare(n, .None, .Plain)
         let b = std.mem.replace(mut p.batch, .None) ?? return
@@ -402,7 +403,7 @@ fn names_variable(e: Expr, vars: Vec<u64>) -> bool {
 }
 
 /// The variables that are tables, which exist while the program runs, wherever their `DECLARE` is.
-pub fn Program.tables(g: Program) -> Vec<(str, Vec<Column>)> { g.p.tables.clone() }
+pub fn Program.tables(g: Program) -> Vec<(str, Design)> { g.p.tables.clone() }
 
 /// The variables of the system that the program names.
 pub fn Program.states(g: Program) -> Vec<(u64, str)> {

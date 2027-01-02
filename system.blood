@@ -37,7 +37,7 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
         "sys.types" => .Some([text("name"), number("system_type_id"), number("user_type_id"), number("schema_id"), number("max_length"), number("precision"), number("scale"), flag("is_nullable"), flag("is_user_defined"), flag("is_table_type")])
         "sys.schemas" => .Some([text("name"), number("schema_id")])
         "sys.objects" | "sys.all_objects" | "sys.tables" | "sys.views" | "sys.procedures" => .Some([text("name"), number("object_id"), number("schema_id"), number("parent_object_id"), text("type"), text("type_desc"), flag("is_ms_shipped")])
-        "sys.columns" | "sys.all_columns" => .Some([number("object_id"), text("name"), number("column_id"), number("system_type_id"), number("user_type_id"), number("max_length"), number("precision"), number("scale"), flag("is_nullable"), flag("is_computed")])
+        "sys.columns" | "sys.all_columns" => .Some([number("object_id"), text("name"), number("column_id"), number("system_type_id"), number("user_type_id"), number("max_length"), number("precision"), number("scale"), flag("is_nullable"), flag("is_computed"), flag("is_identity")])
         "sys.sql_modules" => .Some([number("object_id"), firecrest.sql.Column { name: "definition", kind: .Text, named: .NVarChar(0) }])
         "sys.sequences" => .Some([text("name"), number("object_id"), number("schema_id"), big("start_value"), big("increment"), big("minimum_value"), big("maximum_value"), big("current_value"), flag("is_cycling")])
         "sys.indexes" => .Some([number("object_id"), text("name"), number("index_id"), number("type"), text("type_desc"), flag("is_unique"), flag("is_primary_key")])
