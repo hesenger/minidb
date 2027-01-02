@@ -80,6 +80,9 @@ pub fn Gates.pass_texts(g: Gates, bytes: [u8]) -> bool {
     true
 }
 
+/// Whether `pass_texts` has something to test.
+pub fn Gates.read_texts(g: Gates) -> bool { !g.texts.is_empty() }
+
 /// The columns whose texts `pass_texts` needs, when this row has some of them in pages of its own.
 pub fn Gates.away(g: Gates, bytes: [u8]) -> Vec<bool> {
     let out: Vec<bool> = []
