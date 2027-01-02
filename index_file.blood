@@ -12,7 +12,7 @@ namespace firecrest.store
 pub const INDEX: u64 = 1 << 31
 const INDEX_MAGIC: u64 = 0x3158_4449
 /// Changes with the layout of the pages and of the entries, and with how keys compare.
-const INDEX_VERSION: u64 = 2
+const INDEX_VERSION: u64 = 3
 
 /// Where the indexes of the database at `path` are.
 pub fn index_path(path: str) -> str { if path.ends_with(".db") { "${path[0..path.len() - 3]}.idx" } else { "${path}.idx" } }

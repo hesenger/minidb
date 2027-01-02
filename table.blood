@@ -93,6 +93,8 @@ struct Joined {
     /// The table that goes around the others. First it is the first, and then each one whose rows
     /// without a match are answered.
     around: u64
+    /// What `MIN` and `MAX` are, when an index said it and no row has to be read.
+    ends: Vec<firecrest.row.Value> = []
     /// How each table is read, for `EXPLAIN`.
     plans: Vec<str>
     /// What was taken for the rows in memory.
@@ -376,6 +378,7 @@ fn Scan.read_found(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fai
     if s.path[0].at == s.path[0].places.len() {
         if !s.path[0].fill(db)? { s.next = CHANGED; return }
     }
+    if s.path[0].is_over() { s.next = 0; return }
     let at = s.path[0].at
     let (first, _) = firecrest.locks.place(s.path[0].places[at])
     let slots: Vec<u64> = []
@@ -675,8 +678,8 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     groups.row.outer = outer.clone()
     if p.grouped {
         if inputs.is_empty() && source.sides.is_empty() && source.scan.filter.parts.is_empty() && source.first.parts.is_empty() && source.scan.own is .None && source.scan.path.is_empty() && source.scan.next != STATUS {
-            groups.set_count(count_rows(db, mut source.scan)?)
-        } else {
+            groups.set(Vec.filled(p.totals.len(), .Int(count_rows(db, mut source.scan)?)))
+        } else if !source.ends.is_empty() { groups.set(source.ends.clone()) } else {
             let shape = firecrest.plan.shape(mut source.scan.row, inputs)
             while advance(db, subs, mut memo, mut source)? {
                 if asks { fill(db, subs, mut memo, shape, mut source.scan.row)? } else { shape.fill(mut source.scan.row)? }
@@ -734,6 +737,44 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
         source: move source, grouped: p.grouped, groups: move groups, having: p.having.clone(), windowed, windows: move windows, inputs: move inputs, shape: shape.clone(), distinct: p.distinct, seen: Set.new(), held: 0, stage, sorter: move sorter, tie
         wholes: firecrest.report.new([], p.wholes), added: shape.columns.slice(added, shape.columns.len()), late, last: move last, answers: move answers, number, count: 0, skips, left, columns: move columns, asks
     }
+}
+
+/// What `read_ends` found, and how: in words, and by the last of the indexes.
+struct Ends { values: Vec<firecrest.row.Value>, plans: Vec<str>, path: firecrest.paths.Path }
+
+/// `MIN` and `MAX` of a table without `GROUP BY`, each as the first row that is not null in the order of its
+/// column. `.None` when that is not what is asked for, or some of them has no index for it.
+fn read_ends(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, p: firecrest.plan.Plan) -> Option<Ends> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !p.grouped || !p.keys.is_empty() || p.totals.is_empty() || p.from.len() > 1 || !p.from[0].derived.is_empty() || (p.conds.parts.find_index { e => firecrest.expr.asks(e) }) is .Some(_) { return .None }
+    if (p.totals.find_index { t => !(t.what is .Total(.Min) | .Total(.Max)) || !(t.args[0].what is .Column(_)) }) is .Some(_) { return .None }
+    let out: Vec<firecrest.row.Value> = []
+    let plans: Vec<str> = []
+    let path: Vec<firecrest.paths.Path> = []
+    for t in p.totals {
+        let of = t.args[0].clone()
+        let one = p.clone()
+        one.grouped = false
+        one.totals = []
+        one.having.parts = []
+        one.wholes = []
+        one.windows = []
+        one.distinct = false
+        one.numbered = false
+        one.names = [""]
+        one.titles = [""]
+        one.conds.parts.push(firecrest.expr.make(.Not, [firecrest.expr.make(.IsNull, [of.clone()])]))
+        one.outputs = [of.clone()]
+        one.order = [(of.clone(), t.what is .Total(.Max))]
+        one.limit = .Some(firecrest.expr.constant(.Int(1), .Int))
+        one.offset = .None
+        let r = begin_query(db, subs, mut memo, one, [])?
+        defer r.close()
+        if r.source.scan.path.is_empty() || !(r.source.scan.path[0].ordered || r.source.scan.path[0].nearly) { return .None }
+        path = [r.source.scan.path[0].clone()]
+        if !plans.contains(r.source.plans[0]) { plans.push(r.source.plans[0].clone()) }
+        out.push(if r.next(db, subs, mut memo)? is .Some(row) { row[0].clone() } else { .Null })
+    }
+    .Some(Ends { values: move out, plans: move plans, path: path[0].clone() })
 }
 
 /// Moves to the next row to answer, with its computed columns.
@@ -805,7 +846,10 @@ fn Reading.move_on(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.p
 
 /// Reads all the rows, to sort them and for the totals of all.
 fn Reading.gather(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let count: u64 = 0
     while r.advance(db, subs, mut memo)? {
+        count += 1
+        if !r.source.scan.path.is_empty() && r.source.scan.path[0].nearly && count > r.skips && count - r.skips > r.left { r.source.scan.path[0].enough = true }
         if r.tie is .Some(at) { let place = r.source.scan.row.place(0); r.source.scan.row.set(at, move place) }
         let added = r.added.view_of()
         if r.wholes.totals_count() > 0 {
@@ -875,6 +919,7 @@ fn read_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
         let how = if source.scan.path.is_empty() { "scan" } else { source.scan.path[0].show(p.from[0].table) }
         source.plans[0] = "${p.scope[0].alias}: $how"
         if source.scan.path.is_empty() && !p.from[0].table.name.is_empty() { source.read_whole = true }
+        if read_ends(db, subs, mut memo, p)? is .Some(e) { source.ends = e.values.clone(); source.scan.path = [e.path.clone()]; source.plans = e.plans.clone(); source.read_whole = false }
     }
     source
 }

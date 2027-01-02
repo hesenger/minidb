@@ -122,8 +122,8 @@ fn put_together(mut texts: Vec<Piece>) -> firecrest.row.Value {
 
 pub fn Groups.totals_count(g: Groups) -> u64 { g.totals.len() }
 
-/// The only group when each total is `COUNT(*)`.
-pub fn Groups.set_count(mut g: Groups, count: i64) { g.groups.push(Vec.filled(g.totals.len(), .Int(count))) }
+/// The only group, when its totals are known without looking at the rows.
+pub fn Groups.set(mut g: Groups, move totals: Vec<firecrest.row.Value>) { g.groups.push(move totals) }
 
 /// Moves `row` to the next group. Without `GROUP BY` there is always one, even over nothing, and with
 /// all of it in `ROLLUP` too.

@@ -30,7 +30,7 @@ const COLUMNS: str = "a INT, b TEXT, c DATE, d DECIMAL(9,2), e INT, filler TEXT"
 
 fn literal(mut s: u64, column: str) -> str {
     match column {
-        "b" => "'${"xy".repeat(roll(mut s, 2))}${["", "q", "é", "long "][roll(mut s, 4)].repeat(if roll(mut s, 12) == 0 { 300 } else { roll(mut s, 3) })}'"
+        "b" => "'${"xy".repeat(roll(mut s, 2))}${["", "q", "é", "long ", "E", "e", "Q", "e\u{301}", " "][roll(mut s, 9)].repeat(if roll(mut s, 12) == 0 { 300 + roll(mut s, 2) * 700 } else { roll(mut s, 3) })}${["", "", "a", "Á", " "][roll(mut s, 5)]}'"
         "c" => "'2026-01-${10 + roll(mut s, 20)}'"
         "d" => "${roll(mut s, 9)}.${10 + roll(mut s, 3)}"
         _ => "${roll(mut s, 40)}"
@@ -45,7 +45,7 @@ fn condition(mut s: u64) -> str {
             0 | 1 | 2 => "$c = ${literal(mut s, c)}"
             3 => "$c IN (${literal(mut s, c)}, ${literal(mut s, c)}, ${literal(mut s, c)})"
             4 => "$c > ${literal(mut s, c)}"
-            5 => "$c <= ${literal(mut s, c)}"
+            5 => if c == "b" && roll(mut s, 2) == 0 { "b LIKE '${["xy", "X", "é", "q", "long l", "", "xyq_", "xy "][roll(mut s, 8)]}${["%", "", "%a", "[a-e]%"][roll(mut s, 4)]}'" } else { "$c <= ${literal(mut s, c)}" }
             6 => "$c BETWEEN ${literal(mut s, c)} AND ${literal(mut s, c)}"
             _ => if c == "a" || c == "b" { "$c = ${literal(mut s, c)}" } else { "$c IS NULL" }
         })
@@ -57,7 +57,9 @@ fn new_index(mut s: u64, name: str) -> str {
     let columns: Vec<str> = ["a", "b", "c", "d", "e"]
     let parts: Vec<str> = []
     for _ in 0..1 + roll(mut s, 4) { parts.push("${columns.swap_remove(roll(mut s, columns.len())) ?? ""}${if roll(mut s, 3) == 0 { " DESC" } else { "" }}") }
-    "CREATE INDEX $name ON x (${std.text.join(parts, ", ")})"
+    // Some have only the rows of a condition.
+    let only = ["", "", "", "", " WHERE b > 'E'", " WHERE b IS NOT NULL", " WHERE b < 'xye'", " WHERE c IS NOT NULL"][roll(mut s, 8)]
+    "CREATE INDEX $name ON x (${std.text.join(parts, ", ")})$only"
 }
 
 fn change(mut s: u64, table: str) -> str {
@@ -110,8 +112,18 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
             assert all(db, "SELECT q.a, q.b, x.a, x.b, x.c FROM x $few", true)? == all(db, "SELECT q.a, q.b, x.a, x.b, x.c FROM y ${few.replace(" x ON", " y x ON")}", true)?
             let order = "$c${[", a", " DESC", " DESC, a DESC", ", e DESC"][roll(mut s, 4)]}"
             let only = ["", "WHERE a = ${literal(mut s, "a")}", "WHERE ${condition(mut s)}"][roll(mut s, 3)]
+            // Equal texts can still have other spaces at the end.
+            let c = if c == "b" { "RTRIM(b)" } else { c.clone() }
             let shown = if order.contains("a") && !order.contains("e") { "$c, a" } else if order.contains("e DESC") { "$c, e" } else { c }
             assert all(db, "SELECT $shown FROM x $only ORDER BY $order LIMIT 5")? == all(db, "SELECT $shown FROM y $only ORDER BY $order LIMIT 5")?
+            let page = "ORDER BY $order OFFSET ${roll(mut s, 30)} ROWS FETCH NEXT ${1 + roll(mut s, 20)} ROWS ONLY"
+            let more = ["b IS NOT NULL", "b LIKE 'x%'", "b > 'xy' AND b <= 'XYÉ'", "b BETWEEN 'e' AND 'Q'"][roll(mut s, 4)]
+            for from in ["x $only", "x WHERE $more", "x WHERE a = ${literal(mut s, "a")} AND $more"] {
+                let other = "y${from[1..from.len()]}"
+                assert all(db, "SELECT $shown FROM $from $page")? == all(db, "SELECT $shown FROM $other $page")?
+                let ends = if c == "RTRIM(b)" { "RTRIM(MIN(b)), RTRIM(MAX(b))" } else { "MIN($c), MAX($c)" }
+                assert all(db, "SELECT $ends FROM $from")? == all(db, "SELECT $ends FROM $other")?
+            }
             if roll(mut s, 8) == 0 {
                 if open { if roll(mut s, 3) == 0 { firecrest.store.rollback(mut db) } else { firecrest.store.commit(mut db)? } }
                 open = !open
@@ -214,12 +226,25 @@ test "explain says which index, and a scan when it is no use" {
             ("a WHERE k = 7 ORDER BY d LIMIT 3", "a: index by_k by k, about 3 rows, in order"),
             ("a WHERE k = 7 AND t LIKE '%9' ORDER BY d LIMIT 3", "a: index by_k by k, about 100 rows"),
             ("a ORDER BY d LIMIT 3", "a: scan"),
-            ("a ORDER BY t LIMIT 3", "a: scan"),
+            ("a ORDER BY t LIMIT 3", "a: index by_t, about 3 rows, in order"),
+            ("a WHERE t LIKE 'T12%' ORDER BY t DESC LIMIT 3", "a: index by_t by t, about 3 rows, in order"),
+            ("a WHERE t LIKE 'T12%4' ORDER BY t DESC LIMIT 3", "a: index by_t by t, about 111 rows"),
+            ("a WHERE t LIKE '%12'", "a: scan"),
+            ("a WHERE t >= 'T12' AND t < 't13' ORDER BY t LIMIT 3", "a: index by_t by t, about 3 rows, in order"),
+            ("a WHERE t BETWEEN 't12' AND 'T121'", "a: index by_t by t, about 12 rows"),
             ("b JOIN a ON b.a = a.id", "b: scan;a: the primary key by id, about 2 rows for 2 keys of b"),
             ("a JOIN b ON b.a = a.id", "a: scan;b: scan"),
         ] {
             let plan = all(db, "EXPLAIN SELECT * FROM ${c.0}")?
             assert plan == c.1
+        }
+        for c in [
+            ("MIN(t), MAX(t) FROM a", "a: index by_t by t, about 1 rows, in order", "t0|t999"), ("MAX(d) FROM a WHERE k = 7", "a: index by_k by k, d, about 1 rows, in order", "4957"),
+            ("MIN(t) FROM a WHERE t LIKE 'T2%'", "a: index by_t by t, about 1 rows, in order", "t2"), ("MAX(id) FROM a WHERE id < 0", "a: the primary key by id, about 1 rows", "NULL"),
+            ("MIN(t), MAX(d) FROM a", "a: scan", "t0|4999"), ("MAX(t) FROM a HAVING MAX(t) > 'U'", "a: index by_t by t, about 1 rows, in order", ""), ("MAX(t) + '!' FROM a WHERE t < 'T1'", "a: index by_t by t, about 1 rows", "t0!"),
+        ] {
+            assert "${c.0}: ${all(db, "EXPLAIN SELECT ${c.0}")?}" == "${c.0}: ${c.1}"
+            assert all(db, "SELECT ${c.0}")? == c.2
         }
         assert all(db, "SELECT id FROM a WHERE k = 7 ORDER BY d LIMIT 3")? == "7;57;107"
         assert all(db, "SELECT id FROM a WHERE k = 7 ORDER BY d DESC LIMIT 2")? == "4957;4907"
@@ -350,6 +375,42 @@ test "a crash at any disk operation leaves the indexes as their tables" {
     assert sweep.first_bad() == (0, false)
     assert sweep.passed()
     assert sweep.edges() > 20
+}
+
+fn some_text(mut s: u64) -> str {
+    let out = ""
+    for _ in 0..roll(mut s, 7) { out.push(["a", "A", "á", "Á", "a\u{301}", "A\u{300}", "e", "b", "B", "ß", "ж", "Ж", "é", "É", "0", "_", " ", " ", "\u{301}", "\u{1}", "\u{0}", "\u{2}", "日", "\u{1F600}"][roll(mut s, 24)]) }
+    out
+}
+
+fn key_of(s: str, descending: bool) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    firecrest.entries.push(.Text(s.clone()), descending, mut key)
+    key.into_vec()
+}
+
+test "the keys of texts go in the order of the texts" (seed: u64) {
+    let s = seed
+    for _ in 0..400u64 {
+        let (a, b) = (some_text(mut s), some_text(mut s))
+        let want = firecrest.like.compare(a, b)
+        // The order as it is told: by the letters, and then by all of it.
+        let (x, y) = (firecrest.row.unpadded(firecrest.like_tests.folded(a)).to_vec(), firecrest.row.unpadded(firecrest.like_tests.folded(b)).to_vec())
+        let (p, q) = (firecrest.row.unpadded(a).to_vec(), firecrest.row.unpadded(b).to_vec())
+        assert want == (if x == y { std.bytes.cmp(p.view_of(), q.view_of()) } else { std.bytes.cmp(x.view_of(), y.view_of()) })
+        assert std.bytes.cmp(key_of(a, false).view_of(), key_of(b, false).view_of()) == want
+        assert std.bytes.cmp(key_of(b, true).view_of(), key_of(a, true).view_of()) == want
+        // What LIKE looks for is under what the pattern begins with.
+        let pattern = firecrest.like.pattern("${a.replace("_", "")}%")?
+        let (start, whole) = pattern.start()
+        for down in [false, true] {
+            let low = std.bytes.Bytes.new()
+            firecrest.entries.push(.Start(start.clone()), down, mut low)
+            let under = key_of(b, down).view_of().len >= low.len() && std.bytes.eq(key_of(b, down).view_of()[0..low.len()], low.view_of())
+            if pattern.has(b) { assert under }
+            if whole { assert under == pattern.has(b) }
+        }
+    }
 }
 
 test "a limit on a column after a text longer than a key" {

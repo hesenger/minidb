@@ -55,6 +55,21 @@ pub fn pattern(text: str, escape: str = "") -> Pattern fails { firecrest.store.E
     out
 }
 
+/// What a text has to begin with, without capitals and accents, and whether that is all that the pattern asks for.
+/// The spaces at the end are left out, since a text can have them only there.
+pub fn Pattern.start(p: Pattern) -> (Vec<u32>, bool) {
+    let out: Vec<u32> = []
+    if !p.from_start || p.parts.is_empty() { return (out, false) }
+    let ones = p.parts[0].ones.view_of()
+    let whole = !p.to_end && p.parts.len() == 1
+    for one in ones {
+        let .Char(c) = one else { whole = false; break }
+        out.push(c)
+    }
+    while !out.is_empty() && out[out.len() - 1] == ' ' { out.truncate(out.len() - 1); whole = false }
+    (out, whole)
+}
+
 /// What goes between `[` and `]`, and where the pattern goes on.
 fn read_set(text: str, from: u64) -> (One, u64) fails { firecrest.store.Error } {
     let bytes: [u8] = text
@@ -158,7 +173,7 @@ fn is_mark(s: [u8], at: u64) -> bool { at + 1 < s.len && (s[at] == 0xCC || (s[at
 
 /// The character at `at`, as it is compared, and where the next one begins.
 @inline
-fn read(s: [u8], at: u64) -> (u32, u64) {
+pub fn read(s: [u8], at: u64) -> (u32, u64) {
     let b = s[at]
     let (c, next): (u32, u64) = if b < 0x80 { (std.text.ascii_lower(b).to_u32(), at + 1) } else { read_long(s, at) }
     while is_mark(s, next) { next += 2 }
@@ -166,11 +181,17 @@ fn read(s: [u8], at: u64) -> (u32, u64) {
 }
 
 fn read_long(s: [u8], at: u64) -> (u32, u64) {
+    let (c, next) = code(s, at)
+    (plain(c), next)
+}
+
+/// The code of a character past 127, and where the next one begins.
+pub fn code(s: [u8], at: u64) -> (u32, u64) {
     let b = s[at].to_u32()
     let size: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
     let c: u32 = if size == 4 { b & 7 } else if size == 3 { b & 15 } else { b & 31 }
     for i in 1..size { if at + i < s.len { c = c << 6 | (s[at + i] & 0x3F).to_u32() } }
-    (plain(c), std.num.min(at + size, s.len))
+    (c, std.num.min(at + size, s.len))
 }
 
 /// What `plain` gives for the letters of Europe, from U+00C0 to U+017F, which are most of the ones past
@@ -215,8 +236,8 @@ pub fn compare(a: [u8], b: [u8]) -> Ordering {
     let i: u64 = 0
     let j: u64 = 0
     while i < a_end && j < b_end {
-        let (c, after_c) = read(a, i, false)
-        let (d, after_d) = read(b, j, false)
+        let (c, after_c) = read(a, i)
+        let (d, after_d) = read(b, j)
         if c != d { return c.cmp(d) }
         i = after_c
         j = after_d
@@ -224,18 +245,4 @@ pub fn compare(a: [u8], b: [u8]) -> Ordering {
     if i < a_end { return .Greater }
     if j < b_end { return .Less }
     std.bytes.cmp(firecrest.row.unpadded(a), firecrest.row.unpadded(b))
-}
-
-/// A text as it is compared when capitals and accents do not count.
-pub fn folded(s: str) -> str {
-    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
-    let bytes: [u8] = s
-    let out = std.text.Builder.with_capacity(s.len())
-    let at: u64 = 0
-    while at < bytes.len {
-        let (c, next) = read(bytes, at)
-        let _ = out.push_scalar(c)
-        at = next
-    }
-    out.finish()
 }

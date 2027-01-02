@@ -327,6 +327,7 @@ pub fn Row.pack(r: Row, columns: Vec<u64>, mut out: std.bytes.Bytes) {
 /// first; descending is every bit the other way.
 pub fn Row.push_order(r: Row, column: u64, descending: bool, mut key: std.bytes.Bytes) {
     if r.is_null(column) { firecrest.entries.push_null(descending, mut key) }
-    else if r.places[column].kind is .Text | .Binary { firecrest.entries.push_bytes(r.compared(column), descending, mut key) }
+    else if r.places[column].kind is .Text { firecrest.entries.push_text(r.text(column), descending, mut key) }
+    else if r.places[column].kind is .Binary { firecrest.entries.push_bytes(r.text(column), descending, mut key) }
     else { firecrest.entries.push_number(r.cell(column), descending, mut key) }
 }

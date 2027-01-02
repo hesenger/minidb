@@ -246,18 +246,6 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
     folded(move out)
 }
 
-/// What goes after `ORDER BY`, and what it sorts by. Capitals and accents only decide between texts that
-/// are equal without them, so that the order is always the same.
-pub fn Binder.sorted(mut b: Binder, e: firecrest.sql.Expr) -> (firecrest.sql.Expr, Vec<firecrest.sql.Expr>) fails { firecrest.store.Error } {
-    let by = b.value(e)?
-    (by.clone(), sorts_by(by))
-}
-
-pub fn sorts_by(e: firecrest.sql.Expr) -> Vec<firecrest.sql.Expr> {
-    if !(e.kind is .Text) || name_of(e) is .Uuid || is_constant(e) { return [e.clone()] }
-    [make(.Call(.Folded), [e.clone()], .Text), e.clone()]
-}
-
 fn Binder.like(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let args: Vec<firecrest.sql.Expr> = []
     for a in e.args { args.push(converted(b.param(a, .Text)?, .Text)) }
@@ -613,19 +601,8 @@ fn Binder.total(mut b: Binder, e: firecrest.sql.Expr, total: firecrest.sql.Total
     if !b.place.is_empty() { fail .Sql("$name cannot be in ${b.place}") }
     if e.args.is_empty() { return make(.Total(total), []) }
     b.place = "another total"
-    let total = total.clone()
     let args: Vec<firecrest.sql.Expr> = []
-    if total is .Join { down } {
-        let bits: u64 = 0
-        for i in 0..e.args.len() {
-            if i < 2 { args.push(b.value(e.args[i])?); continue }
-            for by in b.sorted(e.args[i])?.1 {
-                if (down >> (i - 2)) & 1 == 1 { bits |= 1u64 << (args.len() - 2) }
-                args.push(by.clone())
-            }
-        }
-        total = .Join { down: bits }
-    } else { for a in e.args { args.push(b.value(a)?) } }
+    for a in e.args { args.push(b.value(a)?) }
     b.place = ""
     // Only a text has something between two of them.
     if total is .Join(_) { for i in 0..2 { args[i] = converted(args[i].clone(), .Text) } }
@@ -653,10 +630,9 @@ fn Binder.window(mut b: Binder, e: firecrest.sql.Expr, of: firecrest.sql.Ranked,
     let (kept, sorted): (u64, Vec<bool>) = (0, [])
     for i in 0..e.args.len() {
         if i >= first + parts {
-            for by in b.sorted(e.args[i])?.1 {
-                if has(by, { w => w is .Window { .. } }) { fail .Sql("OVER cannot be inside another") }
-                if !is_constant(by) { sorted.push(down[i - first - parts]); args.push(by.clone()) }
-            }
+            let by = b.value(e.args[i])?
+            if has(by, { w => w is .Window { .. } }) { fail .Sql("OVER cannot be inside another") }
+            if !is_constant(by) { sorted.push(down[i - first - parts]); args.push(by.clone()) }
             continue
         }
         // After the value, how far the row is and what there is without one.

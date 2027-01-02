@@ -10,7 +10,8 @@ A statement that wants few rows reads few pages, and a primary key or a unique i
 
 - **A file for each database**, `NAME.idx`, next to `NAME.db`. The log has page numbers of the data file, so the pages of an index never take numbers there, and two versions of the program may split pages differently. The file holds nothing of its own: it can be deleted with the server stopped, and is left out of backups and of the copy to a node.
 - **An entry** is the key columns of a row, then its page and slot. So every entry is different, also when the values repeat. An update that changes a key column, or moves the row to another page, takes out an entry and puts in another.
-- **The keys compare as bytes**: `entries.blood` writes the values so that the order of the bytes is the order of the values. It is the only place that knows how two keys compare. Another way to compare texts is a change there, and a new version of the file.
+- **The keys compare as bytes**: `entries.blood` writes the values so that the order of the bytes is the order of the values. It is the only place that knows how two keys compare, and a change there needs a new version of the file.
+- **Texts have the order of `ORDER BY`**: first the text without capitals and accents, and then, in two bits for most characters, which ones it had. Two different texts never have the same key, so `=` and unique indexes are exact, and the texts that `LIKE 'sao%'` finds are together.
 - **The same memory and versions** as the data pages. A commit puts new versions of the pages it changed, and a statement goes on with the tree as it was when it began. Commits change pages one at a time, so the tree has no locks of its own.
 - **The log has no index pages**, only the rows, and the creation and the end of an index. Repeating the log, after a crash or in a node that follows, makes the same changes in the indexes.
 - **What a transaction did not commit** is not in the tree. Its own statements read the tree and then its changes, as scans do. Who adds a key locks it first, and then looks for it in what is committed by then.
@@ -20,7 +21,7 @@ A statement that wants few rows reads few pages, and a primary key or a unique i
 ## Choices made
 
 - **Building** reads the table once, sorts the entries in a fixed amount of memory and writes the pages in order, straight to the end of the file. The commits wait meanwhile; the reads do not.
-- **Long keys.** An entry takes a quarter of a page at most. A longer key keeps its beginning and a hash of all of it: enough to tell equal from different, and the condition is always tested again on the row.
+- **Long keys.** An entry takes a quarter of a page at most. A longer key keeps its beginning and a hash of all of it: enough to tell equal from different, and the condition is always tested again on the row. It is not enough for the order, so a statement that reads the index in order goes on after its last row while the keys are cut alike, and sorts what it read.
 - **`NULL`** counts as a value, as in SQL Server: a unique index takes one row with it. A primary key takes none.
 - **`sys_indexes`** is a table like the others, made by the first `CREATE INDEX`. So an index begins and ends with a row in the log, and a version that knows nothing of indexes still reads that log. `REINDEX` is a commit without changes, which each node does on its own.
 - **`INCLUDE`** is accepted, listed and not used: the rows are always read from the table. **Indexes of only some rows** are refused.
@@ -34,7 +35,7 @@ A statement that wants few rows reads few pages, and a primary key or a unique i
 
 - The columns of `INCLUDE` in the entries, or answering only from the index when it has all the columns.
 - Two indexes for one `OR`.
-- An order with texts, or after a join.
+- An order after a join.
 
 ## Steps
 

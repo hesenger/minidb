@@ -1,6 +1,18 @@
 /// `LIKE`, and how texts are compared when capitals and accents do not count.
 namespace firecrest.like_tests
 
+/// A text without capitals and accents.
+pub fn folded(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let (c, next) = firecrest.like.read(s, at)
+        let _ = out.push_scalar(c)
+        at = next
+    }
+    out.finish()
+}
+
 fn is(s: str, pattern: str, escape: str = "") -> bool { (try { firecrest.like.pattern(pattern, escape)?.has(s) }).ok() ?? false }
 
 fn all(db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs } { firecrest.expr_tests.all(db, text) }
@@ -32,7 +44,7 @@ test "capitals and accents do not count" {
         let s = c.0
         assert "$s ${c.1} ${is(s, c.1)}" == "$s ${c.1} ${c.2}"
     }
-    assert firecrest.like.folded("Ação do SÃO João, 5ª É\u{301}") == "acao do sao joao, 5ª e"
+    assert folded("Ação do SÃO João, 5ª É\u{301}") == "acao do sao joao, 5ª e"
 }
 
 test "the letters known by heart are the ones of the tables of Unicode" {

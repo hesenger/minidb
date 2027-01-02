@@ -150,7 +150,7 @@ fn find_within(db: firecrest.store.Db, t: firecrest.indexes.Table, a: Asked) nee
     while !left.is_empty() && next_match(db, mut scan)? is .Some(_) {
         let key = std.bytes.Bytes.new()
         for c in a.index.columns { scan.row.push_order(c.0, c.1, mut key) }
-        let _ = left.remove(key.into_vec())
+        let _ = left.remove(firecrest.entries.closed(key))
     }
     for key in left.keys() { fail missing_row(t, a, key) }
 }

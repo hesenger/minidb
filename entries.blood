@@ -15,6 +15,8 @@ pub enum Part {
     Number(i64)
     Text(str)
     Binary(Vec<u8>)
+    /// What a text begins with, without capitals and accents, as `LIKE` asks for it.
+    Start(Vec<u32>)
 }
 
 /// `NULL` goes first. Descending is every bit the other way.
@@ -27,25 +29,81 @@ pub fn push_number(n: i64, descending: bool, mut key: std.bytes.Bytes) {
     key.push_u64_be(if descending { u ^ 0xffff_ffff_ffff_ffff } else { u })
 }
 
-/// A text, without what does not count when it is compared, or a binary.
+/// A binary.
 pub fn push_bytes(s: [u8], descending: bool, mut key: std.bytes.Bytes) {
     let flip: u8 = if descending { 0xff } else { 0 }
     key.push_byte(1u8 ^ flip)
-    // A zero inside is followed by 255, and two zeros end it.
-    for b in s {
-        key.push_byte(b ^ flip)
-        if b == 0 { key.push_byte(255u8 ^ flip) }
+    for b in s { push_inside(b, flip, mut key) }
+    key.push_byte(flip)
+}
+
+/// A zero ends what is before it, so one inside is 1 and 1, and a 1 is 1 and 2.
+@inline
+fn push_inside(b: u8, flip: u8, mut key: std.bytes.Bytes) {
+    if b < 2 { key.push_byte(1u8 ^ flip) }
+    key.push_byte((if b < 2 { b + 1 } else { b }) ^ flip)
+}
+
+/// A character that has no capitals and no accents already.
+@inline
+fn push_plain(c: u32, flip: u8, mut key: std.bytes.Bytes) {
+    if c < 0x80 { push_inside(c.to_u8(), flip, mut key); return }
+    let at = key.len()
+    let _ = key.push_scalar(c)
+    if flip != 0 { for i in at..key.len() { let b = key.view_of()[i]; key.set(i, b ^ flip) } }
+}
+
+/// A text, in the order of `firecrest.like.compare`: what it is without capitals and accents, and then which
+/// ones it had. The second part takes two bits for each character that is not past 127: 1 for a capital and 2
+/// for any other. One past 127 is 3 and its code, in 21 bits, and 0 is the end. As capitals have lower codes
+/// than small letters, and both than the rest, these bits go in the order of the codes.
+pub fn push_text(s: [u8], descending: bool, mut key: std.bytes.Bytes) {
+    let flip: u8 = if descending { 0xff } else { 0 }
+    key.push_byte(1u8 ^ flip)
+    let end = firecrest.like.end(s)
+    let at: u64 = 0
+    while at < end {
+        let (c, next) = firecrest.like.read(s, at)
+        push_plain(c, flip, mut key)
+        at = next
     }
     key.push_byte(flip)
-    key.push_byte(flip)
+    let all = firecrest.row.unpadded(s)
+    let bits: u64 = 0
+    let waiting: u64 = 0
+    at = 0
+    while at < all.len {
+        let b = all[at]
+        if b < 0x80 {
+            bits = bits << 2 | (if b >= 'A' && b <= 'Z' { 1 } else { 2 })
+            waiting += 2
+            at += 1
+        } else {
+            let (c, next) = firecrest.like.code(all, at)
+            bits = bits << 23 | 3 << 21 | c.to_u64()
+            waiting += 23
+            at = next
+        }
+        while waiting >= 8 { waiting -= 8; key.push_byte((bits >> waiting & 0xff).to_u8() ^ flip) }
+        bits = bits & ((1 << waiting) - 1)
+    }
+    // The end, and zeros up to the next byte.
+    bits = bits << (8 - waiting)
+    key.push_byte(bits.to_u8() ^ flip)
+    if waiting == 7 { key.push_byte(flip) }
 }
 
 pub fn push(part: Part, descending: bool, mut key: std.bytes.Bytes) {
     match part {
         .Null => push_null(descending, mut key)
         .Number(n) => push_number(n, descending, mut key)
-        .Text(s) => push_bytes(firecrest.row.unpadded(s), descending, mut key)
+        .Text(s) => push_text(s, descending, mut key)
         .Binary(b) => push_bytes(b.view_of(), descending, mut key)
+        .Start(cs) => {
+            let flip: u8 = if descending { 0xff } else { 0 }
+            key.push_byte(1u8 ^ flip)
+            for c in cs { push_plain(c, flip, mut key) }
+        }
     }
 }
 
@@ -82,8 +140,8 @@ pub fn is_whole(columns: Vec<firecrest.sql.Column>) -> bool {
     let most: u64 = 0
     for c in columns {
         if c.kind is .Text | .Binary && c.named.size() == 0 { return false }
-        // A character that counts for one has up to 3 bytes, and a byte that is 0 takes two.
-        most += match c.kind { .Text => c.named.size() * 3 + 3, .Binary => c.named.size() * 2 + 3, _ => 9 }
+        // A character that counts for one has up to 3 bytes, and then up to 23 bits. A byte that is 0 or 1 takes two.
+        most += match c.kind { .Text => c.named.size() * 6 + 3, .Binary => c.named.size() * 2 + 2, _ => 9 }
     }
     most <= KEPT
 }
@@ -129,7 +187,7 @@ pub fn key(row: [u8], at: Vec<u64>, columns: Vec<firecrest.sql.Column>, by: Vec<
         let start = at[c.0]
         if start == 0 { push_null(c.1, mut out); continue }
         match columns[c.0].kind {
-            .Text => push_bytes(firecrest.row.unpadded(row[start + 4..start + firecrest.row.width(row, start)]), c.1, mut out)
+            .Text => push_text(row[start + 4..start + firecrest.row.width(row, start)], c.1, mut out)
             .Binary => push_bytes(row[start + 4..start + firecrest.row.width(row, start)], c.1, mut out)
             .Date => push_number(std.bytes.load_i32_le(row, start).to_i64(), c.1, mut out)
             _ => push_number(std.bytes.load_i64_le(row, start), c.1, mut out)

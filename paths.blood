@@ -22,6 +22,9 @@ pub struct Path {
     pub rows: f64
     /// Whether the rows come in the order that was asked for.
     pub ordered: bool
+    /// Or almost: long keys that begin alike were cut, and only their rows say which goes first. Then the rows are
+    /// sorted, and no more of them are read than the ones wanted and the rest of the ones cut like the last.
+    pub nearly: bool
     pub backwards: bool
     /// The range to read next, and the walk over the one before it, if it did not end.
     next: u64
@@ -29,23 +32,37 @@ pub struct Path {
     /// The places of the next rows.
     pub places: Vec<u64>
     pub at: u64
+    /// When `nearly`, whether the key of each one was cut like the one before it, and the beginning of the last key.
+    cut: Vec<bool>
+    last: Vec<u8>
+    /// Whether there are enough rows already.
+    pub enough: bool
 }
 
-/// What a condition says of a column: the values it can have, or a limit.
-struct Fact { op: firecrest.sql.Op, parts: Vec<firecrest.entries.Part> }
+fn new_path(x: firecrest.indexes.Index, move ranges: Vec<Range>, equal: u64, limited: bool) -> Path {
+    Path { index: x.clone(), ranges: move ranges, equal, limited, rows: 0.0, ordered: false, nearly: false, backwards: false, next: 0, cursor: [], places: [], at: 0, cut: [], last: [], enough: false }
+}
+
+/// What a condition says of a column: the values it can have, or a limit. A limit without a value only
+/// leaves the nulls out. `whole` is whether the condition says nothing else.
+struct Fact { op: firecrest.sql.Op, parts: Vec<firecrest.entries.Part>, whole: bool = true }
 
 fn is_column(e: firecrest.sql.Expr, column: u64) -> bool { if e.what is .Column(c) { c == column } else { false } }
 
 fn fact(e: firecrest.sql.Expr, column: u64) -> Option<Fact> {
-    if e.args.is_empty() || !is_column(e.args[0], column) { return .None }
+    if e.args.is_empty() { return .None }
+    if e.what is .Not && e.args[0].what is .IsNull { return if is_column(e.args[0].args[0], column) { .Some(Fact { op: .Gt, parts: [] }) } else { .None } }
+    if !is_column(e.args[0], column) { return .None }
     match e.what {
+        .Matches(p) => {
+            let (start, whole) = p.start()
+            if start.is_empty() { .None } else { .Some(Fact { op: .Gt, parts: [.Start(move start)], whole }) }
+        }
         .Cell { op, cell } => if op == .Ne { .None } else { .Some(Fact { op, parts: [.Number(cell)] }) }
         .Among { cells, .. } => .Some(Fact { op: .Eq, parts: [firecrest.entries.Part.Number(c) for c in cells] })
         .IsNull => .Some(Fact { op: .Eq, parts: [.Null] })
         .Compare(op) => {
             if op == .Ne || !(e.args[0].kind is .Text | .Binary) { return .None }
-            // The index has the texts by the code of their characters, and a limit goes by their letters.
-            if op != .Eq && e.args[0].kind is .Text { return .None }
             match e.args[1].what {
                 .Value(.Text(s)) => .Some(Fact { op, parts: [.Text(s.clone())] })
                 .Value(.Binary(b)) => .Some(Fact { op, parts: [.Binary(b.clone())] })
@@ -85,8 +102,14 @@ fn least(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> { if a.is_empty() || (!b.is_empty() 
 
 /// Makes `r` narrower by what a condition says of the column after `prefix`.
 fn Range.limit(mut r: Range, prefix: [u8], f: Fact, descending: bool) {
+    if f.parts.is_empty() { return }
     let key = with(prefix, f.parts[0], descending)
     let all = under(key.view_of())
+    if f.parts[0] is .Start(_) {
+        if std.bytes.cmp(all.low.view_of(), r.low.view_of()) is .Greater { r.low = all.low.clone() }
+        r.high = least(r.high, all.high)
+        return
+    }
     let cut = firecrest.entries.is_cut(key.view_of())
     // Going down, what is greater comes first.
     let from = (f.op is .Gt | .Ge) != descending
@@ -171,7 +194,7 @@ fn part(x: firecrest.indexes.Index, conds: Vec<firecrest.sql.Expr>, wanted: Want
         }
         ranges.push(move r)
     }
-    .Some(Path { index: x.clone(), ranges: move ranges, equal, limited: !limits.is_empty(), rows: 0.0, ordered: false, backwards: false, next: 0, cursor: [], places: [], at: 0 })
+    .Some(new_path(x, move ranges, equal, !limits.is_empty()))
 }
 
 /// The index that gives the fewest rows, when that is better than reading all of the table.
@@ -209,13 +232,12 @@ fn rows_of(db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecrest.inde
 /// that it cannot follow it could read all of the table to find a few.
 fn follow(x: firecrest.indexes.Index, t: firecrest.indexes.Table, conds: Vec<firecrest.sql.Expr>, order: Vec<(u64, bool)>) -> Option<(Path, u64)> {
     if !x.serves(conds) { return .None }
-    let whole = Path { index: x.clone(), ranges: [Range { low: [], high: [] }], equal: 0, limited: false, rows: 0.0, ordered: false, backwards: false, next: 0, cursor: [], places: [], at: 0 }
-    let p = part(x, conds, nothing()) ?? whole
+    let p = part(x, conds, nothing()) ?? new_path(x, [Range { low: [], high: [] }], 0, false)
     if p.ranges.len() != 1 || firecrest.entries.may_be_cut(p.ranges[0].low.view_of()) { return .None }
     let used = p.equal + if p.limited { 1 } else { 0 }
     for e in conds {
         let here = x.says(e)
-        for c in x.columns.slice(0, used) { if fact(e, c.0) is .Some(_) { here = true } }
+        for c in x.columns.slice(0, used) { if fact(e, c.0) is .Some(f) { if f.whole { here = true } } }
         if !here { return .None }
     }
     // The columns with one value do not change the order.
@@ -225,8 +247,7 @@ fn follow(x: firecrest.indexes.Index, t: firecrest.indexes.Table, conds: Vec<fir
         if fixed is .None { rest.push(o) }
     }
     let sorted = p.equal + rest.len()
-    // Long texts are cut, and then the order is not exact.
-    if sorted > x.columns.len() || !firecrest.entries.is_whole([t.columns[c.0].clone() for c in x.columns]) { return .None }
+    if sorted > x.columns.len() { return .None }
     let (along, against) = (true, true)
     for i in 0..rest.len() {
         let (column, descending) = x.columns[p.equal + i]
@@ -259,7 +280,8 @@ pub fn in_order(db: firecrest.store.Db, t: firecrest.indexes.Table, conds: Vec<f
         if p.rows > limit.to_f64() { p.rows = limit.to_f64() }
         if p.rows * DEAR > entries { return .None }
         if !now.is_empty() { if now[0].rows <= p.rows { return .None } }
-        p.ordered = true
+        p.ordered = firecrest.entries.is_whole([t.columns[c.0].clone() for c in x.columns])
+        p.nearly = !p.ordered
         return .Some(move p)
     }
     .None
@@ -269,7 +291,7 @@ pub fn in_order(db: firecrest.store.Db, t: firecrest.indexes.Table, conds: Vec<f
 pub fn Path.show(p: Path, t: firecrest.indexes.Table) -> str {
     let names = std.text.join([t.columns[c.0].name.clone() for c in p.index.columns.slice(0, p.equal + if p.limited { 1 } else { 0 })], ", ")
     let by = if names.is_empty() { "" } else { " by $names" }
-    "${p.index.show()}$by, about ${std.num.max(p.rows, 0.0).round().to_u64()} rows${if p.ordered { ", in order" } else { "" }}"
+    "${p.index.show()}$by, about ${std.num.max(p.rows, 0.0).round().to_u64()} rows${if p.ordered || p.nearly { ", in order" } else { "" }}"
 }
 
 /// Guesses `rows`, and answers how many the table has.
@@ -292,6 +314,7 @@ fn Path.measure(mut p: Path, db: firecrest.store.Db) -> f64 needs { std.sys.Fs }
 /// Puts in `places` the next rows, or answers `false` at the end.
 pub fn Path.fill(mut p: Path, db: firecrest.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     p.places.clear()
+    p.cut.clear()
     p.at = 0
     while p.places.is_empty() {
         if p.cursor.is_empty() {
@@ -301,12 +324,28 @@ pub fn Path.fill(mut p: Path, db: firecrest.store.Db) -> bool needs { std.sys.Fs
             p.next += 1
         }
         let places = std.mem.take(mut p.places)
-        let more = p.cursor[0].read(db) { e => places.push(firecrest.entries.row_of(e)) }?
+        let cut = std.mem.take(mut p.cut)
+        let last = std.mem.take(mut p.last)
+        let nearly = p.nearly
+        let more = p.cursor[0].read(db) { e =>
+            places.push(firecrest.entries.row_of(e))
+            if nearly {
+                let key = firecrest.entries.key_of(e)
+                let alike = firecrest.entries.may_be_cut(key) && std.bytes.eq(firecrest.entries.begins(key), last.view_of())
+                cut.push(alike)
+                if !alike { last = firecrest.entries.begins(key).to_vec() }
+            }
+        }?
         p.places = move places
+        p.cut = move cut
+        p.last = move last
         if !more { p.cursor = [] }
     }
     true
 }
+
+/// Whether the next of `places` is not wanted, nor any after it.
+pub fn Path.is_over(p: Path) -> bool { p.enough && !p.cut[p.at] }
 
 /// How many rows the table of the first path has, more or less.
 pub fn entries(db: firecrest.store.Db, paths: Vec<Path>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {

@@ -395,7 +395,7 @@ fn wanted_in(columns: Vec<firecrest.sql.Column>, w: firecrest.paths.Wanted) -> V
                 .Number(c) => cells.cells.push(c)
                 .Text(s) => cells.texts.push(firecrest.expr.constant(.Text(s.clone()), .Text))
                 .Binary(b) => cells.texts.push(firecrest.expr.constant(.Binary(b.clone()), .Binary))
-                .Null => {}
+                .Null | .Start(_) => {}
             }
         }
         if kind is .Text | .Binary { out.push(firecrest.expr.make(.In, cells.texts.clone())); continue }

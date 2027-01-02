@@ -62,7 +62,7 @@ test "any text in a name, a path, a date, a pattern or a list" {
             try { let _ = firecrest.zones.read(s)? } catch { _ => {} }
             try { let _ = firecrest.like.pattern(s, if r.below(3) == 0 { some(mut r) } else { "" })?.has(t) } catch { _ => {} }
             try { let _ = firecrest.like.pattern("$s%${some(mut r)}")?.place("$t$s") } catch { _ => {} }
-            let _ = firecrest.like.folded(s)
+            let _ = firecrest.like_tests.folded(s)
             let json = if r.below(2) == 0 { s } else { like(mut r, "{\"a\": [true, null, -1.5e3, \"\\u00e9\\n\"], \"b\": {\"c\": false}}") }
             try { let of = firecrest.json.whole(json)?; for m in firecrest.json.members(json, of)? { let _ = firecrest.json.text(json, m.at) }; let _ = firecrest.json.find(json, of, firecrest.json.path(like(mut r, "$$.a[0].\"b\""))?)? } catch { _ => {} }
             assert try { let q = firecrest.json.quote(s); firecrest.json.text(q, firecrest.json.whole(q)?) == s } catch { _ => false }
