@@ -299,6 +299,7 @@ fn Source.bring_log(s: Source, dbs: firecrest.databases.Databases, history: str,
             if r.time > until { is_end = true; break }
             at = r.next
             if r.lsn <= now.lsn { start = at } else { now.lsn = r.lsn; now.time = r.time }
+            if r.kind == firecrest.wal.DROP && r.lsn > goal.full.from && r.lsn <= goal.full.to.lsn { goal.dropped.push(r.name(bytes.view_of())) }
         }
         if at > start {
             dbs.log.flush(dbs.log.take(bytes.view_range(start, at))?)?
@@ -407,7 +408,7 @@ fn Source.bring(s: Source, folder: str, asked: str, history: str, full: firecres
     let now = {
         let dbs = firecrest.databases.open(data, MEMORY, .Follows)?
         defer dbs.close()
-        let goal = Goal { full: firecrest.backup.Full { name: "", from: 0, to: full.to, at: 0, made: 0, databases: [] }, same: 0 }
+        let goal = no_goal(full.to)
         let got = s.bring_log(dbs, history, full, mut goal)?
         dbs.end_alone()?
         got

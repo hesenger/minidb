@@ -289,10 +289,17 @@ pub fn Databases.names(d: Databases) -> Vec<str> {
     out
 }
 
+/// Fails while this node stops following and does not lead yet. Until then it does not know which
+/// databases there are, and one that is only not open yet would be taken for one that was dropped.
+fn Databases.check_known(d: Databases) fails { firecrest.store.Error } {
+    if !d.follows.load(.Acquire) && !d.are_ready() { fail .Sql("this node is taking the lead") }
+}
+
 /// From which entry on a full backup that begins now needs the log, and the databases that it copies.
 /// In a node that follows, what is in `sys_databases` and not in the files, or the other way, is in the
 /// log from there on.
 pub fn Databases.start_of_copy(d: Databases) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    d.check_known()?
     d.save()
     if !d.follows.load(.Acquire) { return d.log.start_of_copy()? }
     let done = d.log.followed()
@@ -310,6 +317,7 @@ pub fn Databases.start_of_copy(d: Databases) -> u64 needs { std.sys.Fs, std.sys.
 
 /// The databases that a backup has to have now.
 pub fn Databases.names_to_copy(d: Databases) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    d.check_known()?
     if !d.follows.load(.Acquire) { return d.names() }
     let out: Vec<str> = [MAIN.clone()]
     for n in d.listed()? { out.push(n.clone()) }
@@ -325,17 +333,11 @@ pub fn Databases.freeze(d: Databases, name: str, reader: u64) -> Option<std.os.F
     // `drop` waits for this turn, and does not take the copy for a client.
     let ticket = d.saving.enter()
     defer d.saving.leave(ticket)
+    d.check_known()?
+    let follows = d.follows.load(.Acquire)
+    if follows && !std.sys.Fs.exists(d.path(name))? { return .None }
     // Opening it also finishes a checkpoint that a crash stopped.
-    let p = if d.follows.load(.Acquire) {
-        if !std.sys.Fs.exists(d.path(name))? { return .None }
-        d.registry.with { mut r => d.take(mut r, name)? }
-    } else {
-        d.enter(name) catch {
-            Refused { .. } => return .None
-            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
-            e => fail e
-        }
-    }
+    let .Some(p) = d.registry.with { mut r => if follows || name == MAIN || r.known.contains(name) { Option<Place>.Some(d.take(mut r, name)?) } else { Option<Place>.None } } else { return .None }
     defer d.leave(p)
     let db = d.handle(p)?
     defer firecrest.store.close(move db)

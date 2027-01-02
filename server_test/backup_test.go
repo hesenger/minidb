@@ -89,6 +89,19 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 	return plain
 }
 
+// write puts a file in a backup, as a server that did something wrong would.
+func (k keys) write(t *testing.T, place, name string, plain []byte) {
+	t.Helper()
+	header := binary.LittleEndian.AppendUint64([]byte("firecrest backup 3\n\x00"), uint64(len(plain)))
+	header = append(header, k.sum(plain)...)
+	key, _ := hkdf.Expand(sha256.New, []byte(k.seal), "file "+name+" "+hex.EncodeToString(header), 32)
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	if err := os.WriteFile(filepath.Join(place, name), gcm.Seal(header, make([]byte, 12), plain, header), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type record struct {
 	lsn, time uint64
 	bytes     []byte

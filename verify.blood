@@ -9,20 +9,37 @@
 /// and leaves a mark in the place. The marks tell a server what may be removed.
 namespace firecrest.restore
 
-/// What a data file has to be at some entry, and how many were compared.
-struct Goal { full: firecrest.backup.Full, same: u64 }
+/// What a data file has to be at some entry, and how many were compared. `had` are the databases that
+/// there were when its log begins, less the ones dropped since then. The full backup has to have them.
+struct Goal { full: firecrest.backup.Full, same: u64, had: Vec<str>, dropped: Vec<str> }
+
+pub fn goal(full: firecrest.backup.Full) -> Goal { Goal { full: full.clone(), same: 0, had: [], dropped: [] } }
+
+/// The goal of who has nothing to compare.
+pub fn no_goal(to: firecrest.seal.Spot) -> Goal { goal(firecrest.backup.Full { name: "", from: 0, to, at: 0, made: 0, databases: [] }) }
 
 /// The entries where there is something to compare, in order.
 fn Goal.stops(g: Goal) -> Vec<u64> {
-    let out: Vec<u64> = []
+    if g.full.databases.is_empty() { return [] }
+    let out: Vec<u64> = [g.full.from]
+    if g.full.to.lsn != g.full.from { out.push(g.full.to.lsn) }
     for d in g.full.databases { if !out.contains(d.lsn) { out.push(d.lsn) } }
     out.sort()
     out
 }
 
 /// Compares the data files that the goal has at entry `lsn`, which is the last one that was followed.
-fn Goal.compare(mut g: Goal, dbs: firecrest.databases.Databases, key: firecrest.seal.Key, lsn: u64) needs { std.sys.Fs } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
+fn Goal.compare(mut g: Goal, dbs: firecrest.databases.Databases, key: firecrest.seal.Key, lsn: u64) needs { std.sys.Fs, std.sys.Clock } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
     dbs.save()
+    // When `main` came from a later entry it says nothing about this one.
+    if lsn == g.full.from && firecrest.store.saved_in("${dbs.folder}/${firecrest.databases.MAIN}.db")? <= lsn { g.had = dbs.names_to_copy()? }
+    if lsn == g.full.to.lsn {
+        let now = dbs.names_to_copy()?
+        for name in g.had {
+            if !now.contains(name) || g.dropped.contains(name) || (g.full.databases.find_index { d => d.name == name }) is .Some(_) { continue }
+            fail .Damaged("database $name is not in the full backup ${g.full.name}, and was there before it")
+        }
+    }
     for d in g.full.databases {
         if d.lsn != lsn { continue }
         let path = "${dbs.folder}/${d.name}.db"
@@ -88,7 +105,7 @@ pub fn verify(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, st
     if std.sys.Fs.exists(data)? { std.sys.Fs.remove_tree(data)? }
     std.sys.Fs.make_dir_all(data)?
     let first = older ?? newest
-    let goal = Goal { full: if older is .Some(_) { newest.clone() } else { firecrest.backup.Full { name: "", from: 0, to: newest.to, at: 0, made: 0, databases: [] } }, same: 0 }
+    let goal = if older is .Some(_) { goal(newest) } else { no_goal(newest.to) }
     std.sys.Stdio.eprintln("Verifying $history, from the full backup of ${firecrest.status.moment(first.made)}")
     s.bring_files(history, first, data)?
     {

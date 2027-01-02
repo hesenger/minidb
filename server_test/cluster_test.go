@@ -66,20 +66,32 @@ func inSync(t *testing.T, a *server) {
 	nodes(t, a, "1 leader in sync;2 follower in sync")
 }
 
+// nodesOf is how a node sees them, or why it does not say: one that loses or takes the lead cuts its
+// clients off, in the middle of anything.
+func nodesOf(a *server) string {
+	c, err := pgx.Connect(ctx, a.dsnOf("main"))
+	if err != nil {
+		return err.Error()
+	}
+	defer c.Close(ctx)
+	rows, _ := c.Query(ctx, "SELECT node, role, state FROM sys_nodes ORDER BY node")
+	all, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (string, error) {
+		v, err := r.Values()
+		return strings.Trim(fmt.Sprintln(v...), "\n"), err
+	})
+	if err != nil {
+		return err.Error()
+	}
+	return strings.Join(all, ";")
+}
+
 // nodes waits until the leader sees them like this.
 func nodes(t *testing.T, a *server, want string) {
 	t.Helper()
 	got := ""
 	for range 200 {
-		c, err := pgx.Connect(ctx, a.dsnOf("main"))
-		if err == nil {
-			got = values(t, c, "SELECT node, role, state FROM sys_nodes ORDER BY node")
-			c.Close(ctx)
-			if got == want {
-				return
-			}
-		} else {
-			got = err.Error()
+		if got = nodesOf(a); got == want {
+			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

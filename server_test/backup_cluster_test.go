@@ -365,3 +365,63 @@ func TestBackupOfANodeThatKnowsLess(t *testing.T) {
 	backedUp(t, a)
 	onlyHistory(t, k, place, a, b)
 }
+
+// haveEveryDatabase fails when a full backup lacks a database that was made before its log begins: it
+// would be lost, and nothing would say so.
+func haveEveryDatabase(t *testing.T, k keys, place, history string) {
+	t.Helper()
+	log := k.logOf(t, place, history, 0)
+	all := fullsOf(t, place, history)
+	for _, full := range all {
+		w := strings.Split(full, "-")
+		from, to, there := entry(w[0]), entry(w[1]), map[string]bool{}
+		for _, r := range log {
+			name := string(r.bytes[41 : 41+int(r.bytes[40])])
+			switch kind := r.bytes[4]; {
+			case kind == 2 && r.lsn < from:
+				there[name] = true
+			case kind == 3 && r.lsn <= to:
+				delete(there, name)
+			}
+		}
+		text := string(k.open(t, place, history+"/full/"+full))
+		for name := range there {
+			if !strings.Contains(text, "\ndatabase "+name+" ") {
+				t.Errorf("%s does not have %s", full, name)
+			}
+		}
+	}
+	t.Logf("%d full backups", len(all))
+}
+
+// The lead goes from one node to the other while full backups are made one after the other. Each of them
+// has every database.
+func TestFullBackupWhileTheLeadMoves(t *testing.T) {
+	t.Parallel()
+	a, b := pair(t)
+	place, k := backUp(t, a.folder)
+	setting(t, a.folder, "full", "0")
+	configured(t, a, b)
+	backedUp(t, a)
+	for i := range 60 {
+		exec1(t, a, "main", fmt.Sprintf("CREATE DATABASE d%d", i))
+	}
+	for range 8 {
+		for _, to := range []struct {
+			from *server
+			node string
+		}{{a, "2"}, {b, "1"}} {
+			if out, err := command(to.from.folder, "--hand-over", to.node); err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+			for _, want := range []string{firstLeads, secondLeads} {
+				if strings.Contains(want, to.node+" leader") {
+					leadsNow(t, a, want)
+				}
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+	}
+	backedUp(t, a)
+	haveEveryDatabase(t, k, place, onlyHistory(t, k, place, a, b))
+}

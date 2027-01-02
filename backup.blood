@@ -627,6 +627,7 @@ fn Work.fill(mut w: Work, dbs: firecrest.databases.Databases, c: Config) needs {
     let f = Full { name: "", from: w.filling, to: w.at, at: w.at_time, made: firecrest.databases.wall(), databases: move databases }
     let text = f.text()
     f.name = "${digits(f.from)}-${digits(f.to.lsn)}-${firecrest.seal.hex(w.key.sum(std.bytes.of_str(text).view_of()))}-${f.at}-${firecrest.seal.FORMAT}-${firecrest.status.VERSION}"
+    if f.databases.is_empty() || f.databases[0].name != firecrest.databases.MAIN || read_full(f.name, text) is .None { fail firecrest.store.Error.Corrupt("the full backup would not be whole, and was not written") }
     w.put("${w.history}/full/${f.name}", std.bytes.of_str(text).view_of())?
     dbs.status.note("full backup", "${w.text}: ${f.databases.len()} databases, ${size / 1_048_576} MB, in ${w.history} from entry ${f.from} to ${f.to.lsn}, in ${(clock() - began) / 1000} s")
     w.full = .Some(move f)

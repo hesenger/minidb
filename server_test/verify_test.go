@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -139,6 +140,15 @@ func TestVerify(t *testing.T) {
 	bad("is damaged", func(p string) { change(filepath.Join(p, h, "full", fulls[last])) })
 	bad("is damaged", func(p string) { change(filepath.Join(p, h, "full", fulls[last-1])) })
 	bad("are missing", func(p string) { os.Remove(filepath.Join(p, h, "log", log[len(log)/2])) })
+	bad("and was there before it", func(p string) {
+		text := string(k.open(t, p, h+"/full/"+fulls[last]))
+		at := strings.LastIndex(text, "database ")
+		text = text[:at] + "end\n"
+		w := strings.Split(fulls[last], "-")
+		w[2] = hex.EncodeToString([]byte(k.sum([]byte(text))))
+		os.Remove(filepath.Join(p, h, "full", fulls[last]))
+		k.write(t, p, h+"/full/"+strings.Join(w, "-"), []byte(text))
+	})
 	// The end of the log is gone, and nothing but the mark says that there was more.
 	end := copyFolder(t, place)
 	var to uint64
