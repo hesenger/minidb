@@ -180,6 +180,8 @@ pub fn is_lasting(stmt: firecrest.sql.Stmt) -> bool {
     if stmt is .Create { table, .. } { return !firecrest.is_temp(table) }
     if stmt is .AddToTable { .. } | .Reshape { .. } | .Rename { .. } | .DropTable { .. } { return true }
     if stmt is .CreateIndex(x) { return !firecrest.is_temp(x.table) }
+    // A number of a sequence that came back would be given again.
+    if stmt is .Sequence(s) { return s.act != .New }
     stmt is .Create { .. } | .CreateView { .. } | .DropView { .. } | .CreateSchema { .. } | .DropSchema { .. } | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) | .Keep { .. } | .DropModule { .. }
 }
 
@@ -222,7 +224,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
     }
     // These take effect at once, so they cannot be undone with the rest.
     if c.state == 'T' && is_lasting(stmt) {
-        fail firecrest.databases.Refused { code: "25001", msg: "tables, views, indexes and databases are created and dropped outside a transaction" }
+        fail firecrest.databases.Refused { code: "25001", msg: "tables, views, indexes and databases are created and dropped outside a transaction, and sequences are changed and dropped there" }
     }
     // What is of this node alone is needed most when something is wrong.
     let needs_lease = dbs.is_shared() && !is_status(stmt)

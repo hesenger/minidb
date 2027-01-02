@@ -39,6 +39,9 @@ fn function_named(db: firecrest.store.Db, name: str, now: i64) -> firecrest.sql.
 /// Keeps one that was read already.
 pub fn keep_module(mut db: firecrest.store.Db, name: str, act: firecrest.sql.ModuleAct, kind: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     have_table(mut db, MODULES, "name TEXT PRIMARY KEY, kind TEXT, stamp BIGINT, text TEXT")?
+    errdefer firecrest.store.rollback(mut db)
+    // Two that make or change the same one go one after the other.
+    let _ = db.locks.take(table_lock(name))?
     let there = {
         firecrest.store.begin(mut db)
         defer firecrest.store.end(mut db)
@@ -56,10 +59,13 @@ pub fn keep_module(mut db: firecrest.store.Db, name: str, act: firecrest.sql.Mod
 fn no_module(name: str, kind: str) -> firecrest.store.Error { if kind == "P" { .Numbered { number: 2812, code: "42883", msg: "there is no procedure $name" } } else { .Numbered { number: 208, code: "42883", msg: "there is no function $name like this one" } } }
 
 fn drop_modules(mut db: firecrest.store.Db, names: Vec<str>, kind: str, lenient: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    errdefer firecrest.store.rollback(mut db)
     for name in names {
+        let _ = db.locks.take(table_lock(name))?
         let gone = has_table(db, MODULES)? && exec(mut db, firecrest.sql.parse("DELETE FROM $MODULES WHERE name = ? AND kind IN (${if kind == "FN" { "'FN', 'IF'" } else { "'$kind'" }})", [.Text(name.clone())])?, true)? == 1
         if !gone && !lenient { fail .Numbered { number: 3701, code: "42883", msg: "there is no ${match kind { "FN" => "function", "TT" => "type", _ => "procedure" }} $name to drop" } }
     }
+    firecrest.store.rollback(mut db)
 }
 
 /// The names of all of them and what each one is, or only this one when it is there.

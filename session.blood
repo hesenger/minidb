@@ -291,7 +291,7 @@ fn Session.undo(mut s: Session, mut db: firecrest.store.Db) {
 
 fn undone() -> Fault { .Refused { number: UNDONE, msg: "after the error before this the transaction can only read and be ended with ROLLBACK" } }
 
-fn outside() -> Fault { .Refused { number: OTHER, msg: "tables, views, indexes, procedures and databases are created and dropped outside a transaction" } }
+fn outside() -> Fault { .Refused { number: OTHER, msg: "tables, views, indexes, procedures and databases are created and dropped outside a transaction, and sequences are changed and dropped there" } }
 
 /// Runs a statement that is not about the program itself. Answers the values that it gives to variables.
 fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64) -> Vec<(u64, firecrest.row.Value)>

@@ -30,12 +30,18 @@ fn check_schema(db: firecrest.store.Db, key: str) needs { std.sys.Fs } fails { s
     fail .Numbered { number: 2760, code: "3F000", msg: "there is no schema $schema; CREATE SCHEMA ${firecrest.sql.show_name(schema)} makes it" }
 }
 
-/// Makes a table of the system the first time that something goes in it.
+/// Makes a table of the system the first time that something goes in it. Commits, so it goes before
+/// the locks of what comes next.
 fn have_table(mut db: firecrest.store.Db, name: str, columns: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
-    if has_table(db, name)? { return }
+    {
+        // As a statement sees it: the one that someone is making now is not there yet.
+        firecrest.store.begin(mut db)
+        defer firecrest.store.end(mut db)
+        if has_table(db, name)? { return }
+    }
     try { let _ = exec(mut db, firecrest.sql.parse("CREATE TABLE $name ($columns)")?, true)? } catch {
         // Someone else made it meanwhile.
-        firecrest.store.Error.Numbered { .. } => {}
+        firecrest.store.Error.Numbered { number: 2714, .. } => {}
         e => fail e
     }
 }
