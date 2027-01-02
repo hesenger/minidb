@@ -21,6 +21,8 @@ pub struct Binder {
     /// Each `WITH` that reads itself, where its name is being read, and how many times it may.
     pub loops: Vec<firecrest.plan.Loop>
     pub again: u64
+    /// The functions of the program that it calls, by name. The same call is one.
+    pub owns: Vec<(str, firecrest.sql.Expr)> = []
 }
 
 pub struct Level {
@@ -476,8 +478,11 @@ fn Binder.own(mut b: Binder, name: str, args: Vec<firecrest.sql.Expr>) -> firecr
     let m = b.function(name)?
     let .Scalar { kind, named } = m.gives else { fail .Sql("the function $name gives rows; it goes in FROM") }
     let given = b.arguments(m, args)?
+    for o in b.owns { if o.0 == name && o.1.args == given { return o.1.clone() } }
     b.subs.push(firecrest.plan.Sub { how: .Value, parts: [], all: [], tied: .None, own: .Some((move m, b.inside)) })
-    firecrest.sql.Expr { what: .Answer { n: b.subs.len() - 1, how: .Value }, args: move given, kind, named }
+    let out = firecrest.sql.Expr { what: .Answer { n: b.subs.len() - 1, how: .Value }, args: move given, kind, named }
+    b.owns.push((name.clone(), out.clone()))
+    out
 }
 
 /// A function that the statement names.

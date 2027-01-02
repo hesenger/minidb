@@ -123,3 +123,18 @@ func TestPropertiesInCatalog(t *testing.T) {
 	tdsDo(t, db, "DECLARE @s NVARCHAR(MAX) = (SELECT 'ALTER TABLE item DROP CONSTRAINT ' + QUOTENAME(name) FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('item')); EXEC (@s); ALTER TABLE item DROP COLUMN ok")
 	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sys.default_constraints"), "0")
 }
+
+// The same call is one value, so it can be the one of the group.
+func TestGroupByFunction(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, name NVARCHAR(50), price DECIMAL(9,2))")
+	tdsDo(t, db, "INSERT INTO item (id, name, price) VALUES (1, N'Cup', -2.5), (2, N'Plate', 0), (3, N'Fork', 3)")
+	tdsDo(t, db, "CREATE FUNCTION dbo.size_of (@n NVARCHAR(50)) RETURNS INT AS BEGIN RETURN LEN(@n) END")
+	askAll(t, db, []asked{
+		{"SELECT dbo.size_of(name), COUNT(*) FROM item GROUP BY dbo.size_of(name) ORDER BY 1", "3|1\n4|1\n5|1"},
+		{"SELECT dbo.size_of(name) + 1, SUM(dbo.size_of(name)) FROM item GROUP BY dbo.size_of(name) HAVING dbo.size_of(name) > 3 ORDER BY dbo.size_of(name) DESC", "6|5\n5|4"},
+		{"SELECT (SELECT MAX(dbo.size_of(name)) FROM item WHERE id < 3), (SELECT MIN(dbo.size_of(name)) FROM item WHERE id > 1), (SELECT COUNT(*) FROM item WHERE dbo.size_of(name) = 4)", "5|4|1"},
+		{"SELECT dbo.size_of(name), dbo.size_of(N'ab'), (SELECT MAX(dbo.size_of(x.name)) FROM item x WHERE x.id <= i.id), dbo.size_of(name) FROM item i ORDER BY id", "3|2|3|3\n5|2|5|5\n4|2|5|4"},
+	})
+	tdsRefused(t, db, 50000, "SELECT dbo.size_of(name + N'x') FROM item GROUP BY dbo.size_of(name)")
+}

@@ -144,8 +144,8 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
             for m in modules(db, .None)? { if m.1 == "TT" { let (schema, name) = firecrest.sql.split_key(m.0); rows.push([.Text(name.clone()), .Int(243), .Int(number_by_name(m.0)), .Int(schema_number(schemas(db)?, schema)), .Int(-1), .Int(0), .Int(0), .Int(0), .Int(1), .Int(1)]) } }
         }
         "sys.known_types" => {
-            for t in firecrest.system.TYPES { rows.push([.Text(t.0.clone()), .Int(t.1)]) }
-            for m in modules(db, .None)? { if m.1 == "TT" { rows.push([.Text(m.0.clone()), .Int(number_by_name(m.0))]) } }
+            for t in firecrest.system.TYPES { rows.push([.Text(t.0.clone()), .Int(t.1), .Text(t.0.clone())]) }
+            for m in modules(db, .None)? { if m.1 == "TT" { rows.push([.Text(m.0.clone()), .Int(number_by_name(m.0)), .Text(firecrest.sql.split_key(m.0).1)]) } }
         }
         "sys.known_database" => rows.push([database.clone()])
         "sys.schemas" | "sys.known_schemas" => {
