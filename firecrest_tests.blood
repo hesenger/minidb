@@ -22,7 +22,7 @@ fn sql_error(text: str) -> str {
 }
 
 fn exec_error(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    try { let _ = run(mut db, text)?; "" } catch { firecrest.store.Error.Sql(msg) | firecrest.store.Error.Missing { msg: msg, .. } => msg, firecrest.store.Error.Duplicate { msg: msg, .. } => msg, _ => "other" }
+    try { let _ = run(mut db, text)?; "" } catch { firecrest.store.Error.Sql(msg) | firecrest.store.Error.Missing { msg: msg, .. } => msg, firecrest.store.Error.Duplicate { msg: msg, .. } | firecrest.store.Error.Numbered { msg: msg, .. } => msg, _ => "other" }
 }
 
 test "insert, select, update and delete" {

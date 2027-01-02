@@ -564,7 +564,7 @@ fn Parser.query(mut p: Parser) -> Query fails { firecrest.store.Error } {
     p.options()?
     if p.take("union") { fail bad("ORDER BY and LIMIT go after the last UNION") }
     if p.take("for") {
-        if !p.take("update") { fail bad("FOR is only supported in FOR UPDATE") }
+        if !p.take("update") { fail bad("FOR is not supported") }
         for word in ["of", "nowait", "skip"] { if p.take(word) { fail bad("FOR UPDATE ${std.text.ascii_upper_str(word)} is not supported") } }
         q.from.lock = .Rows
         p.locks += 1

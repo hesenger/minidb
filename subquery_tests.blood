@@ -45,7 +45,7 @@ test "a subquery as a value" {
         ]) == ""
         assert all(db, "SELECT id FROM sale WHERE customer = (SELECT id FROM customer WHERE name = @P0) AND amount > @P1", [.Text("Ann"), .Int(15)]) == "2"
         for text in ["DELETE FROM city WHERE id = (SELECT 1)", "UPDATE city SET id = 2 WHERE EXISTS (SELECT 1)"] {
-            let failed = try { run(mut db, text)?; "" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" }
+            let failed = try { run(mut db, text)?; "" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } | firecrest.store.Error.Numbered { msg: m, .. } => m, _ => "other" }
             assert failed == "subqueries are only supported in SELECT"
         }
     }
@@ -160,7 +160,7 @@ test "a subquery sees what its transaction changed" {
     }
 }
 
-fn outcome(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } { try { run(mut db, text)?; "ok" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" } }
+fn outcome(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } { try { run(mut db, text)?; "ok" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } | firecrest.store.Error.Numbered { msg: m, .. } => m, _ => "other" } }
 
 test "views" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
