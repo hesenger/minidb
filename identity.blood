@@ -20,7 +20,7 @@ pub struct Numbers {
 pub fn take_numbers(mut db: Db, table: u64, c: firecrest.sql.Counter, count: u64) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if temp_of(db, table) is .Some(i) {
         let n = db.tx.temps[i].next ?? c.from
-        db.tx.temps[i].next = .Some(n + count.to_i64() * c.by)
+        db.tx.temps[i].next = .Some(std.i64.checked_add(n, std.i64.checked_mul(count.to_i64(), c.by) catch { _ => fail no_more() }) catch { _ => fail no_more() })
         return n
     }
     if (db.tx.again.find_index { a => a.table == table }) is .Some(i) {
@@ -61,7 +61,7 @@ fn temp_of(db: Db, table: u64) -> Option<u64> { if table < firecrest.tx.TEMP { .
 pub fn pass_number(mut db: Db, table: u64, c: firecrest.sql.Counter, n: i64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if temp_of(db, table) is .Some(i) {
         let next = db.tx.temps[i].next ?? c.from
-        if if c.by > 0 { n >= next } else { n <= next } { db.tx.temps[i].next = .Some(n + c.by) }
+        if if c.by > 0 { n >= next } else { n <= next } { db.tx.temps[i].next = .Some(std.i64.checked_add(n, c.by) catch { _ => n }) }
         return
     }
     if (db.tx.again.find_index { a => a.table == table }) is .Some(i) {

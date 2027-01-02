@@ -348,6 +348,8 @@ fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecre
             i += 1
             // What a row of MERGE went through.
             if batch && i + 6 <= s.len() && s.is_char_boundary(i + 6) && std.text.eq_ignore_ascii_case(s[i..i + 6], "action") { i += 6; out.push(.Name("$$action")); continue }
+            // The parameters of a batch have names.
+            if batch { fail bad("unexpected character at byte $start") }
             while i < s.len() && is_digit(s.byte(i)) { i += 1 }
             let n = std.num.parse_u64(s[start + 1..i]) catch { _ => fail bad("bad parameter at byte $start") }
             if n == 0 || n > MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }
@@ -462,7 +464,7 @@ fn Parser.parameter(mut p: Parser) -> Option<u64> fails { firecrest.store.Error 
         p.at += 1
         n = given
     } else { return .None }
-    // In a batch they have names, and only `?` and `$1` can be past the last.
+    // In a batch they have names, and only `?` can be past the last.
     if p.batch is .Some(b) { if n == 0 || n > b.given.len() { fail bad("a parameter of a batch has a name, such as @id") } }
     p.highest = std.num.max(p.highest, n)
     p.uses.push(n)
