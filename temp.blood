@@ -1,5 +1,5 @@
 /// Temporary tables and the variables that are tables. They belong to one connection and stay in its
-/// memory, with the rows that its transaction added, and nothing of them goes to a file.
+/// memory, with the rows that its transaction added, or in a temporary file when they do not fit.
 namespace firecrest
 
 pub fn is_temp(name: str) -> bool { name.starts_with("#") || name.starts_with("@") }
@@ -53,30 +53,32 @@ fn index_temp(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 needs
     if same is .Some(_) { fail .Numbered { number: 1913, code: "42P07", msg: "index ${x.name} already exists on ${x.table}" } }
     let new = firecrest.indexes.of_table(t, x)?
     if x.unique {
-        // The keys of the rows that are there.
-        let keys: Vec<NewKeys> = [NewKeys { index: new.clone(), keys: [], shown: [] }]
-        let scan = start_scan(db, t, everything(), all_columns(t))?
-        while next_match(db, mut scan)? is .Some(_) { keys[0].add(t, scan.row.values()?)? }
-        add_keys(mut db, t, keys)?
+        // The rows that are there have to have different keys.
+        let with = t.clone()
+        with.indexes = [new.clone()]
+        errdefer db.tx.drop_hints(t.first, new.name)
+        check_keys(mut db, with)?
     }
     db.tx.temps[i].table.indexes.push(move new)
     0
 }
 
 /// `DROP TABLE` of temporary tables. Answers how many of the names were not there.
-pub fn drop_temps(mut db: firecrest.store.Db, names: Vec<str>, lenient: bool) fails { firecrest.store.Error } {
+pub fn drop_temps(mut db: firecrest.store.Db, names: Vec<str>, lenient: bool) needs { std.sys.Fs } fails { firecrest.store.Error } {
     for name in names {
         if !is_temp(name) { fail .Sql("DROP TABLE is only supported for temporary tables") }
         let i = db.tx.temp(name) ?? { if lenient { continue }; fail .Numbered { number: 3701, code: "42P01", msg: "there is no table $name to drop" } }
         db.tx.drop_temp(i)
     }
+    db.tx.tidy(db.memory)
+    firecrest.store.count_less(db)
 }
 
 /// `SELECT .. INTO name`. Answers how many rows there were. A table that stays is made first and filled
 /// after, in two transactions, so what goes wrong with the rows leaves it empty, as in SQL Server.
 pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str, depth: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let mark = db.tx.mark()
-    errdefer db.tx.back_to(mark)
+    errdefer db.tx.fail_to(mark, db.memory)
     let all = firecrest.memory.pile(.Connection)
     defer all.free(db.memory)
     let made = firecrest.sql.Design { columns: [], rules: [], uniques: [] }
@@ -98,7 +100,11 @@ pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str
         while rows.next(db)? is .Some(values) { all.push(firecrest.row.encode(values).view_of(), db.memory)? }
         given = [firecrest.sql.Column { name: "", kind: k } for k in rows.kinds]
     }
-    if is_temp(name) { return pour(mut db, name, mut all, given)? }
+    if is_temp(name) {
+        let n = pour(mut db, name, mut all, given)?
+        db.tx.unmark(db.memory)
+        return n
+    }
     let _ = exec(mut db, .Create { table: name.clone(), design: move made })?
     errdefer firecrest.store.rollback(mut db)
     let n = pour(mut db, name, mut all, given)?
@@ -112,4 +118,69 @@ fn pour(mut db: firecrest.store.Db, name: str, mut rows: firecrest.memory.Pile, 
     defer firecrest.store.end(mut db)
     let given = Incoming { rows: [], pile: rows.lend(db.memory)?, columns: columns.clone(), at: firecrest.memory.reader() }
     insert_from(mut db, open_writable(db, name)?, name, [], move given, firecrest.sql.no_answer())?.count
+}
+
+/// Makes sure that the rows that were written in a temporary table do not repeat a unique key.
+fn check_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let own = db.tx.on(t.first)
+    let fresh = db.tx.tables[own].added.take_fresh()
+    for x in t.indexes {
+        if !x.unique { continue }
+        // For one that was just made, all of them.
+        let (h, is_new) = db.tx.tables[own].added.hints_of(x.name)
+        let ranges: Vec<(u64, u64)> = if is_new { [(0, db.tx.tables[own].added.count)] } else { fresh.clone() }
+        let needed: Vec<bool> = [x.reads(c) for c in 0..t.columns.len()]
+        let words: Vec<u64> = []
+        for r in ranges {
+            let at = r.0
+            while at < r.0 + r.1 {
+                at = db.tx.tables[own].added.each(at, r.0 + r.1, db.memory) { slot, row =>
+                    let values = decode_temp(t, row, needed)?
+                    if x.has_values(values) { words.push(firecrest.tx.hint(firecrest.locks.hash(firecrest.entries.key_of_values(values, x.columns).view_of()), slot)) }
+                }?
+                if words.len() >= CHECKED { check_some(mut db, t, x, own, h, needed, mut words)? }
+            }
+        }
+        check_some(mut db, t, x, own, h, needed, mut words)?
+    }
+}
+
+/// How many keys are looked for at a time. In the order of their hash, the ones in a file are read once.
+const CHECKED: u64 = 16_384
+
+fn check_some(mut db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, own: u64, h: u64, needed: Vec<bool>, mut words: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    words.sort()
+    let (added, held): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..words.len() {
+        let word = words[i]
+        held.clear()
+        db.tx.tables[own].added.find(h, word, mut held, db.memory)?
+        // The ones of the same hash among these.
+        let k = i
+        while k > 0 && words[k - 1] >> 32 == word >> 32 { k -= 1; held.push(words[k]) }
+        let known = false
+        for w in held {
+            if w == word { known = true; continue }
+            let (a, b) = (temp_key(db, t, x, own, needed, w)?, temp_key(db, t, x, own, needed, word)?)
+            if a is .Some(one) && b is .Some(other) { if one.0 == other.0 { fail repeated(t, x, shown(t, x, one.1)) } }
+        }
+        if !known { added.push(word) }
+    }
+    db.tx.add_hints(own, h, added)
+    words.clear()
+    firecrest.store.count(mut db)?
+}
+
+/// The key of a row, and its values, unless it was deleted.
+fn temp_key(db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, own: u64, needed: Vec<bool>, word: u64) -> Option<(Vec<u8>, Vec<firecrest.row.Value>)> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let slot = firecrest.tx.place_of(word)
+    if slot >= db.tx.tables[own].added.count { return .None }
+    let row = db.tx.tables[own].now(firecrest.tx.OWN, slot, db.memory)? ?? return .None
+    let values = decode_temp(t, row.view_of(), needed)?
+    if !x.has_values(values) { return .None }
+    .Some((firecrest.entries.key_of_values(values, x.columns), move values))
+}
+
+fn decode_temp(t: firecrest.indexes.Table, row: [u8], needed: Vec<bool>) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
+    firecrest.row.decode(row, t.columns, needed) catch { _ => fail firecrest.store.Error.Corrupt("a row of ${t.name}") }
 }

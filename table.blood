@@ -38,6 +38,8 @@ struct Scan {
     /// Where the transaction keeps its changes to this table, and how many rows it had added.
     own: Option<u64>
     added: u64
+    /// How many of those were read.
+    passed_own: u64
     /// The rows when they are not in pages, the next one, and how many were read.
     rows: firecrest.memory.Pile
     reader: firecrest.memory.Reader
@@ -349,10 +351,10 @@ fn start_scan(db: firecrest.store.Db, t: firecrest.indexes.Table, move conds: fi
     let path: Vec<firecrest.paths.Path> = if t.first >= firecrest.tx.TEMP { [] } else if firecrest.paths.choose(db, t, filter.parts, wanted)? is .Some(p) { [p.clone()] } else { [] }
     let gates = filter.take_gates(t.columns)?
     let own = db.tx.find(t.first)
-    let added = if own is .Some(i) { db.tx.tables[i].added.len() } else { 0 }
+    let added = if own is .Some(i) { db.tx.tables[i].added.count } else { 0 }
     Scan {
         gates: move gates, filter: move filter, keep: false, marks: false, row: firecrest.cells.new(t.columns, needed), needed: needed.clone(), long: false,
-        page_no: 0, found: [], at: 0, next: if !path.is_empty() { FOUND } else if t.first < firecrest.tx.TEMP { t.first } else if added > 0 { firecrest.tx.OWN } else { 0 }, own, added,
+        page_no: 0, found: [], at: 0, next: if !path.is_empty() { FOUND } else if t.first < firecrest.tx.TEMP { t.first } else if added > 0 { firecrest.tx.OWN } else { 0 }, own, added, passed_own: 0,
         path: move path, change: 0, changes: if own is .Some(i) { db.tx.tables[i].changes.len() } else { 0 },
         rows: firecrest.memory.pile_of(rows, db.memory)?, reader: firecrest.memory.reader(), passed: 0,
     }
@@ -462,11 +464,9 @@ fn Scan.read_page(mut s: Scan, page: [u8], db: firecrest.store.Db) needs { std.s
 }
 
 fn Scan.read_added(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    s.next = 0
     let .Some(i) = s.own else { return }
-    for slot in 0..s.added {
-        if db.tx.tables[i].added[slot] is .Some(mine) { s.read_row(db, mine.view_of(), slot)? }
-    }
+    s.passed_own = db.tx.tables[i].added.each(s.passed_own, s.added, db.memory) { slot, mine => s.read_row(db, mine, slot)? }?
+    if s.passed_own == s.added { s.next = 0 }
 }
 
 fn Scan.read_rows(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -1413,7 +1413,14 @@ pub fn change(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool
 pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     firecrest.store.check_usable(db)?
     let mark = db.tx.mark()
-    errdefer db.tx.back_to(mark)
+    errdefer db.tx.fail_to(mark, db.memory)
+    let out = change_it(mut db, stmt, system, mark)?
+    db.tx.unmark(db.memory)
+    firecrest.store.count_less(db)
+    out
+}
+
+fn change_it(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool, mark: u64) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let target = match stmt {
         .Create { table, .. } => table.clone()
         .AddToTable { table, .. } => table.clone()
@@ -1462,7 +1469,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
             let out = update_or_delete(mut db, stmt)?
             // Others take the rows that it chose: it chooses again, among what there is now.
             while out.lost {
-                db.tx.back_to(mark)
+                db.tx.back_to(mark, db.memory)
                 firecrest.store.end(mut db)
                 firecrest.store.begin(mut db)
                 out = update_or_delete(mut db, stmt)?
@@ -1556,8 +1563,9 @@ fn insert_from(mut db: firecrest.store.Db, t: firecrest.indexes.Table, alias: st
     add_keys(mut db, t, keys)?
     check_asked(mut db, t, asked)?
     let at = firecrest.memory.reader()
-    while at.move_on(ready, db.memory)? { db.tx.add(t.first, at.row(ready).to_vec()); firecrest.store.count(db)? }
+    while at.move_on(ready, db.memory)? { db.tx.add(t.first, at.row(ready).to_vec()); firecrest.store.count(mut db)? }
     ready.free(db.memory)
+    if t.first >= firecrest.tx.TEMP { check_keys(mut db, t)? }
     keep_answer(mut db, answer, mut out)?
     out
 }
@@ -1583,7 +1591,8 @@ fn new_keys(t: firecrest.indexes.Table) -> Vec<NewKeys> { [NewKeys { index: x.cl
 
 fn NewKeys.add(mut k: NewKeys, t: firecrest.indexes.Table, values: Vec<firecrest.row.Value>) fails { firecrest.store.Error } {
     if k.index.name.is_empty() { for c in k.index.columns { if values[c.0] is .Null { fail firecrest.store.needs_value("the primary key ${t.columns[c.0].name} cannot be null") } } }
-    if !k.index.has_values(values) { return }
+    // The ones of a temporary table are looked at after its rows are written.
+    if t.first >= firecrest.tx.TEMP || !k.index.has_values(values) { return }
     k.keys.push(firecrest.entries.key_of_values(values, k.index.columns))
     k.shown.push(shown(t, k.index, values))
     k.size += 2 * firecrest.memory.of_bytes(k.keys[k.keys.len() - 1]) + 24 + k.shown[k.shown.len() - 1].len()
@@ -1606,7 +1615,7 @@ fn own_key(x: firecrest.indexes.Index, key: [u8]) -> Vec<u8> {
 /// Makes sure that these new keys are not repeated nor already in the table, and records them.
 /// Someone else who wants to add or remove one of them waits for this transaction to end.
 fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<NewKeys>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if all.is_empty() { return }
+    if all.is_empty() || t.first >= firecrest.tx.TEMP { return }
     let own = db.tx.on(t.first)
     let fresh: Vec<Vec<u64>> = []
     for k in all {
@@ -1617,13 +1626,13 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
                 .Some(true) => fail repeated(t, k.index, k.shown[i])
                 // Removed before by this transaction.
                 .Some(false) => {}
-                .None => if t.first < firecrest.tx.TEMP {
+                .None => {
                     let _ = db.locks.take(firecrest.locks.key(k.index.id(t.first), firecrest.locks.hash(k.keys[i].view_of())))?
                     some.push(i)
                 }
             }
             db.tx.set_key(t.first, move name, true)
-            firecrest.store.count(db)?
+            firecrest.store.count(mut db)?
         }
         fresh.push(move some)
     }
@@ -1632,7 +1641,6 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
     let before = firecrest.store.look_now(mut db)
     defer firecrest.store.look_back(mut db, before)
     for k in 0..all.len() {
-        if t.first >= firecrest.tx.TEMP { break }
         let .Some(x) = firecrest.store.index_named(db, t.first, all[k].index.name) else { continue }
         for i in fresh[k] { if firecrest.tree.has(db, x.root, all[k].keys[i].view_of())? { fail repeated(t, all[k].index, all[k].shown[i]) } }
     }
@@ -1640,7 +1648,8 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
 
 /// Records that a key left a unique index.
 fn remove_key(mut db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, key: [u8]) fails { firecrest.store.Error } {
-    if t.first < firecrest.tx.TEMP { let _ = db.locks.take(firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key)))? }
+    if t.first >= firecrest.tx.TEMP { return }
+    let _ = db.locks.take(firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key)))?
     db.tx.set_key(t.first, own_key(x, key), false)
 }
 

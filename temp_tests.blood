@@ -1,0 +1,121 @@
+namespace firecrest.tests
+
+fn roll(mut seed: u64, below: u64) -> u64 {
+    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    std.hash.mix64(seed) % below
+}
+
+/// The names as this side of the parser takes them.
+fn quoted(text: str) -> str { text.replace("#a", "\"#a\"").replace("#b", "\"#b\"") }
+
+/// Runs a statement without a commit, as in a transaction, and answers its error, if any.
+fn step(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs } {
+    defer db.memory.finish()
+    try {
+        if text.starts_with("DROP TABLE ") { firecrest.drop_temps(mut db, [text[11..text.len()].clone()], false)?; return "" }
+        match firecrest.sql.parse(quoted(text))? {
+            .Create { table, design } => firecrest.create_temp(mut db, table, design, 0)?
+            stmt => { let _ = firecrest.change(mut db, stmt)? }
+        }
+        ""
+    } catch {
+        firecrest.store.Error.Duplicate { msg, .. } => msg
+        firecrest.store.Error.Sql(msg) => msg
+        firecrest.store.Error.Missing { msg, .. } => msg
+        firecrest.store.Error.Numbered { msg, .. } => msg
+        _ => "another error"
+    }
+}
+
+/// A random statement about `#a` or `#b`, or about a table that stays.
+fn random_step(mut s: u64, mut next: u64) -> str {
+    let t = ["#a", "#b", "item"][roll(mut s, 3)]
+    next += 1
+    match roll(mut s, 12) {
+        0 | 1 | 2 => "INSERT INTO $t SELECT id + ${next * 1000}, n + ${next * 1000}, t FROM seed WHERE id <= ${roll(mut s, if t == "item" { 12 } else { 700 }) + 1}"
+        3 => "INSERT INTO $t VALUES (${next * 1000}, ${next * 1000}, 'one')"
+        // The last of them is repeated, so all of it is undone.
+        4 => "INSERT INTO $t SELECT CASE WHEN s.id = 400 THEN o.id ELSE s.id + ${next * 1000} END, s.id + ${next * 1000}, 'x' FROM seed s CROSS JOIN (SELECT MAX(id) AS id FROM $t) o WHERE s.id > ${if t == "item" { 390u64 } else { 0u64 }} AND s.id <= 400 AND o.id IS NOT NULL"
+        5 => "UPDATE $t SET t = CONCAT(t, '${roll(mut s, 9)}') WHERE id % ${roll(mut s, 4) + 1} = 0"
+        6 => "UPDATE $t SET n = -n WHERE id % 3 = ${roll(mut s, 3)}"
+        7 => "DELETE FROM $t WHERE id % ${roll(mut s, 4) + 1} = 0"
+        8 => "DELETE FROM $t"
+        9 => "INSERT INTO ${["#a", "#b"][roll(mut s, 2)]} SELECT id + ${next * 1000}, n + ${next * 1000}, t FROM $t WHERE n > 0 AND id % 5 = 1"
+        _ => if t == "item" { "UPDATE item SET t = 'again' WHERE id % 7 = 0" } else { "TRUNCATE TABLE $t" }
+    }
+}
+
+const TEMP_TABLE: str = "(id INT PRIMARY KEY, n INT UNIQUE, t VARCHAR(40))"
+
+const NARROW: u64 = 200_000
+
+/// Does the same random things in two databases, one of them with little memory, and answers what was not the same.
+fn same_changes(seed: u64, steps: u64, mut filed: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    for x in ["a", "b"] { std.sys.Fs.make_dir_all("/$x$seed")? }
+    let (a, b) = (firecrest.store.open("/a$seed/t.db")?, firecrest.store.open("/b$seed/t.db")?)
+    defer firecrest.store.close(move a)
+    defer firecrest.store.close(move b)
+    for x in ["CREATE TABLE seed (id INT PRIMARY KEY, n INT, t VARCHAR(40))", "CREATE TABLE item $TEMP_TABLE"] { run(mut a, x)?; run(mut b, x)? }
+    fill_with(mut a, "seed", 700) { i => "$i, ${i * 7 % 701}, 'text $i'" }?
+    fill_with(mut b, "seed", 700) { i => "$i, ${i * 7 % 701}, 'text $i'" }?
+    for t in ["#a", "#b"] { let _ = step(mut a, "CREATE TABLE $t $TEMP_TABLE"); let _ = step(mut b, "CREATE TABLE $t $TEMP_TABLE") }
+    a.tx.settle(a.memory)
+    b.tx.settle(b.memory)
+    let (state, next): (u64, u64) = (seed * 7919 + 1, 0)
+    let saves: Vec<(u64, u64)> = []
+    for i in 0..steps {
+        let did = ""
+        match roll(mut state, 1 << 20) {
+            n if n % 11 == 0 => { saves.push((a.tx.save(), b.tx.save())); did = "save" }
+            n if n % 11 == 1 && !saves.is_empty() => {
+                saves.truncate((n >> 8) % saves.len() + 1)
+                let (one, other) = saves[saves.len() - 1]
+                a.tx.back_to(one, a.memory, false)
+                b.tx.back_to(other, b.memory, false)
+                did = "back to ${saves.len()}"
+            }
+            n if n % 23 == 2 => { firecrest.store.rollback(mut a); firecrest.store.rollback(mut b); saves.clear(); did = "rollback" }
+            n if n % 23 == 3 => { firecrest.store.commit(mut a)?; firecrest.store.commit(mut b)?; saves.clear(); did = "commit" }
+            n if n % 23 == 4 => {
+                let t = if n >> 9 & 1 == 0 { "#a" } else { "#b" }
+                for x in ["DROP TABLE $t", "CREATE TABLE $t $TEMP_TABLE"] { let _ = step(mut a, x); let _ = step(mut b, x) }
+                did = "made again $t"
+            }
+            n => {
+                did = random_step(mut state, mut next)
+                b.memory.narrow(NARROW)
+                let (one, other) = (step(mut a, did), step(mut b, did))
+                if one != other { return "$seed, $i, $did: $one; $other" }
+            }
+        }
+        for t in ["#a", "#b", "item"] {
+            let (one, other) = (all(a, quoted("SELECT * FROM $t ORDER BY id"))?, all(b, quoted("SELECT * FROM $t ORDER BY id"))?)
+            if one != other { return "$seed, $i, $did: $t has ${one.len()} and ${other.len()} bytes" }
+        }
+    }
+    if all(b, "SELECT value FROM sys_memory WHERE what = 'files_most'")? != "0" { filed += 1 }
+    firecrest.store.rollback(mut b)
+    firecrest.drop_temps(mut b, ["#a", "#b"], false)?
+    b.tx.settle(b.memory)
+    firecrest.store.count_less(b)
+    b.memory.finish()
+    let left = all(b, "SELECT value FROM sys_memory WHERE what = 'files'")?
+    if left == "0" { "" } else { "$seed: $left bytes stay in files" }
+}
+
+fn try_changes(seed: u64, steps: u64, mut filed: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { same_changes(seed, steps, mut filed)? } catch {
+        firecrest.store.Error.Numbered { msg, .. } => "$seed: $msg"
+        firecrest.store.Error.Sql(msg) | firecrest.store.Error.Corrupt(msg) | firecrest.store.Error.Duplicate { msg: msg, .. } | firecrest.store.Error.Missing { msg: msg, .. } => "$seed: $msg"
+        std.sys.IoError { path, .. } => "$seed: $path"
+        _ => "$seed: another error"
+    }
+}
+
+test "temporary tables that do not fit in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let filed: u64 = 0
+        for seed in 1..25u64 { assert try_changes(seed, 60, mut filed) == "" }
+        assert filed > 15
+    }
+}

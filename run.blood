@@ -85,7 +85,7 @@ fn run_program(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs:
     let scope = db.numbers.scope
     if inside { db.numbers.scope = .None }
     // What is made in a batch stays for the connection, and the variables do not.
-    defer { if inside { db.numbers.scope = scope }; db.tx.end_temps(s.depth); s.end_cursors(mut db, s.depth); s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
+    defer { if inside { db.numbers.scope = scope }; db.tx.end_temps(s.depth, db.memory); s.end_cursors(mut db, s.depth); s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
     let long = s.long
     defer { s.long = long; s.weight -= g.weight; db.memory.keep(.Values, long) catch { _ => {} }; db.memory.keep(.Texts, s.weight) catch { _ => {} } }
     let given = std.mem.replace(mut s.tables, [])
@@ -143,7 +143,7 @@ fn run_program(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs:
 
 /// Ends the answer, when the last statement that ran did not. A transaction that can only be undone
 /// does not stay after what the client sent.
-fn Session.finish(mut s: Session, mut db: firecrest.store.Db, token: u8, inside: bool) fails { Raised } {
+fn Session.finish(mut s: Session, mut db: firecrest.store.Db, token: u8, inside: bool) needs { std.sys.Fs } fails { Raised } {
     if s.failed && s.depth == 1 {
         s.undo(mut db)
         fail Raised { told: told_plain(LEFT_DOOMED, 16, "the transaction had an error and was not ended, so it was undone") }
@@ -163,7 +163,7 @@ fn Session.done(mut s: Session, token: u8, status: u64, command: u64, count: u64
 /// What an error does to the transaction. SQL Server undoes only the statement, which already
 /// happened, unless `XACT_ABORT` is on. Inside a `TRY` the program still has to end the transaction itself,
 /// and until then can only read.
-fn Session.settle(mut s: Session, mut db: firecrest.store.Db, move t: Told) -> Told {
+fn Session.settle(mut s: Session, mut db: firecrest.store.Db, move t: Told) -> Told needs { std.sys.Fs } {
     let too_much = db.memory.was_too_much()
     let all = too_much || t.number == DEADLOCK || s.ends || s.xact_abort && t.severity > 10 && !t.raised
     if s.open == 0 { firecrest.store.rollback(mut db) } else if all {
@@ -213,7 +213,7 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
                 if !firecrest.is_temp(table) && s.open > 0 { fail outside() }
                 if dbs.is_shared() { dbs.wait_to_answer()? }
                 s.rows = firecrest.select_into(mut db, q, table, if token == 0xFD { 0 } else { s.depth })?
-                if s.open == 0 { db.tx.settle() }
+                if s.open == 0 { db.tx.settle(db.memory) }
                 s.done(token, more | (if s.nocount { 0 } else { COUNT }), SELECT, if s.nocount { 0 } else { s.rows })
             }
             .DropTables { names, lenient } => {
@@ -222,12 +222,12 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
                 if kept && dbs.is_shared() { dbs.wait_to_answer()? }
                 for name in names { if firecrest.is_temp(name) { firecrest.drop_temps(mut db, [name.clone()], lenient)? } else { let _ = firecrest.save(mut db, .DropTable { table: name.clone(), lenient }, false, true)? } }
                 if kept { dbs.tidy()? }
-                if s.open == 0 { db.tx.settle() }
+                if s.open == 0 { db.tx.settle(db.memory) }
                 s.done(token, more, 0, 0)
             }
             .Run { stmt: .Create { table, design } } if firecrest.is_temp(table) => {
                 firecrest.create_temp(mut db, table, design, if token == 0xFD { 0 } else { s.depth })?
-                if s.open == 0 { db.tx.settle() }
+                if s.open == 0 { db.tx.settle(db.memory) }
                 s.done(token, more, 0, 0)
             }
             .Cursor(act) => { run_cursor(mut s, mut db, dbs, mut g, act)?; s.rows = 0 }
@@ -295,17 +295,17 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
 fn Session.save(mut s: Session, mut db: firecrest.store.Db, name: str) fails { Fault } {
     if s.open == 0 { fail .Refused { number: NOTHING_TO_SAVE, msg: "SAVE TRANSACTION without a transaction" } }
     if s.failed { fail undone() }
-    s.saves.push((name.clone(), db.tx.mark()))
+    s.saves.push((name.clone(), db.tx.save()))
 }
 
 /// `ROLLBACK` to a savepoint, or all of the transaction when it is the name of that.
-fn Session.back_to(mut s: Session, mut db: firecrest.store.Db, name: str) fails { Fault } {
+fn Session.back_to(mut s: Session, mut db: firecrest.store.Db, name: str) needs { std.sys.Fs } fails { Fault } {
     let i = s.saves.len()
     while i > 0 {
         i -= 1
         if s.saves[i].0 != name { continue }
         if s.failed { fail undone() }
-        db.tx.back_to(s.saves[i].1, false)
+        db.tx.back_to(s.saves[i].1, db.memory, false)
         s.saves.truncate(i + 1)
         return
     }
@@ -567,7 +567,7 @@ fn fill(mut m: firecrest.sql.Module, sent: Vec<Sent>) -> Vec<u64> fails { firecr
 }
 
 /// Tells an error that does not stop a program, unless there is a `TRY` for it.
-fn Session.complain(mut s: Session, mut db: firecrest.store.Db, move t: Told) fails { Raised } {
+fn Session.complain(mut s: Session, mut db: firecrest.store.Db, move t: Told) needs { std.sys.Fs } fails { Raised } {
     if s.trying > 0 || s.quiet { fail Raised { told: s.settle(mut db, move t) } }
     push_error(mut s.output, t.number, t.severity, t.msg, t.state, t.line, t.procedure)
     s.error = t.number

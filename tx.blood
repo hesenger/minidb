@@ -17,18 +17,20 @@ pub struct Writes {
     pub changes: Vec<Change>
     /// Where each row is in `changes`, by `firecrest.locks.row`.
     priv places: Map<u64, u64>
-    /// `.None` when it was deleted later.
-    pub added: Vec<Option<Vec<u8>>>
-    /// Keys of the unique indexes that this transaction added, or removed.
+    pub added: Heap
+    /// Keys of the unique indexes that this transaction added, or removed. Not in a temporary table.
     pub keys: Map<Vec<u8>, bool>
-    /// What all of it takes.
+    /// What the changes and the keys take.
     size: u64
 }
 
 /// A table that only this connection sees. All of its rows are in `Writes.added`. It goes when the
 /// program in this `depth` ends, and 0 is for the connection.
-/// `next` is the next number of its `IDENTITY`, once it gave one.
-pub struct Temp { pub table: firecrest.indexes.Table, pub depth: u64, pub next: Option<i64> }
+/// `next` is the next number of its `IDENTITY`, once it gave one, and `born` as in `Heap`.
+pub struct Temp { pub table: firecrest.indexes.Table, pub depth: u64, pub next: Option<i64>, born: u64 }
+
+/// The rows that a temporary table had when it was dropped or emptied, and the table when it was dropped.
+struct Gone { table: u64, temp: Option<Temp>, rows: Writes }
 
 /// `indexes` are the rows of its `UNIQUE` constraints in the list of indexes.
 pub struct NewTable { pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [] }
@@ -57,13 +59,15 @@ pub struct Tx {
     pub again: Vec<Again>
     /// How many there were.
     priv numbered: u64
-    /// How to undo what it did to the rows and keys, the oldest first.
-    priv journal: Vec<Undo>
-    /// The temporary tables that it dropped, with their rows, as `Dropped` says.
-    priv gone: Vec<(Temp, Writes)>
-    /// Where the last mark was put.
+    /// How to undo what it did to the rows and keys.
+    priv journal: Journal
+    /// For each `Dropped` and `Emptied` of the journal, in the same order.
+    priv gone: Vec<Gone>
+    /// Where the last mark was put, the ones of the statements that run, and the ones of the savepoints.
     priv marked: u64
-    /// What the rows and keys take, and what the journal does.
+    priv marks: Vec<u64>
+    priv saved: Vec<u64>
+    /// What the rows and keys take, and what was in `gone`.
     priv live: u64
     priv past: u64
 }
@@ -72,44 +76,55 @@ pub struct Tx {
 /// The others go on from `was`.
 pub struct Again { pub table: u64, pub next: i64, pub was: i64 }
 
-/// What something was before, in the table that begins in page `table`.
-struct Undo { table: u64, was: Before }
-
-enum Before {
-    /// A row that had no change yet, or that had this one.
-    Row { page: u64, slot: u64, row: Option<Option<Vec<u8>>> }
-    Added { rows: u64 }
-    Key { key: Vec<u8>, was: Option<bool> }
-    /// A temporary table that was made, or that was dropped.
-    Made
-    Dropped
-    /// What `again` had of the table, or for a temporary one the next number of its `IDENTITY`.
-    Again { was: Option<Again> }
-    Next { was: Option<i64> }
-}
-
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], dropped: .None, temps: [], again: [], numbered: 0, journal: [], gone: [], marked: 0, live: 0, past: 0 } }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], dropped: .None, temps: [], again: [], numbered: 0, journal: journal(), gone: [], marked: 0, marks: [], saved: [], live: 0, past: 0 } }
 
 /// What it takes in memory.
-pub fn Tx.size(t: Tx) -> u64 { t.live + t.past }
+pub fn Tx.size(t: Tx) -> u64 { t.live + t.past + t.journal.size }
 
 /// The part of it that a commit takes.
 pub fn Tx.committed(t: Tx) -> u64 {
     let n: u64 = 0
-    for w in t.tables { if w.table < TEMP { n += w.size } }
+    for w in t.tables { if w.table < TEMP { n += w.whole() } }
     n
 }
 
 /// What a row takes, with its place in the lists, and a key. Then a line of the journal besides what is in it.
+fn Writes.whole(w: Writes) -> u64 { w.size + w.added.size() }
+
+/// How much of what it takes can go to files.
+fn Tx.loose(t: Tx) -> u64 {
+    let n = t.journal.size
+    for w in t.tables { if w.table >= TEMP { n += w.added.loose() } }
+    for g in t.gone { n += g.rows.added.loose() }
+    n
+}
+
+/// When it takes more than `most`, the rows of the temporary tables go to files, and so does how to undo what was done.
+/// Not when that is less than `least`.
+pub fn Tx.put_away(mut t: Tx, most: u64, least: u64, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if t.size() <= most || t.loose() < least { return }
+    t.journal.put_away(a)?
+    for i in 0..t.tables.len() {
+        if t.tables[i].table < TEMP { continue }
+        t.live -= t.tables[i].whole()
+        defer t.live += t.tables[i].whole()
+        t.tables[i].added.put_away(a)?
+    }
+    for i in 0..t.gone.len() {
+        t.past -= t.gone[i].rows.whole()
+        defer t.past += t.gone[i].rows.whole()
+        t.gone[i].rows.added.put_away(a)?
+    }
+}
+
 fn of_row(row: Option<Vec<u8>>) -> u64 { if row is .Some(r) { ROW + r.len() } else { ROW } }
 
 const ROW: u64 = 80
 const KEY: u64 = 100
-const LINE: u64 = 120
 
 pub fn Tx.is_empty(t: Tx) -> bool {
     if !t.created.is_empty() || t.index is .Some(_) || !t.altered.is_empty() || t.dropped is .Some(_) || !t.again.is_empty() { return false }
-    for w in t.tables { if w.table < TEMP && (!w.changes.is_empty() || !w.added.is_empty()) { return false } }
+    for w in t.tables { if w.table < TEMP && (!w.changes.is_empty() || w.added.count > 0) { return false } }
     true
 }
 
@@ -117,8 +132,8 @@ pub fn Tx.is_empty(t: Tx) -> bool {
 pub fn Tx.defines(t: Tx) -> bool { !t.created.is_empty() || t.index is .Some(_) || !t.altered.is_empty() || t.dropped is .Some(_) }
 
 /// What the commit makes permanent. The temporary tables stay as they are.
-pub fn Tx.take(mut t: Tx) -> Tx {
-    t.settle()
+pub fn Tx.take(mut t: Tx, a: firecrest.memory.Account) -> Tx needs { std.sys.Fs } {
+    t.settle(a)
     let all = std.mem.replace(mut t, new())
     t.numbered = all.numbered
     t.temps = std.mem.replace(mut all.temps, [])
@@ -126,43 +141,55 @@ pub fn Tx.take(mut t: Tx) -> Tx {
     let (kept, rest): (Vec<Writes>, Vec<Writes>) = ([], [])
     let written = std.mem.replace(mut all.tables, [])
     for w in move written { if w.table >= TEMP { kept.push(move w) } else { rest.push(move w) } }
-    for w in kept { t.live += w.size }
+    for w in kept { t.live += w.whole() }
     t.tables = move kept
     all.tables = move rest
     all
 }
 
 /// Forgets how to undo what was done.
-pub fn Tx.settle(mut t: Tx) {
-    t.journal.clear()
+pub fn Tx.settle(mut t: Tx, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    t.journal.clear(a)
+    for i in 0..t.gone.len() { t.gone[i].rows.added.free(a) }
     t.gone.clear()
     t.marked = 0
+    t.marks.clear()
+    t.saved.clear()
     t.past = 0
+    for i in 0..t.temps.len() { t.temps[i].born = 0 }
     for i in 0..t.tables.len() {
         if t.tables[i].table < TEMP { continue }
-        // What was deleted at the end takes no more room.
-        while !t.tables[i].added.is_empty() && t.tables[i].added[t.tables[i].added.len() - 1] is .None { let n = t.tables[i].added.len(); t.tables[i].added.truncate(n - 1); t.tables[i].size -= ROW; t.live -= ROW }
+        t.live -= t.tables[i].whole()
+        t.tables[i].added.trim()
+        t.tables[i].added.born = 0
+        t.live += t.tables[i].whole()
     }
 }
 
 /// Undoes all. Only the variables that are tables stay as they are.
-pub fn Tx.undo(mut t: Tx) {
-    let dropped = t.journal.find_index { u => u.was is .Dropped }
-    if t.temps.is_empty() && dropped is .None {
+pub fn Tx.undo(mut t: Tx, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    if t.temps.is_empty() && t.gone.is_empty() {
+        t.journal.clear(a)
         let numbered = t.numbered
         t = new()
         t.numbered = numbered
         return
     }
-    t.back_to(0, false)
-    let _ = t.take()
+    t.back_to(0, a, false)
+    let _ = t.take(a)
 }
 
 /// Takes out what was written in a table.
 fn Tx.forget(mut t: Tx, table: u64) -> Option<Writes> {
     let at = t.find(table) ?? return .None
-    t.live -= t.tables[at].size
+    t.live -= t.tables[at].whole()
     (try t.tables.swap_remove(at)).ok()
+}
+
+/// The same, for good.
+fn Tx.lose(mut t: Tx, table: u64, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    let w = t.forget(table) ?? return
+    w.added.free(a)
 }
 
 /// The last temporary table with this name.
@@ -175,79 +202,175 @@ pub fn Tx.temp(t: Tx, name: str) -> Option<u64> {
 pub fn Tx.add_temp(mut t: Tx, move table: firecrest.indexes.Table, depth: u64) {
     table.first = TEMP + t.numbered
     t.numbered += 1
-    let _ = t.on(table.first)
-    t.journal.push(Undo { table: table.first, was: .Made })
-    t.temps.push(Temp { table: move table, depth, next: .None })
+    let i = t.on(table.first)
+    t.journal.push(table.first, .Made)
+    let born = t.journal.turn
+    t.tables[i].added.born = born
+    t.temps.push(Temp { table: move table, depth, next: .None, born })
 }
 
 pub fn Tx.drop_temp(mut t: Tx, i: u64) {
     let temp = t.temps.try_remove(i) ?? return
-    let first = temp.table.first
-    let rows = t.forget(first) ?? return
-    t.past += rows.size
-    t.gone.push((move temp, move rows))
-    t.journal.push(Undo { table: first, was: .Dropped })
+    let table = temp.table.first
+    let rows = t.forget(table) ?? return
+    t.past += rows.whole()
+    t.gone.push(Gone { table, temp: .Some(move temp), rows: move rows })
+    t.journal.push(table, .Dropped)
+}
+
+/// Takes all the rows of the temporary table that begins in page `table` at once.
+pub fn Tx.empty_temp(mut t: Tx, table: u64) {
+    let rows = t.forget(table) ?? return
+    t.past += rows.whole()
+    t.gone.push(Gone { table, temp: .None, rows: move rows })
+    let i = t.on(table)
+    t.journal.push(table, .Emptied)
+    t.tables[i].added.born = t.journal.turn
 }
 
 /// Drops the ones of the programs in this depth and inside it, for good.
-pub fn Tx.end_temps(mut t: Tx, depth: u64) {
+pub fn Tx.end_temps(mut t: Tx, depth: u64, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    t.tidy(a)
     while t.temps.len() > 0 {
         let i = t.temps.find_index { o => o.depth >= depth } ?? return
         let temp = t.temps.try_remove(i) ?? return
-        let _ = t.forget(temp.table.first)
+        t.lose(temp.table.first, a)
+        // Nobody goes back to what it was.
+        if !t.is_needed(temp.born) { t.strike(temp.table.first, temp.born, true, a) }
     }
 }
 
-/// A place to go back to.
-pub fn Tx.mark(mut t: Tx) -> u64 { t.marked = t.journal.len(); t.marked }
+/// A place to go back to if the statement that begins fails. It ends with `unmark` or `fail_to`.
+pub fn Tx.mark(mut t: Tx) -> u64 {
+    t.marked = t.journal.turn
+    t.marks.push(t.marked)
+    t.marked
+}
 
-/// Undoes what was done since a mark, in the variables that are tables only when it is a statement
-/// that failed.
-pub fn Tx.back_to(mut t: Tx, mark: u64, variables: bool = true) {
-    while t.journal.len() > mark {
-        let Undo { table, was } = t.journal.pop() ?? return
-        let was = match move was {
-            .Made => {
-                let made = t.temps.find_index { o => o.table.first == table && (variables || !o.table.name.starts_with("@")) }
-                if made is .Some(k) {
-                    let _ = t.temps.try_remove(k)
-                    let _ = t.forget(table)
-                }
-                continue
-            }
-            .Dropped => { let (temp, rows) = t.gone.pop() ?? return; t.past -= rows.size; t.live += rows.size; t.temps.push(move temp); t.tables.push(move rows); continue }
-            .Again { was } => {
-                t.again.retain { a => a.table != table }
-                if was is .Some(a) { t.again.push(Again { table, next: a.next, was: a.was }) }
-                continue
-            }
-            .Next { was } => { for i in 0..t.temps.len() { if t.temps[i].table.first == table && (variables || !t.temps[i].table.name.starts_with("@")) { t.temps[i].next = was } }; continue }
-            other => other
+/// The statement ended well. What only it could need is forgotten.
+pub fn Tx.unmark(mut t: Tx, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    if !t.marks.is_empty() { t.marks.truncate(t.marks.len() - 1) }
+    t.tidy(a)
+}
+
+/// The statement failed: undoes what it did.
+pub fn Tx.fail_to(mut t: Tx, mark: u64, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    t.back_to(mark, a)
+    if !t.marks.is_empty() { t.marks.truncate(t.marks.len() - 1) }
+}
+
+/// A place to go back to until the transaction ends.
+pub fn Tx.save(mut t: Tx) -> u64 {
+    t.marked = t.journal.turn
+    t.saved.push(t.marked)
+    t.marked
+}
+
+/// Whether going back to some place needs what was made in this turn.
+fn Tx.is_needed(t: Tx, born: u64) -> bool {
+    if born == 0 { return true }
+    for m in t.marks { if m >= born { return true } }
+    for m in t.saved { if m >= born { return true } }
+    false
+}
+
+/// Forgets the rows of the temporary tables that were dropped or emptied, when they came after every place to go
+/// back to.
+pub fn Tx.tidy(mut t: Tx, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < t.gone.len() {
+        let born = t.gone[i].rows.added.born
+        if t.is_needed(born) { i += 1; continue }
+        let table = t.gone[i].table
+        let whole = match t.gone[i].temp { .Some(temp) => !t.is_needed(temp.born), .None => false }
+        if t.gone[i].temp is .Some(_) && !whole {
+            // The table can come back, without these rows, which were not there.
+            if t.gone[i].rows.added.count == 0 { i += 1; continue }
+            t.strike(table, born, false, a)
+            t.clear_gone(i, a)
+            i += 1
+            continue
         }
-        // One that went with its program does not come back.
-        let kept = table >= TEMP && t.temps.find_index({ o => o.table.first == table && (variables || !o.table.name.starts_with("@")) }) is .None
-        if kept { continue }
-        let i = t.on(table)
-        match move was {
-            .Added(rows) => {
-                let n = t.tables[i].added.len() - rows
-                for k in n..n + rows { t.shrink(i, of_row(t.tables[i].added[k])) }
-                t.tables[i].added.truncate(n)
-            }
-            .Key { key, was } => {
-                t.past -= std.num.min(t.past, LINE + key.len())
-                if was is .Some(had) { t.tables[i].keys.insert(move key, had) } else { t.shrink(i, KEY + key.len()); let _ = t.tables[i].keys.remove(key) }
-            }
-            .Row { page, slot, row } => {
-                t.shrink(i, of_row(t.tables[i].now(page, slot)))
-                if row is .Some(before) { let n = of_row(before); t.past -= std.num.min(t.past, n); t.grow(i, n) }
-                t.past -= std.num.min(t.past, LINE)
-                t.tables[i].restore(page, slot, move row)
-            }
-            _ => {}
+        let from = match t.gone[i].temp { .Some(temp) => temp.born, .None => born }
+        t.clear_gone(i, a)
+        let _ = t.gone.try_remove(i)
+        t.strike(table, from, whole, a)
+        // The rows that came after them are now the first ones since there.
+        if !whole {
+            let next = t.gone.find_index { g => g.table == table && g.rows.added.born > born }
+            if next is .Some(k) { t.gone[k].rows.added.born = born } else if t.find(table) is .Some(k) { t.tables[k].added.born = born }
         }
     }
+}
+
+/// Its lines could only not be read when a temporary file is broken, and then they stay.
+fn Tx.strike(mut t: Tx, table: u64, from: u64, all: bool, a: firecrest.memory.Account) needs { std.sys.Fs } { t.journal.strike(table, from, all, a) catch { _ => {} } }
+
+fn Tx.clear_gone(mut t: Tx, i: u64, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    t.past -= t.gone[i].rows.whole()
+    t.gone[i].rows.added.free(a)
+    t.past += t.gone[i].rows.whole()
+}
+/// Undoes what was done since a mark, in the variables that are tables only when it is a statement
+/// that failed. Only a temporary file that cannot be read stops it, and then what it was for is lost.
+pub fn Tx.back_to(mut t: Tx, mark: u64, a: firecrest.memory.Account, variables: bool = true) needs { std.sys.Fs } {
+    t.saved.retain { m => m <= mark }
+    while (t.journal.pop(mark, a) catch { _ => .None }) is .Some(u) {
+        t.undo_line(u, variables, a) catch { _ => {} }
+        // What comes back to be changed can be more than what fits.
+        t.put_away(a.part(), a.room() / 4, a) catch { _ => {} }
+    }
     t.marked = mark
+}
+
+fn Tx.undo_line(mut t: Tx, u: Undo, variables: bool, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let table = u.table
+    let at = t.temps.find_index { o => o.table.first == table && (variables || !o.table.name.starts_with("@")) }
+    // One that went with its program does not come back.
+    let lost = table >= TEMP && at is .None
+    match u.was {
+        .Made => if at is .Some(k) { let _ = t.temps.try_remove(k); t.lose(table, a) }
+        .Dropped | .Emptied => {
+            let g = (try t.gone.pop()).ok() ?? return
+            t.past -= g.rows.whole()
+            if u.was is .Emptied && lost { g.rows.added.free(a); return }
+            t.lose(table, a)
+            t.live += g.rows.whole()
+            if g.temp is .Some(temp) { t.temps.push(temp.clone()) }
+            t.tables.push(g.rows.clone())
+        }
+        .Again { was } => {
+            t.again.retain { a => a.table != table }
+            if was is .Some(a) { t.again.push(Again { table, next: a.next, was: a.was }) }
+        }
+        .Next { was } => if at is .Some(k) { t.temps[k].next = was }
+        .Added(rows) => {
+            if lost { return }
+            let i = t.on(table)
+            t.live -= t.tables[i].added.size()
+            t.tables[i].added.truncate(t.tables[i].added.count - rows)
+            t.live += t.tables[i].added.size()
+        }
+        .Key { key, was } => {
+            let i = t.on(table)
+            if was is .Some(had) { t.tables[i].keys.insert(key.clone(), had) } else { t.shrink(i, KEY + key.len()); let _ = t.tables[i].keys.remove(key) }
+        }
+        .Row { page, slot, row } => {
+            if lost { return }
+            let i = t.on(table)
+            if page == OWN { let _ = t.set_added(i, slot, if row is .Some(before) { before.clone() } else { .None }, a)?; return }
+            if t.tables[i].at(page, slot) is .Some(c) { t.shrink(i, of_row(t.tables[i].changes[c].row)) }
+            if row is .Some(before) { t.grow(i, of_row(before)) }
+            t.tables[i].restore(page, slot, row.clone())
+        }
+    }
+}
+
+/// Gives an added row new contents, and answers the ones it had.
+fn Tx.set_added(mut t: Tx, i: u64, slot: u64, move row: Option<Vec<u8>>, a: firecrest.memory.Account) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    t.live -= t.tables[i].added.size()
+    defer t.live += t.tables[i].added.size()
+    t.tables[i].added.set(slot, move row, a)?
 }
 
 /// What is in the table in this place takes `n` bytes more.
@@ -258,35 +381,40 @@ fn Tx.shrink(mut t: Tx, i: u64, n: u64) { t.live -= n; t.tables[i].size -= n }
 /// Adds a row to the table that begins in page `table`.
 pub fn Tx.add(mut t: Tx, table: u64, move row: Vec<u8>) {
     let i = t.on(table)
-    t.grow(i, ROW + row.len())
+    t.live -= t.tables[i].added.size()
     t.tables[i].added.push(.Some(move row))
+    t.live += t.tables[i].added.size()
     // The ones that come together are one line of the journal.
-    let last = t.journal.len()
-    if last > t.marked { if t.journal[last - 1].table == table { if t.journal[last - 1].was is .Added(rows) { t.journal[last - 1].was = .Added(rows + 1); return } } }
-    t.journal.push(Undo { table, was: .Added(1) })
+    let last = t.journal.lines.len()
+    if last > 0 { if t.journal.lines[last - 1].turn > t.marked && t.journal.lines[last - 1].table == table { if t.journal.lines[last - 1].was is .Added(rows) { t.journal.lines[last - 1].was = .Added(rows + 1); return } } }
+    t.journal.push(table, .Added(1))
 }
 
 /// Notes the new contents of a row, or that it was deleted.
-pub fn Tx.set(mut t: Tx, table: u64, page: u64, slot: u64, move row: Option<Vec<u8>>) {
+pub fn Tx.set(mut t: Tx, table: u64, page: u64, slot: u64, move row: Option<Vec<u8>>, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let i = t.on(table)
+    if page == OWN {
+        let was = t.set_added(i, slot, move row, a)?
+        t.journal.push(table, .Row { page, slot, row: .Some(move was) })
+        return
+    }
     t.grow(i, of_row(row))
     let was = t.tables[i].set(page, slot, move row)
-    t.past += LINE
-    if was is .Some(before) { let n = of_row(before); t.shrink(i, n); t.past += n }
-    t.journal.push(Undo { table, was: .Row { page, slot, row: move was } })
+    if was is .Some(before) { t.shrink(i, of_row(before)) }
+    t.journal.push(table, .Row { page, slot, row: move was })
 }
 
 /// Begins the numbers of a table again, whose next one is now `was`.
 pub fn Tx.start_again(mut t: Tx, table: u64, from: i64, was: i64) {
     let at = t.again.find_index { a => a.table == table }
     let before: Option<Again> = if at is .Some(i) { .Some(Again { table, next: t.again[i].next, was: t.again[i].was }) } else { .None }
-    t.journal.push(Undo { table, was: .Again { was: move before } })
+    t.journal.push(table, .Again { was: move before })
     if at is .Some(i) { t.again[i].next = from } else { t.again.push(Again { table, next: from, was }) }
 }
 
 /// The same for the temporary table in this place.
 pub fn Tx.start_temp_again(mut t: Tx, i: u64) {
-    t.journal.push(Undo { table: t.temps[i].table.first, was: .Next { was: t.temps[i].next } })
+    t.journal.push(t.temps[i].table.first, .Next { was: t.temps[i].next })
     t.temps[i].next = .None
 }
 
@@ -294,9 +422,8 @@ pub fn Tx.start_temp_again(mut t: Tx, i: u64) {
 pub fn Tx.set_key(mut t: Tx, table: u64, move key: Vec<u8>, is_there: bool) {
     let i = t.on(table)
     let was = (try t.tables[i].keys.get(key)).ok()
-    t.past += LINE + key.len()
     if was is .None { t.grow(i, KEY + key.len()) }
-    t.journal.push(Undo { table, was: .Key { key: key.clone(), was } })
+    t.journal.push(table, .Key { key: key.clone(), was })
     t.tables[i].keys.insert(move key, is_there)
 }
 
@@ -306,7 +433,7 @@ pub fn Tx.find(t: Tx, table: u64) -> Option<u64> { t.tables.find_index { w => w.
 /// Where the changes to a table are.
 pub fn Tx.on(mut t: Tx, table: u64) -> u64 {
     if t.find(table) is .Some(i) { return i }
-    t.tables.push(Writes { table, changes: [], places: Map.new(), added: [], keys: Map.new(), size: 0 })
+    t.tables.push(Writes { table, changes: [], places: Map.new(), added: heap(0), keys: Map.new(), size: 0 })
     t.tables.len() - 1
 }
 
@@ -318,15 +445,14 @@ pub fn Writes.at(w: Writes, page: u64, slot: u64) -> Option<u64> {
 }
 
 /// What this transaction left in a row, or nothing when it did not change it.
-pub fn Writes.now(w: Writes, page: u64, slot: u64) -> Option<Vec<u8>> {
-    if page == OWN { return w.added[slot].clone() }
+pub fn Writes.now(w: Writes, page: u64, slot: u64, a: firecrest.memory.Account) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if page == OWN { return w.added.get(slot, a)? }
     let at = w.at(page, slot) ?? return .None
     w.changes[at].row.clone()
 }
 
-/// Notes the new contents of a row, and answers the ones that the transaction had given it.
+/// Notes the new contents of a row of a page, and answers the ones that the transaction had given it.
 fn Writes.set(mut w: Writes, page: u64, slot: u64, move row: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
-    if page == OWN { return .Some(std.mem.replace(mut w.added[slot], move row)) }
     if w.at(page, slot) is .Some(i) { return .Some(std.mem.replace(mut w.changes[i].row, move row)) }
     w.places.insert(firecrest.locks.row(page, slot), w.changes.len())
     w.changes.push(Change { page, slot, row: move row })

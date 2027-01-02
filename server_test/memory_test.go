@@ -109,7 +109,7 @@ func TestMemoryIsGivenBack(t *testing.T) {
 
 func TestMemoryOfATransaction(t *testing.T) {
 	s, db := small(t)
-	for _, q := range []string{"INSERT INTO item SELECT id, name FROM item", "UPDATE item SET name = name + '!'", "DELETE FROM item", "SELECT * INTO #all FROM item"} {
+	for _, q := range []string{"INSERT INTO item SELECT id, name FROM item", "UPDATE item SET name = name + '!'", "DELETE FROM item"} {
 		c, err := db.Conn(ctx)
 		if err != nil {
 			t.Fatal(err)

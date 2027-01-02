@@ -300,20 +300,27 @@ fn Account.lower(a: Account, o: Own) {
 }
 
 /// What the connection keeps of a kind is `now` this size. Less always fits.
-pub fn Account.keep(a: Account, what: Kept, now: u64) fails { firecrest.store.Error } {
+pub fn Account.keep(a: Account, what: Kept, now: u64) fails { firecrest.store.Error } { if !a.try_keep(what, now) { fail a.refusal(what == .Transaction) } }
+
+/// The same, or answers `false` when it does not fit.
+pub fn Account.try_keep(a: Account, what: Kept, now: u64) -> bool { a.keep_up_to(what, now, .Part) }
+
+/// The same for a little that has to fit, as in `take_anyway`.
+pub fn Account.keep_anyway(a: Account, what: Kept, now: u64) { let _ = a.keep_up_to(what, now, .Always) }
+
+fn Account.keep_up_to(a: Account, what: Kept, now: u64, most: Most) -> bool {
     let i = match what { .Transaction => 0u64, .Cursors => 1, .Rows => 2, .Statements => 3, .Message => 4, .Texts => 5, .Values => 6, .Bound => 7 }
-    let fits = Shared.with(a.own) { o =>
+    Shared.with(a.own) { o =>
         let was = o.parts[i].load(.Relaxed)
         if now == was { return true }
         let kept = o.kept.load(.Relaxed) + now - was
         let all = kept + o.work.load(.Relaxed)
-        if now > was && all > o.held.load(.Relaxed) && !a.hold(o, all, .Part) { return false }
+        if now > was && all > o.held.load(.Relaxed) && !a.hold(o, all, most) { return false }
         o.parts[i].store(now, .Relaxed)
         o.kept.store(kept, .Relaxed)
         if now < was { a.lower(o) }
         true
     }
-    if !fits { fail a.refusal(what == .Transaction) }
 }
 
 /// Whether the transaction was what did not fit, since the last time this was asked.

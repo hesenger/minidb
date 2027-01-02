@@ -1,0 +1,260 @@
+/// The rows that a transaction added to a table, or all the ones of a temporary table, which can go to a file.
+///
+/// They are in blocks, and each block is either in memory or in the file. One that changes comes back to
+/// memory, and goes to another place of the file later.
+namespace firecrest.tx
+
+/// A block ends with one of these.
+const ROWS: u64 = 256
+const BYTES: u64 = 16_384
+/// What a block takes besides its rows, and a row besides its bytes.
+const BLOCK: u64 = 64
+const ADDED: u64 = 56
+
+struct Block {
+    /// The place of its first row.
+    first: u64
+    /// Without rows, it is in the file: where, and how long, or 0 when all of them were deleted.
+    rows: Vec<Option<Vec<u8>>>
+    at: u64
+    size: u64
+}
+
+pub struct Heap {
+    blocks: Vec<Block>
+    /// How many rows there were, with the ones that were deleted.
+    pub count: u64
+    /// What the rows in memory take, and the rows of the last block.
+    here: u64
+    last: u64
+    /// The file, or 0, how long it is, and how much of it is of no use.
+    file: u64
+    written: u64
+    wasted: u64
+    /// One more than the line of the journal that made it, or 0 when it is from before.
+    born: u64
+    /// Places that were written and whose keys no one has looked at yet: the first and how many.
+    fresh: Vec<(u64, u64)>
+    /// For each unique index of a temporary table, by its name, where its keys may be.
+    hints: Vec<(str, Hints)>
+}
+
+fn heap(born: u64) -> Heap { Heap { blocks: [], count: 0, here: 0, last: 0, file: 0, written: 0, wasted: 0, born, fresh: [], hints: [] } }
+
+fn of_added(row: Option<Vec<u8>>) -> u64 { if row is .Some(r) { ADDED + r.len() } else { ADDED } }
+
+/// What it takes in memory.
+fn Heap.size(h: Heap) -> u64 {
+    let n = h.here + h.blocks.len() * BLOCK
+    for x in h.hints { n += x.1.size() }
+    n
+}
+
+/// How much of that can go to a file.
+fn Heap.loose(h: Heap) -> u64 {
+    let n = h.here
+    for x in h.hints { n += x.1.words.len() * 8 }
+    n
+}
+
+fn Heap.push(mut h: Heap, move row: Option<Vec<u8>>) {
+    let n = of_added(row)
+    if h.blocks.is_empty() || h.last >= BYTES || h.blocks[h.blocks.len() - 1].rows.len() >= ROWS || h.blocks[h.blocks.len() - 1].rows.is_empty() {
+        h.blocks.push(Block { first: h.count, rows: [], at: 0, size: 0 })
+        h.last = 0
+    }
+    let b = h.blocks.len() - 1
+    h.blocks[b].rows.push(move row)
+    h.last += n
+    h.here += n
+    h.touch(h.count)
+    h.count += 1
+}
+
+/// Notes that the row in this place was written.
+fn Heap.touch(mut h: Heap, slot: u64) {
+    let n = h.fresh.len()
+    if n > 0 {
+        let (first, count) = h.fresh[n - 1]
+        if slot >= first && slot < first + count { return }
+        if slot == first + count { h.fresh[n - 1] = (first, count + 1); return }
+    }
+    h.fresh.push((slot, 1))
+}
+
+/// The block that has this place.
+fn Heap.block_of(h: Heap, slot: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, h.blocks.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if h.blocks[middle].first > slot { high = middle } else { low = middle + 1 }
+    }
+    low - 1
+}
+
+/// Where the rows of a block end.
+fn Heap.end_of(h: Heap, b: u64) -> u64 { if b + 1 < h.blocks.len() { h.blocks[b + 1].first } else { h.count } }
+
+/// Reads the rows of a block that is in the file.
+fn Heap.load(h: Heap, b: u64, a: firecrest.memory.Account) -> Vec<Option<Vec<u8>>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if h.blocks[b].size == 0 { return Vec.filled(h.end_of(b) - h.blocks[b].first, .None) }
+    let text = a.read(h.file, h.blocks[b].at, h.blocks[b].size)?
+    let out: Vec<Option<Vec<u8>>> = []
+    let at: u64 = 0
+    for _ in h.blocks[b].first..h.end_of(b) {
+        // One more than its length, or 0 when it was deleted.
+        let size = std.bytes.load_u32_le(text.view_of(), at).to_u64()
+        at += 4
+        if size == 0 { out.push(.None); continue }
+        out.push(.Some(text[at..at + size - 1].to_vec()))
+        at += size - 1
+    }
+    out
+}
+
+/// Brings a block to memory, to change it.
+fn Heap.bring(mut h: Heap, b: u64, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !h.blocks[b].rows.is_empty() { return }
+    let rows = h.load(b, a)?
+    for r in rows { h.here += of_added(r) }
+    h.wasted += h.blocks[b].size
+    h.blocks[b].size = 0
+    h.blocks[b].rows = move rows
+}
+
+fn Heap.get(h: Heap, slot: u64, a: firecrest.memory.Account) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let b = h.block_of(slot)
+    let i = slot - h.blocks[b].first
+    if h.blocks[b].rows.is_empty() { h.load(b, a)?[i].clone() } else { h.blocks[b].rows[i].clone() }
+}
+
+/// Calls `f` with each row from `from` on that is in the same block, and where it is. Answers where the next
+/// block begins.
+pub fn Heap.each(h: Heap, from: u64, to: u64, a: firecrest.memory.Account, f: |u64, [u8]| fails E) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error, E } {
+    let b = h.block_of(from)
+    let (first, end) = (h.blocks[b].first, std.num.min(h.end_of(b), to))
+    if h.blocks[b].rows.is_empty() {
+        let rows = h.load(b, a)?
+        for slot in from..end { if rows[slot - first] is .Some(row) { f(slot, row.view_of())? } }
+    } else {
+        for slot in from..end { if h.blocks[b].rows[slot - first] is .Some(row) { f(slot, row.view_of())? } }
+    }
+    end
+}
+
+/// Gives a row new contents, and answers the ones it had.
+fn Heap.set(mut h: Heap, slot: u64, move row: Option<Vec<u8>>, a: firecrest.memory.Account) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let b = h.block_of(slot)
+    h.bring(b, a)?
+    if row is .Some(_) { h.touch(slot) }
+    h.here += of_added(row)
+    let was = std.mem.replace(mut h.blocks[b].rows[slot - h.blocks[b].first], move row)
+    h.here -= of_added(was)
+    was
+}
+
+/// Leaves only the first `count` rows.
+fn Heap.truncate(mut h: Heap, count: u64) {
+    while h.blocks.len() > 0 {
+        let b = h.blocks.len() - 1
+        let first = h.blocks[b].first
+        if first < count && h.blocks[b].rows.is_empty() { h.last = 0; break }
+        let keeps = if first < count { count - first } else { 0 }
+        for i in keeps..h.blocks[b].rows.len() { h.here -= of_added(h.blocks[b].rows[i]) }
+        if keeps > 0 { h.blocks[b].rows.truncate(keeps); break }
+        h.wasted += h.blocks[b].size
+        h.blocks.truncate(b)
+        h.last = 0
+    }
+    h.count = count
+    h.fresh = []
+}
+
+/// What was deleted at the end takes no more room.
+fn Heap.trim(mut h: Heap) {
+    let n = h.count
+    while h.blocks.len() > 0 {
+        let b = h.blocks.len() - 1
+        if h.blocks[b].rows.is_empty() {
+            if h.blocks[b].size > 0 { break }
+            n = h.blocks[b].first
+            h.truncate(n)
+            continue
+        }
+        let i = n - h.blocks[b].first
+        while i > 0 && h.blocks[b].rows[i - 1] is .None { i -= 1 }
+        n = h.blocks[b].first + i
+        if i > 0 { break }
+        h.truncate(n)
+    }
+    if n < h.count { h.truncate(n) }
+}
+
+/// Writes the rows that are in memory. When more than half of the file is of no use, all of it is written again.
+fn Heap.put_away(mut h: Heap, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    for i in 0..h.hints.len() { h.hints[i].1.put_away(a)? }
+    if h.here == 0 { return }
+    let old: u64 = 0
+    if h.wasted > h.written / 2 {
+        old = std.mem.replace(mut h.file, 0)
+        h.written = 0
+        h.wasted = 0
+    }
+    defer a.close_file(old)
+    if h.file == 0 { h.file = a.new_file(.Connection)? }
+    for b in 0..h.blocks.len() {
+        let text = std.bytes.Bytes.new()
+        if h.blocks[b].rows.is_empty() {
+            if old == 0 || h.blocks[b].size == 0 { continue }
+            text.push_bytes(a.read(old, h.blocks[b].at, h.blocks[b].size)?.view_of())
+        } else {
+            let some = h.blocks[b].rows.find_index { r => r is .Some(_) }
+            if some is .None { h.blocks[b].rows = []; continue }
+            for r in h.blocks[b].rows {
+                match r { .Some(row) => { text.push_u32_le(row.len().to_u32() + 1); text.push_bytes(row.view_of()) }, .None => text.push_u32_le(0) }
+            }
+        }
+        h.blocks[b].at = a.append(h.file, text.view_of())?
+        h.blocks[b].size = text.len()
+        h.blocks[b].rows = []
+        h.written += text.len()
+    }
+    h.here = 0
+    h.last = 0
+}
+
+/// Gives back what it has in files. It must not be used after that.
+fn Heap.free(mut h: Heap, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    a.close_file(h.file)
+    for i in 0..h.hints.len() { a.close_file(h.hints[i].1.file) }
+    h = heap(h.born)
+}
+
+/// The places that were written since this was asked.
+pub fn Heap.take_fresh(mut h: Heap) -> Vec<(u64, u64)> { std.mem.replace(mut h.fresh, []) }
+
+/// Where the keys of an index are, and whether they have to be put there.
+pub fn Heap.hints_of(mut h: Heap, name: str) -> (u64, bool) {
+    if (h.hints.find_index { x => x.0 == name }) is .Some(i) { return (i, false) }
+    h.hints.push((name.clone(), hints()))
+    (h.hints.len() - 1, true)
+}
+
+/// Adds to `out` the keys of the same hash, in the index that `hints_of` said.
+pub fn Heap.find(mut h: Heap, of: u64, word: u64, mut out: Vec<u64>, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } { h.hints[of].1.find(word, mut out, a)? }
+
+/// Adds the keys that were looked for, and were not there.
+pub fn Tx.add_hints(mut t: Tx, i: u64, of: u64, words: Vec<u64>) {
+    for l in 0..t.tables[i].added.hints[of].1.lists.len() { t.tables[i].added.hints[of].1.lists[l].text = [] }
+    t.live -= t.tables[i].added.size()
+    for w in words { t.tables[i].added.hints[of].1.add(w) }
+    t.live += t.tables[i].added.size()
+}
+
+/// Forgets an index that was not made.
+pub fn Tx.drop_hints(mut t: Tx, table: u64, name: str) {
+    let i = t.find(table) ?? return
+    t.live -= t.tables[i].added.size()
+    t.tables[i].added.hints.retain { x => x.0 != name }
+    t.live += t.tables[i].added.size()
+}

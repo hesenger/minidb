@@ -1,0 +1,157 @@
+/// Where the keys of a unique index of a temporary table may be: the hash of each and the place of its row, which
+/// has to be read to know. They are never taken out, so undoing something needs nothing here. The newest are in a
+/// hash table in memory, and the others in a file, in lists in the order of the hash.
+namespace firecrest.tx
+
+/// Places that are read at once.
+const LOT: u64 = 512
+/// With this many lists they become one.
+const LISTS: u64 = 8
+/// What a list takes besides the first of each lot.
+const LIST: u64 = 96
+
+/// The hash is in the high half, and then one more than the place.
+pub fn hint(hash: u64, slot: u64) -> u64 { hash >> 32 << 32 | (slot + 1) }
+
+pub fn place_of(word: u64) -> u64 { (word & 0xFFFF_FFFF) - 1 }
+
+/// A list in the file.
+struct Sorted {
+    at: u64
+    count: u64
+    /// The first of each lot.
+    firsts: Vec<u64>
+    /// The lot that was read last, while keys are looked for.
+    now: u64
+    text: Vec<u8>
+}
+
+struct Hints { words: Vec<u64>, used: u64, file: u64, lists: Vec<Sorted> }
+
+fn hints() -> Hints { Hints { words: [], used: 0, file: 0, lists: [] } }
+
+fn Hints.size(h: Hints) -> u64 {
+    let n = h.words.len() * 8
+    for l in h.lists { n += l.firsts.len() * 8 + LIST }
+    n
+}
+
+fn Hints.add(mut h: Hints, word: u64) {
+    if h.used * 2 >= h.words.len() {
+        let before = std.mem.replace(mut h.words, [])
+        h.words = Vec.filled(std.num.max(before.len() * 2, 16), 0u64)
+        for w in before { if w != 0 { h.put(w) } }
+    }
+    h.put(word)
+    h.used += 1
+}
+
+fn Hints.put(mut h: Hints, word: u64) {
+    let mask = h.words.len() - 1
+    let i = word >> 32 & mask
+    while h.words[i] != 0 { i = i + 1 & mask }
+    h.words[i] = word
+}
+
+/// Adds to `out` the ones with the same hash as this one.
+fn Hints.find(mut h: Hints, word: u64, mut out: Vec<u64>, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let hash = word >> 32
+    if !h.words.is_empty() {
+        let mask = h.words.len() - 1
+        let i = hash & mask
+        while h.words[i] != 0 {
+            if h.words[i] >> 32 == hash { out.push(h.words[i]) }
+            i = i + 1 & mask
+        }
+    }
+    for l in 0..h.lists.len() {
+        // The last lot that begins before all of them.
+        let (low, high): (u64, u64) = (0, h.lists[l].firsts.len())
+        while low < high {
+            let middle = (low + high) / 2
+            if h.lists[l].firsts[middle] >> 32 >= hash { high = middle } else { low = middle + 1 }
+        }
+        let lot = if low == 0 { 0 } else { low - 1 }
+        while lot < h.lists[l].firsts.len() && h.lists[l].firsts[lot] >> 32 <= hash {
+            h.lists[l].read(h.file, lot, a)?
+            let (from, to): (u64, u64) = (0, h.lists[l].text.len() / 8)
+            let count = to
+            while from < to {
+                let middle = (from + to) / 2
+                if std.bytes.load_u64_le(h.lists[l].text.view_of(), middle * 8) >> 32 >= hash { to = middle } else { from = middle + 1 }
+            }
+            while from < count {
+                let w = std.bytes.load_u64_le(h.lists[l].text.view_of(), from * 8)
+                if w >> 32 != hash { break }
+                out.push(w)
+                from += 1
+            }
+            lot += 1
+        }
+    }
+}
+
+fn Sorted.read(mut s: Sorted, file: u64, lot: u64, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if s.now == lot && !s.text.is_empty() { return }
+    s.text = a.read(file, s.at + lot * LOT * 8, std.num.min(LOT, s.count - lot * LOT) * 8)?
+    s.now = lot
+}
+
+/// Writes the ones in memory as one more list.
+fn Hints.put_away(mut h: Hints, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if h.used == 0 { return }
+    if h.lists.len() == LISTS { h.join(a)? }
+    if h.file == 0 { h.file = a.new_file(.Connection)? }
+    let words = [w for w in h.words if w != 0]
+    words.sort()
+    let out = Writing { list: Sorted { at: 0, count: 0, firsts: [], now: 0, text: [] }, text: std.bytes.Bytes.new() }
+    for w in words { out.add(h.file, w, a)? }
+    h.lists.push(out.end(h.file, a)?)
+    h.words = []
+    h.used = 0
+}
+
+/// A list that is being written.
+struct Writing { list: Sorted, text: std.bytes.Bytes }
+
+fn Writing.add(mut w: Writing, file: u64, word: u64, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if w.list.count % LOT == 0 { w.list.firsts.push(word) }
+    w.list.count += 1
+    w.text.push_u64_le(word)
+    if w.text.len() == LOT * 8 { w.flush(file, a)? }
+}
+
+fn Writing.flush(mut w: Writing, file: u64, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if w.text.is_empty() { return }
+    let at = a.append(file, w.text.view_of())?
+    if w.list.count <= LOT { w.list.at = at }
+    w.text.clear()
+}
+
+fn Writing.end(mut w: Writing, file: u64, a: firecrest.memory.Account) -> Sorted needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    w.flush(file, a)?
+    w.list.clone()
+}
+
+/// Makes one list of all of them, in another file.
+fn Hints.join(mut h: Hints, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let file = a.new_file(.Connection)?
+    errdefer a.close_file(file)
+    let out = Writing { list: Sorted { at: 0, count: 0, firsts: [], now: 0, text: [] }, text: std.bytes.Bytes.new() }
+    let next: Vec<u64> = Vec.filled(h.lists.len(), 0u64)
+    while true {
+        let (least, of): (u64, u64) = (std.u64.MAX, 0)
+        for l in 0..h.lists.len() {
+            if next[l] == h.lists[l].count { continue }
+            h.lists[l].read(h.file, next[l] / LOT, a)?
+            let w = std.bytes.load_u64_le(h.lists[l].text.view_of(), next[l] % LOT * 8)
+            if w < least { least = w; of = l }
+        }
+        if least == std.u64.MAX { break }
+        next[of] += 1
+        out.add(file, least, a)?
+    }
+    h.lists = [out.end(file, a)?]
+    a.close_file(h.file)
+    h.file = file
+}

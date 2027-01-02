@@ -230,7 +230,7 @@ fn told_of(e: firecrest.store.Error) -> Told {
 }
 
 /// Leaves everything as it was when the client connected.
-fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
+fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) needs { std.sys.Fs } {
     // The client has to know that its transaction ended.
     if !keep && s.open > 0 { s.undo(mut db) }
     s.nocount = false
@@ -239,7 +239,7 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
     s.error = 0
     s.fetched = 0
     db.locks.release_named()
-    db.tx.end_temps(0)
+    db.tx.end_temps(0, db.memory)
     s.prepared = Map.new()
     s.texts = 0
     db.memory.keep(.Statements, s.read) catch { _ => {} }
@@ -276,13 +276,13 @@ fn Session.commit(mut s: Session, dbs: firecrest.databases.Databases, mut db: fi
     s.open -= 1
 }
 
-fn Session.rollback(mut s: Session, mut db: firecrest.store.Db) fails { Fault } {
+fn Session.rollback(mut s: Session, mut db: firecrest.store.Db) needs { std.sys.Fs } fails { Fault } {
     if s.open == 0 { fail .Refused { number: NOTHING_TO_ROLL_BACK, msg: "ROLLBACK without a transaction" } }
     s.undo(mut db)
 }
 
 /// Undoes the transaction and tells the client that it ended.
-fn Session.undo(mut s: Session, mut db: firecrest.store.Db) {
+fn Session.undo(mut s: Session, mut db: firecrest.store.Db) needs { std.sys.Fs } {
     firecrest.store.rollback(mut db)
     push_transaction(mut s.output, 10, s.transaction)
     s.open = 0
@@ -518,7 +518,7 @@ fn read(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecr
 enum Ended { Well, Failed, Cancelled }
 
 /// Tells the client what went wrong. Who cancelled only waits to hear that it ended.
-fn tell(mut s: Session, mut db: firecrest.store.Db, t: Told) -> Ended {
+fn tell(mut s: Session, mut db: firecrest.store.Db, t: Told) -> Ended needs { std.sys.Fs } {
     let how = if t.number == CANCELLED { Ended.Cancelled } else { .Failed }
     if how == .Failed { push_error(mut s.output, t.number, t.severity, t.msg, t.state, t.line, t.procedure) }
     s.error = t.number

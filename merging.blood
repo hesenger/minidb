@@ -88,7 +88,8 @@ fn merge(mut db: firecrest.store.Db, m: firecrest.sql.Merge) -> Changed needs { 
     }
     keep.finish(mut db, t)?
     at.go_to(0)
-    while at.move_on(added, db.memory)? { db.tx.add(t.first, at.row(added).to_vec()); firecrest.store.count(db)? }
+    while at.move_on(added, db.memory)? { db.tx.add(t.first, at.row(added).to_vec()); firecrest.store.count(mut db)? }
+    if t.first >= firecrest.tx.TEMP { check_keys(mut db, t)? }
     keep_answer(mut db, m.answer, mut out)?
     out
 }

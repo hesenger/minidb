@@ -549,14 +549,21 @@ fn append(mut db: Db, table: u64, row: [u8]) -> u64 needs { std.sys.Fs } fails {
 const LOCK: u64 = 250
 
 /// Notes what the transaction and the temporary tables take now.
-pub fn count(db: Db) fails { Error } { db.memory.keep(.Transaction, db.tx.size() + db.locks.count() * LOCK)? }
+pub fn count(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    db.tx.put_away(db.memory.room(), db.memory.room() / 4, db.memory)?
+    let locks = db.locks.count() * LOCK
+    if db.memory.try_keep(.Transaction, db.tx.size() + locks) { return }
+    // The others left less than that. A little is always there, as for what a statement writes to files.
+    db.tx.put_away(0, db.memory.little() / 2, db.memory)?
+    if db.tx.size() + locks > db.memory.little() { db.memory.keep(.Transaction, db.tx.size() + locks)? } else { db.memory.keep_anyway(.Transaction, db.tx.size() + locks) }
+}
 
 /// The same when they take less.
-pub fn count_less(db: Db) { count(db) catch { _ => {} } }
+pub fn count_less(db: Db) { db.memory.keep(.Transaction, db.tx.size() + db.locks.count() * LOCK) catch { _ => {} } }
 
 /// Forgets what the transaction changed.
-pub fn rollback(mut db: Db) {
-    db.tx.undo()
+pub fn rollback(mut db: Db) needs { std.sys.Fs } {
+    db.tx.undo(db.memory)
     db.locks.release()
     count_less(db)
 }
@@ -621,7 +628,7 @@ fn break_off(db: Db) { Shared.with_mutex(db.common) { mut c => c.broken = true }
 /// any client is told waits, in `confirm_shown`. So a batch that makes many tables waits once.
 pub fn commit(mut db: Db, later: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
     defer rollback(mut db)
-    if db.tx.is_empty() { db.tx.settle(); return }
+    if db.tx.is_empty() { db.tx.settle(db.memory); return }
     let soon = later && db.tx.defines()
     let lsn = stage(mut db)?
     if soon { db.log.show_early(lsn) } else {
@@ -646,7 +653,7 @@ pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.
     let more = db.tx.committed() * 2
     db.memory.take_beyond(more)?
     defer db.memory.give(more)
-    let tx = db.tx.take()
+    let tx = db.tx.take(db.memory)
     {
         errdefer discard(mut db)
         make(mut db, tx)?
@@ -730,12 +737,15 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
     // a number, and that row waits for the key of the one that had it.
     errdefer { for a in tx.again { move_next(db, a.table, a.next, a.was) } }
     for a in tx.again { move_next(db, a.table, a.was, a.next) }
+    let memory = db.memory.share()
+    defer memory.close()
     for w in tx.tables {
         for c in w.changes {
             if c.row is .Some(row) { update(mut db, w.table, c.page, c.slot, row.view_of())? } else { delete(mut db, w.table, c.page, c.slot)? }
         }
-        for a in w.added { if a is .Some(row) { insert(mut db, w.table, row.view_of())? } }
-        if !w.added.is_empty() { keep_counter(mut db, w.table)? }
+        let at: u64 = 0
+        while at < w.added.count { at = w.added.each(at, w.added.count, memory) { _, row => insert(mut db, w.table, row)? }? }
+        if w.added.count > 0 { keep_counter(mut db, w.table)? }
     }
     for a in tx.altered { keep_counter(mut db, a.table)? }
     for a in tx.again { keep_counter(mut db, a.table)? }

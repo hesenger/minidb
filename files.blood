@@ -80,6 +80,19 @@ pub fn Account.read(a: Account, file: u64, at: u64, size: u64) -> Vec<u8> needs 
     }
 }
 
+/// How long a file is.
+pub fn Account.length(a: Account, file: u64) -> u64 { Shared.with_mutex(a.files) { mut f => f.sizes[file - 1].0 } }
+
+/// Takes the `n` bytes that are in this place out of a file, if they are the last ones. What comes next goes there.
+pub fn Account.cut(a: Account, file: u64, at: u64, n: u64) {
+    let last = Shared.with_mutex(a.files) { mut f =>
+        if f.sizes[file - 1].0 != at + n { return false }
+        f.sizes[file - 1].0 = at
+        true
+    }
+    if last { a.wrote(n) }
+}
+
 /// Closes a file before its statement ends.
 pub fn Account.close_file(a: Account, file: u64) needs { std.sys.Fs } {
     if file == 0 { return }
