@@ -39,10 +39,11 @@ test "a text with an accent where a part of it is cut" {
     assert firecrest.backup.read_full("a", "firecrest full backup 1\nfrom\nend\n") is .None
 }
 
+fn made(f: firecrest.calls.Function, args: Vec<str>, most: u64) -> Option<str> {
+    try { if firecrest.calls.run(f, [.Text(a.clone()) for a in args], most)? is .Text(s) { .Some(s.clone()) } else { .None } } catch { _ => .None }
+}
+
 test "a text that gets too long is refused before it is made" {
-    fn made(f: firecrest.calls.Function, args: Vec<str>, most: u64) -> Option<str> {
-        try { if firecrest.calls.run(f, [.Text(a) for a in args], most)? is .Text(s) { .Some(s.clone()) } else { .None } } catch { _ => .None }
-    }
     assert made(.Replace, ["a.b.c", ".", "--"], 7) == .Some("a--b--c")
     assert made(.Replace, ["a.b.c", ".", "--"], 6) is .None
     // Most of the first text is not replaced, so it is not as long as it could be.
