@@ -73,12 +73,13 @@ These are refused, and the message says why. Nothing was done.
 
 | | What to do |
 | --- | --- |
+| **`Encrypt=True`** and `Mandatory`, which SqlClient uses **when the connection says nothing** | `Encrypt=Strict`, the only encryption there is, with the server started with `--tls-cert` and `--tls-key`, and `--tls-only` to refuse the others. Without encryption, `Encrypt=false`. See [Encryption](#encryption) |
 | `FLOAT` and `REAL`, `1e3`, and `SQRT`, `EXP`, `LOG` and `RAND` | use `DECIMAL(p,s)`. A parameter that a driver sends as `FLOAT` becomes a decimal, and is refused if it needs more than 18 digits |
 | A number with more than 18 digits, also as a result. `DECIMAL(38,0)` can be declared | `CAST` to fewer decimals before multiplying |
 | `TIME`, `DATETIMEOFFSET`, `ROWVERSION`, `SQL_VARIANT`, `IMAGE`, and columns of `XML` | a time as a text or as seconds, a moment in UTC, `VARBINARY(MAX)`, and a text |
 | `SERIALIZABLE`, `REPEATABLE READ` and `SNAPSHOT` | there is only `READ COMMITTED`. `WITH (UPDLOCK, HOLDLOCK)` keeps one key, and `sp_getapplock` anything |
 | The hints `TABLOCK`, `TABLOCKX`, `READPAST` and `SERIALIZABLE` | the same |
-| `CREATE`, `ALTER` and `DROP` of a table, an index, a view or a procedure inside a transaction, and `SELECT .. INTO` | do it outside. Temporary tables can be created in one, and so can a sequence |
+| `CREATE`, `ALTER` and `DROP` of a table, an index, a view or a procedure inside a transaction, and `SELECT .. INTO` | do it outside. Temporary tables can be created in one, and so can a sequence, and `TRUNCATE TABLE` and `ALTER TABLE .. SWITCH` also work there |
 | Triggers | `CHECK`, `ON DELETE CASCADE`, or a procedure that does both things |
 | Functions that fill a table, and tables `##a` | `RETURNS TABLE AS RETURN (SELECT ..)`, and a table |
 | `USE` and names of another database, such as `other.dbo.item` | one connection for each database |
@@ -89,7 +90,7 @@ These are refused, and the message says why. Nothing was done.
 | A `CONVERT` with a style that is not in [the list](#sql), and a `FORMAT` with other patterns or cultures | |
 | Cursors that are `DYNAMIC` or `KEYSET`, and `WHERE CURRENT OF` | a `STATIC` one, and a condition on the key |
 | `BULK INSERT`, bulk load, `BACKUP`, `DBCC`, `KILL`, synonyms, partitions, full text, linked servers, distributed transactions, and `sp_help`, `sp_who` and the like | [backups](#backups) are of the whole server |
-| MARS, Windows authentication, and `Encrypt=True` | see [the drivers](#clients-of-sql-server); for encryption use [`Encrypt=Strict`](#encryption) |
+| MARS and Windows authentication | see [the drivers](#clients-of-sql-server) |
 
 ## Databases
 
@@ -214,7 +215,7 @@ With `--tds PORT` the server also speaks TDS, the protocol of SQL Server, on a s
 
 Without a certificate there is no encryption, and the driver has to say so: `Encrypt=false` or `Encrypt=Optional` in SqlClient, which asks for encryption when nothing is said, and `encrypt=disable`, `encrypt=false` or nothing in go-mssqldb. **There are no users yet**: any name and password are accepted, and they are neither looked at nor written anywhere. Windows authentication is refused. Without `Database` it is `main`.
 
-These have 100 clients of their own, as many as a pool of SqlClient, apart from the 60 of Postgres. A node that follows passes them to the one that leads, which also needs `--tds`.
+These have 100 clients of their own, as many as a pool of SqlClient, apart from the 60 of Postgres. A node that follows passes them to the one that leads, which also needs `--tds`, and takes 64 of them that way.
 
 ### Encryption
 
@@ -501,7 +502,7 @@ blood test                                      # includes a crash at every disk
 (cd bench && go run . shop)                     # reports on a small shop with made-up data
 (cd bench && go run . compare_pages /tmp/pages) # speed, next to SQLite
 (cd bench && go run . indexes)                  # speed with indexes, next to SQLite
-cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
+cd server_test && go test -race -count=1 ./...  # the server through the driver of SQL Server, including kill -9
                                                # FIRECREST_BEFORE=PROGRAM also updates files and restores backups of an earlier version
 (cd lab && go test -race -count=1 ./...)         # servers that are killed and paused while clients move money
 blood build firecrest.sim.main -o sim --release && ./sim 1 3000   # the decisions of a cluster, with failures of every kind
