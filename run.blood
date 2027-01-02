@@ -374,13 +374,14 @@ struct Out { value: firecrest.row.Value, kind: firecrest.sql.Type, named: firecr
 fn run_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, call: firecrest.sql.Run, more: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let values = if call.args.is_empty() { [] } else { values_of(mut db, dbs, call.values)? }
-    if call.name.is_empty() {
+    if call.is_text {
         let text = match values[0] { .Text(t) => t.clone(), .Null => "", v => firecrest.row.show(v) }
         let inner = read_program(text, [], dbs.status.seed())?
         let _ = run_program(sock, mut s, mut db, dbs, place, mut inner, 0xFF)?
         s.done(0xFE, more, 0, 0)
         return
     }
+    if call.name.is_empty() { fail .Refused { number: 2812, msg: "the variable after EXEC has no name of a procedure" } }
     let sent: Vec<Sent> = []
     for i in 0..values.len() { sent.push(Sent { name: call.args[i].name.clone(), output: call.args[i].back is .Some(_), missing: call.args[i].missing, rows: if call.args[i].table.is_empty() { .None } else { .Some(firecrest.rows_of_temp(mut db, call.args[i].table)?) }, value: values[i].clone(), local: values[i].clone(), kind: .None }) }
     let (status, outs) = execute(sock, mut s, mut db, dbs, place, call.name, sent)?

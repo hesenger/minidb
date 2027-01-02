@@ -327,6 +327,7 @@ func TestAlterView(t *testing.T) {
 	tdsRefused(t, db, 2714, "SELECT id INTO item FROM item")
 	tdsRefused(t, db, 50000, "BEGIN TRAN; SELECT id INTO kept FROM item")
 	tdsIs(t, ask(t, db, "SELECT QUOTENAME('a]b'), QUOTENAME('it''s', ''''), QUOTENAME('a', '('), QUOTENAME('a', 'x'), QUOTENAME(NULL), LEN(QUOTENAME(REPLICATE('a', 128))), QUOTENAME(REPLICATE('a', 129)), COUNT_BIG(*) FROM item WHERE id < 0"), "[a]]b]|'it''s'|(a)|<nil>|<nil>|130|<nil>|0")
+	tdsRefused(t, db, 102, "DECLARE @v INT; UPDATE item SET @v =")
 	tdsRefused(t, db, 3701, "DROP VIEW nothing")
 	tdsRefused(t, db, 3701, "DROP INDEX nothing ON item")
 	tdsDo(t, db, "DROP VIEW IF EXISTS nothing; DROP INDEX IF EXISTS nothing ON item; CREATE CLUSTERED INDEX by_n ON item (n); DROP INDEX by_n ON item")

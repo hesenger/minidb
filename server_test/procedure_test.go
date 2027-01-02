@@ -158,6 +158,8 @@ func TestInsertExec(t *testing.T) {
 	_, db := freshTDS(t)
 	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, n INT); INSERT INTO item (item.id, n) VALUES (1, 7), (2, 8)")
 	tdsDo(t, db, "CREATE PROCEDURE few @a INT, @how INT = 0 OUTPUT AS BEGIN SET @how = 5; PRINT 'x'; SELECT id, n FROM item WHERE id >= @a; RETURN 3 END")
+	tdsRefused(t, db, 2812, "DECLARE @p NVARCHAR(50); EXEC @p")
+	tdsRefused(t, db, 2812, "DECLARE @p NVARCHAR(50) = ''; EXEC @p 'SELECT 1'")
 	tdsIs(t, ask(t, db, "CREATE TABLE #t (id INT, n INT); INSERT INTO #t EXEC few 2; SELECT @@ROWCOUNT; SELECT * FROM #t"), "1\n--\n2|8")
 	tdsIs(t, ask(t, db, "DECLARE @t TABLE (n INT, id INT, k INT IDENTITY(1,1)), @h INT, @r INT; INSERT INTO @t (id, n) EXEC @r = few @a = 1, @how = @h OUTPUT; SELECT id, n, k, @h, @r FROM @t"), "1|7|1|5|3\n2|8|2|5|3")
 	tdsIs(t, ask(t, db, "DECLARE @t TABLE (id INT); INSERT @t EXEC ('SELECT id FROM item; SELECT n FROM item'); SELECT SUM(id) FROM @t"), "18")

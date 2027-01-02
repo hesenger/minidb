@@ -238,7 +238,7 @@ fn Parser.sets(mut p: Parser, alias: str) -> (Vec<Assign>, Vec<(u64, Gift)>) fai
             p.at += 1
             p.expect("=")?
             // `@v = n = n + 1` gives the variable what the column takes.
-            let after = if p.tokens[p.at + 1] == .Symbol(".") { p.at + 3 } else { p.at + 1 }
+            let after = if p.at_name() && p.tokens[p.at + 1] == .Symbol(".") { p.at + 3 } else { p.at + 1 }
             if !p.at_name() || after >= p.tokens.len() || p.tokens[after] != .Symbol("=") {
                 let of = p.expr()?
                 if names_variable(of, [to]) { fail bad("UPDATE cannot give @${p.variable_name(to)} its own value with something more; use SUM or ROW_NUMBER") }

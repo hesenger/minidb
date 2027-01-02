@@ -492,8 +492,10 @@ fn Parser.asked_all(p: Parser, move es: Vec<Expr>) -> Query {
 pub struct Run {
     /// The variable that takes the number that it returns.
     pub into: Option<u64>
-    /// As the catalog calls it, or empty for `EXEC (text)`.
+    /// As the catalog calls it. Empty when it is in a variable that has none.
     pub name: str
+    /// For `EXEC (text)`, which is its only value.
+    pub is_text: bool
     pub values: Query
     pub args: Vec<Arg>
 }
@@ -509,7 +511,7 @@ fn Parser.run(mut p: Parser) -> Run fails { firecrest.store.Error } {
         let text = p.expr()?
         p.expect(")")?
         if p.take("as") || p.take("at") { fail bad("EXEC (text) as another user or in another server is not supported") }
-        return Run { into: .None, name: "", values: p.asked(move text), args: [Arg { name: "", back: .None, missing: false }] }
+        return Run { into: .None, name: "", is_text: true, values: p.asked(move text), args: [Arg { name: "", back: .None, missing: false }] }
     }
     let into: Option<u64> = .None
     let name: Option<str> = .None
@@ -545,7 +547,7 @@ fn Parser.run(mut p: Parser) -> Run fails { firecrest.store.Error } {
         args.push(move arg)
     }
     if p.take("with") { p.expect("recompile")? }
-    Run { into, name: move called, values: p.asked_all(move values), args: move args }
+    Run { into, name: move called, is_text: false, values: p.asked_all(move values), args: move args }
 }
 
 /// What follows `RAISERROR`.
