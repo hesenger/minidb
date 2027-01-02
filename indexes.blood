@@ -108,8 +108,8 @@ pub fn of_table(t: Table, x: firecrest.sql.IndexOf) -> Index fails { firecrest.s
     let scope: Vec<firecrest.filter.Source> = [firecrest.filter.Source { alias: firecrest.sql.split_key(t.name).1, columns: t.columns.clone(), offset: 0, key: t.name.clone() }]
     let filter = firecrest.filter.bind(scope, .Some(firecrest.sql.parse_kept(x.only, 0, [])?))?
     out.conds = filter.parts.clone()
-    out.gates = [filter.take_gates(t.columns)?]
-    if !filter.parts.is_empty() { fail .Sql("the WHERE of an index only has comparisons of numbers and dates with a value, IN, IS NULL, AND, OR and NOT") }
+    out.gates = [filter.take_gates(t.columns, true)?]
+    if !filter.parts.is_empty() { fail .Sql("the WHERE of an index only has comparisons of a column with a value, IN, IS NULL, AND, OR and NOT") }
     out
 }
 
@@ -139,13 +139,28 @@ pub fn Index.has_values(x: Index, values: Vec<firecrest.row.Value>) -> bool { x.
 /// for a value where they already compare the column with one.
 pub fn Index.serves(x: Index, conds: Vec<firecrest.sql.Expr>) -> bool {
     for own in x.conds {
-        if conds.contains(own) { continue }
+        if conds.contains(own) || holds_for(own, conds) { continue }
         let .Not = own.what else { return false }
         if !(own.args[0].what is .IsNull) { return false }
         let column = own.args[0].args[0].clone()
         if (conds.find_index { e => e.what is .Cell { .. } | .Among { .. } | .Compare(_) | .In && e.args[0] == column }) is .None { return false }
     }
     true
+}
+
+/// Whether the condition of an index on one column is true for all the values that `conds` leave it.
+fn holds_for(own: firecrest.sql.Expr, conds: Vec<firecrest.sql.Expr>) -> bool {
+    let used: Vec<u64> = []
+    firecrest.expr.columns(own, mut used)
+    for e in conds {
+        let values = firecrest.expr.only_values(e)
+        if values.is_empty() { continue }
+        let .Column(at) = e.args[0].what else { continue }
+        if (used.find_index { c => c != at }) is .Some(_) { continue }
+        let fails_for = values.find_index { v => (try firecrest.expr.truth(firecrest.expr.replaced(own, [], Vec.filled(at + 1, v.clone())), firecrest.cells.new([], []))).ok() != .Some(.Some(true)) }
+        if fails_for is .None { return true }
+    }
+    false
 }
 
 /// Whether a change of this column can change its entry of a row.

@@ -855,6 +855,19 @@ pub fn replaced(e: firecrest.sql.Expr, outer: Vec<firecrest.sql.Expr>, columns: 
     folded(make(e.what.clone(), move args, e.kind))
 }
 
+/// The values that a condition leaves to its column, when it says which ones.
+pub fn only_values(e: firecrest.sql.Expr) -> Vec<firecrest.sql.Expr> {
+    match e.what {
+        .Cell { op: .Eq, cell } => [constant(value_of(cell, e.args[0].kind), e.args[0].kind)]
+        .Among { cells, .. } => [constant(value_of(c, e.args[0].kind), e.args[0].kind) for c in cells]
+        .Compare(.Eq) | .In => {
+            let values = e.args.slice(1, e.args.len())
+            if (values.find_index { v => !(v.what is .Value(_)) }) is .Some(_) { [] } else { [v.clone() for v in values if !is_null(v)] }
+        }
+        _ => []
+    }
+}
+
 /// Every column it reads.
 pub fn columns(e: firecrest.sql.Expr, mut out: Vec<u64>) {
     if e.what is .Column(at) { out.push(at) }

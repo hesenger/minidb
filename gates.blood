@@ -23,6 +23,8 @@ pub enum Check {
     Range { r: Range }
     /// Whether the value is among `cells`, which are in order, or is not.
     In { spot: Spot, cells: Vec<i64>, wanted: bool }
+    /// Whether a text that is one of `texts` passes, and one that is before or after all of them.
+    Text { spot: Spot, texts: Vec<str>, below: bool, equal: bool, above: bool }
     /// Whether it is null, or is not.
     Null { spot: Spot, wanted: bool }
     Both { a: u64, b: u64 }
@@ -69,6 +71,13 @@ fn Gates.holds(g: Gates, i: u64, bytes: [u8]) -> bool {
             let at = spot.find(bytes)
             if at == 0 { return false }
             has(cells, spot.load(bytes, at)) == wanted
+        }
+        .Text { spot, texts, below, equal, above } => {
+            let at = spot.find(bytes)
+            if at == 0 { return false }
+            let s = firecrest.row.unpadded(bytes[at + 4..at + 4 + std.bytes.load_u32_le(bytes, at).to_u64()])
+            for t in texts { if std.bytes.eq(s, firecrest.row.unpadded(t)) { return equal } }
+            if below == above { below } else if std.bytes.cmp(s, firecrest.row.unpadded(texts[0])) is .Less { below } else { above }
         }
         .Null { spot, wanted } => (spot.find(bytes) == 0) == wanted
         .Both { a, b } => g.holds(a, bytes) && g.holds(b, bytes)

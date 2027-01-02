@@ -207,7 +207,7 @@ test "an index of some rows has only them, and answers as a scan" {
             for c in [
                 ("INSERT INTO item (id, shop, ok) VALUES (5, 5, 1)", "2601: shop 5 already exists in item"), ("UPDATE item SET ok = 1 WHERE id = 2", "2601: shop 5 already exists in item"), ("UPDATE item SET ok = 1 WHERE id = 4", "ok"),
                 ("UPDATE item SET shop = 5 WHERE id = 4", "2601: shop 5 already exists in item"), ("UPDATE item SET ok = 0 WHERE id = 1", "ok"), ("UPDATE item SET ok = 1 WHERE id = 3", "ok"), ("DELETE FROM item WHERE id = 3", "ok"), ("INSERT INTO item (id, shop, ok) VALUES (3, 5, 1)", "ok"),
-                ("CREATE INDEX x ON item (shop) WHERE note = 'a'", "error: the WHERE of an index only has comparisons of numbers and dates with a value, IN, IS NULL, AND, OR and NOT"), ("CREATE INDEX x ON item (shop) WHERE nothing = 1", "missing: no column nothing"),
+                ("CREATE INDEX x ON item (shop) WHERE note LIKE 'a'", "error: the WHERE of an index only has comparisons of a column with a value, IN, IS NULL, AND, OR and NOT"), ("CREATE INDEX x ON item (shop) WHERE nothing = 1", "missing: no column nothing"),
             ] { assert "${c.0}: ${said(mut db, c.0)}" == "${c.0}: ${c.1}" }
             run(mut db, "DELETE FROM item")?
             for step in 0u64..1500 {
@@ -233,5 +233,46 @@ test "an index of some rows has only them, and answers as a scan" {
         defer firecrest.store.close(move db)
         for c in firecrest.store.check_indexes(db)? { assert "${c.index} ${c.problem}" == "${c.index} " }
         assert all(db, "EXPLAIN SELECT id FROM item WHERE ok = 1 AND shop = 3").contains("index ux_ok by shop")
+    }
+}
+
+fn some_text(k: u64) -> str { match k % 8 { 0 => "'NEW'", 1 => "'SENT'", 2 => "''", 3 => "NULL", 4 => "'${"s".repeat(1500)}'", 5 => "'${"n".repeat(300)}'", _ => "'DONE'" } }
+
+test "an index of some rows has a condition of texts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for round in 0..2u64 {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            db.status.set_seed([1])
+            if round == 0 {
+                for name in ["pay", "plain"] { run(mut db, "CREATE TABLE $name (id INT PRIMARY KEY, shop INT, state VARCHAR(2000), note VARCHAR(MAX), more VARCHAR(MAX))")? }
+                run(mut db, "CREATE UNIQUE INDEX ux_pay ON pay (shop) WHERE (state IN ('NEW', 'SENT'))")?
+                run(mut db, "CREATE INDEX filled ON pay (id) WHERE (state <> '')")?
+                run(mut db, "INSERT INTO pay (id, shop, state) VALUES (1, 5, 'NEW'), (2, 5, 'DONE'), (3, 5, NULL), (4, 6, 'new'), (5, 6, 'SENT  ')")?
+                for c in [
+                    ("INSERT INTO pay (id, shop, state) VALUES (6, 5, 'SENT')", "2601: shop 5 already exists in pay"), ("UPDATE pay SET state = 'SENT' WHERE id = 2", "2601: shop 5 already exists in pay"), ("UPDATE pay SET state = 'NEW' WHERE id = 4", "2601: shop 6 already exists in pay"),
+                    ("UPDATE pay SET state = 'DONE' WHERE id = 1", "ok"), ("UPDATE pay SET state = 'SENT' WHERE id = 2", "ok"), ("DELETE FROM pay WHERE id = 5", "ok"), ("UPDATE pay SET state = 'NEW' WHERE id = 4", "ok"), ("DELETE FROM pay", "ok"),
+                    ("CREATE INDEX x ON pay (shop) WHERE state = UPPER('a') AND LOWER(state) = 'a'", "error: the WHERE of an index only has comparisons of a column with a value, IN, IS NULL, AND, OR and NOT"),
+                ] { let got = said(mut db, c.0); assert "${c.0}: $got" == "${c.0}: ${c.1}" }
+                for step in 0u64..1200 {
+                    let n = std.hash.mix64(step)
+                    // Some go to pages apart, also short ones when the row has no room, and one that is long is in the index.
+                    let (id, shop, state, more) = (n % 300, (n >> 10) % 500, some_text(n >> 20), if (n >> 30) % 4 == 0 { "'${"m".repeat(990)}'" } else { some_text(n >> 34) })
+                    let q = match (n >> 50) % 4 { 0 => "DELETE FROM #a WHERE id = $id", 1 => "UPDATE #a SET state = $state, more = $more WHERE id = $id", _ => "INSERT INTO #a VALUES ($id, $shop, $state, '${"o".repeat(900)}', $more)" }
+                    if said(mut db, q.replace("#a ", "pay ")) == "ok" { run(mut db, q.replace("#a ", "plain "))? }
+                }
+                run(mut db, "CREATE INDEX long ON pay (shop) WHERE state = '${"s".repeat(1500)}' OR state >= 'n' AND NOT state IN ('x', 'y')")?
+            }
+            for c in firecrest.store.check_indexes(db)? { assert "${c.index} ${c.problem}" == "${c.index} " }
+            for where in ["state = 'NEW'", "state = 'NEW' AND shop < 50", "state IN ('SENT', 'NEW') AND shop = 77", "state = 'DONE' AND shop = 77", "state <> ''", "state <> '' AND id < 20", "state = '' AND id < 20", "state IS NULL AND id < 50", "state = '${"s".repeat(1500)}' AND shop < 90", "state = '${"n".repeat(300)}'", "state >= 'n' AND shop < 100"] {
+                let q = "SELECT id, shop, state FROM #a WHERE $where ORDER BY id"
+                assert "$where ${all(db, q.replace("#a ", "pay "))}" == "$where ${all(db, q.replace("#a ", "plain "))}"
+            }
+            for c in [
+                ("state = 'NEW' AND shop = 3", "index ux_pay by shop"), ("state IN ('NEW', 'SENT') AND shop = 3", "index ux_pay by shop"), ("state = 'DONE' AND shop = 3", "scan"), ("state IN ('NEW', 'DONE') AND shop = 3", "scan"), ("shop = 3", "scan"),
+                ("state = '${"s".repeat(1500)}' AND shop = 3", "index long by shop"),
+            ] { let got = all(db, "EXPLAIN SELECT id FROM pay WHERE ${c.0}"); assert "${c.0}: $got".starts_with("${c.0}: pay: ${c.1}") }
+            firecrest.store.checkpoint(mut db)?
+        }
     }
 }

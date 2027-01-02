@@ -50,24 +50,26 @@ pub fn bind(scope: Vec<Source>, conds: Option<firecrest.sql.Expr>) -> Filter fai
 }
 
 /// Whether a condition can be a gate: nothing in it reads a text or compares two columns.
-pub fn is_gate(e: firecrest.sql.Expr) -> bool {
+/// With `texts`, also the comparisons of a text with others, for rows that have all of it.
+pub fn is_gate(e: firecrest.sql.Expr, texts: bool = false) -> bool {
     match e.what {
         .And | .Or | .Not => {
-            for a in e.args { if !is_gate(a) { return false } }
+            for a in e.args { if !is_gate(a, texts) { return false } }
             true
         }
         .IsNull => e.args[0].what is .Column(_)
         .Cell { .. } | .Among { .. } => true
+        .Compare(_) | .In => texts && e.args[0].what is .Column(_) && (e.args.slice(1, e.args.len()).find_index { a => !(a.what is .Value(.Text(_)) || a.what is .Value(.Null)) }) is .None
         _ => false
     }
 }
 
 /// Takes out the conditions that can be gates of a table with these columns.
-pub fn Filter.take_gates(mut f: Filter, columns: Vec<firecrest.sql.Column>) -> firecrest.gates.Gates fails { firecrest.store.Error } {
+pub fn Filter.take_gates(mut f: Filter, columns: Vec<firecrest.sql.Column>, texts: bool = false) -> firecrest.gates.Gates fails { firecrest.store.Error } {
     let gates = firecrest.gates.new()
     let others: Vec<firecrest.sql.Expr> = []
     for e in f.parts {
-        if is_gate(e) {
+        if is_gate(e, texts) {
             let c = check(mut gates, e, columns, true)?
             gates.require(c)
         } else { others.push(e.clone()) }
@@ -86,6 +88,14 @@ fn check(mut gates: firecrest.gates.Gates, e: firecrest.sql.Expr, columns: Vec<f
         })
         // Nothing is certainly out of a list that has a `NULL`.
         .Among { cells, unknown } => if unknown && !wanted { .Range(firecrest.gates.Range { spot: move spot, cell: 0, below: false, equal: false, above: false }) } else { .In { spot: move spot, cells: cells.clone(), wanted } }
+        .Compare(op) => .Text {
+            spot: move spot, texts: texts_of(e)
+            below: firecrest.expr.holds(op, .Less) == wanted, equal: firecrest.expr.holds(op, .Equal) == wanted, above: firecrest.expr.holds(op, .Greater) == wanted,
+        }
+        .In => {
+            let out = !wanted && texts_of(e).len() == e.args.len() - 1
+            .Text { spot: move spot, texts: texts_of(e), below: out, equal: wanted, above: out }
+        }
         .IsNull => .Null { spot: move spot, wanted }
         .Not => return check(mut gates, e.args[0], columns, !wanted)?
         .And | .Or => {
@@ -100,6 +110,12 @@ fn check(mut gates: firecrest.gates.Gates, e: firecrest.sql.Expr, columns: Vec<f
         _ => fail .Sql("this condition needs the whole row")
     }
     gates.check(move c)
+}
+
+fn texts_of(e: firecrest.sql.Expr) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..e.args.len() { if e.args[i].what is .Value(.Text(s)) { out.push(s.clone()) } }
+    out
 }
 
 pub fn Filter.passes(f: Filter, row: firecrest.cells.Row) -> bool fails { firecrest.store.Error } {
