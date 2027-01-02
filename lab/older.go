@@ -10,7 +10,7 @@ import (
 )
 
 // The program that an update starts from: an earlier commit.
-const olderCommit = "5905df5"
+const olderCommit = "dc08299"
 
 var (
 	building sync.Mutex

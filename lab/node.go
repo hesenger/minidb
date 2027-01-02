@@ -65,19 +65,17 @@ func newNode(name, folder, program string) (*Node, error) {
 	return n, n.install(program)
 }
 
-// install replaces the program of this node, which runs the one it had until it starts again.
+// install replaces the program of this node, which runs the one it had until it starts again. Each one
+// is a file apart: macOS at times kills, as it starts, a program that has several names while
+// one of them is removed.
 func (n *Node) install(program string) error {
 	fresh := n.program + ".new"
-	os.Remove(fresh)
-	if os.Link(program, fresh) != nil {
-		// On another disk.
-		bytes, err := os.ReadFile(program)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(fresh, bytes, 0o700); err != nil {
-			return err
-		}
+	bytes, err := os.ReadFile(program)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(fresh, bytes, 0o700); err != nil {
+		return err
 	}
 	return os.Rename(fresh, n.program)
 }
@@ -179,6 +177,9 @@ func (n *Node) Start(token string) error {
 	if err != nil {
 		return err
 	}
+	if cmd.SysProcAttr, err = family(); err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -199,11 +200,11 @@ func (n *Node) Start(token string) error {
 				up = true
 			}
 		}
-		if !up {
-			ready <- errors.New("it ended without a word")
-		}
 		io.Copy(io.Discard, errs)
-		cmd.Wait()
+		err := cmd.Wait()
+		if !up {
+			ready <- fmt.Errorf("it ended without a word: %v", err)
+		}
 		close(ended)
 		n.mu.Lock()
 		defer n.mu.Unlock()
