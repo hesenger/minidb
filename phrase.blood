@@ -66,10 +66,7 @@ pub enum What {
     /// Whether the first argument is among the others.
     In
     /// Whether a text is as a pattern says. Its third argument is the one of `ESCAPE`, or an empty text.
-    Like { exact: bool }
-    /// A text whose comparison has a rule of its own: that capitals and accents do not count, or that all
-    /// counts when `exact`.
-    Collate { exact: bool }
+    Like
 
     /// A query between parentheses. With `.In` its argument is the value to look for.
     Subquery { how: How, of: Vec<Query> }
@@ -91,8 +88,6 @@ pub enum What {
     Outer { at: u64 }
     /// A text after another, which `+` also means.
     Append
-    /// A text as it is compared when capitals and accents do not count.
-    Alike
     /// `LIKE` with a pattern that is understood already.
     Matches { pattern: firecrest.like.Pattern }
     /// A moment in UTC that is to be seen in a zone. Who takes it says whether the moment counts, as when it
@@ -193,7 +188,7 @@ fn Parser.comparison(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     if p.take("like") {
         let args: Vec<Expr> = [move a, p.sum()?]
         args.push(if p.take("escape") { p.sum()? } else { expr(.Value(.Text("")), []) })
-        return negate(negated, expr(.Like { exact: false }, move args))
+        return negate(negated, expr(.Like, move args))
     }
     if negated { fail p.fail_at("IN, BETWEEN or LIKE") }
     if p.op() is .Some(op) { return expr(.Compare(op), [move a, p.sum()?]) }
@@ -237,10 +232,10 @@ fn Parser.product(mut p: Parser) -> Expr fails { firecrest.store.Error } {
 }
 
 /// `a AT TIME ZONE 'UTC'`. A date that does not say its zone is one of this zone, and another one goes to it.
-/// `a COLLATE name` says how `a` is compared.
+/// `a COLLATE name` is `a`.
 fn Parser.zoned(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let a = p.signed()?
-    while p.take("collate") { if !p.take("database_default") { a = expr(.Collate { exact: p.collation()? }, [move a]) } }
+    while p.collation()? {}
     while p.at_word("at") && p.tokens[p.at + 1] is .Word(s) {
         if !std.text.eq_ignore_ascii_case(s, "time") { break }
         p.at += 2
@@ -251,19 +246,11 @@ fn Parser.zoned(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     a
 }
 
-/// A collation of a column or of a database, which changes nothing: texts have one rule here.
-fn Parser.declared_collation(mut p: Parser) -> bool fails { firecrest.store.Error } {
+/// A collation, which changes nothing: texts have one rule here, whatever it says.
+fn Parser.collation(mut p: Parser) -> bool fails { firecrest.store.Error } {
     if !p.take("collate") { return false }
     let _ = p.name()?
     true
-}
-
-/// The name of a collation, and whether everything counts in it. https://learn.microsoft.com/sql/t-sql/statements/windows-collation-name-transact-sql
-fn Parser.collation(mut p: Parser) -> bool fails { firecrest.store.Error } {
-    let name = std.text.ascii_lower_str(p.name()?)
-    if name.ends_with("_bin2") { return true }
-    for end in ["_ci_ai", "_ci_ai_sc", "_ci_ai_utf8", "_ci_ai_sc_utf8"] { if name.ends_with(end) { return false } }
-    fail .Numbered { number: 448, code: "42704", msg: "collation $name is not supported: only the ones that end in _BIN2, where everything counts, and in _CI_AI, where capitals and accents do not" }
 }
 
 /// A text, or a variable that has one. It is empty for a variable without a value.

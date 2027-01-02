@@ -15,15 +15,14 @@ enum One {
 @derive(Eq)
 struct Part { ones: Vec<One>, starts: Vec<bool> }
 
-/// `from_start` and `to_end` are whether there is no `%` before the first part, or after the last. When
-/// `exact`, capitals and accents count.
+/// `from_start` and `to_end` are whether there is no `%` before the first part, or after the last.
 @derive(Eq)
-pub struct Pattern { priv parts: Vec<Part>, priv from_start: bool, priv to_end: bool, priv exact: bool }
+pub struct Pattern { priv parts: Vec<Part>, priv from_start: bool, priv to_end: bool }
 
 /// After `escape`, if there is one, a character of the pattern is only itself.
-pub fn pattern(text: str, exact: bool, escape: str = "") -> Pattern fails { firecrest.store.Error } {
+pub fn pattern(text: str, escape: str = "") -> Pattern fails { firecrest.store.Error } {
     if !escape.is_empty() && firecrest.texts.length(escape) != 1 { fail .Numbered { number: 506, code: "22019", msg: "ESCAPE takes one character, not '$escape'" } }
-    let out = Pattern { parts: [], from_start: true, to_end: true, exact }
+    let out = Pattern { parts: [], from_start: true, to_end: true }
     let bytes: [u8] = text
     let ones: Vec<One> = []
     let at: u64 = 0
@@ -31,44 +30,44 @@ pub fn pattern(text: str, exact: bool, escape: str = "") -> Pattern fails { fire
         if !escape.is_empty() && text[at..text.len()].starts_with(escape) {
             at += escape.len()
             if at == bytes.len { fail .Numbered { number: 506, code: "22025", msg: "the pattern $text ends in its ESCAPE" } }
-            let (c, next) = read(bytes, at, exact)
+            let (c, next) = read(bytes, at)
             ones.push(.Char(c))
             at = next
             continue
         }
         out.to_end = bytes[at] != '%'
         if !out.to_end {
-            if ones.is_empty() { if out.parts.is_empty() { out.from_start = false } } else { out.parts.push(part(std.mem.replace(mut ones, []), exact)) }
+            if ones.is_empty() { if out.parts.is_empty() { out.from_start = false } } else { out.parts.push(part(std.mem.replace(mut ones, []))) }
             at += 1
             continue
         }
         if bytes[at] == '[' {
-            let (set, next) = read_set(text, at + 1, exact)?
+            let (set, next) = read_set(text, at + 1)?
             ones.push(move set)
             at = next
             continue
         }
-        let (c, next) = read(bytes, at, exact)
+        let (c, next) = read(bytes, at)
         ones.push(if bytes[at] == '_' { .Any } else { .Char(c) })
         at = next
     }
-    if !ones.is_empty() { out.parts.push(part(move ones, exact)) }
+    if !ones.is_empty() { out.parts.push(part(move ones)) }
     out
 }
 
 /// What goes between `[` and `]`, and where the pattern goes on.
-fn read_set(text: str, from: u64, exact: bool) -> (One, u64) fails { firecrest.store.Error } {
+fn read_set(text: str, from: u64) -> (One, u64) fails { firecrest.store.Error } {
     let bytes: [u8] = text
     let at = from
     let wanted = !(at < bytes.len && bytes[at] == '^')
     if !wanted { at += 1 }
     let ranges: Vec<(u32, u32)> = []
     while at < bytes.len && bytes[at] != ']' {
-        let (low, next) = read(bytes, at, exact)
+        let (low, next) = read(bytes, at)
         let high = low
         at = next
         if at + 1 < bytes.len && bytes[at] == '-' && bytes[at + 1] != ']' {
-            let (last, end) = read(bytes, at + 1, exact)
+            let (last, end) = read(bytes, at + 1)
             high = last
             at = end
         }
@@ -78,12 +77,12 @@ fn read_set(text: str, from: u64, exact: bool) -> (One, u64) fails { firecrest.s
     (One.Set { ranges: move ranges, wanted }, at + 1)
 }
 
-fn part(move ones: Vec<One>, exact: bool) -> Part {
+fn part(move ones: Vec<One>) -> Part {
     let starts: Vec<bool> = Vec.filled(256, false)
     if ones[0] is .Char(c) {
         for b in 0..256u64 {
             // The accented forms of a letter have another first byte, any of the ones past 127.
-            starts[b] = if b >= 128 { !exact || c >= 128 } else if exact { b == c.to_u64() } else { std.text.ascii_lower(b.to_u8()).to_u32() == c }
+            starts[b] = if b >= 128 { true } else { std.text.ascii_lower(b.to_u8()).to_u32() == c }
         }
     } else { for b in 0..256u64 { starts[b] = true } }
     Part { ones: move ones, starts: move starts }
@@ -96,12 +95,12 @@ pub fn Pattern.has(p: Pattern, s: [u8]) -> bool {
     for i in 0..p.parts.len() {
         let last = p.to_end && i + 1 == p.parts.len()
         if i == 0 && p.from_start {
-            let .Some(end) = p.parts[0].matched(s, 0, p.exact) else { return false }
+            let .Some(end) = p.parts[0].matched(s, 0) else { return false }
             if last { return is_blank(s, end) }
             at = end
             continue
         }
-        let .Some(found) = p.parts[i].find(s, at, p.exact, last) else { return false }
+        let .Some(found) = p.parts[i].find(s, at, last) else { return false }
         at = found.1
     }
     true
@@ -112,19 +111,19 @@ pub fn Pattern.place(p: Pattern, s: str) -> u64 {
     if !p.has(s) { return 0 }
     if p.from_start || p.parts.is_empty() { return 1 }
     // The others come after the first one wherever it is, as `has` says, and at the end only the last one.
-    if p.parts[0].find(s, 0, p.exact, p.to_end && p.parts.len() == 1) is .Some(found) { firecrest.texts.length(s[0..found.0]) + 1 } else { 0 }
+    if p.parts[0].find(s, 0, p.to_end && p.parts.len() == 1) is .Some(found) { firecrest.texts.length(s[0..found.0]) + 1 } else { 0 }
 }
 
 /// Where the first place at or after `from` that is as the part says begins and ends. When `last`, only
 /// spaces can come after it.
-fn Part.find(p: Part, s: [u8], from: u64, exact: bool, last: bool) -> Option<(u64, u64)> {
+fn Part.find(p: Part, s: [u8], from: u64, last: bool) -> Option<(u64, u64)> {
     let at = from
     while true {
         while at < s.len && !p.starts[s[at].to_u64()] { at += 1 }
         if at >= s.len { return .None }
         // In the middle of a character, or at a mark of the one before.
-        if s[at] & 0xC0 != 0x80 && (exact || !is_mark(s, at)) {
-            if p.matched(s, at, exact) is .Some(end) { if !last || is_blank(s, end) { return .Some((at, end)) } }
+        if s[at] & 0xC0 != 0x80 && !is_mark(s, at) {
+            if p.matched(s, at) is .Some(end) { if !last || is_blank(s, end) { return .Some((at, end)) } }
         }
         at += 1
     }
@@ -132,11 +131,11 @@ fn Part.find(p: Part, s: [u8], from: u64, exact: bool, last: bool) -> Option<(u6
 }
 
 /// Where this part ends when it begins at `from`, if it does.
-fn Part.matched(p: Part, s: [u8], from: u64, exact: bool) -> Option<u64> {
+fn Part.matched(p: Part, s: [u8], from: u64) -> Option<u64> {
     let at = from
     for i in 0..p.ones.len() {
         if at >= s.len { return .None }
-        let (c, next) = read(s, at, exact)
+        let (c, next) = read(s, at)
         let fits = match p.ones[i] {
             .Char(wanted) => c == wanted
             .Any => true
@@ -159,19 +158,19 @@ fn is_mark(s: [u8], at: u64) -> bool { at + 1 < s.len && (s[at] == 0xCC || (s[at
 
 /// The character at `at`, as it is compared, and where the next one begins.
 @inline
-fn read(s: [u8], at: u64, exact: bool) -> (u32, u64) {
+fn read(s: [u8], at: u64) -> (u32, u64) {
     let b = s[at]
-    let (c, next): (u32, u64) = if b < 0x80 { ((if exact { b } else { std.text.ascii_lower(b) }).to_u32(), at + 1) } else { read_long(s, at, exact) }
-    if !exact { while is_mark(s, next) { next += 2 } }
+    let (c, next): (u32, u64) = if b < 0x80 { (std.text.ascii_lower(b).to_u32(), at + 1) } else { read_long(s, at) }
+    while is_mark(s, next) { next += 2 }
     (c, next)
 }
 
-fn read_long(s: [u8], at: u64, exact: bool) -> (u32, u64) {
+fn read_long(s: [u8], at: u64) -> (u32, u64) {
     let b = s[at].to_u32()
     let size: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
     let c: u32 = if size == 4 { b & 7 } else if size == 3 { b & 15 } else { b & 31 }
     for i in 1..size { if at + i < s.len { c = c << 6 | (s[at + i] & 0x3F).to_u32() } }
-    ((if exact { c } else { plain(c) }), std.num.min(at + size, s.len))
+    (plain(c), std.num.min(at + size, s.len))
 }
 
 /// What `plain` gives for the letters of Europe, from U+00C0 to U+017F, which are most of the ones past
@@ -203,7 +202,7 @@ pub fn folded(s: str) -> str {
     let out = std.text.Builder.with_capacity(s.len())
     let at: u64 = 0
     while at < bytes.len {
-        let (c, next) = read(bytes, at, false)
+        let (c, next) = read(bytes, at)
         let _ = out.push_scalar(c)
         at = next
     }

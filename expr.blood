@@ -238,27 +238,17 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
             settled(make(e.what.clone(), move args))
         }
         .IsNull => make(.IsNull, [b.value(e.args[0])?])
-        .Compare(op) => { let (args, exact) = same_rule(e.args)?; b.compared(op, args[0], args[1], exact)? }
-        .In => { let (args, exact) = same_rule(e.args)?; b.among(args, exact)? }
-        .Like { .. } => b.like(e)?
-        // Outside a comparison the text is the same.
-        .Collate { exact } => {
-            if !exact { fail .Sql("a collation where capitals and accents do not count is only supported in a comparison and in ORDER BY") }
-            b.text(e.args[0], "COLLATE")?
-        }
-        .Alike => make(.Call(.Folded), [b.text(e.args[0], "COLLATE")?], .Text)
+        .Compare(op) => b.compared(op, e.args[0], e.args[1])?
+        .In => b.among(e.args)?
+        .Like => b.like(e)?
         _ => fail .Sql("this expression is not ready to be read")
     }
     folded(move out)
 }
 
 /// What goes after `ORDER BY`, and what it sorts by. Capitals and accents only decide between texts that
-/// are equal without them, so that the order is always the same. With `COLLATE .._BIN2` they are like any other.
+/// are equal without them, so that the order is always the same.
 pub fn Binder.sorted(mut b: Binder, e: firecrest.sql.Expr) -> (firecrest.sql.Expr, Vec<firecrest.sql.Expr>) fails { firecrest.store.Error } {
-    if e.what is .Collate { exact } {
-        let by = b.text(e.args[0], "COLLATE")?
-        return if exact { (by.clone(), [by]) } else { (by.clone(), sorts_by(by)) }
-    }
     let by = b.value(e)?
     (by.clone(), sorts_by(by))
 }
@@ -268,31 +258,14 @@ pub fn sorts_by(e: firecrest.sql.Expr) -> Vec<firecrest.sql.Expr> {
     [make(.Call(.Folded), [e.clone()], .Text), e.clone()]
 }
 
-fn Binder.text(mut b: Binder, e: firecrest.sql.Expr, whom: str) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    let out = b.param(e, .Text)?
-    if !(out.kind is .Text) && !is_plain_null(e) { fail .Sql("$whom takes a text, not ${firecrest.sql.show_type(out.kind)}") }
-    out
-}
-
 fn Binder.like(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    let rule: Option<bool> = .None
     let args: Vec<firecrest.sql.Expr> = []
-    for a in e.args { let plain = without_rule(a, mut rule)?; args.push(converted(b.param(plain, .Text)?, .Text)) }
-    let exact = rule ?? false
+    for a in e.args { args.push(converted(b.param(a, .Text)?, .Text)) }
     // Understood once, and not for each row. One that is wrong is left for when a row needs it.
     if args[1].what is .Value(.Text(text)) { if args[2].what is .Value(.Text(escape)) {
-        if (try firecrest.like.pattern(text, exact, escape)).ok() is .Some(p) { return make(.Matches(p.clone()), [args[0].clone()]) }
+        if (try firecrest.like.pattern(text, escape)).ok() is .Some(p) { return make(.Matches(p.clone()), [args[0].clone()]) }
     } }
-    make(.Like { exact }, move args)
-}
-
-/// What is compared, without the `COLLATE` in it, which is of the comparison wherever it is written. Where
-/// capitals and accents do not count, the texts are compared without them. Also whether it says that they do.
-fn same_rule(es: Vec<firecrest.sql.Expr>) -> (Vec<firecrest.sql.Expr>, bool) fails { firecrest.store.Error } {
-    let rule: Option<bool> = .None
-    let out: Vec<firecrest.sql.Expr> = []
-    for e in es { out.push(without_rule(e, mut rule)?) }
-    if rule == .Some(false) { ([firecrest.sql.expr(.Alike, [e.clone()]) for e in out], false) } else { (out, rule == .Some(true)) }
+    make(.Like, move args)
 }
 
 /// Whether it is the name of something in the catalog, or a text made with one.
@@ -306,19 +279,6 @@ fn is_name(e: firecrest.sql.Expr) -> bool {
 pub fn as_names(es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> {
     if (es.find_index { e => is_name(e) }) is .None { return es.clone() }
     [if e.kind is .Text { folded(make(.Call(.Lower), [e.clone()], .Text)) } else { e.clone() } for e in es]
-}
-
-fn without_rule(e: firecrest.sql.Expr, mut rule: Option<bool>) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    // These compare by themselves.
-    if e.args.is_empty() || is_condition(e) || e.what is .Subquery { .. } { return e.clone() }
-    if e.what is .Collate { exact } {
-        if rule is .Some(other) { if other != exact { fail .Numbered { number: 468, code: "42P21", msg: "a comparison has two collations" } } }
-        rule = .Some(exact)
-        return without_rule(e.args[0], mut rule)?
-    }
-    let out = e.clone()
-    for i in 0..out.args.len() { out.args[i] = without_rule(e.args[i], mut rule)? }
-    out
 }
 
 /// What a parameter is worth where a value of type `kind` goes.
@@ -765,9 +725,8 @@ fn as_other(move e: firecrest.sql.Expr, kind: firecrest.sql.Type, sent: bool) ->
 
 fn mirrored(op: firecrest.sql.Op) -> firecrest.sql.Op { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op } }
 
-fn Binder.compared(mut b: Binder, op: firecrest.sql.Op, x: firecrest.sql.Expr, y: firecrest.sql.Expr, exact: bool) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    let both = b.matched([x.clone(), y.clone()])?
-    if !exact { both = as_names(both) }
+fn Binder.compared(mut b: Binder, op: firecrest.sql.Op, x: firecrest.sql.Expr, y: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let both = as_names(b.matched([x.clone(), y.clone()])?)
     let (a, c) = (both[0].clone(), both[1].clone())
     if is_null(a) || is_null(c) { return make(.Known(.None), []) }
     // A column goes first.
@@ -795,9 +754,8 @@ fn cell_of(v: firecrest.row.Value, kind: firecrest.sql.Type) -> Option<i64> {
     }
 }
 
-fn Binder.among(mut b: Binder, es: Vec<firecrest.sql.Expr>, exact: bool) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    let args = b.matched(es)?
-    if !exact { args = as_names(args) }
+fn Binder.among(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let args = as_names(b.matched(es)?)
     if is_null(args[0]) { return make(.Known(.None), []) }
     let cells: Vec<i64> = []
     let unknown = false
@@ -1046,8 +1004,8 @@ pub fn truth(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> Option<bool> fa
             if e.args[0].what is .Column(at) { return if row.is_null(at) { .None } else { .Some(p.has(row.text(at))) } }
             if value(e.args[0], row)? is .Text(s) { .Some(p.has(s)) } else { .None }
         }
-        .Like { exact } => match (value(e.args[0], row)?, value(e.args[1], row)?, value(e.args[2], row)?) {
-            (.Text(s), .Text(text), .Text(escape)) => .Some(firecrest.like.pattern(text, exact, escape)?.has(s))
+        .Like => match (value(e.args[0], row)?, value(e.args[1], row)?, value(e.args[2], row)?) {
+            (.Text(s), .Text(text), .Text(escape)) => .Some(firecrest.like.pattern(text, escape)?.has(s))
             _ => .None
         }
         .Not => if truth(e.args[0], row)? is .Some(x) { .Some(!x) } else { .None }

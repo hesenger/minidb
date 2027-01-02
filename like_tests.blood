@@ -1,7 +1,9 @@
 /// `LIKE`, and how texts are compared when capitals and accents do not count.
 namespace firecrest.like_tests
 
-fn is(s: str, pattern: str, exact: bool = false, escape: str = "") -> bool { (try { firecrest.like.pattern(pattern, exact, escape)?.has(s) }).ok() ?? false }
+fn is(s: str, pattern: str, escape: str = "") -> bool { (try { firecrest.like.pattern(pattern, escape)?.has(s) }).ok() ?? false }
+
+fn all(db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs } { firecrest.expr_tests.all(db, text) }
 
 test "a pattern says what a text has to be" {
     for c in [
@@ -11,26 +13,24 @@ test "a pattern says what a text has to be" {
         ("abc", "%%%", true), ("abc", "_%_%_", true), ("ab", "_%_%_", false), ("abc", "___", true), ("abc  ", "abc", true), ("abc  ", "%c", true), ("abc", "abc ", false), ("abc x", "%c", false),
         ("b", "[a-c]", true), ("d", "[a-c]", false), ("d", "[^a-c]", true), ("-", "[a-]", true), ("a-b", "a[-]b", true), ("x%", "x[%]", true), ("xy", "x[%]", false), ("x_y", "%[_]%", true), ("xzy", "%[_]%", false),
         ("x[y", "x[[]y", true), ("x]", "x]", true), ("5", "[0-9]", true), ("n5x", "%[0-9]%", true), ("nx", "%[0-9]%", false),
-    ] { assert "${c.0} ${c.1} ${is(c.0, c.1)}" == "${c.0} ${c.1} ${c.2}"; assert "${c.0} ${c.1} ${is(c.0, c.1, true)}" == "${c.0} ${c.1} ${c.2}" }
+    ] { assert "${c.0} ${c.1} ${is(c.0, c.1)}" == "${c.0} ${c.1} ${c.2}" }
 }
 
-test "capitals and accents do not count, unless they do" {
-    // Each with how it is when all counts.
+test "capitals and accents do not count" {
     for c in [
-        ("São João", "%sao%", true, false), ("SAO JOAO", "são joão", true, false), ("ÁÉÍÓÚÇÑÜ", "aeioucnu", true, false), ("açaí", "%CAI", true, false), ("Ação", "a__o", true, false), ("Ação", "A__o", true, true),
-        // The accent after its letter, which is a character of its own only when all counts.
-        ("Sa\u{303}o", "são", true, false), ("São", "sa\u{303}o", true, false), ("a\u{301}b", "a_", true, false), ("a\u{301}\u{327}b", "ab", true, false), ("a\u{301}b", "a_b", false, true), ("xe\u{301}", "%e", true, false),
+        ("São João", "%sao%", true), ("SAO JOAO", "são joão", true), ("ÁÉÍÓÚÇÑÜ", "aeioucnu", true), ("açaí", "%CAI", true), ("Ação", "a__o", true), ("Ação", "A__o", true),
+        // The accent after its letter, which is no character of its own.
+        ("Sa\u{303}o", "são", true), ("São", "sa\u{303}o", true), ("a\u{301}b", "a_", true), ("a\u{301}\u{327}b", "ab", true), ("a\u{301}b", "a_b", false), ("xe\u{301}", "%e", true),
         // In a set, and at its ends.
-        ("É", "[a-f]", true, false), ("z", "[^É]", true, true), ("e", "[^É]", false, true), ("B", "[a-c]", true, false), ("ç", "[a-c]", true, false),
+        ("É", "[a-f]", true), ("z", "[^É]", true), ("e", "[^É]", false), ("B", "[a-c]", true), ("ç", "[a-c]", true),
         // Others that are not of Europe, and longer ones.
-        ("ЖУК", "жук", true, false), ("Ωμέγα", "ωμεγα", true, false), ("𝒳y", "_y", true, true), ("日本語", "%本%", true, true), ("日本語", "___", true, true), ("日本", "%語%", false, false), ("ế", "e", true, false),
+        ("ЖУК", "жук", true), ("Ωμέγα", "ωμεγα", true), ("𝒳y", "_y", true), ("日本語", "%本%", true), ("日本語", "___", true), ("日本", "%語%", false), ("ế", "e", true),
         // None of these is another.
-        ("ß", "ss", false, false), ("æ", "ae", false, false), ("o", "0", false, false), ("i", "í", true, false), ("ı", "x", false, false),
-        ("[", "{", false, false), ("@", "`", false, false), ("K", "k", true, false),
+        ("ß", "ss", false), ("æ", "ae", false), ("o", "0", false), ("i", "í", true), ("ı", "x", false),
+        ("[", "{", false), ("@", "`", false), ("K", "k", true),
     ] {
         let s = c.0
         assert "$s ${c.1} ${is(s, c.1)}" == "$s ${c.1} ${c.2}"
-        assert "exact $s ${c.1} ${is(s, c.1, true)}" == "exact $s ${c.1} ${c.3}"
     }
     assert firecrest.like.folded("Ação do SÃO João, 5ª É\u{301}") == "acao do sao joao, 5ª e"
 }
@@ -40,10 +40,10 @@ test "the letters known by heart are the ones of the tables of Unicode" {
 }
 
 test "ESCAPE makes a character only itself" {
-    assert is("50%", "50!%", false, "!") && !is("505", "50!%", false, "!") && is("a_b", "a\\_b", false, "\\") && !is("axb", "a\\_b", false, "\\")
-    assert is("a!b", "a!!b", false, "!") && is("x[1]", "x![1]", false, "!") && is("100%x", "%é%%", false, "é") && !is("100x", "%é%%", false, "é")
+    assert is("50%", "50!%", "!") && !is("505", "50!%", "!") && is("a_b", "a\\_b", "\\") && !is("axb", "a\\_b", "\\")
+    assert is("a!b", "a!!b", "!") && is("x[1]", "x![1]", "!") && is("100%x", "%é%%", "é") && !is("100x", "%é%%", "é")
     for c in [("a!", "!", "the pattern a! ends in its ESCAPE"), ("a", "!!", "ESCAPE takes one character, not '!!'"), ("[a", "", "unclosed [ in the pattern [a")] {
-        assert (try { let _ = firecrest.like.pattern(c.0, false, c.1)?; "" } catch { firecrest.store.Error.Sql(msg) => msg, firecrest.store.Error.Numbered { msg, .. } => msg, _ => "other" }) == c.2
+        assert (try { let _ = firecrest.like.pattern(c.0, c.1)?; "" } catch { firecrest.store.Error.Sql(msg) => msg, firecrest.store.Error.Numbered { msg, .. } => msg, _ => "other" }) == c.2
     }
 }
 
@@ -74,7 +74,7 @@ test "any pattern answers as the slow way" (seed: u64) {
     }
 }
 
-test "a statement says how it compares" {
+test "COLLATE in a statement changes nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = firecrest.store.open("/t.db")?
         defer firecrest.store.close(move db)
@@ -82,12 +82,12 @@ test "a statement says how it compares" {
         let _ = firecrest.exec(mut db, firecrest.sql.parse("INSERT INTO item (id, name, mark, raw) VALUES (1, 'Maçã', '%ma%', '12-3 45'), (2, 'maca', 'MA_A', NULL), (3, 'cup', 'c', ''), (4, NULL, '%', '')")?)?
         for c in [
             ("name LIKE 'mac%'", "1;2"), ("name LIKE '%ÇA'", "1;2"), ("name NOT LIKE '%a%'", "3"), ("name LIKE mark", "1;2"), ("name LIKE 'm!aca' ESCAPE '!'", "1;2"), ("name = 'maca'", "2"),
-            ("name COLLATE Latin1_General_BIN2 LIKE 'mac%'", "2"), ("name LIKE 'mac%' COLLATE Latin1_General_100_BIN2", "2"), ("REPLACE(name COLLATE Latin1_General_BIN2, '-', '') LIKE N'%up%'", "3"), ("REPLACE(name COLLATE Latin1_General_BIN2, 'x', '') LIKE N'%UP%'", ""),
-            ("name COLLATE Latin1_General_BIN2 LIKE mark", ""), ("name COLLATE Latin1_General_CI_AI LIKE 'MACA'", "1;2"),
-            ("name COLLATE Latin1_General_CI_AI = 'MACA'", "1;2"), ("name COLLATE Latin1_General_BIN2 = 'maca'", "2"), ("'MAÇA' = name COLLATE Latin1_General_CI_AI", "1;2"), ("name COLLATE Latin1_General_CI_AI <> 'maca'", "3"),
-            ("name COLLATE Latin1_General_CI_AI IN ('CUP', 'MACÃ')", "1;2;3"), ("name IN ('CUP', 'maca')", "2"), ("name COLLATE DATABASE_DEFAULT = 'maca'", "2"), ("name COLLATE database_default = 'MACA' COLLATE Latin1_General_CI_AI", "1;2"), ("name COLLATE DATABASE_DEFAULT LIKE 'MAC%'", "1;2"), ("UPPER(name COLLATE Latin1_General_CI_AI) = 'cup'", "3"), ("digits = '12345'", "1"),
-            ("PATINDEX('%CA%', name) = 3", "1;2"), ("name COLLATE Latin1_General_CS_AS = 'x'", "448: collation latin1_general_cs_as is not supported: only the ones that end in _BIN2, where everything counts, and in _CI_AI, where capitals and accents do not"),
-            ("name COLLATE Latin1_General_CI_AI = mark COLLATE Latin1_General_BIN2", "468: a comparison has two collations"), ("id COLLATE Latin1_General_CI_AI = 1", "error: COLLATE takes a text, not INT"),
+            ("name COLLATE Latin1_General_BIN2 LIKE 'mac%'", "1;2"), ("name LIKE 'mac%' COLLATE Latin1_General_100_BIN2", "1;2"), ("REPLACE(name COLLATE Latin1_General_BIN2, '-', '') LIKE N'%up%'", "3"), ("REPLACE(name COLLATE Latin1_General_BIN2, 'x', '') LIKE N'%UP%'", "3"),
+            ("name COLLATE Latin1_General_BIN2 LIKE mark", "1;2"), ("name COLLATE Latin1_General_CI_AI LIKE 'MACA'", "1;2"),
+            ("name COLLATE Latin1_General_CI_AI = 'MACA'", ""), ("name COLLATE Latin1_General_BIN2 = 'maca'", "2"), ("'MAÇA' = name COLLATE Latin1_General_CI_AI", ""), ("name COLLATE Latin1_General_CI_AI <> 'maca'", "1;3"),
+            ("name COLLATE Latin1_General_CI_AI IN ('CUP', 'MACÃ')", ""), ("name IN ('CUP', 'maca')", "2"), ("name COLLATE DATABASE_DEFAULT = 'maca'", "2"), ("name COLLATE database_default = 'MACA' COLLATE Latin1_General_CI_AI", ""), ("name COLLATE DATABASE_DEFAULT LIKE 'MAC%'", "1;2"), ("UPPER(name COLLATE Latin1_General_CI_AI) = 'cup'", ""), ("digits = '12345'", "1"),
+            ("PATINDEX('%CA%', name) = 3", "1;2"), ("name COLLATE Latin1_General_CS_AS = 'cup'", "3"), ("name COLLATE [Any_Name] = 'cup' COLLATE Another", "3"),
+            ("name COLLATE Latin1_General_CI_AI = mark COLLATE Latin1_General_BIN2", ""), ("id COLLATE Latin1_General_CI_AI = 1", "1"), ("name IN (SELECT name COLLATE Latin1_General_CI_AI FROM item WHERE id = 3)", "3"), ("name COLLATE Latin1_General_CI_AI BETWEEN 'a' AND 'd'", "3"),
         ] {
             let got = try {
                 let rows = firecrest.select(db, firecrest.sql.parse("SELECT id FROM item WHERE ${c.0} ORDER BY id")?)?
@@ -98,6 +98,20 @@ test "a statement says how it compares" {
             } catch { std.sys.IoError { .. } => "io", firecrest.store.Error.Sql(msg) => "error: $msg", firecrest.store.Error.Numbered { number, msg, .. } => "$number: $msg", _ => "other" }
             assert "${c.0}: $got" == "${c.0}: ${c.1}"
         }
+    }
+}
+
+test "COLLATE goes after any expression, and an index still serves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        for text in ["CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20))", "INSERT INTO item VALUES ${std.text.join(["($i, 'item $i')" for i in 10..2000], ", ")}, (1, 'Tea'), (2, 'tea'), (3, 'téa'), (4, 'tea')", "CREATE INDEX by_name ON item (name)"] { let _ = firecrest.exec(mut db, firecrest.sql.parse(text)?)? }
+        for c in [
+            ("SELECT name COLLATE Latin1_General_CI_AI, COUNT(*) FROM item WHERE id < 5 GROUP BY name COLLATE Latin1_General_CI_AI ORDER BY name COLLATE Latin1_General_BIN2 DESC", "téa|1;tea|2;Tea|1"), ("SELECT DISTINCT name COLLATE Latin1_General_CI_AI AS n FROM item WHERE id < 5 ORDER BY n", "Tea;tea;téa")
+            ("SELECT a.id, b.id FROM item a JOIN item b ON a.name COLLATE Latin1_General_CI_AI = b.name COLLATE DATABASE_DEFAULT AND a.id < b.id WHERE a.id < 5", "2|4"), ("SELECT UPPER(name COLLATE Latin1_General_BIN2) COLLATE Latin1_General_CI_AI + '!', CASE WHEN id = 1 THEN name COLLATE Latin1_General_CI_AI END FROM item WHERE id = 1", "TEA!|Tea"), ("SELECT CHARINDEX('E' COLLATE Latin1_General_CI_AI, name) FROM item WHERE id = 2", "0")
+            ("EXPLAIN SELECT id FROM item WHERE name COLLATE Latin1_General_CI_AI = 'tea'", all(db, "EXPLAIN SELECT id FROM item WHERE name = 'tea'")), ("EXPLAIN SELECT id FROM item WHERE name = 'tea' COLLATE Latin1_General_BIN2", all(db, "EXPLAIN SELECT id FROM item WHERE name = 'tea'")), ("SELECT id FROM item WHERE name COLLATE Latin1_General_CI_AI = 'tea' ORDER BY id", "2;4")
+        ] { assert "${c.0}: ${all(db, c.0)}" == "${c.0}: ${c.1}" }
+        assert all(db, "EXPLAIN SELECT id FROM item WHERE name COLLATE Latin1_General_CI_AI = 'tea'").contains("index by_name")
     }
 }
 

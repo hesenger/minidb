@@ -207,7 +207,7 @@ func TestNamesInTheCatalog(t *testing.T) {
 		"DECLARE @e VARCHAR(50) = 'ITEM'; SELECT COUNT(*) FROM sys.tables WHERE schema_id = SCHEMA_ID(N'dbo') AND name = @e":       "1",
 		"SELECT COUNT(*) FROM sys.tables WHERE 'ITEM' = name AND name IN ('a', 'iTem') AND name IN (SELECT 'ITEM') AND type = 'u'": "1",
 		"SELECT COUNT(*) FROM sys.tables WHERE name <> 'ITEM' OR name = NULL":                                                      "0",
-		"SELECT COUNT(*) FROM sys.tables WHERE name = 'ITEM' COLLATE Latin1_General_BIN2":                                          "0",
+		"SELECT COUNT(*) FROM sys.tables WHERE name = 'ITEM' COLLATE Latin1_General_BIN2":                                          "1",
 		"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ITEM' AND COLUMN_NAME = 'NAME'":                    "Name",
 		"SELECT i.Id FROM item i JOIN sys.tables t ON t.name = i.Name ORDER BY i.Id":                                               "1\n2",
 		"SELECT COUNT(*) FROM (SELECT name AS n FROM sys.tables) x WHERE n = 'ITEM' AND QUOTENAME(n) = '[ITEM]'":                   "1",

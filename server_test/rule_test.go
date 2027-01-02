@@ -112,8 +112,8 @@ func TestColumnRules(t *testing.T) {
 	var n sql.NullString
 	tdsDo(t, db, "INSERT INTO part (name) VALUES (N'São-João')")
 	tdsIs(t, ask(t, db, "SELECT id FROM part WHERE name LIKE @p1 AND REPLACE(name COLLATE Latin1_General_BIN2, N'-', N'') LIKE @p2", "%sao%", "%oJo%"), ask(t, db, "SELECT MAX(id) FROM part"))
-	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM part WHERE name COLLATE Latin1_General_CI_AI IN (@p1, @p2)", "SAO-JOAO", "PEN"), "2")
-	tdsRefused(t, db, 448, "DELETE FROM part WHERE name COLLATE Latin1_General_CS_AS = 'pen'")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM part WHERE name COLLATE Latin1_General_CI_AI IN (@p1, @p2)", "SAO-JOAO", "pen"), "1")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM part WHERE name COLLATE Latin1_General_CS_AS = 'PEN'"), "0")
 	tdsIs(t, ask(t, db, `CREATE TABLE #near (name NVARCHAR(20) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);
 		DECLARE @far TABLE (name VARCHAR(20) COLLATE SQL_Latin1_General_CP1_CI_AI NULL);
 		INSERT INTO #near VALUES (N'Pen'), (N'pen'); INSERT INTO @far VALUES ('pen');
