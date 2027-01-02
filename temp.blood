@@ -71,12 +71,13 @@ pub fn drop_temps(mut db: firecrest.store.Db, names: Vec<str>, lenient: bool) fa
     }
 }
 
-/// `SELECT .. INTO #name`. Answers how many rows there were.
-pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str, depth: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if !name.starts_with("#") { fail .Sql("SELECT INTO is only supported to a temporary table") }
+/// `SELECT .. INTO name`. Answers how many rows there were. A table that stays is made first and filled
+/// after, in two transactions, so what goes wrong with the rows leaves it empty, as in SQL Server.
+pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str, depth: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let mark = db.tx.mark()
     errdefer db.tx.back_to(mark)
     let all: Vec<Vec<firecrest.row.Value>> = []
+    let made = firecrest.sql.Design { columns: [], rules: [], uniques: [] }
     {
         firecrest.store.begin(mut db)
         defer firecrest.store.end(mut db)
@@ -87,10 +88,14 @@ pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str
             if columns[i].name.is_empty() { fail .Numbered { number: 1038, code: "42601", msg: "column ${i + 1} of SELECT INTO needs a name" } }
             for k in 0..i { if columns[k].name == columns[i].name { fail .Numbered { number: 2705, code: "42701", msg: "column ${columns[i].name} appears twice in $name" } } }
         }
-        create_temp(mut db, name, firecrest.sql.Design { columns: move columns, rules: [], uniques: [] }, depth)?
+        made = firecrest.sql.Design { columns: move columns, rules: [], uniques: [] }
+        if is_temp(name) { create_temp(mut db, name, made, depth)? }
         let rows = select(db, .Select(q.clone()))?
         defer rows.close()
         while rows.next(db)? is .Some(values) { all.push(values.clone()) }
     }
-    change(mut db, .Insert { table: name.clone(), alias: name.clone(), columns: [], rows: move all, source: .None, answer: firecrest.sql.no_answer() })?
+    let fill = firecrest.sql.Stmt.Insert { table: name.clone(), alias: name.clone(), columns: [], rows: move all, source: .None, answer: firecrest.sql.no_answer() }
+    if is_temp(name) { return change(mut db, fill)? }
+    let _ = exec(mut db, .Create { table: name.clone(), design: move made })?
+    exec(mut db, fill)?
 }

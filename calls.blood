@@ -4,7 +4,7 @@ namespace firecrest.calls
 @derive(Copy, Eq)
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
-    CharIndex, Char, NChar, Replicate, Translate, Abs, Reverse, IsNumeric, Stuff, PatIndex
+    CharIndex, Char, NChar, Replicate, Translate, Abs, Reverse, QuoteName, IsNumeric, Stuff, PatIndex
     /// A text as it is compared when capitals and accents do not count.
     Folded
     Round, Ceiling, Floor, Power
@@ -65,6 +65,7 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "translate" => (.Translate, 3, 3)
         "abs" => (.Abs, 1, 1)
         "reverse" => (.Reverse, 1, 1)
+        "quotename" => (.QuoteName, 1, 2)
         "isnumeric" => (.IsNumeric, 1, 1)
         "stuff" => (.Stuff, 4, 4)
         "json_value" => (.JsonValue, 2, 2)
@@ -182,6 +183,7 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         .JsonValue | .JsonQuery => found(s, if args.len() > 1 { text(args[1]) } else { "$$" }, f is .JsonQuery)?
         .IsJson => .Int(if (try firecrest.json.whole(s)).ok() is .Some(at) { if at.kind == .List || at.kind == .Object { 1 } else { 0 } } else { 0 })
         .Reverse => .Text(firecrest.texts.reversed(s))
+        .QuoteName => if firecrest.texts.quoted(s, if args.len() == 2 { text(args[1]) } else { "[" }) is .Some(q) { .Text(q.clone()) } else { .Null }
         .Stuff => {
             let (start, n, length) = (int(args[1]), int(args[2]), firecrest.texts.length(s).to_i64())
             if start < 1 || start > length || n < 0 { return .Null }

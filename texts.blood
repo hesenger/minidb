@@ -117,3 +117,18 @@ pub fn reversed(s: str) -> str {
     }
     out
 }
+
+/// A name between the marks that `mark` begins or ends, as `[a]`, where the last one inside is doubled.
+/// `.None` when it is longer than a name, or there is no such mark. https://learn.microsoft.com/sql/t-sql/functions/quotename-transact-sql
+pub fn quoted(s: str, mark: str) -> Option<str> {
+    let (from, to) = match mark {
+        "[" | "]" | "" => ("[".clone(), "]".clone())
+        "(" | ")" => ("(".clone(), ")".clone())
+        "<" | ">" => ("<".clone(), ">".clone())
+        "{" | "}" => ("{".clone(), "}".clone())
+        "'" | "\"" | "`" => (mark.clone(), mark.clone())
+        _ => return .None
+    }
+    if units(s) > 128 { return .None }
+    .Some("$from${s.replace(to, "$to$to")}$to")
+}

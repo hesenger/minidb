@@ -198,6 +198,7 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
             .Assign { q, to } => s.rows = run_assign(mut db, dbs, mut g, q, to)?
             .Into { q, table } => {
                 if s.failed { fail undone() }
+                if !firecrest.is_temp(table) && s.open > 0 { fail outside() }
                 if dbs.is_shared() { dbs.wait_to_answer()? }
                 s.rows = firecrest.select_into(mut db, q, table, if token == 0xFD { 0 } else { s.depth })?
                 if s.open == 0 { db.tx.settle() }

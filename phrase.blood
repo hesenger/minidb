@@ -664,7 +664,7 @@ fn Parser.conversion(mut p: Parser, move of: Expr) -> Expr fails { firecrest.sto
 
 fn total_named(s: str) -> Option<Total> {
     match s {
-        "count" => .Some(.Count)
+        "count" | "count_big" => .Some(.Count)
         "sum" => .Some(.Sum)
         "min" => .Some(.Min)
         "max" => .Some(.Max)
