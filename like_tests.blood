@@ -85,7 +85,7 @@ test "a statement says how it compares" {
             ("name COLLATE Latin1_General_BIN2 LIKE 'mac%'", "2"), ("name LIKE 'mac%' COLLATE Latin1_General_100_BIN2", "2"), ("REPLACE(name COLLATE Latin1_General_BIN2, '-', '') LIKE N'%up%'", "3"), ("REPLACE(name COLLATE Latin1_General_BIN2, 'x', '') LIKE N'%UP%'", ""),
             ("name COLLATE Latin1_General_BIN2 LIKE mark", ""), ("name COLLATE Latin1_General_CI_AI LIKE 'MACA'", "1;2"),
             ("name COLLATE Latin1_General_CI_AI = 'MACA'", "1;2"), ("name COLLATE Latin1_General_BIN2 = 'maca'", "2"), ("'MAÇA' = name COLLATE Latin1_General_CI_AI", "1;2"), ("name COLLATE Latin1_General_CI_AI <> 'maca'", "3"),
-            ("name COLLATE Latin1_General_CI_AI IN ('CUP', 'MACÃ')", "1;2;3"), ("name IN ('CUP', 'maca')", "2"), ("UPPER(name COLLATE Latin1_General_CI_AI) = 'cup'", "3"), ("digits = '12345'", "1"),
+            ("name COLLATE Latin1_General_CI_AI IN ('CUP', 'MACÃ')", "1;2;3"), ("name IN ('CUP', 'maca')", "2"), ("name COLLATE DATABASE_DEFAULT = 'maca'", "2"), ("name COLLATE database_default = 'MACA' COLLATE Latin1_General_CI_AI", "1;2"), ("name COLLATE DATABASE_DEFAULT LIKE 'MAC%'", "1;2"), ("UPPER(name COLLATE Latin1_General_CI_AI) = 'cup'", "3"), ("digits = '12345'", "1"),
             ("PATINDEX('%CA%', name) = 3", "1;2"), ("name COLLATE Latin1_General_CS_AS = 'x'", "448: collation latin1_general_cs_as is not supported: only the ones that end in _BIN2, where everything counts, and in _CI_AI, where capitals and accents do not"),
             ("name COLLATE Latin1_General_CI_AI = mark COLLATE Latin1_General_BIN2", "468: a comparison has two collations"), ("id COLLATE Latin1_General_CI_AI = 1", "error: COLLATE takes a text, not INT"),
         ] {
@@ -98,5 +98,21 @@ test "a statement says how it compares" {
             } catch { std.sys.IoError { .. } => "io", firecrest.store.Error.Sql(msg) => "error: $msg", firecrest.store.Error.Numbered { number, msg, .. } => "$number: $msg", _ => "other" }
             assert "${c.0}: $got" == "${c.0}: ${c.1}"
         }
+    }
+}
+
+test "the collation of a column changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        for text in [
+            "CREATE TABLE item (id INT, name VARCHAR(20) COLLATE Latin1_General_CI_AI NOT NULL, mark TEXT COLLATE SQL_Latin1_General_CP1_CI_AS NULL DEFAULT 'x', code VARCHAR(5) COLLATE DATABASE_DEFAULT CONSTRAINT one_code UNIQUE)"
+            "ALTER TABLE item ADD note NVARCHAR(50) COLLATE Latin1_General_BIN2 NULL", "ALTER TABLE item ALTER COLUMN name VARCHAR(40) COLLATE French_CI_AS NOT NULL"
+            "INSERT INTO item (id, name, code, note) VALUES (1, 'Tea', 'a', 'Cup'), (2, 'tea', 'A', 'cup')"
+        ] { let _ = firecrest.exec(mut db, firecrest.sql.parse(text)?)? }
+        assert firecrest.expr_tests.all(db, "SELECT id FROM item WHERE name = 'tea'") == "2"
+        assert firecrest.expr_tests.all(db, "SELECT id FROM item WHERE note LIKE 'CUP'") == "1;2"
+        assert firecrest.expr_tests.all(db, "SELECT columns FROM sys_tables WHERE name = 'item'") == "id INTEGER, name VARCHAR(40) NOT NULL, mark TEXT CONSTRAINT df_item_mark DEFAULT ( 'x' ), code VARCHAR(5), note NVARCHAR(50)"
+        assert firecrest.sql.parse("CREATE DATABASE other COLLATE Latin1_General_CI_AI")? is .CreateDatabase { from: .None, .. }
     }
 }

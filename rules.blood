@@ -73,6 +73,7 @@ fn Parser.change_column(mut p: Parser) -> Reshape fails { firecrest.store.Error 
     let (kind, named) = p.named_type(false, false)?
     c.kind = kind
     c.named = named
+    let _ = p.declared_collation()?
     if p.take("not") { p.expect("null")?; c.required = true } else { let _ = p.take("null") }
     .Change(move c)
 }
@@ -200,6 +201,7 @@ fn Parser.column_rule(mut p: Parser, mut c: Column, mut out: Design) -> bool fai
         if out.adding && p.pair("with", "values") { out.filled.push(c.name.clone()) }
         return true
     }
+    if name.is_empty() && p.declared_collation()? { return true }
     if p.stored && p.take("dropped") { c.gone = true; return true }
     if p.take("primary") {
         p.expect("key")?

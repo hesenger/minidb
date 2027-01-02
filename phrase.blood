@@ -233,7 +233,7 @@ fn Parser.product(mut p: Parser) -> Expr fails { firecrest.store.Error } {
 /// `a COLLATE name` says how `a` is compared.
 fn Parser.zoned(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let a = p.signed()?
-    while p.take("collate") { a = expr(.Collate { exact: p.collation()? }, [move a]) }
+    while p.take("collate") { if !p.take("database_default") { a = expr(.Collate { exact: p.collation()? }, [move a]) } }
     while p.at_word("at") && p.tokens[p.at + 1] is .Word(s) {
         if !std.text.eq_ignore_ascii_case(s, "time") { break }
         p.at += 2
@@ -242,6 +242,13 @@ fn Parser.zoned(mut p: Parser) -> Expr fails { firecrest.store.Error } {
         a = p.zoned_in(move a, firecrest.zones.called(name))
     }
     a
+}
+
+/// A collation of a column or of a database, which changes nothing: texts have one rule here.
+fn Parser.declared_collation(mut p: Parser) -> bool fails { firecrest.store.Error } {
+    if !p.take("collate") { return false }
+    let _ = p.name()?
+    true
 }
 
 /// The name of a collation, and whether everything counts in it. https://learn.microsoft.com/sql/t-sql/statements/windows-collation-name-transact-sql

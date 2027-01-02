@@ -1038,7 +1038,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     if p.take("create") {
         if p.take("database") {
             let name = p.name()?
-            if !p.take("from") { return .CreateDatabase { name: move name, from: .None } }
+            if !p.take("from") { let _ = p.declared_collation()?; return .CreateDatabase { name: move name, from: .None } }
             let .Text(from) = p.peek() else { fail p.fail_at("a file name between quotes") }
             p.at += 1
             return .CreateDatabase { name: move name, from: .Some(from.clone()) }
