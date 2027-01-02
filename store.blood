@@ -733,10 +733,10 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
             for at in wanted { let (page, slot) = firecrest.locks.place(at); update(mut db, list, page, slot, r.2.view_of())? }
         }
     }
-    // Before the rows, whose numbers are kept with them. No one sees it until the commit except who takes
-    // a number, and that row waits for the key of the one that had it.
-    errdefer { for a in tx.again { move_next(db, a.table, a.next, a.was) } }
-    for a in tx.again { move_next(db, a.table, a.was, a.next) }
+    // Before the rows, whose numbers are kept with them. No one else takes a number
+    // until the commit.
+    errdefer { for a in tx.again { set_next(db, a.table, a.was) } }
+    for a in tx.again { set_next(db, a.table, a.next) }
     let memory = db.memory.share()
     defer memory.close()
     for w in tx.tables {

@@ -27,11 +27,11 @@ fn hold_tables(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, target: str
                 for t in firecrest.store.tables_that_name(db, target) { let _ = db.locks.take(table_lock(t.name))? }
             }
         }
-        .DropTable { .. } => if !is_temp(target) { let _ = db.locks.take(table_lock(target))? }
+        .DropTable { .. } | .Truncate(_) => if !is_temp(target) { let _ = db.locks.take(table_lock(target))? }
         .Insert { answer, .. } => share_tables(mut db, target, answer.into)?
         .Update(w) | .Delete(w) => { share_tables(mut db, target, w.answer.into)?; share_followers(mut db, target)? }
         .Merge(m) => { share_tables(mut db, target, m.answer.into)?; share_followers(mut db, target)? }
-        .CreateIndex(_) | .DropIndex { .. } | .Truncate(_) => share_tables(mut db, target, "")?
+        .CreateIndex(_) | .DropIndex { .. } => share_tables(mut db, target, "")?
         _ => {}
     }
 }

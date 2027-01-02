@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"sync"
 	"testing"
+	"time"
 )
 
 // What a statement that writes answers, in both protocols, and as prepared statements.
@@ -96,11 +97,20 @@ func TestTruncate(t *testing.T) {
 	tdsIs(t, ask(t, c, "BEGIN TRAN; TRUNCATE TABLE item; SELECT COUNT(*) FROM item; INSERT INTO item (name) VALUES ('saw'), ('lamp'); SELECT MIN(id), MAX(id), SCOPE_IDENTITY() FROM item; ROLLBACK; INSERT INTO item (name) VALUES ('nail'); SELECT COUNT(*), MAX(id) FROM item"), "0\n--\n10|15|15\n--\n4|25")
 	// Only back to the point that was saved.
 	tdsIs(t, ask(t, c, "BEGIN TRAN; SAVE TRAN here; TRUNCATE TABLE item; ROLLBACK TRAN here; INSERT INTO item (name) VALUES ('box'); COMMIT; SELECT COUNT(*), MAX(id) FROM item"), "5|30")
-	// Who adds a row before the commit goes on after the old numbers, and so do the next ones.
+	// Who adds a row before the commit waits for it, and has the first number.
 	tdsDo(t, c, "BEGIN TRAN; TRUNCATE TABLE item")
-	tdsDo(t, db, "INSERT INTO item (name) VALUES ('rope')")
+	rope := make(chan error)
+	go func() { _, err := db.Exec("INSERT INTO item (name) VALUES ('rope')"); rope <- err }()
+	select {
+	case err := <-rope:
+		t.Fatal("it did not wait: ", err)
+	case <-time.After(100 * time.Millisecond):
+	}
 	tdsDo(t, c, "COMMIT")
-	tdsIs(t, ask(t, db, "INSERT INTO item (name) VALUES ('oil'); SELECT id, name FROM item ORDER BY id"), "35|rope\n40|oil")
+	if err := <-rope; err != nil {
+		t.Fatal(err)
+	}
+	tdsIs(t, ask(t, db, "INSERT INTO item (name) VALUES ('oil'); SELECT id, name FROM item ORDER BY id"), "10|rope\n15|oil")
 	tdsDo(t, db, "TRUNCATE TABLE dbo.item")
 	tdsIs(t, ask(t, db, "INSERT INTO item (name) VALUES ('cup'); SELECT id FROM item; CREATE TABLE #a (id INT IDENTITY, n INT); INSERT INTO #a (n) VALUES (1), (2); TRUNCATE TABLE #a; INSERT INTO #a (n) VALUES (3); SELECT id, n FROM #a"), "10\n--\n1|3")
 

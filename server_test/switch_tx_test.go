@@ -177,6 +177,94 @@ func TestSwitchInATransaction(t *testing.T) {
 	}
 }
 
+// Two that make the same tables again go one after the other: TRUNCATE has the table alone from the start, so none
+// has to give way, and nothing that they did is lost.
+func TestTwoMakeTheSameTablesAgain(t *testing.T) {
+	t.Parallel()
+	s, db := freshTDS(t)
+	fillSides(t, func(q string) { tdsDo(t, db, q) })
+	tdsDo(t, db, "CREATE TABLE made (n INT PRIMARY KEY)")
+	const times = 60
+	var all sync.WaitGroup
+	for who := range 2 {
+		all.Go(func() {
+			for i := range times {
+				n := 1 + who*times + i
+				if _, err := db.Exec(fmt.Sprintf("SET XACT_ABORT ON; BEGIN TRAN; %s; INSERT INTO made VALUES (%d); COMMIT", strings.Join(again(n), "; "), n)); err != nil {
+					t.Errorf("%d: %v", n, err)
+				}
+			}
+		})
+	}
+	done := make(chan bool)
+	go func() { all.Wait(); close(done) }()
+	for reading := true; reading; {
+		select {
+		case <-done:
+			reading = false
+		default:
+		}
+		for _, q := range ofOneTime {
+			if got := ask(t, db, q); got != "1" {
+				t.Errorf("%s: %s", q, got)
+			}
+		}
+	}
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM made"), fmt.Sprint(2*times))
+	wholeSides(t, "after both", s)
+}
+
+// Who writes in a table that a transaction truncated waits for its end, and who reads does not.
+func TestTruncateHasTheTableAlone(t *testing.T) {
+	t.Parallel()
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, qty INT)")
+	for _, rows := range []string{"", "1;2"} {
+		for _, end := range []string{"COMMIT", "ROLLBACK"} {
+			tdsDo(t, db, "DELETE FROM item")
+			if rows != "" {
+				tdsDo(t, db, "INSERT INTO item VALUES (1, 1), (2, 2)")
+			}
+			tx, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tdsDo(t, tx, "BEGIN TRAN; TRUNCATE TABLE item")
+			tdsIs(t, ask(t, db, "SET LOCK_TIMEOUT 50; SELECT COUNT(*) FROM item; SET LOCK_TIMEOUT -1"), fmt.Sprint(len(strings.Split(rows, ";"))/2*2))
+			tdsRefused(t, db, 1222, "SET LOCK_TIMEOUT 50; INSERT INTO item VALUES (7, 7)")
+			tdsRefused(t, db, 1222, "SET LOCK_TIMEOUT 50; TRUNCATE TABLE item")
+			added := make(chan error)
+			go func() { _, err := db.Exec("SET LOCK_TIMEOUT -1; INSERT INTO item VALUES (8, 8)"); added <- err }()
+			select {
+			case err := <-added:
+				t.Errorf("did not wait: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			tdsDo(t, tx, end)
+			if err := <-added; err != nil {
+				t.Error(err)
+			}
+			want := "8"
+			if end == "ROLLBACK" && rows != "" {
+				want = rows + ";8"
+			}
+			tdsIs(t, ask(t, db, "SELECT STRING_AGG(CAST(id AS VARCHAR(9)), ';') WITHIN GROUP (ORDER BY id) FROM item"), want)
+			tx.Close()
+		}
+	}
+	// Alone as its own transaction it waits for who wrote before.
+	tx, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Close()
+	tdsDo(t, tx, "BEGIN TRAN; INSERT INTO item VALUES (9, 9)")
+	tdsRefused(t, db, 1222, "SET LOCK_TIMEOUT 50; TRUNCATE TABLE item")
+	tdsDo(t, tx, "COMMIT")
+	tdsDo(t, db, "SET LOCK_TIMEOUT -1; TRUNCATE TABLE item")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM item"), "0")
+}
+
 // switchOn goes on making the tables again until the server goes away or `stop` is closed.
 func switchOn(t *testing.T, db *sql.DB, stop chan bool) (wait func()) {
 	t.Helper()

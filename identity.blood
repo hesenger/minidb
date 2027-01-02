@@ -76,11 +76,8 @@ fn next_here(db: Db, table: u64) -> i64 {
     if (db.tx.again.find_index { a => a.table == table }) is .Some(i) { db.tx.again[i].next } else { next_known(db, table) ?? 1 }
 }
 
-/// Tells the others where the numbers of a truncated table go on, when `from` is where they are. When
-/// someone else took some meanwhile, those rows stay, so the numbers go on after them.
-fn move_next(db: Db, table: u64, from: i64, to: i64) {
-    Shared.with_mutex(db.common) { mut s => if (try s.counters.get(table)).ok() == .Some(from) { s.counters.insert(table, to) } }
-}
+/// Tells the others where the numbers of a table go on. Nobody takes one meanwhile, as this one has the table alone.
+fn set_next(db: Db, table: u64, to: i64) { Shared.with_mutex(db.common) { mut s => s.counters.insert(table, to) } }
 
 /// Which temporary table this is, if it is one.
 fn temp_of(db: Db, table: u64) -> Option<u64> { if table < firecrest.tx.TEMP { .None } else { db.tx.temps.find_index { t => t.table.first == table } } }

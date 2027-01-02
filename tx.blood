@@ -79,8 +79,8 @@ pub struct Tx {
     priv past: u64
 }
 
-/// The numbers of a table that this transaction truncated. Until the commit, `next` is only for it.
-/// The others go on from `was`.
+/// The numbers of a table that this transaction truncated. Until the commit, `next` is only for it, and they
+/// are `was` again if it is undone.
 pub struct Again { pub table: u64, pub next: i64, pub was: i64 }
 
 pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], switched: [], dropped: .None, temps: [], again: [], numbered: 0, journal: journal(), gone: [], marked: 0, marks: [], saved: [], live: 0, past: 0 } }
