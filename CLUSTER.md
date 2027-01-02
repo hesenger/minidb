@@ -23,7 +23,7 @@ Two machines, each with the application and minidb, and a tiny arbiter outside b
 
 With one node left there is one copy, until the other is back.
 
-A cluster is not a backup. Those are in [BACKUP.md](BACKUP.md).
+A cluster is not a backup. Those are in [BACKUP.md](BACKUP.md), also which node makes them.
 
 A server without a cluster needs no arbiter and no configuration, and runs the same code as a cluster of one.
 

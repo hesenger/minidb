@@ -33,7 +33,13 @@ HISTORY/checked/WHEN-TO-SUM                    --verify restored the full backup
 
 ## Who does it
 
-One node: a follower in `in_sync`, or the leader when there is none. Nodes have the same log, so whoever takes over goes on from the last name in the destination. Two separate backups would only cost twice.
+One node: the first follower in `in_sync`, or the leader when there is none. Nodes have the same log, so whoever takes over goes on from the last name in the destination. Two separate backups would only cost twice.
+
+A person turns backups on in the leader. It sends `backup.txt`, with the key, to the other nodes, over the same connection as the log, which is encrypted. So each node has the key, and only the leader takes `--backup`, `--backup off` and `--key-stored`.
+
+The other nodes look at the destination as often as the one that makes the backup. So each keeps its own log until it is there, and `sys_backups` in the leader says how things are, whoever does the work. When nothing came for more than three times that long, or a full backup is a day late, a node that is not the one that should do it does it: that one may not reach the destination. `sys_alerts` in the leader says so when it is the leader that does, and it ends by itself when the right one writes again.
+
+Nobody has to agree on who does it, because two at once do no harm. Each has only confirmed entries, so both write the same past, in pieces that may overlap, and the marks join them. The cost is some files twice. A node that follows may see pieces beyond what it knows to be confirmed: it waits, and begins nothing. Only a node with another past begins another history: after a promotion by hand, when the old leader had confirmed something alone, there are two, each one whole. A node that comes back then goes on in the one of the cluster that it joined.
 
 The log of the server is not removed before it is in the backup, up to the limit that also holds for a node that is away. Past that limit the server goes on, says that the backup has a gap, and makes a new full one.
 
@@ -114,6 +120,6 @@ This was only tried with the server of the tests, which was written from the sam
 - [x] B2. **`--restore`** from a folder, also `--until`, and going on after a `kill -9`.
 - [x] B3. **S3 and R2**: the same over HTTPS, tested against a server of the tests that checks the signatures, and fails, answers late, cuts, loses answers and damages data. Never tried with a real bucket: see below.
 - [x] B4. **`--verify`** and removing old ones.
-- [ ] B5. **In the cluster**: the follower does it, and goes on after a takeover. In the lab, a button that loses every machine and starts again from the backup.
+- [x] B5. **In the cluster**: the follower does it, and goes on after a takeover. In the lab, a button that loses every machine and starts again from the backup.
 
 Step 2 of the cluster prepares for this: each commit in the log says when it happened, and a closed segment never changes.

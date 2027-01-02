@@ -59,6 +59,10 @@ const HAVE: u64 = 23
 /// Who calls first says what it knows: 1 if it led until then and stopped, or 0,
 /// and the plan. A node that does not lead answers with the same.
 const STATE: u64 = 24
+/// Since version 7, the one that leads says where the backups go: its `backup.txt`, with the key.
+const BACKUPS: u64 = 36
+const BACKS_UP: u64 = 7
+
 /// What `cluster.txt` says.
 struct Plan {
     /// Of the file. Since 2 the epoch is of the decisions, and the log has its own.
@@ -116,6 +120,8 @@ struct State {
     restarts: str
     /// Until when commits wait for a node that is almost there.
     letting: u64
+    /// The `backup.txt` of this node, when it leads, for the others.
+    backups: str
     /// How many clients are passed to the server of this node now.
     passed: u64
     /// How far the clock on the wall is from the other one. It jumps when the machine sleeps.
@@ -348,7 +354,7 @@ pub fn open(folder: str) -> Cluster needs { std.sys.Fs } fails { std.sys.IoError
     let plan = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
     Cluster {
         folder: folder.clone(),
-        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "", deposed: false, confirms: false, args: [], environment: std.sys.EnvMap.empty(), letting: 0, passed: 0, copying: .None, lag: Map.new(), rests: 0, tries: 0, restarts: "to follow the new leader", apart: 0 }),
+        state: Mutex.new(State { plan: move plan, mind: .None, version: 1, sessions: Map.new(), next: 1, hint: "", refused: 0, question: .None, silence: "", silent: 0, loss: "", deposed: false, confirms: false, args: [], environment: std.sys.EnvMap.empty(), letting: 0, backups: "", passed: 0, copying: .None, lag: Map.new(), rests: 0, tries: 0, restarts: "to follow the new leader", apart: 0 }),
     }
 }
 
@@ -961,6 +967,7 @@ fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.
     dbs.status.note("following", "node $node, from entry ${from + 1}")
     let feed = minidb.wal.feed_from(from + 1)
     let rests: u64 = 0
+    let backups = ""
     while c.session(node) == me && !c.is_deposed() {
         let batch = dbs.log.read(mut feed, false)?
         if batch is .None {
@@ -969,6 +976,11 @@ fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.
             batch = dbs.log.read(mut feed, false)?
         }
         if c.version() != told { told = c.send_plan(mut l, node)? }
+        let wanted = c.state.with { mut s => s.backups.clone() }
+        if l.version >= BACKS_UP && wanted != backups && !wanted.is_empty() {
+            l.send(BACKUPS, std.bytes.of_str(wanted).view_of(), ANSWER)?
+            backups = move wanted
+        }
         let body = numbers([dbs.log.confirmed()])
         if batch is .Some(b) { body.push_bytes(b.bytes.view_of()) }
         let sent = clock()
@@ -1128,9 +1140,31 @@ fn Cluster.follow_at(c: Cluster, dbs: minidb.databases.Databases, p: Plan, at: s
                 l.send(HAVE, numbers([dbs.log.durable(), dbs.log.followed()]).view_of(), ANSWER)?
                 dbs.log.confirm_to(number_at(m, 0))
             }
+            BACKUPS => minidb.backup.take_config(c.folder, dbs, l.peer.node, m.body.to_str() ?? "")?
             _ => fail minidb.link.Error.Refused("it sent something unknown")
         }
     }
+}
+
+/// Says to the nodes that follow where the backups go.
+pub fn Cluster.say_backups(c: Cluster, text: str) { c.state.with { mut s => if s.backups != text { s.backups = text.clone() } } }
+
+/// This node, and the one that has to make the backups: of the nodes in sync, the first that follows,
+/// because the one that leads has more to do, and that one when it is the only one. Nothing while this
+/// node is in between.
+pub fn Cluster.backs_up(c: Cluster) -> Option<(u64, u64)> {
+    c.state.with { mut s =>
+        let .Some(p) = s.plan.clone() else { return .Some((1, 1)) }
+        if s.deposed || p.node == 0 { return .None }
+        let who: u64 = 0
+        for m in p.saved.state.in_sync { if m != p.saved.state.leader && (who == 0 || m < who) { who = m } }
+        .Some((p.node, if who == 0 { p.saved.state.leader } else { who }))
+    }
+}
+
+/// Fails in the folder of a node that does not lead, where an order about all of them makes no sense.
+pub fn must_lead(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+    if load(folder)? is .Some(p) { if !p.leads() { fail .Sql("the backups are of the whole cluster: give this to the node that leads, ${if p.saved.state.leader == 0 { "which this one does not know yet" } else { "node ${p.saved.state.leader}" }}, and the others get it from there") } }
 }
 
 /// Takes the plan that the leader sent, in the node `me`.

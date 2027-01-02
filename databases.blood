@@ -23,6 +23,9 @@ pub struct Refused { pub code: str, pub msg: str }
 struct Use { users: u64, owner: u64 }
 
 struct Registry {
+    /// In a node that follows: the databases that the log began to make, and with which entry, until
+    /// `sys_databases` has them.
+    making: Vec<(str, u64)>
     /// Every database but `main`.
     known: Vec<str>,
     /// The database in each slot, empty when free.
@@ -87,7 +90,7 @@ pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.F
         folder: folder.clone(), log: move log, status: minidb.status.new(folder), stops: minidb.stops.new(), pages: minidb.pool.new(memory), slots: move slots, admin: minidb.queue.new(), saving: minidb.queue.new(), closed: Mutex.new("the server is starting"), 
         shared: std.sync.Atomic.new(role != .Alone), follows: std.sync.Atomic.new(role != .Alone),
         until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64), lack: Mutex.new(""), all_load: std.sync.Atomic.new(false), backed: std.sync.Atomic.new(false),
-        registry: Mutex.new(Registry { known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
+        registry: Mutex.new(Registry { making: [], known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
     }
     errdefer d.close()
     if d.log.is_new() {
@@ -135,6 +138,9 @@ pub fn Databases.answers(d: Databases) -> bool needs { std.sys.Clock } {
 
 /// Whether this server is in a cluster.
 pub fn Databases.is_shared(d: Databases) -> bool { d.shared.load(.Acquire) }
+
+/// Whether this node does what another one says.
+pub fn Databases.is_following(d: Databases) -> bool { d.follows.load(.Acquire) }
 
 /// Waits a little until this node can answer clients.
 pub fn Databases.wait_to_answer(d: Databases) needs { std.sys.Clock, std.tasks.Tasks } fails { Refused } {
@@ -184,6 +190,7 @@ fn Databases.done_with(d: Databases, lsn: u64, mut reader: minidb.wal.Reader) ->
 
 fn Databases.follow_create(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
     let path = d.path(e.name)
+    d.registry.with { mut r => r.making.retain { m => m.0 != e.name }; r.making.push((e.name.clone(), e.lsn)) }
     if d.is_past(e)? { return }
     let how = if e.rest.len() > 0 { e.rest.byte(0) } else { 0 }
     if how == 1 {
@@ -282,6 +289,33 @@ pub fn Databases.names(d: Databases) -> Vec<str> {
     out
 }
 
+/// From which entry on a full backup that begins now needs the log, and the databases that it copies.
+/// In a node that follows, what is in `sys_databases` and not in the files, or the other way, is in the
+/// log from there on.
+pub fn Databases.start_of_copy(d: Databases) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    d.save()
+    if !d.follows.load(.Acquire) { return d.log.start_of_copy()? }
+    let done = d.log.followed()
+    if done == 0 || d.log.last() < d.log.first() { fail .Sql("this node has nothing of the log yet") }
+    let first = std.num.min(d.log.start_of_copy()?, std.num.max(done, 1))
+    let known = d.listed()?
+    let making = d.registry.with { mut r => r.making.retain { m => !known.contains(m.0) }; r.making.clone() }
+    for m in making { first = std.num.min(first, m.1) }
+    // One that began before the log that is here, and before this server started.
+    let is_lost = first < d.log.first()
+    for e in std.sys.Fs.list(d.folder)? { if e.name.ends_with(".db.new") && (making.find_index { m => "${m.0}.db.new" == e.name }) is .None { is_lost = true } }
+    if is_lost { fail .Sql("a database is still coming from the node that leads") }
+    first
+}
+
+/// The databases that a backup has to have now.
+pub fn Databases.names_to_copy(d: Databases) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    if !d.follows.load(.Acquire) { return d.names() }
+    let out: Vec<str> = [MAIN.clone()]
+    for n in d.listed()? { out.push(n.clone()) }
+    out
+}
+
 /// How many bytes its data file has, or 0.
 pub fn Databases.size_of(d: Databases, name: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(d.path(name))?.len } catch { _ => 0 } }
 
@@ -292,10 +326,15 @@ pub fn Databases.freeze(d: Databases, name: str, reader: u64) -> Option<std.os.F
     let ticket = d.saving.enter()
     defer d.saving.leave(ticket)
     // Opening it also finishes a checkpoint that a crash stopped.
-    let p = d.enter(name) catch {
-        Refused { .. } => return .None
-        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
-        e => fail e
+    let p = if d.follows.load(.Acquire) {
+        if !std.sys.Fs.exists(d.path(name))? { return .None }
+        d.registry.with { mut r => d.take(mut r, name)? }
+    } else {
+        d.enter(name) catch {
+            Refused { .. } => return .None
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+            e => fail e
+        }
     }
     defer d.leave(p)
     let db = d.handle(p)?
@@ -304,6 +343,7 @@ pub fn Databases.freeze(d: Databases, name: str, reader: u64) -> Option<std.os.F
 }
 
 fn Databases.follow_drop(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    d.registry.with { mut r => r.making.retain { m => m.0 != e.name } }
     if d.is_past(e)? { return }
     d.registry.with { mut r => d.stop_named(mut r, e.name) }
     remove_files("${d.path(e.name)}.new")?
@@ -405,6 +445,8 @@ fn Databases.listed(d: Databases) -> Vec<str> needs { std.sys.Fs, std.sys.Clock 
         let .Some(db) = std.mem.replace(mut held, .None) else { fail minidb.store.Error.Corrupt("main is not open") }
         defer close_db(std.mem.replace(mut held, .Some(move db)))
         if !minidb.has_table(db, "sys_databases")? {
+            // The one that leads makes it.
+            if d.follows.load(.Acquire) { return Vec.new<str>() }
             minidb.exec(mut db, minidb.sql.parse("CREATE TABLE sys_databases (name TEXT PRIMARY KEY, created DATE)")?, true)?
         }
         names_in(db)?
@@ -463,15 +505,19 @@ pub fn Databases.enter(d: Databases, name: str) -> Place needs { std.sys.Fs, std
     if !why.is_empty() { fail Refused { code: "57P03", msg: move why } }
     d.registry.with { mut r =>
         if name != MAIN && !r.known.contains(name) { fail Refused { code: "3D000", msg: "database $name does not exist" } }
-        let at = r.names.find_index { n => n == name }
-        if at is .Some(i) {
-            // After a failed write, opening again recovers it.
-            if i > 0 && r.uses[i].users == 0 && d.broken(i) { d.stop(mut r, i); at = .None }
-        }
-        let slot = if at is .Some(i) { i } else { d.take_slot(mut r, name)? }
-        r.uses[slot].users += 1
-        Place { slot, owner: r.uses[slot].owner }
+        d.take(mut r, name)?
     }
+}
+
+fn Databases.take(d: Databases, mut r: Registry, name: str) -> Place needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+    let at = r.names.find_index { n => n == name }
+    if at is .Some(i) {
+        // After a failed write, opening again recovers it.
+        if i > 0 && r.uses[i].users == 0 && d.broken(i) { d.stop(mut r, i); at = .None }
+    }
+    let slot = if at is .Some(i) { i } else { d.take_slot(mut r, name)? }
+    r.uses[slot].users += 1
+    Place { slot, owner: r.uses[slot].owner }
 }
 
 /// Opens a database in a free slot, or in the place of an idle one.

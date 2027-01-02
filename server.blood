@@ -451,7 +451,7 @@ fn work(part: u64, folder: str, cluster: minidb.cluster.Cluster, dbs: minidb.dat
         2 => cluster.follow(dbs)
         3 => cluster.consult(dbs)
         4 => cluster.repeat(dbs)
-        n => minidb.backup.work(folder, n - 5, dbs)
+        n => minidb.backup.work(folder, n - 5, dbs, cluster)
     }
 }
 

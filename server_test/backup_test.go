@@ -512,6 +512,14 @@ func TestBackupHasOnlyWhatIsConfirmed(t *testing.T) {
 	a, b := pair(t)
 	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY)")
 	place, k := backUp(t, a.folder)
+	configured(t, a, b)
+	backedUp(t, a)
+	// The one that leads makes them, because the other does not reach the place.
+	if err := os.WriteFile(filepath.Join(b.folder, "backup.txt"), elsewhere(t, b), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exec1(t, a, "main", "INSERT INTO t VALUES (0)")
+	happened(t, a.folder, "backup to "+place+" node: ")
 	backedUp(t, a)
 	h := histories(t, place)[0]
 	before := k.logOf(t, place, h, 0)

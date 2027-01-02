@@ -188,11 +188,18 @@ fn Work.look_checks(mut w: Work) needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
     for h in histories(w.place, w.key)? { for c in checks(w.place, w.key, h, 1)? { w.verified = std.num.max(w.verified, c.made) } }
 }
 
-/// From time to time, after the work that matters more.
+fn Work.look_checks_now(mut w: Work, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { minidb.vault.Error } {
+    let now = clock()
+    if w.looked == 0 || now >= w.looked + std.num.min(HOUR, std.num.max(c.old, 1) * 1000) { w.looked = now; w.look_checks()? }
+}
+
+/// From time to time, after the work that matters more, also in a node that does not make the backups.
 fn Work.tidy(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { minidb.vault.Error } {
+    w.look_checks_now(c)?
+    // The one that leads removes, because it is there that a person sees the alerts.
+    if dbs.is_following() { return }
     let now = clock()
     let least = std.num.max(c.old, 1) * 1000
-    if w.looked == 0 || now >= w.looked + std.num.min(HOUR, least) { w.looked = now; w.look_checks()? }
     if c.old == 0 { for x in ["verified", "removal"] { dbs.status.alert("${alert_of(w.text)} $x", .None) }; return }
     if w.cleaned == 0 || now >= w.cleaned + std.num.min(DAY, least) { w.cleaned = now; w.clean(dbs, c)? }
 }

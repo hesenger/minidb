@@ -139,7 +139,7 @@ export AWS_ENDPOINT_URL=https://ACCOUNT.r2.cloudflarestorage.com    # only when 
 
 **This was never tried with a real bucket**, only with a small server of the tests. [BACKUP.md](BACKUP.md) says what to try first. Give `--backup` twice, in the same command, for two places.
 
-It shows the key of the backups, once. **Without the key they cannot be restored**, so store it outside this machine, and then end the alert with `./minidb data --key-stored`. From then on the server sends its log every minute, encrypted, and a full copy of everything each week, by itself. `sys_backups` says until when the backup goes, and `sys_alerts` when it fails or when there is none.
+It shows the key of the backups, once. **Without the key they cannot be restored**, so store it outside this machine, and then end the alert with `./minidb data --key-stored`. From then on the server sends its log every minute, encrypted, and a full copy of everything each week, by itself. `sys_backups` says until when the backup goes, and `sys_alerts` when it fails or when there is none. In a cluster, give it to the node that leads: the others get the place and the key from there, a node that follows does the work, and another goes on with it when that one cannot.
 
 ```sh
 export MINIDB_BACKUP_KEY=...                                    # or --key-file FILE
@@ -308,7 +308,7 @@ cd lab && go run .                              # http://127.0.0.1:7070
 cd lab && go run . -random 1h                   # no page: anything happens, for an hour
 ```
 
-A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients, an arbiter that goes away or whose answers get lost, handing over, promoting, and updating from an earlier commit. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
+A page to watch real servers on this machine and make them fail: kill, pause, start, add a node, more or fewer clients, an arbiter that goes away or whose answers get lost, handing over, promoting, updating from an earlier commit, and losing every machine at once to start again from the backup. It checks all the time that no confirmed transfer is lost and that the money adds up. What you do can be recorded as a scenario, a text file in `lab/scenarios/`, which the page and `go test` run again.
 
 It also opens what a node has on its disk as if the others were gone, and looks for every confirmed transfer in it. Below, a run of the simulator for any seed.
 
