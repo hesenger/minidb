@@ -1,6 +1,8 @@
 /// Locks on rows and on the keys of unique indexes, held until a transaction ends. Reads take none.
 ///
-/// Whoever waits is served in order of arrival: the lock passes to the next one directly.
+/// A lock is of one transaction, or shared by all the ones that only need that what it is about stays as
+/// it is, as a row that others refer to. Whoever waits is served in order of arrival: the lock passes to
+/// the next one directly, or to the next ones that share it.
 namespace firecrest.locks
 
 /// Handles of one database, among them the clients.
@@ -15,7 +17,8 @@ const NOTHING: u64 = 0
 /// Apart from the rows, whose numbers have 48 bits.
 const KEYS: u64 = 1u64 << 63
 
-struct Lock { owner: u64, waiting: Vec<u64> }
+/// `waiting` also says who of them would share it.
+struct Lock { owners: Vec<u64>, shared: bool, waiting: Vec<(u64, bool)> }
 
 /// `session` is whether it stays after the transaction, and `times` how many times it was asked for.
 struct Named { what: u64, session: bool, times: u64 }
@@ -43,8 +46,9 @@ pub linear struct Locks {
     pub timeout: u64
 }
 
+/// `WaitAlone` is for who shares the lock and wants it for itself.
 @derive(Copy, Eq)
-enum Answer { Had, Got, Wait, Deadlock }
+enum Answer { Had, Got, Wait, WaitAlone, Deadlock }
 
 /// A row, by its page and slot.
 pub fn row(page: u64, slot: u64) -> u64 { (page << 16 | slot) + 1 }
@@ -101,14 +105,17 @@ pub fn Locks.stop(l: Locks, who: u64, on: bool) { Shared.with(l.stops) { s => s[
 /// Takes a lock, waiting while another transaction has it, and answers whether it is new here.
 /// Fails when waiting would never end, because someone ahead waits for this one, or when it takes
 /// longer than `timeout`.
-pub fn Locks.take(mut l: Locks, what: u64) -> bool fails { firecrest.store.Error } {
-    let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me) }
+pub fn Locks.take(mut l: Locks, what: u64, shared: bool = false) -> bool fails { firecrest.store.Error } {
+    let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me, shared) }
     if answer == .Had { return false }
     if answer == .Deadlock { fail .Deadlock }
-    if answer == .Wait && !l.sleep(what) { if l.is_stopped() { fail .Cancelled } else { fail .LockTimeout } }
-    l.mine.push(what)
+    if answer is .Wait | .WaitAlone && !l.sleep(what) { if l.is_stopped() { fail .Cancelled } else { fail .LockTimeout } }
+    if answer != .WaitAlone { l.mine.push(what) }
     true
 }
+
+/// Takes a lock that others may have at the same time, and that keeps out who wants it alone.
+pub fn Locks.share_in(mut l: Locks, what: u64) fails { firecrest.store.Error } { let _ = l.take(what, true)? }
 
 /// Waits for the lock and answers whether it came in time.
 fn Locks.sleep(l: Locks, what: u64) -> bool {
@@ -117,7 +124,8 @@ fn Locks.sleep(l: Locks, what: u64) -> bool {
         while !b[l.me].acquire_timeout(1, std.time.millis(SLICE.to_i64())) {
             waited += SLICE
             if !l.is_stopped() && (l.timeout == 0 || waited < l.timeout) { continue }
-            let gave_up = Shared.with_mutex(l.table) { mut t => t.leave(what, l.me) }
+            let (gave_up, next) = Shared.with_mutex(l.table) { mut t => t.leave(what, l.me) }
+            for n in next { b[n].release(1) }
             if gave_up { return false }
             // It came at the last moment, and the signal with it.
             b[l.me].acquire(1)
@@ -142,7 +150,7 @@ pub fn Locks.release(mut l: Locks) {
 fn Locks.give(l: Locks, some: Vec<u64>) {
     let next: Vec<u64> = []
     Shared.with_mutex(l.table) { mut t =>
-        for what in some { if t.pass_on(what) is .Some(n) { next.push(n) } }
+        for what in some { t.pass_on(what, l.me, mut next) }
     }
     Shared.with(l.beds) { b => for n in next { b[n].release(1) } }
 }
@@ -156,7 +164,7 @@ pub fn hash_of(name: str) -> u64 { key(NAMES, hash(std.bytes.of_str(name).view_o
 pub fn Locks.take_named(mut l: Locks, what: u64, session: bool, timeout: Option<u64>) -> i64 fails { firecrest.store.Error } {
     let at = l.named.find_index { n => n.what == what && n.session == session }
     if at is .Some(i) { l.named[i].times += 1; return 0 }
-    let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me) }
+    let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me, false) }
     if answer == .Deadlock { return -3 }
     if answer == .Wait {
         let usual = l.timeout
@@ -192,57 +200,124 @@ pub fn Locks.release_named(mut l: Locks) {
 
 pub fn Locks.has_named(l: Locks, what: u64, session: bool) -> bool { l.named.find_index { n => n.what == what && n.session == session } is .Some(_) }
 
-fn Table.take(mut t: Table, what: u64, me: u64) -> Answer {
-    let at = t.held.get_view(what)
-    if at is .None {
-        t.held.insert(what, Lock { owner: me, waiting: [] })
+fn Table.take(mut t: Table, what: u64, me: u64, shared: bool) -> Answer {
+    let .Some(k) = t.held.remove(what) else {
+        t.held.insert(what, Lock { owners: [me], shared, waiting: [] })
         return .Got
     }
-    if at is .Some(k) { if k.owner == me { return .Had } }
+    let mine = k.owners.contains(me)
+    let answer: Answer = if mine && (shared || !k.shared) { .Had } else if mine && k.owners.len() == 1 { k.shared = false; .Had } else if !mine && shared && k.shared && k.waiting.is_empty() { k.owners.push(me); .Got } else if mine { .WaitAlone } else { .Wait }
+    let waits = answer is .Wait | .WaitAlone
+    t.held.insert(what, move k)
+    if !waits { return answer }
     if t.leads_to(what, me) { return .Deadlock }
-    let k = t.held.remove(what) ?? Lock { owner: me, waiting: [] }
-    k.waiting.push(me)
+    let k = t.held.remove(what) ?? Lock { owners: [me], shared, waiting: [] }
+    // Who has it already goes ahead of the ones who do not.
+    if mine { let rest = std.mem.replace(mut k.waiting, [(me, false)]); for w in rest { k.waiting.push(w) } } else { k.waiting.push((me, shared)) }
     t.held.insert(what, move k)
     t.wanted[me] = what
-    .Wait
+    answer
 }
 
-/// Whether someone who has `what`, or waits for it, waits for something of `me`, even through others.
+/// Whether `me`, waiting for `what`, would wait for itself, maybe through others. It waits for who has
+/// the lock and for who is ahead in the line, which is no one when it shares the lock already.
 fn Table.leads_to(t: Table, what: u64, me: u64) -> bool {
-    let open: Vec<u64> = [what]
+    let open: Vec<(u64, u64)> = [(what, me)]
     let seen: Vec<bool> = Vec.filled(HANDLES, false)
-    while (try open.pop()).ok() is .Some(w) {
-        let .Some(k) = t.held.get_view(w) else { continue }
-        for i in 0..k.waiting.len() + 1 {
-            let who = if i == 0 { k.owner } else { k.waiting[i - 1] }
+    while (try open.pop()).ok() is .Some((lock, waiter)) {
+        let .Some(k) = t.held.get_view(lock) else { continue }
+        let ahead = k.waiting.find_index { w => w.0 == waiter } ?? (if k.owners.contains(waiter) { 0 } else { k.waiting.len() })
+        for i in 0..k.owners.len() + ahead {
+            let who = if i < k.owners.len() { k.owners[i] } else { k.waiting[i - k.owners.len()].0 }
+            if who == waiter { continue }
             if who == me { return true }
             if seen[who] { continue }
             seen[who] = true
-            if t.wanted[who] != NOTHING { open.push(t.wanted[who]) }
+            if t.wanted[who] != NOTHING { open.push((t.wanted[who], who)) }
         }
     }
     false
 }
 
-/// Takes `me` out of the line, unless the lock is already its own.
-fn Table.leave(mut t: Table, what: u64, me: u64) -> bool {
-    if t.wanted[me] == NOTHING { return false }
+/// Takes `me` out of the line, unless the lock is already its own. Also answers who has it now, when the
+/// ones behind only waited for `me`.
+fn Table.leave(mut t: Table, what: u64, me: u64) -> (bool, Vec<u64>) {
+    let next: Vec<u64> = []
+    if t.wanted[me] == NOTHING { return (false, move next) }
     t.wanted[me] = NOTHING
     if t.held.remove(what) is .Some(k) {
-        k.waiting.retain { w => w != me }
-        t.held.insert(what, move k)
+        k.waiting.retain { w => w.0 != me }
+        t.hand(what, move k, mut next)
     }
-    true
+    (true, move next)
 }
 
-/// Gives a lock to the first one waiting, and answers who.
-fn Table.pass_on(mut t: Table, what: u64) -> Option<u64> {
-    let .Some(k) = t.held.remove(what) else { return .None }
-    let next = k.waiting.try_remove(0)
-    if next is .Some(n) {
-        t.wanted[n] = NOTHING
-        k.owner = n
-        t.held.insert(what, move k)
+/// Gives back a lock of `me`, and adds to `next` who has it now.
+fn Table.pass_on(mut t: Table, what: u64, me: u64, mut next: Vec<u64>) {
+    let .Some(k) = t.held.remove(what) else { return }
+    if k.waiting.is_empty() && k.owners.len() == 1 { return }
+    k.owners.retain { o => o != me }
+    t.hand(what, move k, mut next)
+}
+
+/// Gives a lock to the first ones in the line that can have it now.
+fn Table.hand(mut t: Table, what: u64, move k: Lock, mut next: Vec<u64>) {
+    let lock = move k
+    while !lock.waiting.is_empty() {
+        let (who, shared) = lock.waiting[0]
+        if lock.owners.is_empty() || (lock.owners.len() == 1 && lock.owners[0] == who) { lock.owners = [who]; lock.shared = shared } else if lock.shared && shared { lock.owners.push(who) } else { break }
+        let _ = lock.waiting.try_remove(0)
+        t.wanted[who] = NOTHING
+        next.push(who)
     }
-    next
+    if !lock.owners.is_empty() { t.held.insert(what, move lock) }
+}
+
+/// What is wrong with the table, for the tests, or empty.
+fn Table.problem(t: Table) -> str {
+    for what in t.held.keys() {
+        let .Some(k) = t.held.get_view(what) else { continue }
+        if k.owners.is_empty() { return "no one has $what" }
+        if k.owners.len() > 1 && !k.shared { return "$what has two owners" }
+        for w in k.waiting { if t.wanted[w.0] != what { return "${w.0} waits for $what and does not know" } }
+        if !k.waiting.is_empty() {
+            let (who, shared) = k.waiting[0]
+            if (k.shared && shared) || (k.owners.len() == 1 && k.owners[0] == who) { return "$who could have $what" }
+        }
+    }
+    // Following who waits for whom always ends.
+    for me in 0..t.wanted.len() { if t.wanted[me] != NOTHING && t.leads_to(t.wanted[me], me) { return "$me waits for itself" } }
+    ""
+}
+
+test "locks are shared, pass on in order and never wait in a circle" {
+    for seed in 1u64..400 {
+        let t = Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: [] }
+        let mine: Vec<Vec<u64>> = [[] for _ in 0..6]
+        let asked: Vec<bool> = Vec.filled(6, false)
+        for step in 0..200u64 {
+            let n = std.hash.mix64(seed * 1000 + step)
+            let (me, what, shared) = (n % 6, 1 + (n >> 8) % 4, (n >> 16) % 2 == 0)
+            let next: Vec<u64> = []
+            if t.wanted[me] != NOTHING {
+                // Now and then one gets tired of waiting.
+                if (n >> 20) % 4 == 0 { let (gave_up, more) = t.leave(t.wanted[me], me); assert gave_up; next = move more }
+            } else if (n >> 20) % 5 == 0 {
+                for w in mine[me] { t.pass_on(w, me, mut next) }
+                mine[me] = []
+            } else {
+                match t.take(what, me, shared) {
+                    .Got => mine[me].push(what)
+                    .Had => assert mine[me].contains(what)
+                    .Wait => asked[me] = true
+                    .WaitAlone => { assert mine[me].contains(what); asked[me] = false }
+                    .Deadlock => { for w in mine[me] { t.pass_on(w, me, mut next) }; mine[me] = [] }
+                }
+            }
+            // As `take` does when its turn comes.
+            for who in next { for w in t.held.keys() { if t.held.get_view(w) is .Some(k) { if k.owners.contains(who) && !mine[who].contains(w) { assert asked[who]; mine[who].push(w) } } } }
+            assert t.problem() == ""
+        }
+        for me in 0..6u64 { if t.wanted[me] == NOTHING { let next: Vec<u64> = []; for w in mine[me] { t.pass_on(w, me, mut next) } } }
+    }
 }
