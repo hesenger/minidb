@@ -195,6 +195,8 @@ fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     // The unique indexes that the statement may change.
     let keys = new_keys(t)
     keys.retain { k => k.index.columns.find_index { c => targets.contains(c.0) } is .Some(_) }
+    let asked = asked_by(db, t, targets)?
+    let referring = if keys.is_empty() { [] } else { referring_to(db, t)? }
     for r in 0..places.len() {
         let .Some(c) = f.claim(mut db, places[r], rows[r].clone(), kinds)? else { continue }
         let was = c.values.slice(0, t.columns.len())
@@ -207,12 +209,16 @@ fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
             if before == firecrest.entries.key_of_values(values, keys[k].index.columns) { continue }
             remove_key(mut db, t, keys[k].index, before.view_of())?
             keys[k].add(t, values)?
+            for o in 0..referring.len() { if referring[o].index.name == keys[k].index.name { referring[o].lose(was) } }
         }
+        for k in 0..asked.len() { asked[k].add(t, values) }
         db.tx.set(t.first, c.page, c.slot, .Some(encode(values, [k.clone() for k in c.apart if !targets.contains(k.column)])?))
         tell.add(mut out, values, was)?
     }
     // After all the old ones left.
     add_keys(mut db, t, keys)?
+    check_asked(mut db, t, asked)?
+    check_gone(mut db, t, referring)?
     out
 }
 
@@ -229,12 +235,15 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     }
     let kinds = columns_of(f.plan).slice(1, f.plan.outputs.len())
     let (places, rows) = f.all(db)?
+    let referring = if keys.is_empty() { [] } else { referring_to(db, t)? }
     for r in 0..places.len() {
         let .Some(c) = f.claim(mut db, places[r], rows[r].clone(), kinds)? else { continue }
         for k in keys { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? }
+        for o in 0..referring.len() { referring[o].lose(c.values) }
         db.tx.set(t.first, c.page, c.slot, .None)
         tell.add(mut out, c.values, [])?
     }
+    check_gone(mut db, t, referring)?
     out
 }
 

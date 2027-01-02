@@ -491,6 +491,9 @@ fn against(op: firecrest.sql.Op, move a: firecrest.sql.Expr, move c: firecrest.s
     make(.Compare(op), [move a, move c])
 }
 
+/// That the column `at` has this value, which is of its type.
+pub fn equals(at: u64, c: firecrest.sql.Column, v: firecrest.row.Value) -> firecrest.sql.Expr { against(.Eq, column(at, c), make(.Value(v.clone()), [])) }
+
 /// What a column of this type would keep in its cell.
 fn cell_of(v: firecrest.row.Value, kind: firecrest.sql.Type) -> Option<i64> {
     match firecrest.row.for_store(v, kind) {

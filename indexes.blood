@@ -88,6 +88,12 @@ pub struct Table {
     pub indexes: Vec<Index>
 }
 
+/// Whether it has a foreign key to the table called `name`.
+pub fn Table.refers_to(t: Table, name: str) -> bool {
+    for r in t.rules { if r is .Reference { table, .. } { if table == name { return true } } }
+    false
+}
+
 pub struct Catalog {
     pub tables: Vec<Table>
     /// Where each table is in `tables`, by name and by first page.

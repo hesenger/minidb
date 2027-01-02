@@ -116,7 +116,7 @@ pub fn give_numbers(mut db: firecrest.store.Db, table: str, on: bool) needs { st
 }
 
 /// What a new table is, with a name for each rule and a type for what is worked out.
-fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -> firecrest.sql.Design fails { firecrest.store.Error } {
+fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -> firecrest.sql.Design needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let d = design.clone()
     let t = firecrest.indexes.Table { name: name.clone(), columns: d.columns.clone(), first: 0, since: 0, indexes: [] }
     // Names of its own have no schema.
@@ -163,13 +163,23 @@ fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -> 
                 let _ = refusal(db, t, text)?
                 .Check { name: if given.is_empty() { fresh_name(mut used, "ck_$called") } else { given.clone() }, text: text.clone() }
             }
-            .Reference { .. } => fail .Sql("FOREIGN KEY is not supported")
+            // After the indexes, which it can refer to.
+            r => r.clone()
         }
     }
     for i in 0..d.uniques.len() {
         d.uniques[i].table = name.clone()
         if d.uniques[i].name.is_empty() { d.uniques[i].name = fresh_name(mut used, "uq_${called}_${std.text.join([c.0.clone() for c in d.uniques[i].columns], "_")}") }
-        for c in d.uniques[i].columns { let _ = column_index(t, c.0)? }
+        let by: Vec<(u64, bool)> = []
+        for c in d.uniques[i].columns { by.push((column_index(t, c.0)?, c.1)) }
+        t.indexes.push(firecrest.indexes.Index { name: d.uniques[i].name.clone(), columns: move by, unique: true, root: 0, since: 0, until: firecrest.indexes.ALWAYS })
+    }
+    let key = firecrest.sql.key_of(t.columns)
+    if !key.is_empty() { t.indexes.push(firecrest.indexes.Index { name: "", columns: [(c, false) for c in key], unique: true, root: 0, since: 0, until: firecrest.indexes.ALWAYS }) }
+    for i in 0..d.rules.len() {
+        let .Reference { name: given, columns, .. } = d.rules[i] else { continue }
+        let own = if given.is_empty() { fresh_name(mut used, "fk_${called}_${std.text.join(columns, "_")}") } else { given.clone() }
+        d.rules[i] = referenced(db, t, d.rules[i], own)?
     }
     d
 }

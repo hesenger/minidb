@@ -147,3 +147,48 @@ test "UNIQUE in a table and CHECK refuse what they say" {
         assert all(db, "SELECT id, kind, high FROM item ORDER BY id") == "1,1,2;2,NULL,1;3,3,1"
     }
 }
+
+const SHOPS: str = "CREATE TABLE shop (id INT PRIMARY KEY, code VARCHAR(9) UNIQUE, area INT, place INT, boss INT REFERENCES shop, CONSTRAINT uq_place UNIQUE (area, place DESC))"
+
+test "a foreign key keeps what it refers to" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        db.status.set_seed([1])
+        run(mut db, SHOPS)?
+        run(mut db, "CREATE TABLE sale (id INT PRIMARY KEY, shop INT NOT NULL REFERENCES shop (id), code VARCHAR(9), place INT, area INT, CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES shop (code), FOREIGN KEY (place, area) REFERENCES shop (place, area) ON DELETE NO ACTION)")?
+        assert all(db, "SELECT columns FROM sys_tables WHERE name = 'sale'").contains("CONSTRAINT fk_sale_shop FOREIGN KEY (shop) REFERENCES shop (id), CONSTRAINT fk_code FOREIGN KEY (code) REFERENCES shop (code), CONSTRAINT fk_sale_place_area FOREIGN KEY (place, area) REFERENCES shop (place, area)")
+        // In the order of the rows, whoever comes first.
+        run(mut db, "INSERT INTO shop VALUES (1, 'a', 1, 1, 2), (2, 'b', 1, 2, 2), (3, 'c', NULL, 1, NULL)")?
+        run(mut db, "INSERT INTO sale VALUES (1, 1, 'a', 2, 1), (2, 1, NULL, 9, NULL), (3, 2, 'c', NULL, NULL)")?
+        for indexed in [false, true] {
+            if indexed { run(mut db, "CREATE INDEX by_shop ON sale (shop)")?; run(mut db, "CREATE INDEX by_place ON sale (area, place, id)")? }
+            for c in [
+                ("INSERT INTO sale (id, shop) VALUES (4, 1), (5, 7)", "fk_sale_shop: shop 7 of sale is not in shop"), ("INSERT INTO sale VALUES (4, 1, 'z', 1, 1)", "fk_code: code z of sale is not in shop"),
+                ("INSERT INTO sale VALUES (4, 1, 'a', 1, 2)", "fk_sale_place_area: area, place 2, 1 of sale is not in shop"), ("UPDATE sale SET shop = 8 WHERE id = 2", "fk_sale_shop: shop 8 of sale is not in shop"),
+                ("UPDATE shop SET boss = 5", "fk_shop_boss: boss 5 of shop is not in shop"), ("DELETE FROM shop WHERE id = 1", "fk_sale_shop: sale has rows of id 1 of shop"),
+                ("DELETE FROM shop WHERE id = 3", "fk_code: sale has rows of code c of shop"), ("DELETE FROM shop WHERE id = 2", "fk_shop_boss: shop has rows of id 2 of shop"),
+                ("UPDATE shop SET id = 9 WHERE id = 1", "fk_sale_shop: sale has rows of id 1 of shop"), ("UPDATE shop SET place = 7 WHERE id = 2", "fk_sale_place_area: sale has rows of area, place 1, 2 of shop"),
+            ] { assert "${c.0}: ${said(mut db, c.0)}" == "${c.0}: 547: ${c.1}" }
+            // What no one refers to can change.
+            for text in ["UPDATE shop SET place = 1 WHERE id = 1", "UPDATE shop SET id = id WHERE id = 3", "UPDATE shop SET place = 5 WHERE id = 3"] { if !text.contains("id = id") { assert said(mut db, text) == "ok" } }
+        }
+        // All of them in one statement, and in a transaction.
+        let _ = firecrest.change(mut db, firecrest.sql.parse("DELETE FROM sale WHERE shop = 1")?)?
+        let _ = firecrest.change(mut db, firecrest.sql.parse("INSERT INTO shop (id) VALUES (10)")?)?
+        let _ = firecrest.change(mut db, firecrest.sql.parse("INSERT INTO sale (id, shop) VALUES (10, 10)")?)?
+        let _ = firecrest.change(mut db, firecrest.sql.parse("DELETE FROM shop WHERE id = 1")?)?
+        let refused: Option<u64> = try { firecrest.change(mut db, firecrest.sql.parse("INSERT INTO sale (id, shop) VALUES (11, 1)")?)? }
+        assert refused is .None
+        firecrest.store.commit(mut db)?
+        assert all(db, "SELECT id, shop FROM sale ORDER BY id") == "3,2;10,10"
+        run(mut db, "DELETE FROM sale")?
+        run(mut db, "DELETE FROM shop")?
+        assert all(db, "SELECT COUNT(*) FROM shop") == "0"
+        for c in [
+            ("a INT REFERENCES nothing", "1767: fk_x_a refers to nothing, which is not there"), ("a INT REFERENCES shop (area)", "1776: fk_x_a needs a primary key or a unique index of (area) in shop"),
+            ("a BIGINT, b INT, FOREIGN KEY (a, b) REFERENCES shop", "1776: fk_x_a_b needs as many columns as the ones of shop that it refers to"), ("a VARCHAR(5) REFERENCES shop", "1778: fk_x_a: a is not of the type of id of shop"),
+            ("a INT REFERENCES shop (id) ON DELETE CASCADE", "error: ON DELETE only has NO ACTION: what refers to a row is not changed with it"),
+        ] { assert said(mut db, "CREATE TABLE x (${c.0})") == c.1 }
+    }
+}

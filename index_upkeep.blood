@@ -224,6 +224,11 @@ pub fn all_tables(db: Db) -> Vec<firecrest.indexes.Table> {
     Shared.with_mutex(db.common) { mut c => [t.as_of(db.at) for t in c.catalog.tables if (db.at == firecrest.pool.NEWEST || t.since <= db.at) && !t.name.starts_with("sys_")] }
 }
 
+/// The tables that have a foreign key to this one, as they are now.
+pub fn tables_that_name(db: Db, name: str) -> Vec<firecrest.indexes.Table> {
+    Shared.with_mutex(db.common) { mut c => [t.as_of(firecrest.pool.NEWEST) for t in c.catalog.tables if t.refers_to(name)] }
+}
+
 /// An index as the current statement sees it, from how another one saw it.
 pub fn index_named(db: Db, table: u64, name: str) -> Option<firecrest.indexes.Index> {
     Shared.with_mutex(db.common) { mut c =>

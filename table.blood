@@ -1249,6 +1249,7 @@ fn insert(mut db: firecrest.store.Db, name: str, alias: str, columns: Vec<str>, 
     let ready: Vec<Vec<u8>> = []
     let keys = new_keys(t)
     let rules = rules_of(db, t)?
+    let asked = asked_by(db, t, [i for i in 0..t.columns.len()])?
     let complete: Vec<Vec<firecrest.row.Value>> = []
     for values in rows {
         if values.len() != targets.len() { fail .Sql("${targets.len()} columns but ${values.len()} values") }
@@ -1262,10 +1263,12 @@ fn insert(mut db: firecrest.store.Db, name: str, alias: str, columns: Vec<str>, 
     for full in complete {
         rules.check(t, full)?
         for k in 0..keys.len() { keys[k].add(t, full)? }
+        for k in 0..asked.len() { asked[k].add(t, full) }
         ready.push(encode(full)?)
         tell.add(mut out, full, [])?
     }
     add_keys(mut db, t, keys)?
+    check_asked(mut db, t, asked)?
     for bytes in move ready { db.tx.add(t.first, move bytes) }
     out
 }
