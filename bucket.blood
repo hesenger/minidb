@@ -193,6 +193,14 @@ pub fn Bucket.get(b: Bucket, name: str) -> Option<std.bytes.Bytes> needs { http.
     .Some(a.bytes.clone())
 }
 
+/// Removes a file, or says that who asks may not.
+pub fn Bucket.remove(b: Bucket, name: str) -> bool needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    let a = b.ask(.Delete, b.path(name), "", [])?
+    if a.status == 403 && (a.bytes.to_str() ?? "").contains("<Code>AccessDenied</Code>") { return false }
+    if a.status != 204 && a.status != 200 && !(a.status == 404 && (a.bytes.to_str() ?? "").contains("<Code>NoSuchKey</Code>")) { fail b.wrong(a) }
+    true
+}
+
 /// The files in a folder whose names are not before `from`, or the folders in it, in the order of
 /// their names. `from` is the beginning of a name, and not a whole one.
 pub fn Bucket.list(b: Bucket, folder: str, from: str, is_folders: bool) -> Vec<minidb.vault.File> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {

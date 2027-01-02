@@ -1,0 +1,116 @@
+/// Trying a backup for real: `minidb FOLDER --verify PLACE`.
+///
+/// It restores the full backup before the newest one, and then all the log until the end. On the way,
+/// at the entry where the newest one has each data file, what came out has to be that file, byte by
+/// byte. So the newest full backup, the one before it, and the log between them and after them, are
+/// good. When there is only one, that one is restored.
+///
+/// It reads everything that it says is good. It works in `FOLDER/verify`, which it removes at the end,
+/// and leaves a mark in the place. The marks tell a server what may be removed.
+namespace minidb.restore
+
+/// What a data file has to be at some entry, and how many were compared.
+struct Goal { full: minidb.backup.Full, same: u64 }
+
+/// The entries where there is something to compare, in order.
+fn Goal.stops(g: Goal) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for d in g.full.databases { if !out.contains(d.lsn) { out.push(d.lsn) } }
+    out.sort()
+    out
+}
+
+/// Compares the data files that the goal has at entry `lsn`, which is the last one that was followed.
+fn Goal.compare(mut g: Goal, dbs: minidb.databases.Databases, key: minidb.seal.Key, lsn: u64) needs { std.sys.Fs } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    dbs.save()
+    for d in g.full.databases {
+        if d.lsn != lsn { continue }
+        let path = "${dbs.folder}/${d.name}.db"
+        let wrong = "database ${d.name} does not come out of the log as it is in the full backup ${g.full.name}, at entry $lsn"
+        if !std.sys.Fs.exists(path)? { fail .Damaged(wrong) }
+        // Another node made the one before, and saved this file later than the one of now did.
+        let has = minidb.store.saved_in(path)?
+        if has > lsn { continue }
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        if has < lsn || std.sys.Fs.size(file)? != d.pages * minidb.page.SIZE { fail .Damaged(wrong) }
+        for i in 0..d.parts.len() {
+            let part = std.bytes.Bytes.with_capacity(minidb.backup.PART)
+            let _ = std.sys.Fs.read_at(file, i * minidb.backup.PART, minidb.backup.PART, mut part)?
+            if minidb.seal.hex(key.sum(part.view_of())) != d.parts[i] { fail .Damaged(wrong) }
+        }
+        g.same += 1
+    }
+}
+
+/// Reads every page of the data files in a folder. Answers how many bytes they have.
+fn read_pages(folder: str) -> u64 needs { std.sys.Fs } fails { minidb.vault.Error, std.sys.IoError } {
+    let total: u64 = 0
+    for e in std.sys.Fs.list(folder)? {
+        if !e.name.ends_with(".db") { continue }
+        let file = std.sys.Fs.open("$folder/${e.name}", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let size = std.sys.Fs.size(file)?
+        let at: u64 = 0
+        while at < size {
+            let part = std.bytes.Bytes.with_capacity(minidb.backup.PART)
+            let _ = std.sys.Fs.read_at(file, at, std.num.min(minidb.backup.PART, size - at), mut part)?
+            let next: u64 = 0
+            while next < part.len() {
+                let end = std.num.min(next + minidb.page.SIZE, part.len())
+                if !minidb.page.is_sound(part.view_range(next, end)) { fail .Damaged("page ${(at + next) / minidb.page.SIZE} of ${e.name} is damaged") }
+                next = end
+            }
+            at += part.len()
+        }
+        total += size
+    }
+    total
+}
+
+/// Restores into a folder that is empty, and says what is good. It fails when anything is not.
+pub fn verify(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+    if std.sys.Fs.exists(folder)? { for e in std.sys.Fs.list(folder)? { if e.name != "verify" { fail .Sql("$folder is not empty, and was not touched; verify in an empty folder") } } }
+    s.place.check()?
+    let (history, newest) = s.choose(wanted)?
+    let (older, wrong) = s.full(history, newest.name)?
+    if !wrong.is_empty() { fail .Damaged(wrong) }
+    // It took the newest that can be used, and a later one is wrong.
+    let names = minidb.backup.fulls(s.place, history)?
+    if names[names.len() - 1] != newest.name { let _ = minidb.backup.get_full(s.place, s.key, history, names[names.len() - 1])? }
+    let here = "$folder/verify"
+    std.sys.Fs.make_dir_all(here)?
+    let lock = std.sys.Fs.open("$here/lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    // Nothing of one that stopped is used.
+    let data = "$here/data"
+    if std.sys.Fs.exists(data)? { std.sys.Fs.remove_tree(data)? }
+    std.sys.Fs.make_dir_all(data)?
+    let first = older ?? newest
+    let goal = Goal { full: if older is .Some(_) { newest.clone() } else { minidb.backup.Full { name: "", from: 0, to: newest.to, at: 0, made: 0, databases: [] } }, same: 0 }
+    std.sys.Stdio.eprintln("Verifying $history, from the full backup of ${minidb.status.moment(first.made)}")
+    s.bring_files(history, first, data)?
+    {
+        let log = minidb.wal.open("$data/log")?
+        defer log.close()
+        log.begin(first.from)?
+    }
+    let now = {
+        let dbs = minidb.databases.open(data, MEMORY, .Follows)?
+        defer dbs.close()
+        let got = s.bring_log(dbs, history, first, mut goal)?
+        dbs.end_alone()?
+        got
+    }
+    let size = read_pages(data)?
+    if older is .Some(_) { s.read_files(history, newest)? }
+    minidb.backup.note_check(s.place, s.key, history, newest, now.lsn) catch { e => fail minidb.vault.Error.Other("the backup is good, but the place did not take the mark that says so: ${match e { .Away(m) | .Damaged(m) | .Other(m) => m.clone() }}") }
+    std.sys.Fs.remove_tree(here)?
+    "$history is good: the full backup of ${minidb.status.moment(newest.made)}, and the log until ${minidb.status.moment(now.time)}, entry ${now.lsn}, with ${size / 1_048_576} MB of data.\n${if older is .Some(o) { "The full backup of ${minidb.status.moment(o.made)} with the log gave ${goal.same} of its ${newest.databases.len()} databases, byte by byte." } else { "There is no full backup before it to compare with." }}"
+}
+
+/// Reads the files of a full backup, which have to be what their names say.
+fn Source.read_files(s: Source, history: str, full: minidb.backup.Full) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    for d in full.databases { for i in 0..d.parts.len() { let _ = s.part(history, full, d, i)? } }
+}

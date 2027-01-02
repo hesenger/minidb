@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,12 @@ type bucket struct {
 	down bool
 	// It can be read and not written.
 	full bool
+	// Who asks may remove files. After this many it goes away, if it is not 0.
+	removes bool
+	breaks  int
+	// The names that there were after each one that was removed, and everything that ever was.
+	left [][]string
+	ever map[string][]byte
 	// What was asked that no one should ask.
 	wrong []string
 	did   map[string]int
@@ -48,7 +55,7 @@ type bucket struct {
 const access, secret = "AKTEST", "secret/of+tests"
 
 func newBucket(t *testing.T) *bucket {
-	b := &bucket{files: map[string][]byte{}, did: map[string]int{}}
+	b := &bucket{files: map[string][]byte{}, did: map[string]int{}, ever: map[string][]byte{}}
 	s := httptest.NewUnstartedServer(b)
 	s.Config.ErrorLog = log.New(io.Discard, "", 0)
 	s.Start()
@@ -192,10 +199,22 @@ func (b *bucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if old, ok := b.files[key]; ok && !bytes.Equal(old, body) {
 			b.wrong = append(b.wrong, key+" was written again with something else")
 		}
-		b.files[key] = body
+		b.files[key], b.ever[key] = body, body
 		if harm == "lose" {
 			drop(w, "")
 		}
+	case r.Method == "DELETE" && b.removes:
+		delete(b.files, key)
+		b.left = append(b.left, slices.Collect(maps.Keys(b.files)))
+		if b.breaks > 0 {
+			b.breaks--
+			b.down = b.breaks == 0
+		}
+		if harm == "lose" {
+			drop(w, "")
+			return
+		}
+		w.WriteHeader(204)
 	case r.Method == "GET" && key == "":
 		b.list(w, r.URL.Query(), harm)
 	case r.Method == "GET":

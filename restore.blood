@@ -59,9 +59,9 @@ pub fn source_of(target: minidb.bucket.Bucket, key: str, until: str) -> Source n
 }
 
 /// The pieces of the log in a history.
-fn Source.pieces(s: Source, history: str) -> Vec<minidb.backup.Piece> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+pub fn Source.pieces(s: Source, history: str) -> Vec<minidb.backup.Piece> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let out: Vec<minidb.backup.Piece> = []
-    for f in s.place.list("$history/log", "")? { if minidb.backup.piece_of(f.name) is .Some(p) { out.push(p.clone()) } }
+    for f in s.place.list("$history/log", "")? { if minidb.backup.piece_of(f.name) is .Some(p) { if p.name() == f.name { out.push(p.clone()) } } }
     out
 }
 
@@ -83,7 +83,7 @@ fn Source.piece(s: Source, history: str, p: minidb.backup.Piece) -> std.bytes.By
 fn text_of(s: minidb.seal.Spot) -> str { "${s.lsn} ${minidb.seal.hex(s.mark)}" }
 
 /// The pieces that lead to where a full backup is whole, from the first entry that it needs.
-fn before(pieces: Vec<minidb.backup.Piece>, full: minidb.backup.Full) -> Vec<minidb.backup.Piece> fails { minidb.vault.Error } {
+pub fn before(pieces: Vec<minidb.backup.Piece>, full: minidb.backup.Full) -> Vec<minidb.backup.Piece> fails { minidb.vault.Error } {
     let ends: Map<str, u64> = Map.new()
     for i in 0..pieces.len() { ends.insert(text_of(pieces[i].end), i) }
     let out: Vec<minidb.backup.Piece> = []
@@ -123,7 +123,7 @@ fn after(pieces: Vec<minidb.backup.Piece>, from: minidb.seal.Spot) -> (Vec<minid
 }
 
 /// The time of the last entry in a piece.
-fn Source.last_time(s: Source, history: str, p: minidb.backup.Piece) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+pub fn Source.last_time(s: Source, history: str, p: minidb.backup.Piece) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
     let bytes = s.piece(history, p)?
     let at: u64 = 0
     let time: u64 = 0
@@ -192,6 +192,15 @@ fn Source.has_newer(s: Source, history: str) -> bool needs { std.sys.Fs, http.Cl
     false
 }
 
+/// Part `i` of a data file in a full backup, as its name and its place say that it is.
+fn Source.part(s: Source, history: str, full: minidb.backup.Full, d: minidb.backup.Table, i: u64) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    let name = "${minidb.backup.data_folder(history, full.from, minidb.backup.maker_of(full.name).format)}/${minidb.backup.part_name(d.name, i, d.parts[i])}"
+    let part = minidb.backup.fetch(s.place, s.key, name, minidb.backup.PART)?
+    let size = d.pages * minidb.page.SIZE
+    if part.len() != std.num.min(minidb.backup.PART, size - std.num.min(i * minidb.backup.PART, size)) || minidb.seal.hex(s.key.sum(part.view_of())) != d.parts[i] { fail .Damaged("$name does not have what its name says") }
+    part
+}
+
 /// Brings the data files of a full backup, except the parts that are there already.
 fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError } {
     let total: u64 = 0
@@ -205,13 +214,11 @@ fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str
         for i in 0..d.parts.len() {
             let at = i * minidb.backup.PART
             let len = std.num.min(minidb.backup.PART, size - std.num.min(at, size))
-            let name = "${minidb.backup.data_folder(history, full.from, minidb.backup.maker_of(full.name).format)}/${minidb.backup.part_name(d.name, i, d.parts[i])}"
             let here = std.bytes.Bytes.with_capacity(len)
             let _ = std.sys.Fs.read_at(file, at, len, mut here)?
             done += len
             if here.len() == len && minidb.seal.hex(s.key.sum(here.view_of())) == d.parts[i] { continue }
-            let part = minidb.backup.fetch(s.place, s.key, name, minidb.backup.PART)?
-            if part.len() != len || minidb.seal.hex(s.key.sum(part.view_of())) != d.parts[i] { fail minidb.vault.Error.Damaged("$name does not have what its name says") }
+            let part = s.part(history, full, d, i)?
             let _ = std.sys.Fs.write_at(file, at, part.view_of())?
             if clock() > said + QUIET { said = clock(); std.sys.Stdio.eprintln("${done / 1_048_576} of ${total / 1_048_576} MB") }
         }
@@ -221,8 +228,22 @@ fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str
     sync_folder(to)?
 }
 
-/// Makes the databases follow the log of a backup, until the moment asked or the end.
-fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, full: minidb.backup.Full) -> Progress
+/// How far this history surely went once, by what was written there after that: full backups and marks
+/// of `--verify`. Who took the last pieces of the log away would have to take those too.
+fn Source.went_to(s: Source, history: str, from: u64) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    let out = from
+    for name in minidb.backup.fulls(s.place, history)? {
+        if minidb.backup.to_of(name) <= from { continue }
+        let full = minidb.backup.get_full(s.place, s.key, history, name) catch { minidb.vault.Error.Damaged(_) | minidb.vault.Error.Other(_) => continue, e => fail e }
+        out = std.num.max(out, full.to.lsn)
+    }
+    for c in minidb.backup.checks(s.place, s.key, history, 1)? { out = std.num.max(out, c.until) }
+    out
+}
+
+/// Makes the databases follow the log of a backup, until the moment asked or the end, and compares
+/// them with the goal on the way.
+fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, full: minidb.backup.Full, mut goal: Goal) -> Progress
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
     let all = s.pieces(history)?
     let way = before(all, full)?
@@ -232,6 +253,9 @@ fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, fu
     let now = Progress { lsn: dbs.log.last(), time: dbs.log.time_of(dbs.log.last())?, said: clock() }
     dbs.log.confirm_to(now.lsn)
     dbs.follow(mut reader)?
+    let stops = goal.stops()
+    // A file that did not change since then is the same in both.
+    for lsn in stops { if lsn <= now.lsn { goal.compare(dbs, s.key, lsn)? } }
     let until = s.until
     for p in way {
         if p.end.lsn <= now.lsn { continue }
@@ -242,6 +266,7 @@ fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, fu
         let at: u64 = 0
         let start: u64 = 0
         let is_end = false
+        let was = now.lsn
         while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
             // The first commit after the moment ends it, even if the clock went back later.
             if r.time > until { is_end = true; break }
@@ -250,6 +275,12 @@ fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, fu
         }
         if at > start {
             dbs.log.flush(dbs.log.take(bytes.view_range(start, at))?)?
+            for lsn in stops {
+                if lsn <= was || lsn > now.lsn { continue }
+                dbs.log.confirm_to(lsn)
+                dbs.follow(mut reader)?
+                goal.compare(dbs, s.key, lsn)?
+            }
             dbs.log.confirm_to(now.lsn)
             dbs.follow(mut reader)?
             if !dbs.left_out().is_empty() { fail minidb.store.Error.Corrupt("database ${std.text.join(dbs.left_out(), ", ")} cannot be restored") }
@@ -258,6 +289,10 @@ fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, fu
         if clock() > now.said + QUIET { now.said = clock(); std.sys.Stdio.eprintln("until ${minidb.status.moment(now.time)}") }
     }
     if hole > 0 && !now.reaches(full, until) { fail minidb.vault.Error.Damaged("entries from $hole on are missing in $history, and there are later ones. ${s.how_far(full, now)}") }
+    if !now.reaches(full, until) {
+        let went = s.went_to(history, now.lsn)?
+        if went > now.lsn { fail minidb.vault.Error.Damaged("the log in $history ends at entry ${now.lsn}, and it had the ones until $went. ${s.how_far(full, now)}") }
+    }
     now
 }
 
@@ -345,7 +380,8 @@ fn Source.bring(s: Source, folder: str, asked: str, history: str, full: minidb.b
     let now = {
         let dbs = minidb.databases.open(data, MEMORY, .Follows)?
         defer dbs.close()
-        let got = s.bring_log(dbs, history, full)?
+        let goal = Goal { full: minidb.backup.Full { name: "", from: 0, to: full.to, at: 0, made: 0, databases: [] }, same: 0 }
+        let got = s.bring_log(dbs, history, full, mut goal)?
         dbs.end_alone()?
         got
     }

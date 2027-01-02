@@ -150,6 +150,14 @@ export MINIDB_BACKUP_KEY=...                                    # or --key-file 
 
 The new folder has to be empty. If the restore stops, give the same command again and it goes on; no server opens the folder before it ends. When part of a backup is damaged or missing it says so, and until when it can go. What comes back is a server alone, without backups until you turn them on.
 
+**A backup that was never restored is only a hope.** This restores it in an empty folder, compares one full copy with the next one byte by byte, and leaves the folder empty. It ends with an error if anything is wrong, so a scheduler can run it each week, on another machine if possible:
+
+```sh
+./minidb empty-folder --verify /mnt/disk/minidb
+```
+
+What is older than 35 days is removed by the server, and never the last backup that was verified, nor the log after it. So **without `--verify` nothing is ever removed**, and after 35 days an alert says so.
+
 What the files are, the choices made, and how far it is, are in [BACKUP.md](BACKUP.md).
 
 ## Two machines
@@ -252,7 +260,8 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `status.blood`: what the server decided and what is wrong now, as the tables `sys_events` and `sys_alerts`
 - `backup.blood`, `seal.blood`, `vault.blood`: what goes to the backups and when, how it is encrypted, and the places that keep it
 - `bucket.blood`: the requests to S3 and R2, and their signature
-- `restore.blood`: brings a backup back into an empty folder
+- `restore.blood`, `verify.blood`: brings a backup back into an empty folder, and tries whether it could
+- `remove.blood`: which backups are not needed any more
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `folder.blood`: which version the folder is of, and refusing one that this program does not read
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other

@@ -88,6 +88,22 @@ pub fn Place.get(p: Place, name: str) -> Option<std.bytes.Bytes> needs { std.sys
     match p { .Folder(root) => get_in(root, name)?, .Bucket(b) => b.get(name)? }
 }
 
+/// Removes a file. One that is not there is removed already. False when who asks may not do it.
+pub fn Place.remove(p: Place, name: str) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    match p {
+        .Folder(root) => {
+            try { if std.sys.Fs.exists("$root/$name")? { std.sys.Fs.remove("$root/$name")? } } catch { e => if e.kind is .Denied || e.kind is .NotPermitted { return false } else { fail away(e) } }
+            true
+        }
+        .Bucket(b) => b.remove(name)?
+    }
+}
+
+/// Removes a folder if nothing is in it. A bucket has no folders.
+pub fn Place.remove_folder(p: Place, name: str) needs { std.sys.Fs } {
+    if p is .Folder(root) { std.sys.Fs.remove_os(std.path.OsPath.from_str("$root/$name")) catch { _ => {} } }
+}
+
 /// The files in a folder of the place, in the order of their names, from the ones that begin with
 /// `from` on.
 pub fn Place.list(p: Place, folder: str, from: str) -> Vec<File> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error } {
