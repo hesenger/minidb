@@ -22,6 +22,8 @@ const CHUNK: u64 = 65_536
 const LITTLE: u64 = 262_144
 /// What something that can grow takes first.
 const FIRST: u64 = 4096
+/// What a statement gives back goes to the system when it ends, if it is this much.
+const TRIMMED: u64 = 1_048_576
 /// Less than this is not worth a note.
 const NOTED: u64 = 1_048_576
 /// One connection may have one part in this many of what is for the statements.
@@ -96,6 +98,8 @@ struct Own {
     parts: Vec<std.sync.Atomic<u64>>
     /// What was taken for both from what is for all, and the most that it may be.
     held: std.sync.Atomic<u64>
+    /// The most of it since the last statement ended.
+    peak: std.sync.Atomic<u64>
     part: std.sync.Atomic<u64>
     /// The last time that something did not fit: whether it was for the part of a connection, and not
     /// for what all of them have, and whether it was the transaction.
@@ -118,7 +122,7 @@ pub linear struct Account {
 pub fn Memory.account(m: Memory, path: str) -> Account {
     let parts: Vec<std.sync.Atomic<u64>> = []
     for _ in 0..8u64 { parts.push(std.sync.Atomic.new(0u64)) }
-    Account { total: m.total.share(), own: Shared.new(Own { work: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), parts: move parts, held: std.sync.Atomic.new(0u64), part: std.sync.Atomic.new(Shared.with(m.total) { t => t.part }), alone: std.sync.Atomic.new(false), too_much: std.sync.Atomic.new(false), files: std.sync.Atomic.new(0u64) }), files: no_files(), path: path.clone() }
+    Account { total: m.total.share(), own: Shared.new(Own { work: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), parts: move parts, held: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), part: std.sync.Atomic.new(Shared.with(m.total) { t => t.part }), alone: std.sync.Atomic.new(false), too_much: std.sync.Atomic.new(false), files: std.sync.Atomic.new(0u64) }), files: no_files(), path: path.clone() }
 }
 
 /// Another handle of the same account.
@@ -223,6 +227,7 @@ fn Account.hold(a: Account, o: Own, all: u64, most: Most) -> bool {
         let pages = t.paged.load(.Relaxed)
         if before + more + (if pages > t.pages { pages - t.pages } else { 0 }) > t.work && most != .Always { let _ = t.used.fetch_sub(more, .Relaxed); o.alone.store(false, .Relaxed); return false }
         o.held.store(held + more, .Relaxed)
+        if held + more > o.peak.load(.Relaxed) { o.peak.store(held + more, .Relaxed) }
         if before + more > t.most.load(.Relaxed) { t.most.store(before + more, .Relaxed) }
         true
     }
@@ -283,6 +288,9 @@ pub fn Account.finish(a: Account) needs { std.sys.Fs } {
     Shared.with(a.own) { o =>
         o.work.store(0, .Relaxed)
         a.lower(o)
+        // What this thread freed stays with it, unless it is asked to give it back.
+        let held = o.held.load(.Relaxed)
+        if o.peak.swap(held, .Relaxed) >= held + TRIMMED { let _ = std.mem.trim_heap() }
     }
 }
 
