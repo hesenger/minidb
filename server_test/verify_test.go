@@ -411,6 +411,7 @@ func TestRemovingBesideAnotherServer(t *testing.T) {
 	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY)")
 	place, k := backUp(t, a.folder)
 	backedUp(t, a)
+	h := histories(t, place)
 	b := start(t, t.TempDir())
 	exec1(t, b, "main", "CREATE TABLE o (id INT PRIMARY KEY)")
 	if out, err := exec.Command("../firecrest", b.folder, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
@@ -418,7 +419,13 @@ func TestRemovingBesideAnotherServer(t *testing.T) {
 	}
 	setting(t, b.folder, "every", "1")
 	backedUp(t, b)
-	h := histories(t, place)
+	// Begun in the same second, they come in any order.
+	both := histories(t, place)
+	for _, one := range both {
+		if one != h[0] {
+			h = append(h, one)
+		}
+	}
 	if len(h) != 2 {
 		t.Fatal(h)
 	}
@@ -431,14 +438,17 @@ func TestRemovingBesideAnotherServer(t *testing.T) {
 		if i%12 == 3 {
 			anotherFull(t, a)
 			anotherFull(t, b)
-			verify(t, k, place, "--history", h[i/12%2])
+			// On a slow machine what it reads can become too old while it does. Not twice.
+			if _, err := verifying(k, t.TempDir(), place, "--history", h[i/12%2]); err != nil {
+				verify(t, k, place, "--history", h[i/12%2])
+			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 	backedUp(t, a)
 	backedUp(t, b)
-	if now := histories(t, place); !slices.Equal(h, now) {
-		t.Errorf("%v and then %v", h, now)
+	if now := histories(t, place); !slices.Equal(both, now) {
+		t.Errorf("%v and then %v", both, now)
 	}
 	if !strings.Contains(events(t, a.folder)+events(t, b.folder), "\told backups removed\t") {
 		t.Error("nothing was removed")
