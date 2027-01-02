@@ -154,9 +154,9 @@ fn part(x: firecrest.indexes.Index, conds: Vec<firecrest.sql.Expr>, wanted: Want
         let r = under(p.view_of())
         if !limits.is_empty() {
             let descending = x.columns[equal].1
-            // A limit leaves the nulls out.
-            let nulls = under(with(p.view_of(), .Null, descending).view_of())
-            if descending { r.high = move nulls.low } else { r.low = move nulls.high }
+            // A limit leaves the nulls out. In a key cut before this column they cannot be told from the others.
+            let nulls = with(p.view_of(), .Null, descending)
+            if !firecrest.entries.is_cut(nulls.view_of()) { if descending { r.high = under(nulls.view_of()).low } else { r.low = under(nulls.view_of()).high } }
             for f in limits { r.limit(p.view_of(), f, descending) }
         }
         if !r.high.is_empty() && !(std.bytes.cmp(r.low.view_of(), r.high.view_of()) is .Less) { continue }
