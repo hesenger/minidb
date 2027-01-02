@@ -100,7 +100,7 @@ test "windows over more rows than the memory for sorting" {
         run(mut db, "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)")?
         run(mut db, "INSERT INTO t VALUES ${std.text.join(["($i, ${i % 7}, ${i * 13 % 2000})" for i in 0..2000], ", ")}")?
         let text = "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v) AS n, SUM(v) OVER (PARTITION BY g) AS s, RANK() OVER (ORDER BY v) AS r, COUNT(*) OVER () FROM t ORDER BY id"
-        assert firecrest.tests.all(db, text, [], 1 << 20)? == all(db, text)
+        assert firecrest.tests.all(db, text, [], 4096)? == all(db, text)
         assert all(db, "SELECT SUM(n), SUM(r), MIN(s) FROM ($text OFFSET 0 ROWS) q") == all(db, "SELECT (SELECT SUM(c * (c + 1) / 2) FROM (SELECT COUNT(*) AS c FROM t GROUP BY g) x), 2000 * 2001 / 2, (SELECT MIN(s) FROM (SELECT SUM(v) AS s FROM t GROUP BY g) y)")
     }
 }

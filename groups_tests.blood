@@ -46,3 +46,17 @@ test "different rows that do not fit in memory" {
         assert all(db, "SELECT COUNT(*) FROM (SELECT DISTINCT item FROM sale ORDER BY item OFFSET 1000 ROWS) q", [], SCANT)? == all(db, "SELECT COUNT(DISTINCT item) - 999 FROM sale")?
     }
 }
+
+test "windows over parts that do not fit in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE sale (id INT PRIMARY KEY, item INT, qty INT, note VARCHAR(20))")?
+        fill_with(mut db, "sale", 3000) { i => "$i, ${if i % 7 == 0 { "NULL" } else { "${i % 3}" }}, ${i * 7 % 130}, ${if i % 4 == 0 { "NULL" } else { "'note $i'" }}" }?
+        for w in [
+            "SUM(qty) OVER (PARTITION BY item), COUNT(note) OVER (PARTITION BY item ORDER BY qty)", "LAG(note) OVER (PARTITION BY item ORDER BY id), LEAD(note, 700, 'none') OVER (PARTITION BY item ORDER BY id)",
+            "LAG(id, qty) OVER (ORDER BY id), FIRST_VALUE(note) OVER (ORDER BY id), LAST_VALUE(id) OVER (ORDER BY qty)", "LAST_VALUE(note) OVER (PARTITION BY item ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), RANK() OVER (PARTITION BY item ORDER BY qty)",
+            "MAX(id) OVER (PARTITION BY qty), LEAD(id) OVER (PARTITION BY item ORDER BY qty, id), ROW_NUMBER() OVER (ORDER BY qty, id), SUM(id) OVER (ORDER BY qty, id ROWS UNBOUNDED PRECEDING)",
+        ] { assert same_with_little(db, "SELECT id, $w FROM sale", 3000) == "" }
+    }
+}

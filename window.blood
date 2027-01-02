@@ -216,9 +216,23 @@ pub linear struct Windows {
     sorter: firecrest.sort.Sorter
     /// Rows that are ready, and the next one of them.
     ready: Vec<Vec<firecrest.row.Value>>
-    at: u64
-    /// What was taken for them.
+    next: u64
+    /// What they take, and what was taken for them.
+    size: u64
     held: u64
+    /// When they do not fit: the rows that waited for what comes after them, where each begins, and for the ones that are equal in
+    /// the order, how many they are and the totals up to the last of them.
+    rows: firecrest.memory.Pile
+    places: firecrest.memory.Pile
+    equals: firecrest.memory.Pile
+    /// The next row to answer, how many were, and how many more have the totals in `up_to`.
+    at: firecrest.memory.Reader
+    answered: u64
+    equal: firecrest.memory.Reader
+    more: u64
+    up_to: Vec<firecrest.row.Value>
+    /// Where each `LAG` and `LEAD` reads the places and the rows.
+    others: Vec<(firecrest.memory.Reader, firecrest.memory.Reader)>
     /// The row after them, which was read already.
     after: Option<Vec<firecrest.row.Value>>
     part: Vec<u8>
@@ -262,7 +276,7 @@ pub fn start(path: str, p: firecrest.plan.Plan, memory: firecrest.memory.Account
     let all: Vec<u64> = [i for i in 0..columns.len()]
     Windows {
         row: move row, windows: move windows, columns: columns.clone(), given: given.len(), picked: move picked, groups: move groups, now: 0, complete: false, path: path.clone(), memory: memory.share(),
-        sorter: firecrest.sort.new(path, columns, all, order, std.u64.MAX, memory.share()), ready: [], at: 0, held: 0, after: .None, part: [], place: [], seen: 0, rank: 0, dense: 0, so_far: []
+        sorter: firecrest.sort.new(path, columns, all, order, std.u64.MAX, memory.share()), ready: [], next: 0, size: 0, held: 0, rows: firecrest.memory.pile(), places: firecrest.memory.pile(), equals: firecrest.memory.pile(), at: firecrest.memory.reader(), answered: 0, equal: firecrest.memory.reader(), more: 0, up_to: [], others: [], after: .None, part: [], place: [], seen: 0, rank: 0, dense: 0, so_far: []
     }
 }
 
@@ -290,8 +304,11 @@ fn sorted_by(w: firecrest.sql.Expr) -> Vec<(u64, bool)> {
 }
 
 pub fn Windows.close(move w: Windows) needs { std.sys.Fs } {
-    let Windows { sorter, memory, held, .. } = move w
+    let Windows { sorter, memory, held, rows, places, equals, .. } = move w
     memory.give(held)
+    rows.free(memory)
+    places.free(memory)
+    equals.free(memory)
     sorter.close()
     memory.close()
 }
@@ -329,19 +346,29 @@ fn key_of(values: Vec<firecrest.row.Value>, columns: Vec<u64>) -> Vec<u8> {
 }
 
 fn Windows.step(mut w: Windows) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if w.at == w.ready.len() { w.gather()? }
-    if w.at == w.ready.len() { return false }
-    for i in 0..w.ready[w.at].len() { w.row.set(i, std.mem.replace(mut w.ready[w.at][i], .Null)) }
-    w.at += 1
-    true
+    if w.next < w.ready.len() {
+        w.next += 1
+        w.stand_on(std.mem.replace(mut w.ready[w.next - 1], []))
+        return true
+    }
+    if w.answered < w.rows.count { w.answer()?; return true }
+    w.gather()?
 }
 
-/// Reads rows until all the values of some of them are known.
-fn Windows.gather(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+fn Windows.stand_on(mut w: Windows, move values: Vec<firecrest.row.Value>) { for i in 0..values.len() { w.row.set(i, std.mem.replace(mut values[i], .Null)) } }
+
+/// Reads rows until all the values of some of them are known, and stands on the first. Answers `false`
+/// when there are no more.
+fn Windows.gather(mut w: Windows) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     w.ready = []
-    w.at = 0
-    w.memory.give(w.held)
-    w.held = 0
+    w.next = 0
+    w.size = 0
+    if w.rows.count > 0 {
+        w.rows.free(w.memory)
+        w.places.free(w.memory)
+        w.equals.free(w.memory)
+        w.answered = 0
+    }
     let mine = w.groups[w.now].clone()
     let (parts, order) = by_of(w.windows[mine[0]])
     // A total goes up to the equals of a row, so the row waits for them, or for the whole part.
@@ -352,7 +379,7 @@ fn Windows.gather(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, 
         if of is .Lag | .Lead || of == (.Last { whole: true }) { long = true }
     }
     // Where the equals of the last row begin.
-    let equals: u64 = 0
+    let first: u64 = 0
     while true {
         let next = std.mem.replace(mut w.after, .None)
         if next is .None { next = w.sorter.next()? }
@@ -361,10 +388,10 @@ fn Windows.gather(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, 
         let place = key_of(values, order)
         let fresh = w.seen == 0 || part != w.part
         let other = fresh || place != w.place
-        if other && !w.ready.is_empty() {
+        if other && w.ready.len() + w.rows.count > 0 {
             if fresh || !long { w.after = .Some(move values); break }
-            w.reach_equals(mine, equals)
-            equals = w.ready.len()
+            w.reach_equals(mine, first)?
+            first = w.ready.len() + w.rows.count
         }
         if fresh {
             w.seen = 0
@@ -393,40 +420,126 @@ fn Windows.gather(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, 
                 .Lag | .Lead => {}
             }
         }
-        if waits || long { w.memory.add(mut w.held, firecrest.memory.of_values(values))? }
-        w.ready.push(move values)
-        if !waits && !long { return }
+        if !waits && !long { w.stand_on(move values); return true }
+        w.size += firecrest.memory.of_values(values)
+        if w.rows.count == 0 {
+            if w.memory.fit(mut w.held, w.size, w.memory.room()) { w.ready.push(move values); continue }
+            w.leave(first)?
+        }
+        w.push(values)?
     }
-    w.reach_equals(mine, equals)
-    if long { w.reach_part(mine)? }
+    w.reach_equals(mine, first)?
+    if w.rows.count == 0 {
+        if long { w.reach_part(mine)? }
+        return if w.ready.is_empty() { false } else { w.step()? }
+    }
+    w.at = firecrest.memory.reader()
+    w.equal = firecrest.memory.reader()
+    w.more = 0
+    w.others = [(firecrest.memory.reader(), firecrest.memory.reader()) for _ in w.windows]
+    w.answer()?
+    true
+}
+
+fn bytes_of(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(n)
+    out
+}
+
+fn Windows.push(mut w: Windows, values: Vec<firecrest.row.Value>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    w.places.push(bytes_of(w.rows.length()).view_of(), w.memory)?
+    w.rows.push(firecrest.row.encode(values).view_of(), w.memory)?
+}
+
+/// The part does not fit, and its rows leave the memory. The ones before `first` have the totals of their
+/// equals already.
+fn Windows.leave(mut w: Windows, first: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    for values in std.mem.replace(mut w.ready, []) { w.push(values)? }
+    if first > 0 { w.equals.push(bytes_of(first).view_of(), w.memory)? }
+    w.memory.give(w.held)
+    w.held = 0
 }
 
 /// Gives the rows from `first` on, which are equal in the order, what goes up to the last of them.
-fn Windows.reach_equals(mut w: Windows, mine: Vec<u64>, first: u64) {
-    for i in mine {
-        let .Window { of, rows: false, .. } = w.windows[i].what else { continue }
-        if !(of is .Total(_) | .Last(_)) { continue }
-        for r in first..w.ready.len() { w.ready[r][w.given + i] = w.so_far[i].clone() }
+fn Windows.reach_equals(mut w: Windows, mine: Vec<u64>, first: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if w.rows.count > 0 {
+        let out = bytes_of(w.rows.count - first)
+        out.push_bytes(firecrest.row.encode(w.so_far).view_of())
+        w.equals.push(out.view_of(), w.memory)?
+        return
     }
+    for i in mine { if w.goes_to_equals(i) { for r in first..w.ready.len() { w.ready[r][w.given + i] = w.so_far[i].clone() } } }
 }
+
+fn Windows.goes_to_equals(w: Windows, i: u64) -> bool { w.windows[i].what is .Window { of: .Total(_) | .Last(_), rows: false, .. } }
 
 /// Gives each row of a part what is in others of it.
 fn Windows.reach_part(mut w: Windows, mine: Vec<u64>) fails { firecrest.store.Error } {
-    let count = w.ready.len().to_i64()
     for i in mine {
         let .Window { of, .. } = w.windows[i].what else { continue }
         if of == (.Last { whole: true }) { for r in 0..w.ready.len() { w.ready[r][w.given + i] = w.so_far[i].clone() } }
         if !(of is .Lag | .Lead) { continue }
-        let given: Vec<u64> = []
-        for a in w.windows[i].args { if a.what is .Column(c) { given.push(c) } }
-        let (parts, order) = by_of(w.windows[i])
-        let has_other = given.len() - parts.len() - order.len() == 3
+        let given = w.given_to(i)
         for r in 0..w.ready.len() {
-            let .Int(far) = w.ready[r][given[1]] else { fail .Sql("how many rows LAG and LEAD go cannot be NULL") }
-            if far < 0 { fail .Sql("how many rows LAG and LEAD go cannot be negative") }
-            let there = far < count && (if of is .Lag { r.to_i64() - far >= 0 } else { r.to_i64() + far < count })
-            let value: firecrest.row.Value = if there { w.ready[(if of is .Lag { r.to_i64() - far } else { r.to_i64() + far }).to_u64()][given[0]].clone() } else if has_other { w.ready[r][given[2]].clone() } else { .Null }
+            let value: firecrest.row.Value = if far_row(w.ready[r], given, of is .Lag, r, w.ready.len())? is .Some(other) { w.ready[other][given[0]].clone() } else if given.len() == 3 { w.ready[r][given[2]].clone() } else { .Null }
             w.ready[r][w.given + i] = value
         }
     }
+}
+
+/// The columns of what `LAG` and `LEAD` are given: a value, how far, and what there is without one.
+fn Windows.given_to(w: Windows, i: u64) -> Vec<u64> {
+    let given: Vec<u64> = []
+    for a in w.windows[i].args { if a.what is .Column(c) { given.push(c) } }
+    let (parts, order) = by_of(w.windows[i])
+    given.slice(0, given.len() - parts.len() - order.len())
+}
+
+/// The row of a part that is as far from this one as it says, if there is one.
+fn far_row(values: Vec<firecrest.row.Value>, given: Vec<u64>, before: bool, here: u64, count: u64) -> Option<u64> fails { firecrest.store.Error } {
+    let .Int(far) = values[given[1]] else { fail .Sql("how many rows LAG and LEAD go cannot be NULL") }
+    if far < 0 { fail .Sql("how many rows LAG and LEAD go cannot be negative") }
+    let n = far.to_u64()
+    if before { if n <= here { .Some(here - n) } else { .None } } else if n < count - here { .Some(here + n) } else { .None }
+}
+
+fn Windows.decode(w: Windows, bytes: [u8], first: u64, needed: Vec<bool>) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
+    firecrest.row.decode(bytes, w.columns.slice(first, w.columns.len()), needed) catch { _ => fail firecrest.store.Error.Corrupt("a temporary file of a window") }
+}
+
+/// Stands on the next row that waited, now with what comes from others.
+fn Windows.answer(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let _ = w.at.move_on(w.rows, w.memory)?
+    let values = w.decode(w.at.row(w.rows), 0, Vec.filled(w.columns.len(), true))?
+    if w.more == 0 {
+        let _ = w.equal.move_on(w.equals, w.memory)?
+        let row = w.equal.row(w.equals)
+        w.more = std.bytes.load_u64_le(row, 0)
+        w.up_to = if row.len == 8 { [] } else { w.decode(row[8..], w.given, Vec.filled(w.windows.len(), true))? }
+    }
+    w.more -= 1
+    for i in w.groups[w.now].clone() {
+        let .Window { of, .. } = w.windows[i].what else { continue }
+        if of == (.Last { whole: true }) { values[w.given + i] = w.so_far[i].clone() } else if w.goes_to_equals(i) && !w.up_to.is_empty() { values[w.given + i] = w.up_to[i].clone() }
+        if !(of is .Lag | .Lead) { continue }
+        let given = w.given_to(i)
+        let value: firecrest.row.Value = if given.len() == 3 { values[given[2]].clone() } else { .Null }
+        if far_row(values, given, of is .Lag, w.answered, w.rows.count)? is .Some(other) { value = w.read_at(i, other, given[0])? }
+        values[w.given + i] = move value
+    }
+    w.answered += 1
+    w.stand_on(move values)
+}
+
+/// A value of any row that waits. Each window reads on from where it was.
+fn Windows.read_at(mut w: Windows, i: u64, row: u64, column: u64) -> firecrest.row.Value needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    // Each place is as long as any other: 8 bytes, after their length.
+    w.others[i].0.go_to(row * 12)
+    let _ = w.others[i].0.move_on(w.places, w.memory)?
+    w.others[i].1.go_to(std.bytes.load_u64_le(w.others[i].0.row(w.places), 0))
+    let _ = w.others[i].1.move_on(w.rows, w.memory)?
+    let needed: Vec<bool> = Vec.filled(w.columns.len(), false)
+    needed[column] = true
+    w.decode(w.others[i].1.row(w.rows), 0, needed)?[column].clone()
 }
