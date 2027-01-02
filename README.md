@@ -151,7 +151,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - All of a batch is read before any of it runs, and an error ends the batch. SQL Server goes on after some
 - The isolation is `READ COMMITTED`, where reads wait for no one. `READ UNCOMMITTED` is accepted and is the same. The others are refused
 - `LOCK_TIMEOUT` is -1 until it is set: who waits for a lock waits until the command times out
-- A `DATETIME` has whole seconds: the fraction of a parameter is cut. One before 1753 cannot be answered
+- A `DATETIME` has whole seconds: the fraction of a parameter is cut. A moment before 1753 does not fit it, as in SQL Server: error 242. `DATE` and `DATETIME2` go from the year 1 to 9999, and `SMALLDATETIME` from 1900 to June of 2079
 - Numbers have up to 18 digits
 
 **What is refused**, with an error that says so: triggers, functions that fill a table, tables `##a` for every connection, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.

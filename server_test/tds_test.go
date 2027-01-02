@@ -477,7 +477,7 @@ func TestTDSErrors(t *testing.T) {
 		"SELECT 1 / 0":                             8134,
 		"BEGIN TRAN; CREATE TABLE z (id INT)":      50000,
 		"SELECT CAST('x' AS INT) FROM t":           50000,
-		"SELECT CAST('1700-01-01' AS DATETIME)":    50000,
+		"SELECT CAST('1700-01-01' AS DATETIME)":    242,
 		"SELECT id FROM t WHERE m = 'a' AND m = 1": 50000,
 	} {
 		_, err := tryAsk(db, q)

@@ -8,6 +8,9 @@ pub const DAY: i64 = 86_400
 const FIRST: i64 = -719_162
 const LAST: i64 = 2_932_896
 
+/// 1753-01-01, the first day of a `DATETIME`.
+pub const FIRST_DATETIME: i64 = -79_257
+
 /// Rounds towards the past, also before 1970.
 pub fn floor(n: i64, by: i64) -> i64 { if n % by < 0 { n / by - 1 } else { n / by } }
 

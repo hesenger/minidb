@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
 )
@@ -282,4 +283,40 @@ func TestDropWhileClientsWork(t *testing.T) {
 	s = start(t, s.folder, "--tds", "0")
 	tdsIs(t, ask(t, s.tdsDB(t, ""), "SELECT COUNT(*), SUM(LEN(name)) FROM kept"), want)
 	sound(t, s, "x")
+}
+
+// What goes into a column of dates can always be read, whatever way it came.
+func TestFirstAndLastDates(t *testing.T) {
+	_, db := freshTDS(t)
+	first, last := time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	tdsDo(t, db, "CREATE TABLE day (id INT PRIMARY KEY, a DATE, b DATETIME2(7), c DATETIME, d SMALLDATETIME)")
+	tdsDo(t, db, "INSERT INTO day (id, a, b) VALUES (1, '0001-01-01', '0001-01-01'), (2, '9999-12-31', '9999-12-31 23:59:59')")
+	tdsDo(t, db, "INSERT INTO day VALUES (3, @p1, @p1, '1753-01-01', '1900-01-01'), (4, @p2, @p2, @p2, '2079-06-06 23:59')", first, last)
+	tdsDo(t, db, "DECLARE @v DATETIME2(7) = '0001-01-01T00:00:00'; INSERT INTO day (id, a, b) SELECT 5, @v, @v; UPDATE day SET b = DATEADD(DAY, 1, b) WHERE id = 5")
+	for _, c := range []struct{ q, want string }{
+		{"SELECT MIN(a), MAX(a), MIN(b), MAX(b) FROM day", "0001-01-01 00:00:00|9999-12-31 00:00:00|0001-01-01 00:00:00|9999-12-31 23:59:59"},
+		{"SELECT MIN(c), MAX(c), MIN(d), MAX(d) FROM day", "1753-01-01 00:00:00|9999-12-31 23:59:59|1900-01-01 00:00:00|2079-06-06 23:59:00"},
+		{"SELECT b, DATEADD(HOUR, 1, b), COALESCE(b, a), CASE WHEN id = 5 THEN b END FROM day WHERE id = 5", "0001-01-02 00:00:00|0001-01-02 01:00:00|0001-01-02 00:00:00|0001-01-02 00:00:00"},
+		{"SELECT COUNT(*) FROM day WHERE c > '0001-01-01'", "2"},
+	} {
+		tdsIs(t, ask(t, db, c.q), c.want)
+	}
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM day WHERE c > @p1", first), "2")
+	tdsDo(t, db, "CREATE TABLE late (id INT PRIMARY KEY, at DATETIME DEFAULT '2026-01-01')")
+	tdsDo(t, db, "INSERT INTO late (id) VALUES (1)")
+	refused := []string{
+		"INSERT INTO late VALUES (2, '0001-01-01')", "INSERT INTO late SELECT 2, b FROM day WHERE id = 1", "INSERT INTO late SELECT 2, a FROM day WHERE id = 1", "UPDATE late SET at = '1752-12-31 23:59:59'",
+		"UPDATE late SET at = (SELECT b FROM day WHERE id = 1)", "UPDATE late SET at = DATEADD(YEAR, -400, at)", "DECLARE @v DATETIME2(7) = '0001-01-01T00:00:00'; INSERT INTO late VALUES (2, @v)",
+		"MERGE late AS l USING (SELECT id, b FROM day) AS d ON l.id = d.id WHEN MATCHED THEN UPDATE SET at = d.b;", "CREATE TABLE #t (at DATETIME); INSERT INTO #t SELECT b FROM day", "DECLARE @t TABLE (at DATETIME); INSERT INTO @t SELECT b FROM day",
+		"ALTER TABLE day ALTER COLUMN b DATETIME", "ALTER TABLE day ALTER COLUMN a DATETIME", "ALTER TABLE day ADD e DATETIME NOT NULL DEFAULT '0001-01-01'", "CREATE TABLE early (at DATETIME DEFAULT '0001-01-01')",
+		"UPDATE day SET d = '2079-06-07'", "INSERT INTO day (id, d) VALUES (9, '0001-01-01')", "SELECT CAST(b AS DATETIME) FROM day WHERE id = 1",
+	}
+	for _, q := range refused {
+		tdsRefused(t, db, 242, q)
+	}
+	tdsRefused(t, db, 242, "INSERT INTO late VALUES (2, @p1)", first)
+	tdsRefused(t, db, 242, "UPDATE late SET at = @p1", first)
+	tdsIs(t, ask(t, db, "SELECT * FROM late"), "1|2026-01-01 00:00:00")
+	// Without a name of its own, a column takes the type of what it comes from.
+	tdsIs(t, ask(t, db, "SELECT b, DATEADD(DAY, 1, b) AS c INTO #kept FROM day WHERE id = 1; SELECT * FROM #kept"), "0001-01-01 00:00:00|0001-01-02 00:00:00")
 }

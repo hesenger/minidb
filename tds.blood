@@ -27,8 +27,6 @@ const TDS74: u32 = 0x74000004
 /// From 0001-01-01 and from 1900-01-01 to 1970-01-01, in days.
 const YEAR_1: i64 = 719_162
 const YEAR_1900: i64 = 25_567
-/// 1753-01-01, the first day of a `DATETIME`, in days since 1970.
-const FIRST_DATETIME: i64 = -79_258
 
 /// As SQL Server.
 const MAX_PARAMS: u64 = 2100
@@ -822,7 +820,7 @@ fn push_value(mut out: std.bytes.Bytes, v: firecrest.row.Value, kind: firecrest.
         }
         (.DateTime(t), .DateTime) => {
             let days = firecrest.dates.day_of(t)
-            if days < FIRST_DATETIME { fail .Sql("${firecrest.row.show(v)} is before 1753, where the DATETIME of SQL Server begins") }
+            if days < firecrest.dates.FIRST_DATETIME { fail .Numbered { number: 242, code: "22008", msg: "${firecrest.row.show(v)} is before 1753, where DATETIME begins; a CAST to DATETIME2 can be answered" } }
             out.push_byte(8)
             out.push_u32_le((days + YEAR_1900).to_u32())
             out.push_u32_le(((t - days * firecrest.dates.DAY) * 300).to_u32())

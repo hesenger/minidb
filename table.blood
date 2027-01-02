@@ -287,7 +287,12 @@ fn no_room(c: firecrest.sql.Column, v: firecrest.row.Value, numbers: bool) -> fi
 pub fn stored(c: firecrest.sql.Column, v: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
     let plain = firecrest.convert.special(v, c.named) ?? v.clone()
     let kept = firecrest.convert.for_column(plain, c.kind) ?? fail no_room(c, v, plain is .Int(_) | .Decimal { .. } && firecrest.numbers.is_number(c.kind))
-    firecrest.convert.limited(move kept, c.named) ?? fail .Sql("${firecrest.row.show(v)} does not fit column ${c.name}, which is ${firecrest.sql.say_named(c.kind, c.named)}")
+    // The clients of SQL Server could never read it.
+    if kept is .DateTime(t) { if c.named is .Plain && t < firecrest.dates.FIRST_DATETIME * firecrest.dates.DAY { fail .Numbered { number: 242, code: "22008", msg: "${firecrest.row.show(v)} does not fit column ${c.name}: a DATETIME begins in 1753, and a DATETIME2 in the year 1" } } }
+    let is_moment = kept is .DateTime(_)
+    if firecrest.convert.limited(move kept, c.named) is .Some(fits) { return fits }
+    let msg = "${firecrest.row.show(v)} does not fit column ${c.name}, which is ${firecrest.sql.say_named(c.kind, c.named)}"
+    fail if is_moment { .Numbered { number: 242, code: "22008", msg: move msg } } else { .Sql(move msg) }
 }
 
 fn scope_of(t: firecrest.indexes.Table) -> Vec<firecrest.filter.Source> {

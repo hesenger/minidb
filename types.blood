@@ -162,6 +162,8 @@ pub fn together(names: Vec<Alias>, kind: Type) -> Alias {
         if n != names[0] { same = false }
         if is_wide(n, kind) { wide = true }
     }
+    // As in SQL Server, the one where more moments fit.
+    if !same && kind is .DateTime && (names.contains(.DateTime2) || names.contains(.Timestamp)) { return .DateTime2 }
     if same { names[0] } else if !(kind is .Int) { .Plain } else if wide { .BigInt } else { .Int }
 }
 
