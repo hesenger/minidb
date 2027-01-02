@@ -350,8 +350,14 @@ fn Parser.assigned_value(mut p: Parser, to: u64) -> Expr fails { firecrest.store
         let old = b.typed(to)?
         return expr(w.clone(), [move old, p.expr()?])
     }
-    p.expr()?
+    let e = p.expr()?
+    // What a variable of dates keeps of a moment is what the clocks say, as a CAST.
+    if has_zone(e) { if p.batch is .Some(b) { if b.given[to - 1].kind is .Some(kind) { if kind is .Date | .DateTime { return Expr { what: .Convert { to: .Plain }, args: [move e], kind } } } } }
+    e
 }
+
+/// Whether it may be a moment that keeps its zone.
+fn has_zone(e: Expr) -> bool { e.what is .AtZone(_) || (e.what is .Call(.DateAdd(_)) && e.args[1].what is .AtZone(_)) }
 
 /// A value by itself, as a `SELECT` that answers it.
 fn Parser.one_value(mut p: Parser) -> Query fails { firecrest.store.Error } {

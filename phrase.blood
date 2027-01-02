@@ -71,6 +71,8 @@ pub enum What {
     Own { name: str }
     /// `DEFAULT` as an argument of one.
     Missing
+    /// A date with time in a zone.
+    AtZone { zone: str }
     /// The rows of a function in `FROM`.
     Listed { of: firecrest.listed.Listed }
 
@@ -86,6 +88,11 @@ pub enum What {
     Alike
     /// `LIKE` with a pattern that is understood already.
     Matches { pattern: firecrest.like.Pattern }
+    /// A moment in UTC that is to be seen in a zone. Who takes it says whether the moment counts, as when it
+    /// is compared, or what the clocks say then.
+    Moment { zone: firecrest.zones.Zone }
+    /// What the clocks of a zone say at a moment in UTC, or with `back` the moment when they say it.
+    Clock { zone: firecrest.zones.Zone, back: bool }
     /// By its place in the joined row.
     Column { at: u64 }
     /// Where the row of a table is stored, by the place of the table.
@@ -222,8 +229,8 @@ fn Parser.product(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     a
 }
 
-/// `a AT TIME ZONE 'UTC'` is `a`, because every date with time is in UTC. `a COLLATE name` says how `a` is
-/// compared.
+/// `a AT TIME ZONE 'UTC'`. A date that does not say its zone is one of this zone, and another one goes to it.
+/// `a COLLATE name` says how `a` is compared.
 fn Parser.zoned(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let a = p.signed()?
     while p.take("collate") { a = expr(.Collate { exact: p.collation()? }, [move a]) }
@@ -231,8 +238,8 @@ fn Parser.zoned(mut p: Parser) -> Expr fails { firecrest.store.Error } {
         if !std.text.eq_ignore_ascii_case(s, "time") { break }
         p.at += 2
         p.expect("zone")?
-        if p.peek() is .Text(zone) { if !std.text.eq_ignore_ascii_case(zone, "utc") { fail bad("AT TIME ZONE only supports 'UTC', not '$zone'") } } else { fail p.fail_at("'UTC'") }
-        p.at += 1
+        let name = p.literal_text()? ?? fail p.fail_at("the name of a time zone, as a text or a variable")
+        a = p.zoned_in(move a, firecrest.zones.called(name))
     }
     a
 }
@@ -244,6 +251,28 @@ fn Parser.collation(mut p: Parser) -> bool fails { firecrest.store.Error } {
     for end in ["_ci_ai", "_ci_ai_sc", "_ci_ai_utf8", "_ci_ai_sc_utf8"] { if name.ends_with(end) { return false } }
     fail .Numbered { number: 448, code: "42704", msg: "collation $name is not supported: only the ones that end in _BIN2, where everything counts, and in _CI_AI, where capitals and accents do not" }
 }
+
+/// A text, or a variable that has one. It is empty for a variable without a value.
+fn Parser.literal_text(mut p: Parser) -> Option<str> fails { firecrest.store.Error } {
+    if p.peek() is .Text(s) { p.at += 1; return .Some(s.clone()) }
+    let n = p.parameter()? ?? return .None
+    let e = if p.batch is .Some(b) { b.typed(n)? } else { expr(.Param { n, v: if p.preparing { p.params.get_cloned(n - 1) ?? .Null } else { p.given(n)? } }, []) }
+    if e.what is .Param { v, .. } { if v is .Text(s) { return .Some(s.clone()) }; if !(v is .Null) { return .None } }
+    .Some("")
+}
+
+fn Parser.zoned_in(mut p: Parser, move a: Expr, zone: str) -> Expr {
+    // Without a zone it is NULL. The statement has the others as it has its tables.
+    if zone.is_empty() { return Expr { what: .Convert { to: .Plain }, args: [expr(.Value(.Null), [])], kind: .DateTime } }
+    let key = zone_key(zone)
+    if zone != "UTC" && !p.reads.contains(key) { p.reads.push(move key) }
+    // One that came with its zone is a moment already.
+    if a.what is .Param { n, .. } { if p.batch is .Some(b) { if b.given[n - 1].zoned { a = expr(.AtZone("UTC"), [move a]) } } }
+    expr(.AtZone(zone.clone()), [move a])
+}
+
+/// How a time zone is among the names that a query reads. Tables have no capitals there.
+pub fn zone_key(name: str) -> str { "AT TIME ZONE $name" }
 
 fn Parser.signed(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     if p.peek() == .Symbol("-") && !(p.tokens[p.at + 1] is .Number(_)) {
@@ -333,7 +362,8 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     if p.batch is .Some(_) { if name == "applock_mode" || state_kind("$name()") is .Some(_) { return p.state_call(name)? } }
     if is_clock(name) {
         p.expect(")")?
-        return p.time()
+        let now = p.time()
+        return if name == "sysdatetimeoffset" { p.zoned_in(move now, "UTC") } else { now }
     }
     if name == "scope_identity" { p.expect(")")?; return p.last_number() }
     if name == "newid" || name == "gen_random_uuid" {

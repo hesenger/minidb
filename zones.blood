@@ -1,0 +1,210 @@
+/// Time zones, from the files of the system (`/usr/share/zoneinfo`), with every change of the clock that
+/// they know of the past and the rule for the years to come. All is in whole seconds.
+/// https://www.rfc-editor.org/rfc/rfc9636
+namespace firecrest.zones
+
+const FOLDER: str = "/usr/share/zoneinfo"
+
+@derive(Copy, Eq)
+struct Change { at: i64, offset: i64 }
+
+/// When the summer or the winter time begins each year: a day, and the seconds after its midnight.
+@derive(Copy, Eq)
+struct Day { how: How, month: i64, week: i64, day: i64, time: i64 }
+
+/// `Month` is a day of the week, `Julian` a day from 1 that does not count February 29, and `Plain` a day
+/// from 0 that does.
+@derive(Copy, Eq)
+enum How { Month, Julian, Plain }
+
+@derive(Copy, Eq)
+struct Summer { offset: i64, from: Day, to: Day }
+
+@derive(Eq)
+pub struct Zone {
+    pub name: str
+    /// Seconds to add to UTC before the first change, and from each one, in order.
+    first: i64
+    changes: Vec<Change>
+    /// What goes on after the last one.
+    standard: i64
+    summer: Option<Summer>
+}
+
+pub fn utc() -> Zone { Zone { name: "UTC", first: 0, changes: [], standard: 0, summer: .None } }
+
+fn unknown(name: str, why: str) -> firecrest.store.Error { .Numbered { number: 9820, code: "22023", msg: "there is no time zone '$name': $why" } }
+
+/// Reads the zone with this name, one of `called`.
+pub fn read(name: str) -> Zone needs { std.sys.Fs } fails { firecrest.store.Error } {
+    if name == "UTC" { return utc() }
+    // It is part of a path, so it cannot leave the folder.
+    let fine = !name.is_empty() && name.byte(0) != '/' && !name.contains("..")
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '+') { fine = false }
+    }
+    if !fine { fail unknown(name, "it is not the name of one") }
+    let path = "$FOLDER/$name"
+    let bytes = std.sys.Fs.read(path) catch { _ => fail unknown(name, "$path cannot be read") }
+    parsed(name, bytes.view_of()) ?? fail unknown(name, "$path is not a file of a time zone")
+}
+
+fn number(b: [u8], at: u64, size: u64) -> i64 {
+    // The first byte has the sign.
+    let n: i64 = if b[at] >= 128 { -1 } else { 0 }
+    for i in at..at + size { n = (n << 8) | b[i].to_i64() }
+    n
+}
+
+/// How many bytes each part of a file has after its header, for times of `size` bytes, in order: the
+/// changes, which kind each one is, the kinds, their letters, the leap seconds, and two marks of each kind.
+fn sizes(b: [u8], at: u64, size: u64) -> Option<Vec<u64>> {
+    if b.len < at + 44 { return .None }
+    if b[at] != 'T' || b[at + 1] != 'Z' || b[at + 2] != 'i' || b[at + 3] != 'f' { return .None }
+    let n: Vec<u64> = [(number(b, at + 20 + k * 4, 4) & 0xFFFF).to_u64() for k in 0..6]
+    .Some([n[3] * size, n[3], n[4] * 6, n[5], n[2] * (size + 4), n[1], n[0]])
+}
+
+fn total(of: Vec<u64>) -> u64 { let n: u64 = 0; for x in of { n += x }; n }
+
+fn parsed(name: str, b: [u8]) -> Option<Zone> {
+    // The same twice: the first with times of 32 bits, for programs of long ago.
+    let skipped = sizes(b, 0, 4) ?? return .None
+    let at = 44 + total(skipped)
+    if b[4] < '2' { return .None }
+    let of = sizes(b, at, 8) ?? return .None
+    at += 44
+    // Seconds that UTC does not count, as in the zones of the folder `right`.
+    if of[4] > 0 || of[2] == 0 || b.len < at + total(of) + 2 { return .None }
+    let count = of[1]
+    let kinds = at + of[0] + of[1]
+    let changes: Vec<Change> = []
+    for i in 0..count {
+        let kind = b[at + of[0] + i].to_u64()
+        if kind * 6 >= of[2] { return .None }
+        changes.push(Change { at: number(b, at + i * 8, 8), offset: number(b, kinds + kind * 6, 4) })
+    }
+    let (standard, summer) = rule(std.bytes.Bytes.from_vec(b[at + total(of)..b.len].to_vec()).to_str() ?? return .None) ?? return .None
+    .Some(Zone { name: name.clone(), first: number(b, kinds, 4), changes: move changes, standard, summer })
+}
+
+/// What is left to read of a rule, as `CET-1CEST,M3.5.0,M10.5.0/3`.
+struct Reader { s: str, at: u64 }
+
+fn Reader.take(mut r: Reader, c: u8) -> bool { if r.at < r.s.len() { if r.s.byte(r.at) == c { r.at += 1; return true } }; false }
+
+fn Reader.number(mut r: Reader) -> Option<i64> {
+    let (n, from): (i64, u64) = (0, r.at)
+    while r.at < r.s.len() && r.at < from + 9 { let c = r.s.byte(r.at); if c < '0' || c > '9' { break }; n = n * 10 + (c - '0').to_i64(); r.at += 1 }
+    if r.at == from { .None } else { .Some(n) }
+}
+
+/// The name of a time, in letters or as `<-03>`.
+fn Reader.name(mut r: Reader) -> bool {
+    let from = r.at
+    if r.take('<') { while r.at < r.s.len() { r.at += 1; if r.s.byte(r.at - 1) == '>' { return true } }; return false }
+    while r.at < r.s.len() { let c = r.s.byte(r.at); if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { break }; r.at += 1 }
+    r.at > from
+}
+
+/// `[+-]hh[:mm[:ss]]`, in seconds.
+fn Reader.time(mut r: Reader) -> Option<i64> {
+    let back = r.take('-')
+    if !back { let _ = r.take('+') }
+    let n = (r.number() ?? return .None) * 3600
+    if r.take(':') { n += (r.number() ?? return .None) * 60; if r.take(':') { n += r.number() ?? return .None } }
+    .Some(if back { -n } else { n })
+}
+
+fn Reader.day(mut r: Reader) -> Option<Day> {
+    if !r.take(',') { return .None }
+    let d = Day { how: .Plain, month: 0, week: 0, day: 0, time: 7200 }
+    if r.take('M') {
+        d.how = .Month
+        d.month = r.number() ?? return .None
+        if !r.take('.') { return .None }
+        d.week = r.number() ?? return .None
+        if !r.take('.') { return .None }
+    } else if r.take('J') { d.how = .Julian }
+    d.day = r.number() ?? return .None
+    if r.take('/') { d.time = r.time() ?? return .None }
+    .Some(d)
+}
+
+/// The rule after the last change, a line of its own. There the hours to UTC are positive in the west.
+fn rule(text: str) -> Option<(i64, Option<Summer>)> {
+    let r = Reader { s: text.clone(), at: 0 }
+    if !r.take('\n') || !r.name() { return .None }
+    let standard = -(r.time() ?? return .None)
+    if r.take('\n') { return .Some((standard, .None)) }
+    if !r.name() { return .None }
+    let offset = standard + 3600
+    if r.at < r.s.len() { if r.s.byte(r.at) != ',' { offset = -(r.time() ?? return .None) } }
+    let from = r.day() ?? return .None
+    let to = r.day() ?? return .None
+    if r.take('\n') { .Some((standard, .Some(Summer { offset, from, to }))) } else { .None }
+}
+
+/// When it is in a year, in the seconds of the clock before the change.
+fn Day.of(d: Day, year: i64) -> Option<i64> {
+    let begins = firecrest.dates.from_parts(year, 1, 1) ?? return .None
+    let day = match d.how {
+        .Plain => begins + d.day
+        .Julian => {
+            let march = firecrest.dates.from_parts(year, 3, 1) ?? return .None
+            begins + d.day - (if d.day > 59 && march - begins == 60 { 0 } else { 1 })
+        }
+        .Month => {
+            let first = firecrest.dates.from_parts(year, d.month, 1) ?? return .None
+            // 1970-01-01 was a Thursday, and 0 is a Sunday.
+            let weekday = first + 4 - firecrest.dates.floor(first + 4, 7) * 7
+            let day = first + (d.day - weekday + 7) % 7 + (d.week - 1) * 7
+            // The fifth is the last one there is.
+            let next = if d.month == 12 { first + 31 } else { firecrest.dates.from_parts(year, d.month + 1, 1) ?? return .None }
+            if day >= next { day - 7 } else { day }
+        }
+    }
+    .Some(day * firecrest.dates.DAY + d.time)
+}
+
+/// The offset two days before `t`, and the changes until two days after it. No clock is a day away from
+/// UTC, so they are enough for a time of this zone too.
+fn Zone.near(z: Zone, t: i64) -> Vec<Change> {
+    let (from, to) = (t - 2 * firecrest.dates.DAY, t + 2 * firecrest.dates.DAY)
+    let (low, high): (u64, u64) = (0, z.changes.len())
+    while low < high { let m = (low + high) / 2; if z.changes[m].at <= from { low = m + 1 } else { high = m } }
+    let out: Vec<Change> = [Change { at: std.i64.MIN, offset: if low == 0 { z.first } else { z.changes[low - 1].offset } }]
+    while low < z.changes.len() { if z.changes[low].at > to { return out }; out.push(z.changes[low]); low += 1 }
+    let .Some(s) = z.summer else { return out }
+    let last = if z.changes.is_empty() { std.i64.MIN } else { z.changes[z.changes.len() - 1].at }
+    let more: Vec<Change> = []
+    let year = std.time.civil_from_days(firecrest.dates.day_of(t)).year.to_i64()
+    for y in year - 1..year + 2 {
+        if s.from.of(y) is .Some(n) { more.push(Change { at: n - z.standard, offset: s.offset }) }
+        if s.to.of(y) is .Some(n) { more.push(Change { at: n - s.offset, offset: z.standard }) }
+    }
+    more.sort_by { a, b => a.at.cmp(b.at) }
+    for c in more { if c.at > last && c.at <= to { if c.at <= from { out[0].offset = c.offset } else { out.push(c) } } }
+    out
+}
+
+/// What the clocks of the zone say at a moment in UTC.
+pub fn Zone.local(z: Zone, t: i64) -> i64 {
+    let offset = z.standard
+    for c in z.near(t) { if c.at <= t { offset = c.offset } }
+    t + offset
+}
+
+/// The moment in UTC when the clocks of the zone say this. What they skip, and the first time of what they
+/// say twice, count with the offset from before the change, as in SQL Server.
+/// https://learn.microsoft.com/sql/t-sql/queries/at-time-zone-transact-sql
+pub fn Zone.moment(z: Zone, local: i64) -> i64 {
+    let near = z.near(local)
+    for i in 0..near.len() {
+        let t = local - near[i].offset
+        if i + 1 < near.len() { if t >= near[i + 1].at { continue } }
+        return if i > 0 && t < near[i].at { local - near[i - 1].offset } else { t }
+    }
+    local
+}

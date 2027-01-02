@@ -263,6 +263,5 @@ func TestQueryDatesAndValues(t *testing.T) {
 	tdsIs(t, ask(t, db, "SELECT v.name, COUNT(i.id) FROM (VALUES (1, 'north'), (@p1, 'south')) AS v (id, name) LEFT JOIN item i ON i.shop = v.id GROUP BY v.name ORDER BY v.name", 5), "north|2\nsouth|0")
 	// A decimal keeps its decimals among whole numbers, also when it has none.
 	tdsIs(t, ask(t, db, "DECLARE @v DECIMAL(9, 2) = 1.5, @w DECIMAL(9, 2) = 2; SELECT @v * 2, 2 * @v, @w / 4, COALESCE(@v, 1); SELECT COUNT(*) FROM item WHERE id > @v; SELECT id FROM item WHERE id = @w"), "3.00|3.00|0.500000|1.50\n--\n2\n--\n2")
-	tdsRefused(t, db, 102, "SELECT made AT TIME ZONE 'Central Standard Time' FROM item")
 	tdsRefused(t, db, 102, "SELECT * FROM (VALUES (1), (2, 3)) v(a)")
 }

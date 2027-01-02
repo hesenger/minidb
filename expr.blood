@@ -120,9 +120,44 @@ pub fn type_of(v: firecrest.row.Value) -> firecrest.sql.Type {
 
 /// A value, of the type it has by itself.
 pub fn Binder.value(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let out = b.loose(e)?
+    if out.what is .Moment(zone) { fail .Sql("a date AT TIME ZONE '${zone.name}' keeps its zone, which no type here does; say what it becomes with CAST(.. AS DATETIME)") }
+    out
+}
+
+/// The same, or a moment that still has its zone.
+fn Binder.loose(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let out = b.bind(e)?
     if is_condition(out) { fail .Sql("expected a value, found a condition") }
     out
+}
+
+fn is_utc(z: firecrest.zones.Zone) -> bool { z == firecrest.zones.utc() }
+
+/// What the clocks say in the zone of a moment.
+fn clocks(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
+    let .Moment(zone) = e.what else { return e }
+    let of = e.args[0].clone()
+    if is_utc(zone) { of } else { folded(make(.Clock { zone: zone.clone(), back: false }, [move of], .DateTime)) }
+}
+
+/// The moment itself, which is what counts when two are compared.
+fn instant(move e: firecrest.sql.Expr) -> firecrest.sql.Expr { if e.what is .Moment(_) { e.args[0].clone() } else { e } }
+
+fn Binder.at_zone(mut b: Binder, e: firecrest.sql.Expr, name: str) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let zone = firecrest.zones.utc()
+    if name != zone.name {
+        let .Some(tables) = b.tables else { fail .Sql("AT TIME ZONE '$name' is not supported here") }
+        let at = tables.find_index { t => !t.zone.is_empty() && t.name == firecrest.sql.zone_key(name) } ?? fail .Sql("the time zone $name was not read")
+        zone = tables[at].zone[0].clone()
+    }
+    let a = if e.args[0].what is .Param { .. } { b.moment(e.args[0])? } else { b.loose(e.args[0])? }
+    if a.what is .Moment(_) { return make(.Moment(zone), [a.args[0].clone()], .DateTime) }
+    if a.kind is .Text { a = converted(move a, .DateTime) }
+    if !(a.kind is .Date | .DateTime) { fail .Sql("AT TIME ZONE needs a date with time, not ${firecrest.sql.show_type(a.kind)}") }
+    if a.kind is .Date { a = converted(move a, .DateTime) }
+    let of = if is_utc(zone) { a } else { folded(make(.Clock { zone: zone.clone(), back: true }, [move a], .DateTime)) }
+    make(.Moment(zone), [move of], .DateTime)
 }
 
 pub fn Binder.condition(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
@@ -135,6 +170,7 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
     let out = match e.what {
         .Name(c) => b.name(c, b.levels.len() - 1)?
         .Own(name) => b.own(name, e.args)?
+        .AtZone(zone) => return b.at_zone(e, zone)?
         .Missing => fail .Sql("DEFAULT only goes as an argument")
         .Subquery { how, of } => firecrest.plan.subquery(mut b, how, of[0], e.args)?
         .Value(v) => {
@@ -158,7 +194,8 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
             make(.Negate, [move a], kind)
         }
         .Case => b.cases(e)?
-        .Call(f) => b.call(e, f)?
+        // A moment stays one until someone takes it.
+        .Call(f) => { let out = b.call(e, f)?; if out.what is .Moment(_) { return out }; out }
         .Coalesce => {
             let args = b.unified(e.args)?
             let kind = args[0].kind
@@ -175,7 +212,7 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
             let a = if e.args[0].what is .Param { n, v } {
                 b.seen(n, e.kind)
                 constant(v.clone(), type_of(v))
-            } else { b.value(e.args[0])? }
+            } else if e.kind is .Date | .DateTime { clocks(b.loose(e.args[0])?) } else { b.value(e.args[0])? }
             make(e.what.clone(), [move a], e.kind)
         }
         .Total(total) => b.total(e, total)?
@@ -277,7 +314,7 @@ pub fn Binder.assigned(mut b: Binder, e: firecrest.sql.Expr, c: firecrest.sql.Co
         b.seen(n, c.kind, c.named)
         return constant(firecrest.stored(c, v)?, c.kind)
     }
-    let out = b.value(e)?
+    let out = if c.kind is .Date | .DateTime { clocks(b.loose(e)?) } else { b.value(e)? }
     if out.what is .Value(v) { if e.what is .Value(_) | .Negate { return constant(firecrest.stored(c, v)?, c.kind) } }
     for_column(move out, c.kind)
 }
@@ -369,7 +406,7 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
     if f is .Format {
         // The pattern says what a parameter is.
         let date = if e.args[1].what is .Value(.Text(pattern)) { firecrest.calls.is_date_pattern(pattern) } else { false }
-        let a = b.param(e.args[0], if date { .DateTime } else { .Decimal { precision: firecrest.row.MAX_DIGITS, scale: 2 } })?
+        let a = if date && e.args[0].what is .AtZone(_) { clocks(b.loose(e.args[0])?) } else { b.param(e.args[0], if date { .DateTime } else { .Decimal { precision: firecrest.row.MAX_DIGITS, scale: 2 } })? }
         if a.kind is .Text { fail .Sql("FORMAT needs a number or a date, not TEXT") }
         // What it does not support is an error also when there is no row.
         let sample: firecrest.row.Value = if a.kind is .Date | .DateTime { .Date(0) } else { .Int(0) }
@@ -382,7 +419,13 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         let _ = firecrest.calls.run(f, samples)?
         return make(.Call(f), move args, .Text)
     }
+    if f is .DateAdd(part) && e.args[1].what is .AtZone(_) {
+        // Later in the same zone. With changes of the clock it would keep the offset that it had.
+        let a = b.loose(e.args[1])?
+        if a.what is .Moment(zone) { if is_utc(zone) { return make(.Moment(zone.clone()), [folded(make(.Call(.DateAdd(part)), [converted(b.param(e.args[0], .Int)?, .Int), a.args[0].clone()], .DateTime))], .DateTime) } }
+    }
     for i in 0..e.args.len() {
+        if f is .DatePart(_) && e.args[i].what is .AtZone(_) { args.push(clocks(b.loose(e.args[i])?)); continue }
         if firecrest.calls.wants_date(f, i) { args.push(b.moment(e.args[i])?); continue }
         let kind = firecrest.calls.wanted(f, i)
         args.push(converted(b.param(e.args[i], kind)?, kind))
@@ -558,7 +601,7 @@ fn Binder.matched(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.s
     let out: Vec<firecrest.sql.Expr> = []
     let kind: Option<firecrest.sql.Type> = .None
     for e in es {
-        out.push(if e.what is .Param { v, .. } { constant(v.clone(), type_of(v)) } else { b.value(e)? })
+        out.push(if e.what is .Param { v, .. } { constant(v.clone(), type_of(v)) } else { instant(b.loose(e)?) })
         let last = out.len() - 1
         if !(e.what is .Param { .. }) && !is_null(out[last]) { kind = .Some(if kind is .Some(k) { stronger(k, out[last].kind) } else { out[last].kind }) }
     }
@@ -774,6 +817,12 @@ pub fn value(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> firecrest.row.V
         .Average => {
             let sum = value(e.args[0], row)?
             if sum is .Null { .Null } else { firecrest.numbers.calculate(.Divide, sum, value(e.args[1], row)?, e.kind)? }
+        }
+        .Clock { zone, back } => {
+            let .DateTime(t) = value(e.args[0], row)? else { return .Null }
+            let out = if back { zone.moment(t) } else { zone.local(t) }
+            if !firecrest.dates.is_day(firecrest.dates.day_of(out)) { fail .Sql("${firecrest.dates.show(t)} in the time zone ${zone.name} is not a date that there is") }
+            .DateTime(out)
         }
         .Negate => match value(e.args[0], row)? {
             .Null => .Null

@@ -48,7 +48,7 @@ pub struct From { pub table: firecrest.indexes.Table, pub left: bool, pub derive
 }
 
 /// A table that the statement names, or the query of a view, or a function of the program.
-pub struct Known { pub name: str, pub table: Vec<firecrest.indexes.Table>, pub view: Vec<firecrest.sql.Source>, pub module: Vec<firecrest.sql.Module> = [] }
+pub struct Known { pub name: str, pub table: Vec<firecrest.indexes.Table>, pub view: Vec<firecrest.sql.Source>, pub module: Vec<firecrest.sql.Module> = [], pub zone: Vec<firecrest.zones.Zone> = [] }
 
 /// A subquery. Only the rows of a table have more than one part, with `UNION` between them, and
 /// `all` is whether each one keeps the rows that the ones before have.

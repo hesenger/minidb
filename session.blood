@@ -363,7 +363,7 @@ fn bind(declarations: str, sent: [Sent]) -> (Vec<firecrest.sql.Given>, Vec<u64>)
             out.push(firecrest.sql.Given { name: declared[n].name.clone(), value: .Null, kind: .None, local: .Null, is_table: true })
             continue
         }
-        let given = firecrest.sql.Given { name: declared[n].name.clone(), value: sent[i].value.clone(), kind: sent[i].kind, local: sent[i].local.clone() }
+        let given = firecrest.sql.Given { name: declared[n].name.clone(), value: sent[i].value.clone(), kind: sent[i].kind, local: sent[i].local.clone(), zoned: sent[i].zoned }
         if declared[n].kind is .Some(e) {
             given.kind = .Some(e.kind)
             if e.what is .Convert { to } { given.named = to }

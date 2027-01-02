@@ -450,7 +450,7 @@ pub struct Call { pub name: str, pub number: u64, pub given: Vec<Sent> }
 
 /// A parameter as it came. `output` is whether the client wants it back.
 /// `missing` is for `DEFAULT`, in place of a value, and `rows` are the ones of a table.
-pub struct Sent { pub name: str, pub output: bool, pub missing: bool = false, pub rows: Option<Vec<Vec<firecrest.row.Value>>> = .None, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type> }
+pub struct Sent { pub name: str, pub output: bool, pub missing: bool = false, pub rows: Option<Vec<Vec<firecrest.row.Value>>> = .None, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type>, pub zoned: bool = false }
 
 /// The rows of a parameter that is a table, from its type on. What the client says of the columns is how
 /// to read them; what they are is for the type of the same name.
@@ -522,7 +522,7 @@ pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
             let kind = read_kind(mut f)?
             let (value, offset) = read_value(mut f, kind)?
             let local: firecrest.row.Value = match value { .DateTime(t) => .DateTime(t + offset * 60), v => v.clone() }
-            call.given.push(Sent { name: move plain, output: flags & 1 != 0, missing: flags & 2 != 0, value: move value, local: move local, kind: kind.of() })
+            call.given.push(Sent { name: move plain, output: flags & 1 != 0, missing: flags & 2 != 0, value: move value, local: move local, kind: kind.of(), zoned: kind.id == 0x2B })
         }
         out.push(move call)
     }

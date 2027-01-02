@@ -453,6 +453,10 @@ fn prepared(db: firecrest.store.Db, q: firecrest.sql.Query, targets: Vec<Option<
     while at < names.len() {
         let name = names[at].clone()
         at += 1
+        if name.starts_with(firecrest.sql.zone_key("")) {
+            tables.push(firecrest.plan.Known { zone: [firecrest.zones.read(name[firecrest.sql.zone_key("").len()..name.len()])?], name: move name, table: [], view: [] })
+            continue
+        }
         if name.ends_with("()") {
             let m = function_named(db, name[0..name.len() - 2].clone(), q.now)?
             for r in m.program.reads() { if !names.contains(r) { names.push(r.clone()) } }

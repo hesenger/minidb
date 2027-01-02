@@ -13,6 +13,8 @@ pub struct Given {
     /// What it is when it is stored or converted, for a time that came with its zone: there it is the
     /// time of that place, and when it is compared it is the moment, in UTC.
     pub local: firecrest.row.Value
+    /// Whether it came with a zone.
+    pub zoned: bool = false
     /// Whether it exists yet, and after how many changes of variables it got its value.
     pub declared: bool = true
     /// It is a table, and not a value.
