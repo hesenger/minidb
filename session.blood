@@ -65,15 +65,27 @@ struct Session {
     open: u64
     transaction: u64
     transactions: u64
-    /// An error undid the transaction, and the client does not know yet: it can only end it.
+    /// After an error inside a `TRY` the transaction can only be undone.
     failed: bool
-    /// Whether what runs now may have changed something, and whether it ends the transaction.
-    writes: bool
+    /// Whether what runs now ends the transaction.
     ends: bool
     nocount: bool
     xact_abort: bool
-    /// `@@ROWCOUNT`
+    /// `@@ROWCOUNT` and `@@ERROR`.
     rows: u64
+    error: u32
+    /// The name of the transaction, and its savepoints, with their marks.
+    called: str
+    saves: Vec<(str, u64)>
+    /// The errors of the `CATCH` that are running, the last one inside the others.
+    caught: Vec<Told>
+    /// Over 0 inside a `TRY`, also of who called, and how many programs are running.
+    trying: u64
+    depth: u64
+    /// The procedure that is running, or empty.
+    procedure: str
+    /// Whether the last statement said that others follow.
+    goes_on: bool
     prepared: Map<u64, Prepared>
     handles: u64
 }
@@ -81,7 +93,13 @@ struct Session {
 struct Message { kind: u8, status: u8, body: std.bytes.Bytes }
 
 /// What to tell the client.
-struct Told { number: u32, severity: u8, msg: str }
+struct Told {
+    number: u32, severity: u8, msg: str, state: u8 = 1
+    /// Where it happened: 0 until that is known, and empty out of a procedure.
+    line: u64 = 0, procedure: str = ""
+    /// Whether it is from `RAISERROR`, which does not end a transaction.
+    raised: bool = false
+}
 
 /// Waits for `n` bytes of input.
 fn wait_for(sock: std.os.Fd, mut s: Session, n: u64) needs { std.sys.Net } fails { Left } {
@@ -182,6 +200,8 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
     s.nocount = false
     s.xact_abort = false
     s.rows = 0
+    s.error = 0
+    db.locks.release_named()
     s.prepared = Map.new()
     // As SQL Server, which waits for as long as the client does.
     db.locks.timeout = 0
@@ -190,8 +210,9 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
 /// The bits that go with every end of a statement.
 fn Session.status(s: Session, bits: u64) -> u64 { if s.open > 0 { bits | IN_TRANSACTION } else { bits } }
 
-fn Session.begin(mut s: Session) {
+fn Session.begin(mut s: Session, name: str = "") {
     s.open += 1
+    if s.open == 1 { s.called = name.clone(); s.saves = [] }
     // Only the first one is a transaction for the client.
     if s.open > 1 { return }
     s.transactions += 1
@@ -227,66 +248,16 @@ fn Session.undo(mut s: Session, mut db: firecrest.store.Db) {
     s.failed = false
 }
 
-fn undone() -> Fault { .Refused { number: UNDONE, msg: "an error before this undid all of the transaction; it can only be ended with ROLLBACK" } }
+fn undone() -> Fault { .Refused { number: UNDONE, msg: "after the error before this the transaction can only read and be ended with ROLLBACK" } }
 
-/// After an error. SQL Server undoes only the statement unless `XACT_ABORT` is on. Here what changed
-/// something is undone with all of the transaction, so that one goes no further.
-fn Session.fell(mut s: Session, mut db: firecrest.store.Db, deadlock: bool) {
-    if s.open == 0 { firecrest.store.rollback(mut db); return }
-    if deadlock || s.ends || s.xact_abort { s.undo(mut db) } else if s.writes { firecrest.store.rollback(mut db); s.failed = true }
-    s.ends = false
-}
-
-/// `@@NAME`, with what it is now.
-fn Session.variables(s: Session, db: firecrest.store.Db, mut given: Vec<firecrest.sql.Given>) {
-    let numbers: Vec<(str, i64)> = [
-        ("trancount", s.open.to_i64()), ("rowcount", s.rows.to_i64()), ("error", 0), ("spid", (s.number & 0x7FFF).to_i64()),
-        ("lock_timeout", if db.locks.timeout == 0 { -1 } else { db.locks.timeout.to_i64() }), ("max_precision", 18),
-    ]
-    for n in numbers { let v = firecrest.row.Value.Int(n.1); given.push(firecrest.sql.Given { name: "@${n.0}", value: v.clone(), kind: .Some(.Int), named: .Int, local: v.clone() }) }
-    for t in [("version", "firecrest ${firecrest.status.VERSION}"), ("servername", "firecrest")] { let v = firecrest.row.Value.Text(t.1.clone()); given.push(firecrest.sql.Given { name: "@${t.0}", value: v.clone(), kind: .Some(.Text), local: v.clone() }) }
-}
-
-fn read_batch(text: str, given: Vec<firecrest.sql.Given>, now: i64) -> Vec<firecrest.sql.Step> fails { firecrest.store.Error, Fault } {
-    firecrest.sql.parse_batch(text, firecrest.sql.Batch { given: given.clone() }, now) catch {
-        // All that it cannot read, which is also what it does not support.
-        firecrest.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
-        e => fail e
-    }
-}
-
-/// Runs the statements of a text. Each ends with `token`, and the last one says that nothing follows
-/// unless it is inside a call.
-fn run_text(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, text: str, given: Vec<firecrest.sql.Given>, token: u8)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
-    let now = firecrest.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
-    let asks = text.contains("@@")
-    let all = given.clone()
-    if asks { s.variables(db, mut all) }
-    let steps = read_batch(text, all, now)?
-    let inside = token != 0xFD
-    if steps.is_empty() && !inside { push_done(mut s.output, token, s.status(0), 0, 0) }
-    for i in 0..steps.len() {
-        // What a statement left in a variable is for the ones after it.
-        if asks && i > 0 {
-            all = given.clone()
-            s.variables(db, mut all)
-            steps = read_batch(text, all, now)?
-        }
-        firecrest.store.go_on(db)?
-        let more = if inside || i + 1 < steps.len() { MORE } else { 0 }
-        run_step(sock, mut s, mut db, dbs, place, steps[i], token, more)?
-    }
-}
-
+/// Runs a statement that is not about the program itself.
 fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
-    s.writes = false
     let stmt = match step {
         .Run { stmt } => stmt.clone()
         other => {
             match other {
-                .Begin => { if s.failed { fail undone() }; s.begin() }
+                .Begin(name) => { if s.failed { fail undone() }; s.begin(name) }
                 .Commit => s.commit(dbs, mut db)?
                 .Rollback => s.rollback(mut db)?
                 .Nocount(on) => s.nocount = on
@@ -299,11 +270,11 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
                 _ => {}
             }
             s.rows = 0
-            push_done(mut s.output, token, s.status(more), 0, 0)
+            s.done(token, more, 0, 0)
             return
         }
     }
-    if s.failed { fail undone() }
+    if s.failed && !(stmt is .Select(_)) { fail undone() }
     // These take effect at once, so they cannot be undone with the rest.
     if s.open > 0 && firecrest.server.is_lasting(stmt) { fail Fault.Refused { number: OTHER, msg: "tables, views, indexes and databases are created and dropped outside a transaction" } }
     let needs_lease = dbs.is_shared() && !firecrest.server.is_status(stmt)
@@ -332,29 +303,31 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
         .CreateDatabase { name, from } => dbs.create(place, mut db, name, from)?
         .DropDatabase(name) => dbs.drop(place, mut db, name)?
         _ => {
-            s.writes = true
             let n = if s.open > 0 { firecrest.change(mut db, stmt)? } else { let n = firecrest.exec(mut db, stmt)?; dbs.tidy()?; n }
             command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, _ => 0 }
             if command != 0 { count = .Some(n) }
         }
     }
     s.rows = count ?? 0
-    push_done(mut s.output, token, s.status(more | (if count is .Some(_) && !s.nocount { COUNT } else { 0 })), command, if s.nocount { 0 } else { s.rows })
+    s.done(token, more | (if count is .Some(_) && !s.nocount { COUNT } else { 0 }), command, if s.nocount { 0 } else { s.rows })
 }
 
-/// What a call gives to a statement, as its declarations say.
-fn bind(declarations: str, sent: [Sent]) -> Vec<firecrest.sql.Given> fails { firecrest.store.Error, Fault } {
+/// What a call gives to a statement, as its declarations say, and the number of the variable that
+/// each parameter is.
+fn bind(declarations: str, sent: [Sent]) -> (Vec<firecrest.sql.Given>, Vec<u64>) fails { firecrest.store.Error, Fault } {
     let declared = firecrest.sql.declared(declarations) catch {
         firecrest.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
         e => fail e
     }
     let places: Vec<Option<u64>> = Vec.filled(declared.len(), .None)
+    let numbers: Vec<u64> = []
     for i in 0..sent.len {
-        if sent[i].output { fail unsupported("the OUTPUT parameter @${sent[i].name}") }
         // Without a name it is the one in the same place.
         let at: Option<u64> = if sent[i].name.is_empty() { if i < declared.len() { .Some(i) } else { .None } } else { declared.find_index { d => d.0 == sent[i].name } }
         let .Some(n) = at else { fail Fault.Refused { number: NO_PARAMETER, msg: "@${if sent[i].name.is_empty() { "${i + 1}" } else { sent[i].name.clone() }} is not a parameter of this statement" } }
+        if sent[i].output && !declared[n].2 { fail Fault.Refused { number: OTHER, msg: "@${declared[n].0} is not declared as OUTPUT" } }
         places[n] = .Some(i)
+        numbers.push(n + 1)
     }
     let out: Vec<firecrest.sql.Given> = []
     for n in 0..declared.len() {
@@ -368,7 +341,7 @@ fn bind(declarations: str, sent: [Sent]) -> Vec<firecrest.sql.Given> fails { fir
         }
         out.push(move given)
     }
-    out
+    (move out, move numbers)
 }
 
 fn as_declared(v: firecrest.row.Value, e: firecrest.sql.Expr) -> firecrest.row.Value fails { firecrest.store.Error } {
@@ -392,57 +365,66 @@ fn Session.prepare(mut s: Session, text: str, declared: str) -> u64 fails { Faul
     s.handles
 }
 
-/// Runs one call, and answers the handle that it gives back in its first parameter, if it does.
-fn run_call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, c: Call) -> Option<u64>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
+/// Runs one call, and answers what it returns, and what goes back in each parameter.
+fn run_call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, c: Call) -> (i64, Vec<Option<Out>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let name = std.text.ascii_lower_str(c.name)
     let what = if c.number > 0 { c.number } else {
-        match if name.starts_with("sys.") { name[4..name.len()].clone() } else { name.clone() } { "sp_executesql" => 10u64, "sp_prepare" => 11, "sp_execute" => 12, "sp_prepexec" => 13, "sp_unprepare" => 15, _ => 0 }
+        match if name.starts_with("sys.") { name[4..name.len()].clone() } else { name.clone() } { "sp_prepare" => 11u64, "sp_execute" => 12, "sp_prepexec" => 13, "sp_unprepare" => 15, _ => 0 }
     }
-    let sent = c.given.view_of()
     match what {
-        10 => {
-            let text = text_at(c, 0)?
-            let declarations = if sent.len > 1 { text_at(c, 1)? } else { "" }
-            run_text(sock, mut s, mut db, dbs, place, text, bind(declarations, sent[std.num.min(2, sent.len)..sent.len])?, 0xFF)?
-            .None
-        }
+        0 => execute(sock, mut s, mut db, dbs, place, firecrest.sql.key_of_text(name)?, c.given)?
+        10 => execute(sock, mut s, mut db, dbs, place, "sp_executesql", c.given)?
         11 => {
             // Its text is read now, to say what is wrong with it.
             let declarations = text_at(c, 1)?
             let text = text_at(c, 2)?
-            let given = [firecrest.sql.Given { name: d.0.clone(), value: .Null, kind: if d.1 is .Some(e) { .Some(e.kind) } else { .None }, local: .Null } for d in firecrest.sql.declared(declarations)?]
-            s.variables(db, mut given)
-            let _ = read_batch(text, given, 0)?
-            .Some(s.prepare(text, declarations)?)
+            let _ = read_program(text, [firecrest.sql.Given { name: d.0.clone(), value: .Null, kind: if d.1 is .Some(e) { .Some(e.kind) } else { .None }, local: .Null } for d in firecrest.sql.declared(declarations)?])?
+            (0, [handle_out(s.prepare(text, declarations)?)])
         }
         12 => {
             let n = handle_at(c, 0) ?? 0
             let p = s.prepared.get_cloned(n) ?? fail Fault.Refused { number: NO_HANDLE, msg: "there is no prepared statement with handle $n" }
-            run_text(sock, mut s, mut db, dbs, place, p.text, bind(p.declared, sent[1..sent.len])?, 0xFF)?
-            .None
+            let (status, outs) = run_with(sock, mut s, mut db, dbs, place, p.text, p.declared, c.given.slice(1, c.given.len()))?
+            (status, after(1, outs))
         }
         13 => {
             if handle_at(c, 0) is .Some(old) { let _ = s.prepared.remove(old) }
             let declarations = text_at(c, 1)?
             let text = text_at(c, 2)?
             let n = s.prepare(text, declarations)?
-            run_text(sock, mut s, mut db, dbs, place, text, bind(declarations, sent[3..sent.len])?, 0xFF)?
-            .Some(n)
+            let (status, outs) = run_with(sock, mut s, mut db, dbs, place, text, declarations, c.given.slice(3, c.given.len()))?
+            let all = after(3, outs)
+            all[0] = handle_out(n)
+            (status, move all)
         }
-        15 => { if handle_at(c, 0) is .Some(n) { let _ = s.prepared.remove(n) }; .None }
-        _ => fail Fault.Refused { number: NO_PROCEDURE, msg: "there is no procedure ${if c.number > 0 { "number ${c.number}" } else { c.name.clone() }}; procedures are not supported" }
+        15 => { if handle_at(c, 0) is .Some(n) { let _ = s.prepared.remove(n) }; (0, []) }
+        _ => fail Fault.Refused { number: NO_PROCEDURE, msg: "there is no procedure number ${c.number}" }
     }
+}
+
+/// The handle of a prepared statement, which goes back in the first parameter.
+fn handle_out(n: u64) -> Option<Out> { .Some(Out { value: .Int(n.to_i64()), kind: .Int, named: .Int }) }
+
+/// The same for a call that has `n` parameters before these.
+fn after(n: u64, outs: Vec<Option<Out>>) -> Vec<Option<Out>> {
+    let all: Vec<Option<Out>> = Vec.filled(n, .None)
+    for o in outs { all.push(o.clone()) }
+    all
 }
 
 /// What a batch or a request for transactions says. Answers the calls of an RPC, which are run apart.
 fn read(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, kind: u8, mut f: Input, ended: bool) -> Vec<Call>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let transaction = f.headers()?
     // One that ended by an error, which the client did not see yet: what comes is not for the next one.
     if !ended && transaction != 0 && (s.open == 0 || transaction != s.transaction) { fail Fault.Refused { number: TRANSACTION_ENDED, msg: "the transaction of this request has ended" } }
     if kind == RPC { return read_calls(mut f)? }
-    if kind == SQL_BATCH { run_text(sock, mut s, mut db, dbs, place, f.batch()?, [], 0xFD)?; return [] }
+    if kind == SQL_BATCH {
+        let g = read_program(f.batch()?, [])?
+        let _ = run_program(sock, mut s, mut db, dbs, place, mut g, 0xFD)?
+        return []
+    }
     if dbs.is_shared() { dbs.wait_to_answer()? }
     let again = match read_request(mut f)? {
         .Begin => { if s.failed { fail undone() }; true }
@@ -460,8 +442,9 @@ enum Ended { Well, Failed, Cancelled }
 /// Tells the client what went wrong. Who cancelled only waits to hear that it ended.
 fn tell(mut s: Session, mut db: firecrest.store.Db, t: Told) -> Ended {
     let how = if t.number == CANCELLED { Ended.Cancelled } else { .Failed }
-    if how == .Failed { push_error(mut s.output, t.number, t.severity, t.msg) }
-    s.fell(mut db, t.number == DEADLOCK)
+    if how == .Failed { push_error(mut s.output, t.number, t.severity, t.msg, t.state, t.line, t.procedure) }
+    s.error = t.number
+    if s.failed { s.undo(mut db) }
     how
 }
 
@@ -487,7 +470,6 @@ fn answer(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
     defer dbs.stops.runs(s.number, false)
     // Its cancel can be here already.
     if !s.input.is_empty() { db.locks.stop(db.locks.me, true) }
-    s.writes = false
     s.ends = false
     let Message { kind, body, .. } = move m
     let f = Input.of(move body)
@@ -498,30 +480,44 @@ fn answer(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
         std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
         Fault.Refused { number, msg } => .Some(told_of_fault(.Refused { number, msg: move msg })?)
         Fault.Broken(msg) => fail Fault.Broken { msg: move msg }
+        Raised { told } => .Some(move told)
         e => .Some(told_of(e))
     }
     if told is .Some(t) {
-        let _ = tell(mut s, mut db, t)
+        // What a batch did is settled already.
+        let now = if kind == TRANSACTION { s.settle(mut db, t.clone()) } else { t.clone() }
+        let _ = tell(mut s, mut db, now)
         push_done(mut s.output, if kind == RPC { 0xFE } else { 0xFD }, s.status(ERROR), 0, 0)
         return
     }
     for i in 0..calls.len() {
         let more = if i + 1 < calls.len() { MORE } else { 0 }
-        let handle: Option<u64> = .None
-        let told: Option<Told> = try { handle = run_call(sock, mut s, mut db, dbs, place, calls[i])?; .None } catch {
+        let (status, outs): (i64, Vec<Option<Out>>) = (0, [])
+        let told: Option<Told> = try {
+            let (returned, left) = run_call(sock, mut s, mut db, dbs, place, calls[i])?
+            status = returned
+            outs = left
+            .None
+        } catch {
             Left {} => fail Left {}
             firecrest.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
             std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
             Fault.Refused { number, msg } => .Some(told_of_fault(.Refused { number, msg: move msg })?)
             Fault.Broken(msg) => fail Fault.Broken { msg: move msg }
+            Raised { told } => .Some(move told)
             e => .Some(told_of(e))
         }
         let how = if told is .Some(t) { tell(mut s, mut db, t) } else { Ended.Well }
         // The others go on, as in SQL Server, except when the client does not want them any more.
         if how == .Cancelled { push_done(mut s.output, 0xFE, s.status(ERROR), 0, 0); return }
         if how == .Failed { push_done(mut s.output, 0xFF, s.status(MORE | ERROR), 0, 0) }
-        push_returned(mut s.output, if how == .Well { 0 } else { 1 })
-        if handle is .Some(n) { push_output(mut s.output, 0, calls[i].given[0].name, n.to_u32()) }
+        push_returned(mut s.output, if how == .Well { (status & 0xFFFF_FFFF).to_u32() } else { 1 })
+        for k in 0..outs.len() {
+            if outs[k] is .Some(o) {
+                let at = s.output.len()
+                push_output(mut s.output, k, calls[i].given[k].name, o) catch { e => { s.output.truncate(at); let t = told_of(e); push_error(mut s.output, t.number, t.severity, t.msg) } }
+            }
+        }
         push_done(mut s.output, 0xFE, s.status(more), 0, 0)
     }
 }
@@ -551,7 +547,7 @@ pub fn attend(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecres
     if passed is .Done { return }
     let s = Session {
         input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), packet: 4096, count: 0, database: "", number: 0, open: 0, transaction: 0, transactions: 0,
-        failed: false, writes: false, ends: false, nocount: false, xact_abort: false, rows: 0, prepared: Map.new(), handles: 0,
+        failed: false, ends: false, nocount: false, xact_abort: false, rows: 0, error: 0, called: "", saves: [], caught: [], trying: 0, depth: 0, procedure: "", goes_on: false, prepared: Map.new(), handles: 0,
     }
     let last: Option<Told> = try {
         let login = greet(sock, mut s)?

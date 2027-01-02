@@ -543,10 +543,10 @@ fn end(mut out: std.bytes.Bytes, start: u64) { out.put_u16_le(start - 2, (out.le
 const MAX_ERROR: u64 = 2000
 
 /// An error, or a message when its severity is 10 or less.
-pub fn push_error(mut out: std.bytes.Bytes, number: u32, severity: u8, msg: str) {
+pub fn push_error(mut out: std.bytes.Bytes, number: u32, severity: u8, msg: str, state: u8 = 1, line: u64 = 1, procedure: str = "") {
     let at = begin(mut out, if severity > 10 { 0xAA } else { 0xAB })
     out.push_u32_le(number)
-    out.push_byte(1)
+    out.push_byte(state)
     out.push_byte(severity)
     let text = if msg.len() > MAX_ERROR { msg[0..msg.floor_char_boundary(MAX_ERROR)].clone() } else { msg.clone() }
     let size_at = out.len()
@@ -554,8 +554,8 @@ pub fn push_error(mut out: std.bytes.Bytes, number: u32, severity: u8, msg: str)
     push_utf16(mut out, text)
     out.put_u16_le(size_at, ((out.len() - size_at - 2) / 2).to_u16())
     push_short(mut out, "firecrest")
-    push_short(mut out, "")
-    out.push_u32_le(1)
+    push_short(mut out, procedure)
+    out.push_u32_le(line.to_u32())
     end(mut out, at)
 }
 
@@ -626,25 +626,53 @@ pub fn push_done(mut out: std.bytes.Bytes, token: u8, status: u64, command: u64,
 /// What a procedure returns, which is 0 when nothing failed.
 pub fn push_returned(mut out: std.bytes.Bytes, n: u32) { out.push_byte(0x79); out.push_u32_le(n) }
 
-/// An `INT` that a call gives back in its parameter `i`.
-pub fn push_output(mut out: std.bytes.Bytes, i: u64, name: str, n: u32) {
+/// What a call gives back in its parameter `i`.
+pub fn push_output(mut out: std.bytes.Bytes, i: u64, name: str, o: Out) fails { firecrest.store.Error } {
     out.push_byte(0xAC)
     out.push_u16_le(i.to_u16())
     push_short(mut out, if name.is_empty() { "" } else { "@$name" })
     out.push_byte(1)
     out.push_u32_le(0)
     out.push_u16_le(1)
-    out.push_bytes([0x26, 4, 4])
-    out.push_u32_le(n)
+    push_kind(mut out, o.kind, o.named)
+    if o.value is .Null {
+        // The long texts say it in eight bytes, the others in two, and the rest in one.
+        if o.kind is .Text && !(o.named is .Uuid) { if is_short(o.named) { out.push_u16_le(0xFFFF) } else { out.push_u64_le(std.u64.MAX) } } else { out.push_byte(0) }
+        return
+    }
+    push_value(mut out, o.value, o.kind, o.named)?
 }
 
-/// The columns of an answer. `titles` has their names as they were written, or nothing.
 /// The bytes of an integer with this name.
 fn width(named: firecrest.sql.Alias) -> u8 { match named { .Int => 4, .SmallInt => 2, .TinyInt | .Bit => 1, _ => 8 } }
 
 /// Whether a text goes with its size and not in pieces.
 fn is_short(named: firecrest.sql.Alias) -> bool { named.size() > 0 && named.size() <= 4000 }
 
+/// What a column or a parameter of this type is for a client.
+fn push_kind(mut out: std.bytes.Bytes, kind: firecrest.sql.Type, named: firecrest.sql.Alias) {
+    match kind {
+        .Int => out.push_bytes(if named is .Bit { [0x68, 1] } else { [0x26, width(named)] })
+        .Decimal { .. } if named is .Money => out.push_bytes([0x6E, 8])
+        .Decimal { precision, scale } => out.push_bytes([0x6A, if precision <= 9 { 5 } else { 9 }, precision.to_u8(), scale.to_u8()])
+        .Date => out.push_byte(0x28)
+        .DateTime => match named {
+            // Without digits of a second.
+            .DateTime2 | .Timestamp => out.push_bytes([0x2A, 0])
+            .SmallDateTime => out.push_bytes([0x6F, 4])
+            _ => out.push_bytes([0x6F, 8])
+        }
+        .Text if named is .Uuid => out.push_bytes([0x24, 16])
+        .Text => {
+            // Never VARCHAR, which has no room for every character.
+            out.push_byte(if named is .Char(_) | .NChar(_) { 0xEF } else { 0xE7 })
+            out.push_u16_le(if is_short(named) { (named.size() * 2).to_u16() } else { 0xFFFF })
+            out.push_bytes(COLLATION)
+        }
+    }
+}
+
+/// The columns of an answer. `titles` has their names as they were written, or nothing.
 pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>, kinds: Vec<firecrest.sql.Type>, named: Vec<firecrest.sql.Alias>) {
     out.push_byte(0x81)
     out.push_u16_le(kinds.len().to_u16())
@@ -652,25 +680,7 @@ pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>,
         out.push_u32_le(0)
         // It can be null, and it is not known whether it can be changed.
         out.push_u16_le(9)
-        match kinds[i] {
-            .Int => out.push_bytes(if named[i] is .Bit { [0x68, 1] } else { [0x26, width(named[i])] })
-            .Decimal { .. } if named[i] is .Money => out.push_bytes([0x6E, 8])
-            .Decimal { precision, scale } => out.push_bytes([0x6A, if precision <= 9 { 5 } else { 9 }, precision.to_u8(), scale.to_u8()])
-            .Date => out.push_byte(0x28)
-            .DateTime => match named[i] {
-                // Without digits of a second.
-                .DateTime2 | .Timestamp => out.push_bytes([0x2A, 0])
-                .SmallDateTime => out.push_bytes([0x6F, 4])
-                _ => out.push_bytes([0x6F, 8])
-            }
-            .Text if named[i] is .Uuid => out.push_bytes([0x24, 16])
-            .Text => {
-                // Never VARCHAR, which has no room for every character.
-                out.push_byte(if named[i] is .Char(_) | .NChar(_) { 0xEF } else { 0xE7 })
-                out.push_u16_le(if is_short(named[i]) { (named[i].size() * 2).to_u16() } else { 0xFFFF })
-                out.push_bytes(COLLATION)
-            }
-        }
+        push_kind(mut out, kinds[i], named[i])
         push_short(mut out, if titles.len() == kinds.len() { titles[i] } else { names[i] })
     }
 }

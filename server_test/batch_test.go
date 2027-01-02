@@ -1,0 +1,168 @@
+package server
+
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestBatchVariables(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20), price DECIMAL(9, 2))")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, 'nail', 0.10), (2, 'saw', 25), (3, 'lamp', 9.90)")
+	for q, want := range map[string]string{
+		"DECLARE @a INT = 2, @b VARCHAR(3) = 'hello'; SELECT @a, @b":                                                 "2|hel",
+		"DECLARE @a INT; SELECT @a; SET @a = 3; SET @a += 4; SET @a *= 2 SELECT @a":                                  "<nil>\n--\n14",
+		"DECLARE @Name VARCHAR(20) SELECT @name = name FROM item WHERE id = 2 SELECT @NAME":                          "saw",
+		"DECLARE @n INT = 5; SELECT @n = id FROM item WHERE id = 9; SELECT @n, @@ROWCOUNT":                           "5|0",
+		"DECLARE @n INT; SELECT @n = id FROM item ORDER BY id; SELECT @@ROWCOUNT, @n":                                "3|3",
+		"DECLARE @n INT, @s VARCHAR(9); SELECT @n = COUNT(*), @s = MAX(name) FROM item SELECT @n, @s":                "3|saw",
+		"DECLARE @n INT = (SELECT MAX(id) FROM item); SELECT name FROM item WHERE id = @n":                           "lamp",
+		"DECLARE @i INT = 0; WHILE @i < 5 BEGIN SET @i = @i + 1; IF @i = 2 CONTINUE; IF @i = 4 BREAK; END SELECT @i": "4",
+		"DECLARE @i INT = 0, @s INT = 0; WHILE @i < 1000 BEGIN SET @i += 1; SET @s += @i END; SELECT @s":             "500500",
+		"IF 1 = 2 SELECT 1 ELSE IF 1 = 1 SELECT 2 ELSE SELECT 3":                                                     "2",
+		"IF 1 = 1 SELECT 1; ELSE SELECT 2; SELECT 3":                                                                 "1\n--\n3",
+		"IF NULL = 1 SELECT 1 ELSE BEGIN SELECT 2; SELECT 3 END":                                                     "2\n--\n3",
+		"IF EXISTS (SELECT 1 FROM item WHERE id = 1) SELECT 'yes'; IF NOT EXISTS (SELECT 1 FROM item) SELECT 'no'":   "yes",
+		"IF (SELECT COUNT(*) FROM item) > 2 AND 1 = 1 SELECT 'many'":                                                 "many",
+		"SELECT 1; RETURN; SELECT 2": "1",
+		"DECLARE @d DATE = '2026-02-03', @m DECIMAL(9, 2) = 1.005; SELECT CAST(@d AS VARCHAR(10)), @m":                                                          "2026-02-03|1.01",
+		"EXEC ('SELECT name FROM item WHERE id = ' + '1')":                                                                                                      "nail",
+		"DECLARE @q NVARCHAR(MAX) = N'SELECT 7' EXEC (@q)":                                                                                                      "7",
+		"DECLARE @n INT; EXEC sp_executesql N'SELECT @x = COUNT(*) FROM item WHERE id > @min', N'@min INT, @x INT OUTPUT', @min = 1, @x = @n OUTPUT; SELECT @n": "2",
+		"BEGIN TRAN; SELECT @@TRANCOUNT; BEGIN TRAN; SELECT @@TRANCOUNT, XACT_STATE(); ROLLBACK; SELECT @@TRANCOUNT, XACT_STATE()":                              "1\n--\n2|1\n--\n0|0",
+	} {
+		if got, err := tryAsk(db, q); err != nil || got != want {
+			t.Errorf("%s\n%q %v, and not %q", q, got, err, want)
+		}
+	}
+	tdsRefused(t, db, 137, "SELECT @a")
+	tdsRefused(t, db, 137, "SELECT @a; DECLARE @a INT")
+	tdsRefused(t, db, 134, "DECLARE @a INT; DECLARE @A INT")
+	tdsRefused(t, db, 102, "SET @@ROWCOUNT = 1")
+	tdsRefused(t, db, 102, "IF 1 = 1")
+	tdsRefused(t, db, 102, "BEGIN SELECT 1")
+	tdsRefused(t, db, 102, "; BREAK")
+	tdsRefused(t, db, 102, "EXEC ('SELEC 1')")
+	tdsRefused(t, db, 2812, "EXEC nothing 1, @a = 2")
+	tdsRefused(t, db, 137, "DECLARE @a INT = 1; EXEC ('SELECT @a')")
+	// The first rows are not lost: it is refused.
+	tdsRefused(t, db, 50000, "DECLARE @s VARCHAR(99) = ''; SELECT @s = @s + name FROM item")
+
+	n := 0
+	if _, err := db.Exec("SELECT @n = COUNT(*) FROM item WHERE price > @p", sql.Named("n", sql.Out{Dest: &n}), sql.Named("p", "1.00")); err != nil || n != 2 {
+		t.Errorf("%d %v", n, err)
+	}
+	when, name := time.Time{}, ""
+	if _, err := db.Exec("SET @w = '2026-05-06 07:08:09'; SET @s = @s + N'é'", sql.Named("w", sql.Out{Dest: &when}), sql.Named("s", sql.Out{Dest: &name, In: true})); err != nil || name != "é" || when.Format("2006-01-02 15:04:05") != "2026-05-06 07:08:09" {
+		t.Errorf("%v %q %v", when, name, err)
+	}
+}
+
+func TestBatchErrors(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, n INT)")
+	for q, want := range map[string]string{
+		"BEGIN TRY SELECT 1 / 0 END TRY BEGIN CATCH SELECT ERROR_SEVERITY(), ERROR_LINE(), ERROR_PROCEDURE() END CATCH; SELECT ERROR_NUMBER()":                                                          "\n--\n16|1|<nil>\n--\n<nil>",
+		"INSERT INTO item VALUES (1, 1)\nBEGIN TRY\n  INSERT INTO item VALUES (2, 1)\n  INSERT INTO item VALUES (1, 1)\nEND TRY\nBEGIN CATCH\n SELECT ERROR_NUMBER(), ERROR_LINE(), @@ERROR\nEND CATCH": "2627|4|2627",
+		"BEGIN TRY BEGIN TRY THROW 50001, 'in', 7 END TRY BEGIN CATCH SELECT ERROR_MESSAGE(), ERROR_STATE(); THROW END CATCH END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH":                       "in|7\n--\n50001",
+		"BEGIN TRY RAISERROR('%s has %d of %5d', 16, 2, 'x', 3, 9) END TRY BEGIN CATCH SELECT ERROR_MESSAGE(), ERROR_NUMBER() END CATCH":                                                                "x has 3 of     9|50000",
+		"DECLARE @i INT = 0; WHILE @i < 3 BEGIN SET @i += 1; BEGIN TRY IF @i = 2 THROW 50002, 'a', 1; SELECT @i END TRY BEGIN CATCH SELECT 'bad'; CONTINUE END CATCH END":                               "1\n--\nbad\n--\n3",
+		"BEGIN TRY EXEC ('SELECT 1 FROM nowhere') END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH":                                                                                                  "208",
+		"RAISERROR('only said', 10, 1); SELECT 1": "1",
+	} {
+		if got, err := tryAsk(db, q); err != nil || got != want {
+			t.Errorf("%s\n%q %v, and not %q", q, got, err, want)
+		}
+	}
+	tdsRefused(t, db, 50009, "THROW 50009, 'x', 1")
+	tdsRefused(t, db, 10704, "; THROW")
+	tdsRefused(t, db, 50000, "RAISERROR('x', 16, 1)")
+	tdsRefused(t, db, 217, "DECLARE @q NVARCHAR(MAX) = N'EXEC sp_executesql @q, N''@q NVARCHAR(MAX)'', @q'; EXEC sp_executesql @q, N'@q NVARCHAR(MAX)', @q")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*), @@TRANCOUNT FROM item"), "2|0")
+
+	// Out of TRY what follows RAISERROR runs, and after the others it does not.
+	tdsRefused(t, db, 50000, "RAISERROR('x', 16, 1); INSERT INTO item VALUES (3, 3)")
+	tdsRefused(t, db, 50001, "THROW 50001, 'x', 1; INSERT INTO item VALUES (4, 4)")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM item"), "3")
+}
+
+func TestBatchSavepoints(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, n INT)")
+	tdsDo(t, db, "CREATE UNIQUE INDEX by_n ON item (n)")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, 1), (2, 2)")
+	tdsIs(t, ask(t, db, `SET NOCOUNT ON; BEGIN TRAN; UPDATE item SET n = 10 WHERE id = 1; INSERT INTO item VALUES (3, 3)
+		SAVE TRAN a
+		UPDATE item SET n = 11 WHERE id = 1; UPDATE item SET n = 30 WHERE id = 3; INSERT INTO item VALUES (4, 1), (5, 5); DELETE FROM item WHERE id = 2; DELETE FROM item WHERE id = 5
+		SELECT id, n FROM item ORDER BY id
+		ROLLBACK TRAN a
+		SELECT id, n FROM item ORDER BY id
+		INSERT INTO item VALUES (4, 1), (5, 5)
+		BEGIN TRY INSERT INTO item VALUES (6, 6), (7, 10) END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH
+		COMMIT SELECT id, n FROM item ORDER BY id`),
+		"1|11\n3|30\n4|1\n--\n1|10\n2|2\n3|3\n--\n2601|1\n--\n1|10\n2|2\n3|3\n4|1\n5|5")
+	tdsIs(t, ask(t, db, "SET XACT_ABORT ON; BEGIN TRY BEGIN TRAN; DELETE FROM item; INSERT INTO item VALUES (1, 1), (1, 1) END TRY BEGIN CATCH SELECT XACT_STATE(), @@TRANCOUNT; ROLLBACK END CATCH SELECT COUNT(*) FROM item"), "-1|1\n--\n5")
+	// One that is left open after its error is undone.
+	tdsRefused(t, db, 3998, "SET XACT_ABORT ON; BEGIN TRY BEGIN TRAN; DELETE FROM item; INSERT INTO item VALUES (1, 1), (1, 1) END TRY BEGIN CATCH SELECT COUNT(*) FROM item END CATCH")
+	tdsRefused(t, db, 3930, "SET XACT_ABORT ON; BEGIN TRY BEGIN TRAN; INSERT INTO item VALUES (1, 1) END TRY BEGIN CATCH DELETE FROM item END CATCH")
+	tdsIs(t, ask(t, db, "SELECT @@TRANCOUNT, COUNT(*) FROM item"), "0|5")
+	tdsRefused(t, db, 628, "SAVE TRAN a")
+	tx, _ := db.Begin()
+	tdsRefused(t, tx, 6401, "ROLLBACK TRAN b")
+	tx.Rollback()
+	tdsIs(t, ask(t, db, "CHECK INDEXES"), "item||5|<nil>\nitem|by_n|5|<nil>")
+}
+
+func TestBatchLong(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, name NVARCHAR(200))")
+	var q strings.Builder
+	args := []any{}
+	for i := range 2000 {
+		fmt.Fprintf(&q, "INSERT INTO item (id, name) VALUES (@p%d, N'%s');\n", i+1, strings.Repeat("x", 100))
+		args = append(args, i)
+	}
+	began := time.Now()
+	tdsDo(t, db, q.String(), args...)
+	t.Logf("2000 statements with a parameter each took %v", time.Since(began))
+	tdsIs(t, ask(t, db, "SELECT COUNT(*), MAX(id) FROM item"), "2000|1999")
+	in := make([]string, 2000)
+	for i := range in {
+		in[i] = fmt.Sprintf("@p%d", i+1)
+	}
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM item WHERE id IN ("+strings.Join(in, ", ")+")", args...), "2000")
+}
+
+func TestAppLocks(t *testing.T) {
+	_, db := freshTDS(t)
+	a, _ := db.Conn(ctx)
+	b, _ := db.Conn(ctx)
+	defer a.Close()
+	defer b.Close()
+	lock := "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'stock', @LockMode = 'Exclusive', @LockOwner = '%s', @LockTimeout = %d; SELECT @r"
+	tdsDo(t, a, "BEGIN TRAN")
+	tdsIs(t, ask(t, a, fmt.Sprintf(lock, "Transaction", 0)), "0")
+	tdsIs(t, ask(t, a, "SELECT APPLOCK_MODE('public', 'stock', 'Transaction')"), "Exclusive")
+	tdsIs(t, ask(t, b, fmt.Sprintf(lock, "Session", 0)), "-1")
+	done := make(chan string)
+	go func() { s, _ := tryAsk(b, fmt.Sprintf(lock, "Session", 20000)); done <- s }()
+	time.Sleep(200 * time.Millisecond)
+	tdsDo(t, a, "COMMIT")
+	tdsIs(t, <-done, "1")
+	tdsIs(t, ask(t, a, fmt.Sprintf(lock, "Session", 0)), "-1")
+	tdsDo(t, b, "BEGIN TRAN; ROLLBACK")
+	tdsIs(t, ask(t, a, fmt.Sprintf(lock, "Session", 0)), "-1")
+	tdsDo(t, b, "EXEC sp_releaseapplock @Resource = 'stock', @LockOwner = 'Session'")
+	tdsIs(t, ask(t, a, fmt.Sprintf(lock, "Session", 0)), "0")
+	tdsRefused(t, b, 1223, "EXEC sp_releaseapplock 'stock', 'Session'")
+	tdsRefused(t, b, 50000, "EXEC sp_getapplock 'stock', 'Exclusive'")
+	// It goes when the connection goes back to the pool.
+	a.Close()
+	c, _ := db.Conn(ctx)
+	defer c.Close()
+	tdsDo(t, c, "SELECT 1")
+	tdsIs(t, ask(t, b, fmt.Sprintf(lock, "Session", 0)), "0")
+}

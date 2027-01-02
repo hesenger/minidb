@@ -1,0 +1,452 @@
+/// Programs: a batch with variables and control of flow, as a list of steps that jump to each other.
+///
+/// The text is cut into tokens once, and all of it is read before any of it runs. A step is read
+/// again only when a variable that it uses changed, because its value is part of the statement.
+namespace firecrest.sql
+
+/// What a step does with what it says.
+pub enum Act {
+    /// A statement.
+    Do
+    /// Gives the value of an expression to a variable.
+    Set { to: u64 }
+    /// Goes to a step when a condition is not true.
+    Unless { to: u64 }
+    Jump { to: u64 }
+    /// Begins a `TRY`, whose errors go to step `to`.
+    Try { to: u64 }
+    /// Ends the program, maybe with a number.
+    Return
+}
+
+pub struct Instr {
+    pub act: Act
+    /// The first token of what it says, and the line where that is.
+    pub at: u64
+    pub line: u64
+    /// The step of the `TRY` around it, and how many `CATCH` it is inside of.
+    pub guard: Option<u64>
+    pub catches: u64
+    /// What was read there, if nothing that it uses changed.
+    step: Option<Step>
+    /// The variables that it uses, how many changes there had been, and whether it asks for the time.
+    uses: Vec<u64>
+    changes: u64
+    clocked: bool
+}
+
+pub struct Program { p: Parser, pub code: Vec<Instr>, pub changes: u64 }
+
+/// What a variable of the system is, which whoever runs the program keeps up to date. The ones that
+/// are written as functions have their parentheses in the name.
+fn state_kind(name: str) -> Option<(Type, Alias)> {
+    match name {
+        "@trancount" | "@rowcount" | "@error" | "@spid" | "@lock_timeout" | "@max_precision" | "@fetch_status" | "@nestlevel" => .Some((.Int, .Int))
+        "error_number()" | "error_line()" | "error_severity()" | "error_state()" | "xact_state()" => .Some((.Int, .Int))
+        "@version" | "@servername" | "@language" | "error_message()" | "error_procedure()" => .Some((.Text, .Plain))
+        _ => if named_lock(name) is .Some(_) { .Some((.Text, .Plain)) } else { .None }
+    }
+}
+
+/// A variable of the system that is written as a function, after its parenthesis.
+fn Parser.state_call(mut p: Parser, name: str) -> Expr fails { firecrest.store.Error } {
+    let of = "$name()"
+    if name == "applock_mode" {
+        let args = p.exprs()?
+        if args.len() != 3 { fail bad("APPLOCK_MODE takes a role, a name and an owner") }
+        let session = if args[2].what is .Value(.Text(o)) { std.text.eq_ignore_ascii_case(o, "session") } else { false }
+        of = "${if session { "session" } else { "transaction" }} lock ${match args[1].what { .Value(.Text(s)) | .Param { v: .Text(s), .. } => s.clone(), _ => "" }}"
+    }
+    p.expect(")")?
+    let b = std.mem.replace(mut p.batch, .None) ?? fail bad("$name is only supported in a batch")
+    let n = b.number(of)
+    p.batch = .Some(move b)
+    p.uses.push(n)
+    let .Some(now) = p.batch else { fail bad("there are no variables here") }
+    now.typed(n)?
+}
+
+/// The name and whether the owner is the connection, of the variable that says who has a lock.
+pub fn named_lock(name: str) -> Option<(str, bool)> {
+    if name.starts_with("session lock ") { .Some((name[13..name.len()].clone(), true)) } else if name.starts_with("transaction lock ") { .Some((name[17..name.len()].clone(), false)) } else { .None }
+}
+
+/// Reads all of a batch.
+pub fn program(text: str, move given: Vec<Given>, now: i64) -> Program fails { firecrest.store.Error } {
+    let p = Parser.new(text, [], false, now, .Some(batch_of(move given)))?
+    let code: Vec<Instr> = []
+    while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? }
+    Program { p: move p, code: move code, changes: 0 }
+}
+
+/// Where `CONTINUE` goes, and the steps of each `BREAK`, which wait to know where the loop ends.
+struct Loop { inside: bool, next: u64, breaks: Vec<u64> }
+
+/// Whether another statement comes.
+fn Parser.more(mut p: Parser) -> bool fails { firecrest.store.Error } {
+    while p.take(";") {}
+    p.peek() != .End
+}
+
+/// What one reading leaves for the next one.
+fn Parser.start_statement(mut p: Parser) {
+    p.reads = []
+    p.named = []
+    p.locks = 0
+    p.uses = []
+    p.clocked = false
+    p.assigns = []
+    p.depth = 0
+    p.inside = 0
+}
+
+fn Parser.instr(p: Parser, move act: Act, at: u64, move step: Option<Step>) -> Instr {
+    Instr { act: move act, at, line: p.lines[at], guard: p.guard, catches: p.catches, step: move step, uses: p.uses.clone(), changes: 0, clocked: p.clocked }
+}
+
+fn Parser.jump(p: Parser, to: u64) -> Instr { p.instr(.Jump(to), p.at, .None) }
+
+/// Reads a statement, which can have others inside.
+fn Parser.read_step(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails { firecrest.store.Error } {
+    let depth = p.nested
+    p.nested += 1
+    if p.nested > MAX_INSIDE * 4 { fail bad("more than ${MAX_INSIDE * 4} blocks one inside another") }
+    p.start_statement()
+    p.read_one(mut code, mut around)?
+    p.nested = depth
+}
+
+fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails { firecrest.store.Error } {
+    let first = p.at
+    if p.take("begin") {
+        if p.take("try") { return p.read_try(mut code, mut around)? }
+        if !(p.peek() is .Word(s)) || !(std.text.ascii_lower_str(s) is "tran" | "transaction" | "distributed") {
+            let empty = true
+            while p.more()? && !p.take("end") { p.read_step(mut code, mut around)?; empty = false }
+            if p.tokens[p.at - 1] is .Word(s) { if std.text.eq_ignore_ascii_case(s, "end") { if empty { fail bad("there is nothing between BEGIN and END") }; return } }
+            fail p.fail_at("END")
+        }
+        p.at = first
+    }
+    if p.take("if") {
+        let branch = p.condition_here(mut code)?
+        if !p.more()? { fail p.fail_at("a statement after IF") }
+        p.read_step(mut code, mut around)?
+        let after = p.at
+        // `IF a SELECT 1; ELSE SELECT 2` is also one statement.
+        while p.take(";") {}
+        if p.take("else") {
+            let over = code.len()
+            code.push(p.jump(0))
+            code[branch].act = .Unless(code.len())
+            if !p.more()? { fail p.fail_at("a statement after ELSE") }
+            p.read_step(mut code, mut around)?
+            code[over].act = .Jump(code.len())
+        } else { p.at = after; code[branch].act = .Unless(code.len()) }
+        return
+    }
+    if p.take("while") {
+        let branch = p.condition_here(mut code)?
+        if !p.more()? { fail p.fail_at("a statement after WHILE") }
+        let here = Loop { inside: true, next: branch, breaks: [] }
+        p.read_step(mut code, mut here)?
+        code.push(p.jump(branch))
+        code[branch].act = .Unless(code.len())
+        for b in here.breaks { code[b].act = .Jump(code.len()) }
+        return
+    }
+    if p.take("break") || p.take("continue") {
+        if !around.inside { fail bad("BREAK and CONTINUE go inside WHILE") }
+        let is_break = p.tokens[p.at - 1] is .Word(s) && std.text.eq_ignore_ascii_case(s, "break")
+        if is_break { around.breaks.push(code.len()) }
+        code.push(p.jump(around.next))
+        return p.ended()?
+    }
+    if p.take("declare") {
+        while true { p.declaration(mut code)?; if !p.take(",") { break } }
+        return p.ended()?
+    }
+    if p.take("return") {
+        let at = p.at
+        let step: Option<Step> = if p.is_ended() { .None } else { .Some(.Value(p.one_value()?)) }
+        code.push(p.instr(.Return, at, move step))
+        return p.ended()?
+    }
+    if p.take("set") {
+        if p.peek() is .Param(n) {
+            let to = p.variable_named(n)?
+            p.at += 1
+            p.set_to(to, mut code)?
+            return p.ended()?
+        }
+        p.at = first
+    }
+    let step = p.step()?
+    if step is .Run { stmt } {
+        // The text is kept, so nothing else can be in it.
+        if stmt is .CreateView { name, view, .. } {
+            if first > 0 || p.peek() != .End { fail bad("CREATE VIEW goes alone") }
+            step = .Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: p.text.clone() } }
+        }
+    }
+    code.push(p.instr(.Do, first, .Some(move step)))
+    p.ended()?
+}
+
+/// After `BEGIN TRY`.
+fn Parser.read_try(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails { firecrest.store.Error } {
+    let start = code.len()
+    let outside = p.guard
+    code.push(p.jump(0))
+    p.guard = .Some(start)
+    while p.more()? && !p.take("end") { p.read_step(mut code, mut around)? }
+    p.expect("try")?
+    p.guard = outside
+    let over = code.len()
+    code.push(p.jump(0))
+    while p.take(";") {}
+    p.expect("begin")?
+    p.expect("catch")?
+    code[start].act = .Try(code.len())
+    p.catches += 1
+    while p.more()? && !p.take("end") { p.read_step(mut code, mut around)? }
+    p.expect("catch")?
+    p.catches -= 1
+    code[over].act = .Jump(code.len())
+}
+
+/// The condition of `IF` and `WHILE`. Answers its step, which does not know yet where to go.
+fn Parser.condition_here(mut p: Parser, mut code: Vec<Instr>) -> u64 fails { firecrest.store.Error } {
+    let at = p.at
+    let q = p.one_condition()?
+    code.push(p.instr(.Unless(0), at, .Some(.Value(move q))))
+    code.len() - 1
+}
+
+/// What follows `DECLARE`, until a comma.
+fn Parser.declaration(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.store.Error } {
+    let .Param(n) = p.peek() else { fail p.fail_at("the name of a variable") }
+    p.at += 1
+    let _ = p.take("as")
+    let name = p.variable_name(n)
+    if p.declared(n) { fail .Numbered { number: 134, code: "42723", msg: "the variable @$name is declared twice" } }
+    if p.take("cursor") { fail bad("variables for cursors are not supported; write DECLARE name CURSOR") }
+    // Without parentheses, because a size alone is not read here.
+    let variant = p.take("sql_variant")
+    let (kind, named): (Option<Type>, Alias) = if variant { (.None, .Plain) } else { let t = p.named_type(false, false)?; (.Some(t.0), t.1) }
+    p.declare(n, kind, named)
+    p.start_statement()
+    if p.peek() == .Symbol("=") { p.set_to(n, mut code)? }
+}
+
+/// The `= value` of a variable, or `+= value` and the others.
+fn Parser.set_to(mut p: Parser, to: u64, mut code: Vec<Instr>) fails { firecrest.store.Error } {
+    let at = p.at
+    let q = p.assigned(to)?
+    code.push(p.instr(.Set(to), at, .Some(.Value(move q))))
+}
+
+fn Parser.assigned(mut p: Parser, to: u64) -> Query fails { firecrest.store.Error } {
+    let e = p.assigned_value(to)?
+    p.asked(move e)
+}
+
+fn Parser.assigned_value(mut p: Parser, to: u64) -> Expr fails { firecrest.store.Error } {
+    let what: Option<What> = .None
+    if p.peek() is .Symbol(s) && p.tokens[p.at + 1] == .Symbol("=") {
+        what = match s { "+" => .Some(.Add), "-" => .Some(.Subtract), "*" => .Some(.Multiply), "/" => .Some(.Divide), "%" => .Some(.Modulo), _ => .None }
+        if what is .Some(_) { p.at += 1 }
+    }
+    p.expect("=")?
+    if what is .Some(w) {
+        p.uses.push(to)
+        let .Some(b) = p.batch else { fail bad("there are no variables here") }
+        let old = b.typed(to)?
+        return expr(w.clone(), [move old, p.expr()?])
+    }
+    p.expr()?
+}
+
+/// A value by itself, as a `SELECT` that answers it.
+fn Parser.one_value(mut p: Parser) -> Query fails { firecrest.store.Error } {
+    let e = p.expr()?
+    p.asked(move e)
+}
+
+/// 1 when the condition is true.
+fn Parser.one_condition(mut p: Parser) -> Query fails { firecrest.store.Error } {
+    let e = p.expr()?
+    p.asked(expr(.Case, [move e, expr(.Value(.Int(1)), [])]))
+}
+
+fn Parser.asked(p: Parser, move e: Expr) -> Query {
+    let q = everything_of(Source { table: "", alias: "" })
+    q.outputs = [Output { item: move e, name: "" }]
+    q.reads = p.reads.clone()
+    q.now = p.now
+    q
+}
+
+/// Whether a statement can end here.
+fn Parser.is_ended(p: Parser) -> bool {
+    match p.peek() { .End => true, .Symbol(s) => s == ";", .Word(s) => begins_statement(std.text.ascii_lower_str(s)), _ => false }
+}
+
+fn Parser.ended(p: Parser) fails { firecrest.store.Error } { if !p.is_ended() { fail p.fail_at("the end of the statement") } }
+
+/// The number of a variable that can be given a value.
+fn Parser.variable_named(p: Parser, n: u64) -> u64 fails { firecrest.store.Error } {
+    if !p.declared(n) { fail undeclared(p.variable_name(n)) }
+    if p.variable_name(n).starts_with("@") { fail bad("@${p.variable_name(n)} cannot be given a value") }
+    n
+}
+
+fn undeclared(name: str) -> firecrest.store.Error { .Numbered { number: 137, code: "42P02", msg: "the variable @$name was not declared" } }
+
+fn Parser.variable_name(p: Parser, n: u64) -> str { if p.batch is .Some(b) { b.given[n - 1].name.clone() } else { "" } }
+
+fn Parser.declared(p: Parser, n: u64) -> bool { if p.batch is .Some(b) { b.given[n - 1].declared } else { false } }
+
+fn Parser.declare(mut p: Parser, n: u64, kind: Option<Type>, named: Alias) {
+    let b = std.mem.replace(mut p.batch, .None) ?? return
+    b.given[n - 1].declared = true
+    b.given[n - 1].kind = kind
+    b.given[n - 1].named = named
+    p.batch = .Some(move b)
+}
+
+/// What the step says, with the values that the variables have now.
+pub fn Program.read(mut g: Program, i: u64, now: i64) -> Step fails { firecrest.store.Error } {
+    let step = std.mem.replace(mut g.code[i].step, .None)
+    if step is .Some(_) {
+        let same = !g.code[i].clocked || g.p.now == now
+        for n in g.code[i].uses { if g.value_changed(n) > g.code[i].changes { same = false } }
+        if same { return step ?? .Nothing }
+    }
+    g.p.start_statement()
+    g.p.at = g.code[i].at
+    g.p.now = now
+    let out: Step = match g.code[i].act {
+        .Do => g.p.step()?
+        .Set(to) => .Value(g.p.assigned(to)?)
+        .Unless(_) => .Value(g.p.one_condition()?)
+        .Return => if g.p.is_ended() { .Nothing } else { .Value(g.p.one_value()?) }
+        _ => .Nothing
+    }
+    g.code[i].uses = g.p.uses.clone()
+    g.code[i].changes = g.changes
+    g.code[i].clocked = g.p.clocked
+    out
+}
+
+/// Keeps what was read, for the next time.
+pub fn Program.keep(mut g: Program, i: u64, move step: Step) { g.code[i].step = .Some(move step) }
+
+fn Program.value_changed(g: Program, n: u64) -> u64 { if g.p.batch is .Some(b) { b.given[n - 1].changed } else { 0 } }
+
+/// The variable `n`, from 1.
+pub fn Program.variable(g: Program, n: u64) -> Given { if g.p.batch is .Some(b) { b.given[n - 1].clone() } else { Given { name: "", value: .Null, kind: .None, local: .Null } } }
+
+pub fn Program.number_of(g: Program, name: str) -> Option<u64> { if g.p.batch is .Some(b) { (try b.names.get(name)).ok() } else { .None } }
+
+/// Gives a variable its value, which is already of its type.
+pub fn Program.set(mut g: Program, n: u64, v: firecrest.row.Value) {
+    g.changes += 1
+    let b = std.mem.replace(mut g.p.batch, .None) ?? return
+    b.given[n - 1].value = v.clone()
+    b.given[n - 1].local = v.clone()
+    b.given[n - 1].changed = g.changes
+    g.p.batch = .Some(move b)
+}
+
+/// Whether the query reads some of these variables.
+pub fn Program.reads_itself(g: Program, q: Query, vars: Vec<u64>) -> bool {
+    for o in q.outputs { if names_variable(o.item, vars) { return true } }
+    false
+}
+
+fn names_variable(e: Expr, vars: Vec<u64>) -> bool {
+    if e.what is .Param { n, .. } { if vars.contains(n) { return true } }
+    for a in e.args { if names_variable(a, vars) { return true } }
+    false
+}
+
+/// The variables of the system that the program names.
+pub fn Program.states(g: Program) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if g.p.batch is .Some(b) { for i in 0..b.given.len() { if state_kind(b.given[i].name) is .Some(_) { out.push((i + 1, b.given[i].name.clone())) } } }
+    out
+}
+
+/// Whether what follows the name of a variable gives it a value: `=`, or an operator and `=`.
+fn is_assigning(s: str, next: Token) -> bool { s == "=" || (s is "+" | "-" | "*" | "/" | "%") && next == .Symbol("=") }
+
+/// Several values, as one row.
+fn Parser.asked_all(p: Parser, move es: Vec<Expr>) -> Query {
+    let q = p.asked(expr(.Value(.Null), []))
+    q.outputs = [Output { item: e.clone(), name: "" } for e in es]
+    q
+}
+
+/// A call of a procedure. Its values are the columns of `values`, one for each of `args`.
+pub struct Run {
+    /// The variable that takes the number that it returns.
+    pub into: Option<u64>
+    /// As the catalog calls it, or empty for `EXEC (text)`.
+    pub name: str
+    pub values: Query
+    pub args: Vec<Arg>
+}
+
+/// `name` is empty when it goes by its place, and `back` is the variable that takes what an `OUTPUT`
+/// leaves. `missing` is for `DEFAULT`.
+pub struct Arg { pub name: str, pub back: Option<u64>, pub missing: bool }
+
+/// What follows `EXEC`.
+fn Parser.run(mut p: Parser) -> Run fails { firecrest.store.Error } {
+    if p.take("(") {
+        let text = p.expr()?
+        p.expect(")")?
+        if p.take("as") || p.take("at") { fail bad("EXEC (text) as another user or in another server is not supported") }
+        return Run { into: .None, name: "", values: p.asked(move text), args: [Arg { name: "", back: .None, missing: false }] }
+    }
+    let into: Option<u64> = .None
+    let name: Option<str> = .None
+    if p.peek() is .Param(n) {
+        p.at += 1
+        let to = p.variable_named(n)?
+        if p.take("=") { into = .Some(to) } else {
+            // The name is in a variable.
+            p.uses.push(to)
+            name = .Some("")
+            if p.batch is .Some(b) { if b.given[to - 1].value is .Text(s) { name = .Some(key_of_text(s)?) } }
+        }
+    }
+    let called = name ?? p.table()?
+    let args: Vec<Arg> = []
+    let values: Vec<Expr> = []
+    while !p.is_ended() && !(p.peek() is .Word(s) && std.text.eq_ignore_ascii_case(s, "with")) {
+        if !args.is_empty() { p.expect(",")? }
+        let arg = Arg { name: "", back: .None, missing: false }
+        if p.peek() is .Param(n) { if p.tokens[p.at + 1] == .Symbol("=") { arg.name = p.variable_name(n); p.at += 2 } }
+        if p.take("default") { arg.missing = true; values.push(expr(.Value(.Null), [])) } else {
+            let variable: Option<u64> = if p.peek() is .Param(n) { .Some(n) } else { .None }
+            // A word is a text, without quotes.
+            values.push(if p.peek() is .Word(s) && !std.text.eq_ignore_ascii_case(s, "null") { p.at += 1; expr(.Value(.Text(s.clone())), []) } else { p.signed()? })
+            if p.take("output") || p.take("out") { arg.back = .Some(p.variable_named(variable ?? fail bad("OUTPUT goes after a variable"))?) }
+        }
+        args.push(move arg)
+    }
+    if p.take("with") { p.expect("recompile")? }
+    Run { into, name: move called, values: p.asked_all(move values), args: move args }
+}
+
+/// What follows `RAISERROR`.
+fn Parser.raise(mut p: Parser) -> Step fails { firecrest.store.Error } {
+    p.expect("(")?
+    let what = p.exprs()?
+    p.expect(")")?
+    if what.len() < 3 { fail bad("RAISERROR takes a text, a severity and a state") }
+    if p.take("with") { while true { let _ = p.name()?; if !p.take(",") { break } } }
+    .Raise(p.asked_all(move what))
+}

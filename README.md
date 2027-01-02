@@ -68,7 +68,7 @@ There is one SQL for both protocols. It is neither the one of SQL Server nor the
 | --- | --- | --- | --- |
 | `NULL` in `ORDER BY` | the least: first, and last with `DESC` | the same | the greatest |
 | `NULL` in a unique index | one row | the same | any number |
-| An error in a transaction | undoes all of it when the statement changes rows | only the statement, unless `XACT_ABORT` is on | refuses all until `ROLLBACK` |
+| An error in a transaction | undoes the statement with TDS, unless `XACT_ABORT` is on, and all of it with the protocol of Postgres, where the clients expect it | the same as with TDS | undoes all of it, and refuses what comes until `ROLLBACK` |
 | Capitals and accents in texts | always count | depends on the collation, and often capitals do not | always count |
 | Spaces at the end of a text | do not count when comparing, and `LEN` leaves them out | the same | count, except in `CHAR` |
 | The order of texts | by the code of each character | by the collation | by the collation |
@@ -82,7 +82,7 @@ Each database has a data file in the folder and its own locks. They share one lo
 
 ## Clients of SQL Server
 
-With `--tds PORT` the server also speaks TDS, the protocol of SQL Server, on a second port. A program written for SQL Server connects with its own driver, and only its connection string changes. It is for reading: there are no procedures yet.
+With `--tds PORT` the server also speaks TDS, the protocol of SQL Server, on a second port. A program written for SQL Server connects with its own driver, and only its connection string changes. There are no procedures yet.
 
 ```sh
 ./firecrest data --tds 1433
@@ -102,17 +102,23 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 **What is different**:
 
 - All of a batch is read before any of it runs, and an error ends the batch. SQL Server goes on after some
-- With `XACT_ABORT ON` an error undoes the transaction, as in SQL Server. With `OFF`, SQL Server undoes only the statement; here, when a statement that changes rows fails, all of the transaction is undone, and only `ROLLBACK` is accepted after that, with error 3930. One that only reads can fail and the transaction goes on
-- The isolation is `READ COMMITTED`, where reads wait for no one. `READ UNCOMMITTED` is accepted and is the same. The others are refused, and so are savepoints
+- The isolation is `READ COMMITTED`, where reads wait for no one. `READ UNCOMMITTED` is accepted and is the same. The others are refused
 - `LOCK_TIMEOUT` is -1 until it is set: who waits for a lock waits until the command times out
 - A `DATETIME` has whole seconds: the fraction of a parameter is cut. One before 1753 cannot be answered
 - Numbers have up to 18 digits
 
-**What is refused**, with an error that says so: procedures, `EXEC`, `DECLARE`, `IF` and the rest of T-SQL that is not a query, `OUTPUT`, tables, `VARBINARY`, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+**What is refused**, with an error that says so: procedures, cursors, tables, `VARBINARY`, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+
+**Batches** have `DECLARE`, `SET @a = ..` and `+=`, `SELECT @a = ..`, `IF` and `ELSE`, `BEGIN` and `END`, `WHILE` with `BREAK` and `CONTINUE`, `RETURN`, `PRINT`, `EXEC ('text')`, `sp_executesql` with `OUTPUT`, `@@ROWCOUNT`, `@@ERROR`, `TRY` and `CATCH` with `ERROR_NUMBER()` and the others, `THROW`, `RAISERROR`, `XACT_STATE()`, `SAVE TRAN` and `ROLLBACK TRAN name`, and the locks with a name, `sp_getapplock` and `sp_releaseapplock`, only in the mode `Exclusive`.
+
+- A variable exists from its `DECLARE` on, also when a `WHILE` passes there again, and then keeps its value unless the `DECLARE` gives one
+- `SELECT @a = ..` leaves the value of the last row, and changes nothing when there are no rows. One that builds on itself, as in `@a = @a + name`, is an error when there is more than one row: `STRING_AGG` and `SUM` say that with an order
+- With `XACT_ABORT ON`, or after a deadlock, an error inside a `TRY` leaves a transaction that can only read and end with `ROLLBACK`, and one that is still open at the end of the batch is undone, with error 3998
+- After `RAISERROR` outside a `TRY` the batch goes on, as in SQL Server
 
 **`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how Firecrest always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
 
-**Errors** have the numbers of SQL Server when a program looks for them: 102 for what cannot be read or is not supported, 207, 208 and 2760 for a column, a table and a schema that do not exist, 515 for a `NULL` in a key, 1205 for a deadlock, 2714 and 1913 for a table and an index that already exist, 1222 for a lock that took too long, 2627 and 2601 for a repeated key, 2812 for a procedure, 3902, 3903 and 3930 for transactions, 4060 for a database, 8178 for a parameter that lacks, 17809 for too many clients and 40613 when no node leads. Any other is 50000.
+**Errors** have the numbers of SQL Server when a program looks for them: 102 for what cannot be read or is not supported, 207, 208 and 2760 for a column, a table and a schema that do not exist, 515 for a `NULL` in a key, 1205 for a deadlock, 2714 and 1913 for a table and an index that already exist, 1222 for a lock that took too long, 2627 and 2601 for a repeated key, 2812 for a procedure, 137 for a variable that was not declared, 3902, 3903, 3930 and 3998 for transactions, 217 for more than 32 calls one inside another, 4060 for a database, 8178 for a parameter that lacks, 17809 for too many clients and 40613 when no node leads. Any other is 50000.
 
 ## What the server says
 
@@ -211,7 +217,7 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 - `CREATE [UNIQUE] INDEX name ON table (a, b DESC)`, `DROP INDEX name ON table`, `REINDEX table`, and the table `sys_indexes`. A unique index takes one row with `NULL`, as in SQL Server. `INCLUDE (c)` is accepted and has no use yet, and an index of only some rows (`WHERE`) is an error. While an index is made, the commits to its database wait and the reads go on. `CHECK INDEXES` compares each one with its table
 - A statement reads by an index when its conditions set the first columns, with `=`, `IN` or `IS NULL`, and maybe a range on the next one, and that gives a small part of the table. Joins do when few rows look for a match, and `ORDER BY` with `LIMIT` when an index has that order, except by a text that may be longer than an index keeps, as `VARCHAR(400)`. `EXPLAIN SELECT ..` answers a line for each table: a scan, or which index
 - `CREATE VIEW name AS SELECT ..` and `DROP VIEW name`. The text of the view is kept in `sys_views` and read again by each statement, as a subquery in `FROM`. Nothing changes through a view
-- `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
+- `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it, and for the clients of SQL Server only the statement
 - `SELECT`, also without `FROM`, with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`, `OFFSET`, `UNION [ALL]`, and `WITH a AS (..)` that does not read itself
 - Pages of a list: `ORDER BY a OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`, `LIMIT 20 OFFSET 40`, or a subquery with `ROW_NUMBER()` and a condition on the number. Only the rows of the page are built, and the sort keeps no more than the last one of them needs. Rows of a table that are equal in the order come in the order of an index that has it, or as they are stored, so that no page repeats or skips one while nobody writes. Ordering by a constant, as `(SELECT NULL)`, is the order of the table
 - `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` with `OVER ([PARTITION BY ..] [ORDER BY ..])`. With an order, a total goes from the first row of the part to the last equal of this one, or to this one with `ROWS UNBOUNDED PRECEDING`; there is no other frame
@@ -271,7 +277,8 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `folder.blood`: which version the folder is of, and refusing one that this program does not read
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever
-- `tds.blood`, `session.blood`, `batch.blood`: the protocol of SQL Server, its connections, and the batches that they send
+- `tds.blood`, `session.blood`: the protocol of SQL Server and its connections
+- `batch.blood`, `program.blood`, `run.blood`: what a batch says, as steps that jump to each other, and what runs them
 - `stops.blood`: ending a statement that runs, when its client asks for it, as drivers do for a timeout: from another connection with Postgres, and in the same one with SQL Server. Who reads or waits for a lock ends at once; a commit that began, or the making of an index, does not
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins, also when `ON` is an `OR` of equalities
 - `sort.blood`: `ORDER BY` in 4 MB, going to a temporary file when the rows do not fit

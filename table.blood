@@ -1091,15 +1091,18 @@ pub fn exec(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool =
     if stmt is .DropView(name) { return drop_view(mut db, name)? }
     if stmt is .CreateSchema { name, lenient } { return create_schema(mut db, name, lenient)? }
     if stmt is .DropSchema { name, lenient } { return drop_schema(mut db, name, lenient)? }
+    errdefer firecrest.store.rollback(mut db)
     let count = change(mut db, stmt, system)?
     firecrest.store.commit(mut db)?
     count
 }
 
-/// `exec` without the commit: only this transaction sees the changes. A failure undoes all of it.
+/// `exec` without the commit: only this transaction sees the changes. A failure undoes what the
+/// statement did, and not what was before it. The locks stay.
 pub fn change(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     firecrest.store.check_usable(db)?
-    errdefer firecrest.store.rollback(mut db)
+    let mark = db.tx.mark()
+    errdefer db.tx.back_to(mark)
     let target = match stmt {
         .Create { table, .. } => table.clone()
         .Insert { table, .. } => table.clone()
@@ -1179,8 +1182,7 @@ fn insert(mut db: firecrest.store.Db, name: str, columns: Vec<str>, rows: Vec<Ve
         ready.push(encode(full)?)
     }
     add_keys(mut db, t, keys)?
-    let own = db.tx.on(t.first)
-    for bytes in move ready { db.tx.tables[own].added.push(.Some(move bytes)) }
+    for bytes in move ready { db.tx.add(t.first, move bytes) }
     rows.len()
 }
 
@@ -1234,7 +1236,7 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
                     some.push(i)
                 }
             }
-            db.tx.tables[own].keys.insert(move name, true)
+            db.tx.set_key(t.first, move name, true)
         }
         fresh.push(move some)
     }
@@ -1251,8 +1253,7 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
 /// Records that a key left a unique index.
 fn remove_key(mut db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, key: [u8]) fails { firecrest.store.Error } {
     let _ = db.locks.take(firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key)))?
-    let own = db.tx.on(t.first)
-    db.tx.tables[own].keys.insert(own_key(x, key), false)
+    db.tx.set_key(t.first, own_key(x, key), false)
 }
 
 fn repeated(t: firecrest.indexes.Table, x: firecrest.indexes.Index, what: str) -> firecrest.store.Error { .Duplicate { msg: "$what already exists in ${t.name}", primary: x.name.is_empty() } }
@@ -1313,8 +1314,7 @@ fn update(mut db: firecrest.store.Db, name: str, sets: Vec<firecrest.sql.Assign>
             remove_key(mut db, t, keys[k].index, before.view_of())?
             keys[k].add(t, values)?
         }
-        let own = db.tx.on(t.first)
-        db.tx.tables[own].set(page, slot, .Some(encode(values)?))
+        db.tx.set(t.first, page, slot, .Some(encode(values)?))
         count += 1
     }
     // After all the old ones left.
@@ -1332,8 +1332,7 @@ fn delete(mut db: firecrest.store.Db, name: str, conds: Option<firecrest.sql.Exp
     while next_match(db, mut scan)? is .Some(found) {
         let .Some(c) = claim(mut db, scan, mut again, found)? else { continue }
         for k in keys { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? }
-        let own = db.tx.on(t.first)
-        db.tx.tables[own].set(c.page, c.slot, .None)
+        db.tx.set(t.first, c.page, c.slot, .None)
         count += 1
     }
     count

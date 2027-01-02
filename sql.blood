@@ -123,6 +123,8 @@ enum Token {
     Symbol { s: str }
     /// `$1` is 1.
     Param { n: u64 }
+    /// `@name`, until `Parser.new` gives it a number.
+    Variable { s: str }
     End
 }
 
@@ -165,6 +167,18 @@ struct Parser {
     /// In a batch of a client of SQL Server: the names of the parameters without their `@`, in lower
     /// case. Empty in any other statement, where they have numbers.
     batch: Option<Batch>
+    /// The text, and the line of each token, which only a batch has.
+    text: str
+    lines: Vec<u64>
+    /// What the statement being read uses, by number, the variables that it gives a value to, and
+    /// whether it asks for the time.
+    uses: Vec<u64>
+    assigns: Vec<u64>
+    clocked: bool
+    /// Blocks inside blocks, the step of the `TRY` around and how many `CATCH` are around.
+    nested: u64
+    guard: Option<u64>
+    catches: u64
     /// How many sources keep their rows locked.
     locks: u64
     /// The last name as it was written.
@@ -172,7 +186,11 @@ struct Parser {
 }
 
 fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None) -> Parser fails { firecrest.store.Error } {
-    Parser { tokens: tokenize(text, batch)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: batch.clone(), locks: 0, written: "" }
+    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], clocked: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
+    let places: Vec<u64> = []
+    p.tokens = scan(text, batch is .Some(_), mut places)?
+    if batch is .Some(b) { p.hold(b, text, places) }
+    p
 }
 
 fn bad(msg: str) -> firecrest.store.Error { .Sql(msg.clone()) }
@@ -184,10 +202,16 @@ fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 /// The space that does not break a line, which comes with text copied from a page.
 fn is_wide_space(s: str, i: u64) -> bool { s.byte(i) == 0xC2 && i + 1 < s.len() && s.byte(i + 1) == 0xA0 }
 
-fn tokenize(s: str, batch: Option<Batch> = .None) -> Vec<Token> fails { firecrest.store.Error } {
+fn tokenize(s: str) -> Vec<Token> fails { firecrest.store.Error } { scan(s, false, mut [])? }
+
+/// The tokens, and where each one begins. In a batch `@name` is a variable.
+fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecrest.store.Error } {
     let out: Vec<Token> = []
     let i: u64 = 0
+    let before: u64 = 0
     while i < s.len() {
+        if out.len() > places.len() { places.push(before) }
+        before = i
         let c = s.byte(i)
         let start = i
         if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
@@ -215,10 +239,11 @@ fn tokenize(s: str, batch: Option<Batch> = .None) -> Vec<Token> fails { firecres
             if name.is_empty() { fail bad("a name is empty at byte $i") }
             out.push(.Name(move name))
             i = end
-        } else if c == '@' && batch is .Some(_) {
+        } else if c == '@' && batch {
             i += 1
             while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) == '@' || s.byte(i) == '$' || s.byte(i) == '#') { i += 1 }
-            if batch is .Some(b) { out.push(.Param(b.number(s[start + 1..i])?)) }
+            if i == start + 1 { fail bad("unexpected character at byte $i") }
+            out.push(.Variable(std.text.ascii_lower_str(s[start + 1..i].clone())))
         } else if c == '@' {
             // @P0 is the first parameter.
             i += 1
@@ -233,7 +258,9 @@ fn tokenize(s: str, batch: Option<Batch> = .None) -> Vec<Token> fails { firecres
             let n = std.num.parse_u64(s[start + 1..i]) catch { _ => fail bad("bad parameter at byte $start") }
             if n == 0 || n > MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }
             out.push(.Param(n))
-        } else if is_letter(c) && !((c | 32) == 'n' && i + 1 < s.len() && s.byte(i + 1) == '\'') {
+        } else if (is_letter(c) || c == '#' && batch) && !((c | 32) == 'n' && i + 1 < s.len() && s.byte(i + 1) == '\'') {
+            // `#name` is a temporary table.
+            while i < s.len() && s.byte(i) == '#' { i += 1 }
             while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) && !is_wide_space(s, i) { i += 1 }
             out.push(.Word(s[start..i].clone()))
         } else if is_digit(c) {
@@ -268,6 +295,7 @@ fn tokenize(s: str, batch: Option<Batch> = .None) -> Vec<Token> fails { firecres
             } else { fail bad("unexpected character at byte $i") }
         }
     }
+    while places.len() <= out.len() { places.push(if places.len() == out.len() { s.len() } else { before }) }
     out.push(.End)
     out
 }
@@ -280,6 +308,7 @@ fn Token.show(t: Token) -> str {
         .Text(s) => "'$s'"
         .Symbol(s) => s.clone()
         .Param(n) => "$$${n}"
+        .Variable(s) => "@$s"
         .End => "end of statement"
     }
 }
@@ -329,6 +358,7 @@ fn Parser.parameter(mut p: Parser) -> Option<u64> fails { firecrest.store.Error 
     // In a batch they have names, and only `?` and `$1` can be past the last.
     if p.batch is .Some(b) { if n == 0 || n > b.given.len() { fail bad("a parameter of a batch has a name, such as @id") } }
     p.highest = std.num.max(p.highest, n)
+    p.uses.push(n)
     .Some(n)
 }
 
@@ -530,6 +560,11 @@ fn Parser.output(mut p: Parser) -> Output fails { firecrest.store.Error } {
         p.at += 2
         return Output { item: expr(.Name(ColumnRef { table: move table, name: STAR.clone() }), []), name: STAR.clone() }
     }
+    if p.batch is .Some(_) { if p.peek() is .Param(n) { if p.tokens[p.at + 1] is .Symbol(s) { if is_assigning(s, p.tokens[p.at + 2]) {
+        p.at += 1
+        p.assigns.push(p.variable_named(n)?)
+        return Output { item: p.assigned_value(n)?, name: "" }
+    } } } }
     let item = p.expr()?
     let named = p.take("as")
     if p.peek() is .Text(s) {

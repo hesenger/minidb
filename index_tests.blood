@@ -92,9 +92,9 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
             let before = s
             let sql = change(mut s, "x")
             let same = change(mut before, "y")
-            // A failure undoes the whole transaction, so these are tried first on a handle of their own.
+            // A failure undoes only its statement, also inside a transaction.
             let count = if open { try { "${firecrest.change(mut db, firecrest.sql.parse(sql)?)?}" } catch { firecrest.store.Error.Duplicate { .. } => "undone", e => fail e } } else { outcome(mut db, sql) }
-            if count == "undone" { open = false } else if (try { std.num.parse_u64(count)? }).ok() is .Some(n) {
+            if count == "undone" {} else if (try { std.num.parse_u64(count)? }).ok() is .Some(n) {
                 let other = if open { firecrest.change(mut db, firecrest.sql.parse(same)?)? } else { run(mut db, same)? }
                 assert n == other
             } else { assert count.contains("already exists") }

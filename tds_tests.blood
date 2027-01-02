@@ -73,10 +73,10 @@ test "what arrives damaged is refused and nothing more" {
 test "a batch can end anywhere" {
     let given: Vec<firecrest.sql.Given> = [firecrest.sql.Given { name: "a", value: .Int(1), kind: .Some(.Int), local: .Int(1) }]
     let long = "SET NOCOUNT ON; BEGIN TRAN x INSERT INTO t VALUES (@a, 'x') UPDATE t SET a = @a WHERE b = @a; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCK_TIMEOUT -1 SELECT CAST(@a AS TEXT), @a AS [b c] FROM dbo.t x; SET QUOTED_IDENTIFIER, ANSI_NULLS ON; USE x ROLLBACK TRANSACTION; COMMIT WORK"
-    assert firecrest.sql.parse_batch(long, firecrest.sql.Batch { given: given.clone() }, 0)?.len() == 11
-    for n in 0..long.len() { try { let _ = firecrest.sql.parse_batch(long[0..n].clone(), firecrest.sql.Batch { given: given.clone() }, 0)? } catch { _ => {} } }
+    assert firecrest.sql.program(long, given.clone(), 0)?.code.len() == 11
+    for n in 0..long.len() { try { let _ = firecrest.sql.program(long[0..n].clone(), given.clone(), 0)? } catch { _ => {} } }
     for text in ["SELECT ?", "SELECT ?, ?", "SELECT CAST(? AS INT), CAST($$2 AS INT)", "INSERT INTO t VALUES (?, $$7)"] {
-        assert (try { let _ = firecrest.sql.parse_batch(text, firecrest.sql.Batch { given: [] }, 0)? }).is_err()
+        assert (try { let _ = firecrest.sql.program(text, [], 0)? }).is_err()
     }
     let types = "@a INT, @b NVARCHAR(40), @c DECIMAL(18, 2), @d VARCHAR(MAX), @e UNIQUEIDENTIFIER, @f DATETIMEOFFSET(7)"
     assert firecrest.sql.declared(types)?.len() == 6

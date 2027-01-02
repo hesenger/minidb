@@ -303,10 +303,12 @@ func TestTDSParameters(t *testing.T) {
 	one("3", "SELECT COUNT(*) FROM t WHERE id IN (@p1, @p2, @p3)", 1, 2, 3)
 	one("0", "SELECT COUNT(*) FROM t WHERE name = @p1", "' OR 1 = 1 --")
 
-	var back int
-	tdsRefused(t, db, 102, "SELECT @p1", sql.Out{Dest: &back})
+	back := 1
+	if _, err := db.Exec("SET @p1 = @p1 + 41", sql.Named("p1", sql.Out{Dest: &back, In: true})); err != nil || back != 42 {
+		t.Error(back, err)
+	}
 	tdsRefused(t, db, 50000, "SELECT @p1", []byte{1, 2})
-	tdsRefused(t, db, 102, "SELECT @nothing")
+	tdsRefused(t, db, 137, "SELECT @nothing")
 	tdsRefused(t, db, 2812, "my_procedure", 1)
 
 	// By the handle of a prepared statement. It is given back in a parameter of OUTPUT.
@@ -350,12 +352,11 @@ func TestTDSBatches(t *testing.T) {
 	tdsIs(t, ask(t, db, "SELECT 1 SELECT 2 AS two"), "1\n--\n2")
 	// All of it is read before any of it runs.
 	tdsRefused(t, db, 102, "UPDATE t SET n = 100; SELECT FROM")
-	tdsRefused(t, db, 102, "UPDATE t SET n = 100; DECLARE @a INT")
-	tdsRefused(t, db, 102, "UPDATE t SET n = 100; EXEC something")
+	tdsRefused(t, db, 102, "UPDATE t SET n = 100; DECLARE @a")
 	// One that fails ends the batch, and the ones before it stay.
 	tdsRefused(t, db, 2627, "UPDATE t SET n = 7 WHERE id = 1; INSERT INTO t VALUES (1, 1); UPDATE t SET n = 100")
 	tdsIs(t, ask(t, db, "SELECT n FROM t ORDER BY id"), "7\n2")
-	for _, q := range []string{"SET ROWCOUNT 5", "SET ANSI_NULLS OFF", "SET SOMETHING ON", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET TRANSACTION ISOLATION LEVEL SNAPSHOT", "SAVE TRANSACTION a", "IF 1 = 1 SELECT 1", "SET IMPLICIT_TRANSACTIONS ON", "PRINT 'a'"} {
+	for _, q := range []string{"SET ROWCOUNT 5", "SET ANSI_NULLS OFF", "SET SOMETHING ON", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET TRANSACTION ISOLATION LEVEL SNAPSHOT", "SET IMPLICIT_TRANSACTIONS ON"} {
 		tdsRefused(t, db, 102, q)
 	}
 	tdsRefused(t, db, 50000, "USE main")
@@ -415,13 +416,12 @@ func TestTDSTransactions(t *testing.T) {
 	tdsRefused(t, c, 3902, "COMMIT")
 	tdsRefused(t, c, 3903, "ROLLBACK")
 
-	// A read that fails leaves the transaction as it was, and a write that fails undoes it.
+	// What fails leaves the transaction as it was.
 	tdsDo(t, c, "BEGIN TRAN; UPDATE t SET n = 9 WHERE id = 1")
 	tdsRefused(t, c, 208, "SELECT * FROM nowhere")
 	tdsIs(t, ask(t, c, "SELECT n, @@TRANCOUNT FROM t WHERE id = 1"), "9|1")
-	tdsRefused(t, c, 2627, "INSERT INTO t VALUES (1, 1)")
-	tdsRefused(t, c, 3930, "SELECT 1 FROM t")
-	tdsRefused(t, c, 3930, "COMMIT")
+	tdsRefused(t, c, 2627, "INSERT INTO t VALUES (3, 1), (1, 1)")
+	tdsIs(t, ask(t, c, "SELECT COUNT(*), SUM(n), @@TRANCOUNT FROM t"), "2|9|1")
 	tdsDo(t, c, "ROLLBACK")
 	sum("5")
 	// With XACT_ABORT any error ends it.

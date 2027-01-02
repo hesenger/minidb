@@ -7,6 +7,8 @@ namespace firecrest.locks
 pub const HANDLES: u64 = 2 * firecrest.queue.THREADS
 /// How long a client waits for a lock, in milliseconds, until it says otherwise.
 const TIMEOUT: u64 = 10_000
+/// In place of a table, for the locks that only have a name.
+const NAMES: u64 = std.u64.MAX
 /// How often who waits looks whether it has to end, in milliseconds.
 const SLICE: u64 = 25
 const NOTHING: u64 = 0
@@ -14,6 +16,9 @@ const NOTHING: u64 = 0
 const KEYS: u64 = 1u64 << 63
 
 struct Lock { owner: u64, waiting: Vec<u64> }
+
+/// `session` is whether it stays after the transaction, and `times` how many times it was asked for.
+struct Named { what: u64, session: bool, times: u64 }
 
 struct Table {
     held: Map<u64, Lock>
@@ -31,6 +36,9 @@ pub linear struct Locks {
     priv stops: Shared<Vec<std.sync.Atomic<u64>>>
     pub me: u64
     priv mine: Vec<u64>
+    /// The ones that a client asked for by name, which are also in `mine` when they are for the
+    /// transaction.
+    priv named: Vec<Named>
     /// The longest wait for one lock, in milliseconds, or 0 for no limit.
     pub timeout: u64
 }
@@ -58,7 +66,7 @@ pub fn new() -> Locks {
     for _ in 0..HANDLES { stops.push(std.sync.Atomic.new(0u64)) }
     let taken: Vec<bool> = Vec.filled(HANDLES, false)
     taken[0] = true
-    Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), stops: Shared.new(move stops), me: 0, mine: [], timeout: TIMEOUT }
+    Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), stops: Shared.new(move stops), me: 0, mine: [], named: [], timeout: TIMEOUT }
 }
 
 pub fn Locks.share(l: Locks) -> Locks fails { firecrest.store.Error } {
@@ -67,10 +75,11 @@ pub fn Locks.share(l: Locks) -> Locks fails { firecrest.store.Error } {
         if free is .Some(i) { t.taken[i] = true }
         free
     }
-    Locks { table: l.table.share(), beds: l.beds.share(), stops: l.stops.share(), me: me ?? fail .Sql("too many handles"), mine: [], timeout: TIMEOUT }
+    Locks { table: l.table.share(), beds: l.beds.share(), stops: l.stops.share(), me: me ?? fail .Sql("too many handles"), mine: [], named: [], timeout: TIMEOUT }
 }
 
 pub fn Locks.close(move l: Locks) {
+    l.release_named()
     l.release()
     let Locks { table, beds, stops, me, .. } = move l
     Shared.with_mutex(table) { mut t => t.taken[me] = false }
@@ -115,16 +124,65 @@ fn Locks.sleep(l: Locks, what: u64) -> bool {
     }
 }
 
-/// Gives back every lock.
+/// Gives back every lock, except the ones with a name that are for the connection.
 pub fn Locks.release(mut l: Locks) {
     if l.mine.is_empty() { return }
+    l.named.retain { n => n.session }
+    l.give(std.mem.replace(mut l.mine, []))
+}
+
+fn Locks.give(l: Locks, some: Vec<u64>) {
     let next: Vec<u64> = []
     Shared.with_mutex(l.table) { mut t =>
-        for what in l.mine { if t.pass_on(what) is .Some(n) { next.push(n) } }
+        for what in some { if t.pass_on(what) is .Some(n) { next.push(n) } }
     }
     Shared.with(l.beds) { b => for n in next { b[n].release(1) } }
-    l.mine = []
 }
+
+/// The number of a lock that only has a name.
+pub fn hash_of(name: str) -> u64 { key(NAMES, hash(std.bytes.of_str(name).view_of())) }
+
+/// Takes a lock that a client asked for by name, with its own limit to wait, or `.None` for no limit.
+/// Answers 0 when it came at once, 1 after waiting, -1 when it took too long and -3 when it would
+/// never come.
+pub fn Locks.take_named(mut l: Locks, what: u64, session: bool, timeout: Option<u64>) -> i64 fails { firecrest.store.Error } {
+    let at = l.named.find_index { n => n.what == what && n.session == session }
+    if at is .Some(i) { l.named[i].times += 1; return 0 }
+    let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me) }
+    if answer == .Deadlock { return -3 }
+    if answer == .Wait {
+        let usual = l.timeout
+        // 0 is for no limit, so who does not want to wait waits for the least there is.
+        l.timeout = if timeout is .Some(ms) { std.num.max(ms, 1) } else { 0 }
+        let came = l.sleep(what)
+        l.timeout = usual
+        if !came { if l.is_stopped() { fail .Cancelled } else { return -1 } }
+    }
+    if answer != .Had && !session { l.mine.push(what) }
+    l.named.push(Named { what, session, times: 1 })
+    if answer == .Wait { 1 } else { 0 }
+}
+
+/// Gives back one of them, once. Answers whether it was there.
+pub fn Locks.give_named(mut l: Locks, what: u64, session: bool) -> bool {
+    let at = l.named.find_index { n => n.what == what && n.session == session } ?? return false
+    l.named[at].times -= 1
+    if l.named[at].times > 0 { return true }
+    let _ = l.named.try_remove(at)
+    // The other owner can still have it.
+    let other = l.named.find_index { n => n.what == what }
+    if other is .Some(k) { if !l.named[k].session && !l.mine.contains(what) { l.mine.push(what) }; return true }
+    l.mine.retain { m => m != what }
+    l.give([what])
+    true
+}
+
+/// Gives back the ones that are for the connection.
+pub fn Locks.release_named(mut l: Locks) {
+    for n in l.named.clone() { if n.session { while l.give_named(n.what, true) {} } }
+}
+
+pub fn Locks.has_named(l: Locks, what: u64, session: bool) -> bool { l.named.find_index { n => n.what == what && n.session == session } is .Some(_) }
 
 fn Table.take(mut t: Table, what: u64, me: u64) -> Answer {
     let at = t.held.get_view(what)

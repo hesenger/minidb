@@ -31,11 +31,73 @@ pub enum IndexChange {
 }
 
 /// Indexes change alone, in a transaction without anything else.
-pub struct Tx { pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange> }
+pub struct Tx {
+    pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange>
+    /// How to undo what it did to the rows and keys, the oldest first.
+    priv journal: Vec<Undo>
+    /// Where the last mark was put.
+    priv marked: u64
+}
 
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None } }
+/// What something was before, in the table that begins in page `table`.
+struct Undo { table: u64, was: Before }
 
-pub fn Tx.is_empty(t: Tx) -> bool { t.tables.is_empty() && t.created.is_empty() && t.index is .None }
+enum Before {
+    /// A row that had no change yet, or that had this one.
+    Row { page: u64, slot: u64, row: Option<Option<Vec<u8>>> }
+    Added { rows: u64 }
+    Key { key: Vec<u8>, was: Option<bool> }
+}
+
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, journal: [], marked: 0 } }
+
+pub fn Tx.is_empty(t: Tx) -> bool {
+    if !t.created.is_empty() || t.index is .Some(_) { return false }
+    for w in t.tables { if !w.changes.is_empty() || !w.added.is_empty() { return false } }
+    true
+}
+
+/// A place to go back to.
+pub fn Tx.mark(mut t: Tx) -> u64 { t.marked = t.journal.len(); t.marked }
+
+/// Undoes what was done since a mark.
+pub fn Tx.back_to(mut t: Tx, mark: u64) {
+    while t.journal.len() > mark {
+        let Undo { table, was } = t.journal.pop() ?? return
+        let i = t.on(table)
+        match move was {
+            .Added(rows) => t.tables[i].added.truncate(t.tables[i].added.len() - rows)
+            .Key { key, was } => if was is .Some(had) { t.tables[i].keys.insert(move key, had) } else { let _ = t.tables[i].keys.remove(key) }
+            .Row { page, slot, row } => t.tables[i].restore(page, slot, move row)
+        }
+    }
+    t.marked = mark
+}
+
+/// Adds a row to the table that begins in page `table`.
+pub fn Tx.add(mut t: Tx, table: u64, move row: Vec<u8>) {
+    let i = t.on(table)
+    t.tables[i].added.push(.Some(move row))
+    // The ones that come together are one line of the journal.
+    let last = t.journal.len()
+    if last > t.marked { if t.journal[last - 1].table == table { if t.journal[last - 1].was is .Added(rows) { t.journal[last - 1].was = .Added(rows + 1); return } } }
+    t.journal.push(Undo { table, was: .Added(1) })
+}
+
+/// Notes the new contents of a row, or that it was deleted.
+pub fn Tx.set(mut t: Tx, table: u64, page: u64, slot: u64, move row: Option<Vec<u8>>) {
+    let i = t.on(table)
+    let was = t.tables[i].set(page, slot, move row)
+    t.journal.push(Undo { table, was: .Row { page, slot, row: move was } })
+}
+
+/// Notes that a key entered a unique index, or left it.
+pub fn Tx.set_key(mut t: Tx, table: u64, move key: Vec<u8>, is_there: bool) {
+    let i = t.on(table)
+    let was = (try t.tables[i].keys.get(key)).ok()
+    t.journal.push(Undo { table, was: .Key { key: key.clone(), was } })
+    t.tables[i].keys.insert(move key, is_there)
+}
 
 /// Where the changes to a table are, if there are any.
 pub fn Tx.find(t: Tx, table: u64) -> Option<u64> { t.tables.find_index { w => w.table == table } }
@@ -54,10 +116,22 @@ pub fn Writes.at(w: Writes, page: u64, slot: u64) -> Option<u64> {
     (try w.places.get(firecrest.locks.row(page, slot))).ok()
 }
 
-/// Notes the new contents of a row.
-pub fn Writes.set(mut w: Writes, page: u64, slot: u64, move row: Option<Vec<u8>>) {
-    if page == OWN { w.added[slot] = move row; return }
-    if w.at(page, slot) is .Some(i) { w.changes[i].row = move row; return }
+/// Notes the new contents of a row, and answers the ones that the transaction had given it.
+fn Writes.set(mut w: Writes, page: u64, slot: u64, move row: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
+    if page == OWN { return .Some(std.mem.replace(mut w.added[slot], move row)) }
+    if w.at(page, slot) is .Some(i) { return .Some(std.mem.replace(mut w.changes[i].row, move row)) }
     w.places.insert(firecrest.locks.row(page, slot), w.changes.len())
     w.changes.push(Change { page, slot, row: move row })
+    .None
+}
+
+/// Undoes the last change of a row. One that had no change before it is the last of all.
+fn Writes.restore(mut w: Writes, page: u64, slot: u64, move row: Option<Option<Vec<u8>>>) {
+    match move row {
+        .Some(before) => { let _ = w.set(page, slot, move before) }
+        .None => {
+            let _ = w.places.remove(firecrest.locks.row(page, slot))
+            w.changes.truncate(w.changes.len() - 1)
+        }
+    }
 }

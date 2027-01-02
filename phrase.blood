@@ -226,7 +226,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     if p.take("select") { fail bad("a subquery goes between parentheses") }
     if p.take("exists") { return expr(.Subquery { how: .Exists, of: [p.subquery()? ?? fail p.fail_at("(SELECT")] }, []) }
     if is_reserved(word) && !(p.tokens[p.at + 1] == .Symbol("(") && firecrest.calls.named(std.text.ascii_lower_str(word)) is .Some(_)) { fail p.fail_at("an expression") }
-    if std.text.eq_ignore_ascii_case(word, "current_timestamp") { p.at += 1; return expr(.Value(.DateTime(p.now)), []) }
+    if std.text.eq_ignore_ascii_case(word, "current_timestamp") { p.at += 1; return p.time() }
     if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
     let name = p.name()?
     p.expect("(")?
@@ -276,9 +276,10 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         _ => {}
     }
     if asks_catalog(name) { return p.catalog_call(name)? }
+    if p.batch is .Some(_) { if name == "applock_mode" || state_kind("$name()") is .Some(_) { return p.state_call(name)? } }
     if is_clock(name) {
         p.expect(")")?
-        return expr(.Value(.DateTime(p.now)), [])
+        return p.time()
     }
     if name == "dateadd" || name == "datediff" || name == "datepart" {
         let word = p.name()?
@@ -358,6 +359,9 @@ fn Parser.over(mut p: Parser, of: Ranked, move args: Vec<Expr>) -> Expr fails { 
     p.expect(")")?
     expr(.Window { of, parts, down: move down, rows }, move args)
 }
+
+/// The time of the statement.
+fn Parser.time(mut p: Parser) -> Expr { p.clocked = true; expr(.Value(.DateTime(p.now)), []) }
 
 /// The functions that give the time of the statement, all of them in UTC.
 fn is_clock(name: str) -> bool { match name { "getdate" | "getutcdate" | "sysdatetime" | "sysutcdatetime" | "now" => true, _ => false } }

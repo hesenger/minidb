@@ -13,20 +13,50 @@ pub struct Given {
     /// What it is when it is stored or converted, for a time that came with its zone: there it is the
     /// time of that place, and when it is compared it is the moment, in UTC.
     pub local: firecrest.row.Value
+    /// Whether it exists yet, and after how many changes of variables it got its value.
+    pub declared: bool = true
+    pub changed: u64 = 0
 }
 
-pub struct Batch { pub given: Vec<Given> }
+pub struct Batch { pub given: Vec<Given>, names: Map<str, u64> }
 
-/// The number of the parameter, from 1.
-fn Batch.number(b: Batch, written: str) -> u64 fails { firecrest.store.Error } {
-    let name = std.text.ascii_lower_str(written)
-    for i in 0..b.given.len() { if b.given[i].name == name { return i + 1 } }
-    fail bad("there is no parameter or variable @$written here; DECLARE is not supported")
+pub fn batch_of(move given: Vec<Given>) -> Batch {
+    let names: Map<str, u64> = Map.new()
+    for i in 0..given.len() { names.insert(given[i].name.clone(), i + 1) }
+    Batch { given: move given, names: move names }
 }
 
-fn Batch.stored(b: Batch, n: u64) -> firecrest.row.Value fails { firecrest.store.Error } { b.given[n - 1].local.clone() }
+/// The number of a variable, from 1. One that was not seen before is not declared, unless it is one
+/// of the system.
+fn Batch.number(mut b: Batch, name: str) -> u64 {
+    if (try b.names.get(name)).ok() is .Some(n) { return n }
+    let state = state_kind(name)
+    let kind: Option<Type> = if state is .Some(k) { .Some(k.0) } else { .None }
+    b.given.push(Given { name: name.clone(), value: .Null, kind, named: if state is .Some(k) { k.1 } else { .Plain }, local: .Null, declared: state is .Some(_) })
+    b.names.insert(name.clone(), b.given.len())
+    b.given.len()
+}
+
+/// Gives numbers to the variables of a batch, and finds the line of each token.
+fn Parser.hold(mut p: Parser, batch: Batch, text: str, places: Vec<u64>) {
+    let b = batch.clone()
+    for i in 0..p.tokens.len() { if p.tokens[i] is .Variable(s) { p.tokens[i] = .Param(b.number(s)) } }
+    p.batch = .Some(move b)
+    p.text = text.clone()
+    let (line, at): (u64, u64) = (1, 0)
+    for place in places {
+        while at < place { if text.byte(at) == '\n' { line += 1 }; at += 1 }
+        p.lines.push(line)
+    }
+    p.lines.push(line)
+}
+
+fn Batch.check(b: Batch, n: u64) fails { firecrest.store.Error } { if !b.given[n - 1].declared { fail undeclared(b.given[n - 1].name) } }
+
+fn Batch.stored(b: Batch, n: u64) -> firecrest.row.Value fails { firecrest.store.Error } { b.check(n)?; b.given[n - 1].local.clone() }
 
 fn Batch.typed(b: Batch, n: u64) -> Expr fails { firecrest.store.Error } {
+    b.check(n)?
     let v = b.given[n - 1].value.clone()
     if v is .Null { if b.given[n - 1].kind is .Some(kind) { return Expr { what: .Convert { to: .Plain }, args: [expr(.Value(.Null), [])], kind, named: b.given[n - 1].named } } }
     Expr { what: .Param { n, v: move v }, args: [], named: b.given[n - 1].named }
@@ -42,8 +72,22 @@ fn Parser.before_conversion(mut p: Parser) -> Expr fails { firecrest.store.Error
 /// A statement of a batch, or what only concerns the connection.
 pub enum Step {
     Run { stmt: Stmt }
+    /// A query of one row, with the value of an expression.
+    Value { of: Query }
+    /// `SELECT @a = ..`: the variables that take the columns of each row, and so the ones of the last.
+    Assign { q: Query, to: Vec<u64> }
+    Exec { call: Run }
+    Print { what: Query }
+    /// `RAISERROR`: the text or the number, the severity, the state and what goes in the text.
+    Raise { what: Query }
+    /// The number, the text and the state, or nothing to fail again with the error of `CATCH`.
+    Throw { what: Option<Query> }
+    /// `SAVE TRAN`, and the `ROLLBACK` to it.
+    Save { name: str }
+    Back { name: str }
     /// `BEGIN TRANSACTION`, which can be inside another.
-    Begin, Commit, Rollback
+    Begin { name: str }
+    Commit, Rollback
     /// `SET NOCOUNT`, and `SET XACT_ABORT`.
     Nocount { on: bool }
     XactAbort { on: bool }
@@ -58,59 +102,49 @@ pub enum Step {
 fn begins_statement(word: str) -> bool {
     match word {
         "select" | "with" | "insert" | "update" | "delete" | "create" | "alter" | "drop" | "truncate" | "merge" => true
-        "set" | "use" | "begin" | "commit" | "rollback" | "save" | "declare" | "exec" | "execute" | "if" | "while" | "print" | "return" | "waitfor" | "raiserror" => true
+        "set" | "use" | "begin" | "commit" | "rollback" | "save" | "declare" | "exec" | "execute" | "if" | "while" | "print" | "return" | "waitfor" | "raiserror" | "else" | "end" | "break" | "continue" => true
+        "throw" | "open" | "fetch" | "close" | "deallocate" => true
         _ => false
     }
-}
-
-/// Reads all of a batch before any of it runs, as SQL Server does.
-pub fn parse_batch(text: str, batch: Batch, now: i64) -> Vec<Step> fails { firecrest.store.Error } {
-    let p = Parser.new(text, [], false, now, .Some(batch.clone()))?
-    let out: Vec<Step> = []
-    while true {
-        while p.take(";") {}
-        if p.peek() == .End { return out }
-        p.reads = []
-        p.named = []
-        p.locks = 0
-        let first = p.at
-        let step = p.step()?
-        if step is .Run { stmt, .. } {
-            if stmt is .CreateView { name, view, .. } {
-                if first > 0 || p.peek() != .End { fail bad("CREATE VIEW goes alone") }
-                out.push(.Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: text.clone() } })
-                continue
-            }
-        }
-        out.push(move step)
-        if p.peek() is .End | .Symbol(";") { continue }
-        let .Word(s) = p.peek() else { fail p.fail_at("the end of the statement") }
-        if !begins_statement(std.text.ascii_lower_str(s)) { fail p.fail_at("the end of the statement") }
-    }
-    out
 }
 
 fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
     if p.take("begin") {
         if !p.take("tran") && !p.take("transaction") { fail bad("BEGIN is only supported to begin a TRANSACTION") }
-        // Its name means nothing, as in SQL Server.
-        if p.at_name() { let _ = p.name()? }
+        // Its name only means something for ROLLBACK.
+        let name = if p.at_name() { p.name()? } else { "" }
         if p.take("with") { fail bad("BEGIN TRANSACTION .. WITH is not supported") }
-        return .Begin
+        return .Begin(move name)
     }
     if p.take("commit") {
         if p.take("tran") || p.take("transaction") { if p.at_name() { let _ = p.name()? } } else { let _ = p.take("work") }
         return .Commit
     }
     if p.take("rollback") {
-        if p.take("tran") || p.take("transaction") { if p.at_name() { fail bad("ROLLBACK to a name is not supported, because there are no savepoints") } } else { let _ = p.take("work") }
+        if p.take("tran") || p.take("transaction") { if p.at_name() { return .Back(p.name()?) } } else { let _ = p.take("work") }
         return .Rollback
     }
     if p.take("use") { return .Use(p.name()?) }
     if p.take("set") { return p.setting()? }
-    for word in ["save", "alter", "truncate", "merge", "while", "print", "return", "waitfor", "raiserror"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    if p.take("save") {
+        if !p.take("tran") { p.expect("transaction")? }
+        return .Save(p.name()?)
+    }
+    if p.take("exec") || p.take("execute") { return .Exec(p.run()?) }
+    if p.take("print") { return .Print(p.one_value()?) }
+    if p.take("raiserror") { return p.raise()? }
+    if p.take("throw") {
+        if p.is_ended() { return .Throw(.None) }
+        return .Throw(.Some(p.asked_all(p.exprs()?)))
+    }
+    for word in ["alter", "truncate", "merge", "waitfor"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     let stmt = p.statement()?
     p.check_locks(stmt)?
+    if !p.assigns.is_empty() {
+        let .Select(q) = stmt else { fail bad("@name = value goes in the SELECT of a statement") }
+        if p.assigns.len() != q.outputs.len() { fail bad("a SELECT that gives values to variables cannot answer others") }
+        return .Assign { q: q.clone(), to: p.assigns.clone() }
+    }
     .Run { stmt: move stmt }
 }
 
@@ -170,9 +204,9 @@ fn Parser.setting(mut p: Parser) -> Step fails { firecrest.store.Error } {
 }
 
 /// The declarations of `sp_executesql`, `@a INT, @b NVARCHAR(40)`: each name, without the `@` and in
-/// lower case, and its type when it is one of the ones here.
-pub fn declared(text: str) -> Vec<(str, Option<Expr>)> fails { firecrest.store.Error } {
-    let out: Vec<(str, Option<Expr>)> = []
+/// lower case, its type when it is one of the ones here, and whether it is `OUTPUT`.
+pub fn declared(text: str) -> Vec<(str, Option<Expr>, bool)> fails { firecrest.store.Error } {
+    let out: Vec<(str, Option<Expr>, bool)> = []
     let at: u64 = 0
     while at < text.len() {
         // To the next comma that is not between parentheses.
@@ -189,15 +223,15 @@ pub fn declared(text: str) -> Vec<(str, Option<Expr>)> fails { firecrest.store.E
         let cut: u64 = 1
         while cut < one.len() && (is_letter(one.byte(cut)) || is_digit(one.byte(cut)) || one.byte(cut) == '$' || one.byte(cut) == '#' || one.byte(cut) == '@') { cut += 1 }
         let name = std.text.ascii_lower_str(one[1..cut].clone())
-        let p = Parser.new(one[cut..one.len()], [], false)?
+        let p = Parser.new(one[cut..one.len()].clone(), [], false)?
         let _ = p.take("as")
         if p.peek() is .End { fail p.fail_at("a type for @$name") }
         let start = p.at
         let kind: Option<Expr> = try { .Some(p.conversion(expr(.Value(.Null), []))?) } catch { _ => .None }
         if kind is .None { p.at = start; let _ = p.name()?; if p.take("(") { while p.peek() != .End && !p.take(")") { p.at += 1 } } }
-        if p.take("output") || p.take("out") { fail bad("the parameter @$name is OUTPUT, which is not supported") }
+        let back = p.take("output") || p.take("out")
         if p.peek() != .End { fail p.fail_at("the end of the declaration of @$name") }
-        out.push((move name, move kind))
+        out.push((move name, move kind, back))
     }
     out
 }

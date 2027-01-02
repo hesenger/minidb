@@ -1,0 +1,26 @@
+/// Values that are not read from a table, such as the one of a variable.
+namespace firecrest
+
+/// The values of a query that gives one row.
+pub fn evaluate(mut db: firecrest.store.Db, q: firecrest.sql.Query) -> Vec<firecrest.row.Value> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let plain = q.reads.is_empty()
+    for o in q.outputs { if needs_query(o.item) { plain = false } }
+    if plain {
+        let b = firecrest.expr.binder([], "")
+        let none = firecrest.cells.new([], [])
+        let out: Vec<firecrest.row.Value> = []
+        for o in q.outputs { out.push(firecrest.expr.value(b.value(o.item)?, none)?) }
+        return out
+    }
+    firecrest.store.begin(mut db)
+    defer firecrest.store.end(mut db)
+    let rows = select(db, .Select(q.clone()))?
+    defer rows.close()
+    rows.next(db)? ?? Vec.filled(q.outputs.len(), .Null)
+}
+
+fn needs_query(e: firecrest.sql.Expr) -> bool {
+    if e.what is .Subquery { .. } | .Total(_) | .Average | .Window { .. } { return true }
+    for a in e.args { if needs_query(a) { return true } }
+    false
+}
