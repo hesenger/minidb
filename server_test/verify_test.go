@@ -114,19 +114,34 @@ func TestVerify(t *testing.T) {
 			t.Errorf("marked as good, and %s", why)
 		}
 	}
-	change := func(file string) {
+	seed := rand.Uint64()
+	t.Logf("seed %d", seed)
+	r := rand.New(rand.NewPCG(seed, 0))
+	flip := func(file string, at func(size int) int) {
 		b, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		b[rand.IntN(len(b))] ^= 1
+		b[at(len(b))] ^= 1
 		os.WriteFile(file, b, 0o644)
+	}
+	// The digit of the format is not one of these: with another one the file says that another version made it.
+	format := len("firecrest backup ")
+	change := func(file string) {
+		flip(file, func(size int) int {
+			at := r.IntN(size - 1)
+			if at >= format {
+				at++
+			}
+			t.Logf("byte %d of %s", at, filepath.Base(file))
+			return at
+		})
 	}
 	fulls := fullsOf(t, place, h)
 	data := func(place string, full int) string {
 		folder := filepath.Join(place, h, "data", strings.Split(fulls[full], "-")[0]+"-4")
 		if n := names(t, folder); len(n) > 0 {
-			return filepath.Join(folder, n[rand.IntN(len(n))])
+			return filepath.Join(folder, n[r.IntN(len(n))])
 		}
 		t.Fatal("no data in ", folder)
 		return ""
@@ -139,6 +154,9 @@ func TestVerify(t *testing.T) {
 	bad("is damaged", func(p string) { change(data(p, last-1)) })
 	bad("is damaged", func(p string) { change(filepath.Join(p, h, "full", fulls[last])) })
 	bad("is damaged", func(p string) { change(filepath.Join(p, h, "full", fulls[last-1])) })
+	for _, file := range []string{"full/" + fulls[last], "log/" + log[len(log)-1], strings.TrimPrefix(data(place, last), filepath.Join(place, h)+"/")} {
+		bad("was made with format 5 of the backups", func(p string) { flip(filepath.Join(p, h, file), func(int) int { return format }) })
+	}
 	bad("are missing", func(p string) { os.Remove(filepath.Join(p, h, "log", log[len(log)/2])) })
 	bad("and was there before it", func(p string) {
 		text := string(k.open(t, p, h+"/full/"+fulls[last]))
