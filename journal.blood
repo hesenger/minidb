@@ -17,6 +17,8 @@ enum Before {
     /// What `again` had of the table, or for a temporary one the next number of its `IDENTITY`.
     Again { was: Option<Again> }
     Next { was: Option<i64> }
+    /// How many `switched` and `altered` there were.
+    Switched { tables: u64, changes: u64 }
 }
 
 /// What a line takes besides what is in it.
@@ -169,6 +171,7 @@ fn write(mut out: std.bytes.Bytes, u: Undo) {
         .Again { was: .Some(was) } => (11, was.next.to_u64(), was.was.to_u64(), move none)
         .Next { was: .None } => (12, 0, 0, move none)
         .Next { was: .Some(n) } => (13, n.to_u64(), 0, move none)
+        .Switched { tables, changes } => (14, tables, changes, move none)
     }
     out.push_byte(kind)
     out.push_u64_le(u.turn)
@@ -197,6 +200,7 @@ fn read(text: [u8], from: u64) -> (Undo, u64) {
         10 => .Again { was: .None }
         11 => .Again { was: .Some(Again { table, next: std.bytes.load_i64_le(text, from + 17), was: std.bytes.load_i64_le(text, from + 25) }) }
         12 => .Next { was: .None }
+        14 => .Switched { tables: a, changes: b }
         _ => .Next { was: .Some(std.bytes.load_i64_le(text, from + 17)) }
     }
     (Undo { turn: std.bytes.load_u64_le(text, from + 1), table, was: move was }, end)

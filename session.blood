@@ -259,7 +259,7 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) needs {
     s.prepared = Map.new()
     s.texts = 0
     db.memory.keep(.Statements, s.read) catch { _ => {} }
-    db.numbers = firecrest.store.Numbers { last: .None, scope: .None, given: 0 }
+    db.numbers = firecrest.store.Numbers { last: .None, scope: .None, given: "" }
     // As SQL Server, which waits for as long as the client does.
     db.locks.timeout = 0
 }

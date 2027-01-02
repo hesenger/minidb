@@ -12,9 +12,12 @@ pub struct Numbers {
     /// The last one that it was given, and the last one in the text that runs now, for `SCOPE_IDENTITY()`.
     pub last: Option<i64>
     pub scope: Option<i64>
-    /// The first page of the table with `IDENTITY_INSERT ON`, or 0.
-    pub given: u64
+    /// The table with `IDENTITY_INSERT ON`, by `given_as`, or empty.
+    pub given: str
 }
+
+/// Temporary tables can have the same name.
+pub fn given_as(t: firecrest.indexes.Table) -> str { if t.first >= firecrest.tx.TEMP { "${t.first}" } else { t.name.clone() } }
 
 /// Takes `count` numbers in a row, and answers the first.
 pub fn take_numbers(mut db: Db, table: u64, c: firecrest.sql.Counter, count: u64) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -53,7 +56,7 @@ pub fn exchange_numbers(mut db: Db, a: firecrest.indexes.Table, b: firecrest.ind
     let plain = firecrest.sql.Counter { from: 1, by: 1, open: false }
     know_next(mut db, a.first, of_a ?? plain)?
     know_next(mut db, b.first, of_b ?? plain)?
-    let (was_a, was_b) = (next_known(db, a.first) ?? 1, next_known(db, b.first) ?? 1)
+    let (was_a, was_b) = (next_here(db, a.first), next_here(db, b.first))
     if of_a is .Some(_) { db.tx.start_again(b.first, was_a, was_b) }
     if of_b is .Some(c) {
         let after = of_a is .Some(_) && if c.by > 0 { was_a > was_b } else { was_a < was_b }
@@ -67,6 +70,11 @@ fn counter_of(t: firecrest.indexes.Table) -> Option<firecrest.sql.Counter> {
 }
 
 fn next_known(db: Db, table: u64) -> Option<i64> { Shared.with_mutex(db.common) { mut s => (try s.counters.get(table)).ok() } }
+
+/// The same as this transaction has it, when it began them again.
+fn next_here(db: Db, table: u64) -> i64 {
+    if (db.tx.again.find_index { a => a.table == table }) is .Some(i) { db.tx.again[i].next } else { next_known(db, table) ?? 1 }
+}
 
 /// Tells the others where the numbers of a truncated table go on, when `from` is where they are. When
 /// someone else took some meanwhile, those rows stay, so the numbers go on after them.

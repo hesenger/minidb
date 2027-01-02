@@ -170,6 +170,7 @@ fn finish(mut c: Client, dbs: firecrest.databases.Databases, mut db: firecrest.s
 
 /// What takes effect at once.
 pub fn is_lasting(stmt: firecrest.sql.Stmt) -> bool {
+    if stmt is .Reshape { act, .. } { if act is .Switch(_) { return false } }
     if stmt is .Create { table, .. } { return !firecrest.is_temp(table) }
     if stmt is .AddToTable { .. } | .Reshape { .. } | .Rename { .. } | .DropTable { .. } { return true }
     if stmt is .CreateIndex(x) { return !firecrest.is_temp(x.table) }

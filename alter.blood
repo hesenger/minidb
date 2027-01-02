@@ -59,7 +59,7 @@ fn drop_table(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 needs
     }
     let t = open_writable(db, name)?
     for r in referring_to(db, t)? { if r.table.name != name { fail .Numbered { number: 3726, code: "2BP01", msg: "the table $name cannot be dropped: ${r.rule} of ${r.table.name} refers to it" } } }
-    if db.numbers.given == t.first { db.numbers.given = 0 }
+    if db.numbers.given == firecrest.store.given_as(t) { db.numbers.given = "" }
     db.tx.dropped = .Some((t.first, name.clone()))
     0
 }
@@ -315,6 +315,7 @@ fn rename(mut db: firecrest.store.Db, name: str, of: Option<(bool, str)>, to: st
     } else {
         next.name = renamed_key(name, to)
         if is_taken(db, next.name)? { fail taken(to) }
+        if db.numbers.given == name { db.numbers.given = next.name.clone() }
         for x in t.indexes { if !x.name.is_empty() { changed.push((x.name.clone(), x.said(next))) } }
     }
     let renamed: Vec<(str, str, Vec<u8>)> = []

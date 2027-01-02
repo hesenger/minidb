@@ -90,7 +90,7 @@ fn Rules.check(mut r: Rules, t: firecrest.indexes.Table, values: Vec<firecrest.r
 fn number(mut db: firecrest.store.Db, t: firecrest.indexes.Table, column: u64, n: firecrest.sql.Counter, given: bool, mut rows: Vec<Vec<firecrest.row.Value>>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if rows.is_empty() { return }
     let c = t.columns[column].clone()
-    let asked = db.numbers.given == t.first
+    let asked = db.numbers.given == firecrest.store.given_as(t)
     if !given && asked { fail .Numbered { number: 545, code: "428C9", msg: "with IDENTITY_INSERT ON an INSERT gives the value of ${c.name}" } }
     if given && !asked && !n.open { fail .Numbered { number: 544, code: "428C9", msg: "${c.name} of ${t.name} is an IDENTITY: it gets its value by itself unless IDENTITY_INSERT is ON" } }
     if rows.is_empty() { return }
@@ -118,8 +118,9 @@ fn whole(v: firecrest.row.Value) -> i64 { match v { .Int(n) => n, .Decimal { uni
 pub fn give_numbers(mut db: firecrest.store.Db, table: str, on: bool) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, table)?
     if (t.columns.find_index { c => c.counter is .Some(_) }) is .None { fail .Numbered { number: 8106, code: "42809", msg: "$table has no IDENTITY" } }
-    if on && db.numbers.given != 0 && db.numbers.given != t.first { fail .Numbered { number: 8107, code: "55000", msg: "IDENTITY_INSERT is ON for another table" } }
-    if on { db.numbers.given = t.first } else if db.numbers.given == t.first { db.numbers.given = 0 }
+    let this = firecrest.store.given_as(t)
+    if on && !db.numbers.given.is_empty() && db.numbers.given != this { fail .Numbered { number: 8107, code: "55000", msg: "IDENTITY_INSERT is ON for another table" } }
+    if on { db.numbers.given = move this } else if db.numbers.given == this { db.numbers.given = "" }
 }
 
 /// What a new table is, with a name for each rule and a type for what is worked out. `known` are the indexes

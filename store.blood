@@ -254,7 +254,7 @@ fn handle(
     let memory = pool.memory.account(path)
     Db {
         path: path.clone(), name: name.clone(), memory: move memory, data: move data, index: move index, rebuilt: "", rebuilt_in: 0, log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, disk: move disk, locks: move locks,
-        tx: firecrest.tx.new(), numbers: Numbers { last: .None, scope: .None, given: 0 }, now: 0, at: firecrest.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None,
+        tx: firecrest.tx.new(), numbers: Numbers { last: .None, scope: .None, given: "" }, now: 0, at: firecrest.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None,
     }
 }
 

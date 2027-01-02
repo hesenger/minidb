@@ -103,7 +103,7 @@ func nodes(t *testing.T, a *server, want string) {
 }
 
 // alone opens a copy of what a node has on its disk as the only node of its cluster.
-func alone(t *testing.T, folder string) *server {
+func alone(t *testing.T, folder string, args ...string) *server {
 	t.Helper()
 	to := t.TempDir()
 	if err := os.CopyFS(to, os.DirFS(folder)); err != nil {
@@ -117,7 +117,7 @@ func alone(t *testing.T, folder string) *server {
 	if err := os.WriteFile(filepath.Join(to, "cluster.txt"), []byte(plan), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := start(t, to)
+	s := start(t, to, args...)
 	nodes(t, s, node+" leader in sync")
 	return s
 }

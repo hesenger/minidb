@@ -1622,7 +1622,7 @@ fn shown(t: firecrest.indexes.Table, x: firecrest.indexes.Index, values: Vec<fir
 /// What the transaction calls a key of an index.
 fn own_key(x: firecrest.indexes.Index, key: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(key.len + x.name.len() + 1)
-    out.push_str("${x.name}\0")
+    out.push_str("${x.own_name()}\0")
     out.push_bytes(key)
     out.into_vec()
 }

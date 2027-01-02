@@ -40,6 +40,10 @@ pub struct NewTable { pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>>
 /// the table and the name that an index had in the list, and its new row there.
 pub struct Altered { pub table: u64, pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [], pub gone: Vec<str> = [], pub renamed: Vec<(str, str, Vec<u8>)> = [] }
 
+/// One that changed places with another, `ALTER TABLE .. SWITCH`: what this transaction sees in the table that begins
+/// in page `table.first`, where each index has its name for the others in `known`. They see it after the commit.
+pub struct Switched { pub table: firecrest.indexes.Table }
+
 pub enum IndexChange {
     /// With its row in the list of indexes, and the columns of that list, which the first one creates.
     New { row: Vec<u8>, list: NewTable }
@@ -48,9 +52,12 @@ pub enum IndexChange {
     Again { table: u64 }
 }
 
-/// Indexes change alone, in a transaction without anything else.
+/// Indexes and tables change alone, in a transaction without anything else, except for the ones of a `SWITCH`, whose
+/// changes in `altered` go before the ones of the rows.
 pub struct Tx {
     pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange>, pub altered: Vec<Altered>
+    /// The last one of a table is how it is now.
+    pub switched: Vec<Switched>
     /// The table that goes away, by its first page and its name.
     pub dropped: Option<(u64, str)>
     /// They stay after the transaction.
@@ -76,7 +83,7 @@ pub struct Tx {
 /// The others go on from `was`.
 pub struct Again { pub table: u64, pub next: i64, pub was: i64 }
 
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], dropped: .None, temps: [], again: [], numbered: 0, journal: journal(), gone: [], marked: 0, marks: [], saved: [], live: 0, past: 0 } }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], switched: [], dropped: .None, temps: [], again: [], numbered: 0, journal: journal(), gone: [], marked: 0, marks: [], saved: [], live: 0, past: 0 } }
 
 /// What it takes in memory.
 pub fn Tx.size(t: Tx) -> u64 { t.live + t.past + t.journal.size }
@@ -344,6 +351,7 @@ fn Tx.undo_line(mut t: Tx, u: Undo, variables: bool, a: firecrest.memory.Account
             if was is .Some(a) { t.again.push(Again { table, next: a.next, was: a.was }) }
         }
         .Next { was } => if at is .Some(k) { t.temps[k].next = was }
+        .Switched { tables, changes } => { t.switched.truncate(tables); t.altered.truncate(changes) }
         .Added(rows) => {
             if lost { return }
             let i = t.on(table)
@@ -402,6 +410,40 @@ pub fn Tx.set(mut t: Tx, table: u64, page: u64, slot: u64, move row: Option<Vec<
     let was = t.tables[i].set(page, slot, move row)
     if was is .Some(before) { t.shrink(i, of_row(before)) }
     t.journal.push(table, .Row { page, slot, row: move was })
+}
+
+/// Two tables are these from now on, and `changes` are what the commit does for that.
+pub fn Tx.switch(mut t: Tx, tables: Vec<firecrest.indexes.Table>, changes: Vec<Altered>) {
+    t.journal.push(0, .Switched { tables: t.switched.len(), changes: t.altered.len() })
+    for s in tables { t.switched.push(Switched { table: s.clone() }) }
+    for a in changes { t.altered.push(a.clone()) }
+}
+
+/// The first page of the table with this name, if it is one that changed places.
+pub fn Tx.switched_as(t: Tx, name: str) -> Option<u64> {
+    // Both change names together, so the last one that had it has it.
+    let i = t.switched.len()
+    while i > 0 { i -= 1; if t.switched[i].table.name == name { return .Some(t.switched[i].table.first) } }
+    .None
+}
+
+/// A table that the others see as `o`, as this transaction does.
+pub fn Tx.as_switched(t: Tx, o: firecrest.indexes.Table) -> firecrest.indexes.Table {
+    let i = t.switched.len()
+    while i > 0 {
+        i -= 1
+        if t.switched[i].table.first != o.first { continue }
+        let out = t.switched[i].table.clone()
+        out.since = o.since
+        // Its trees can be others by now.
+        out.indexes = [x.clone() for x in o.indexes]
+        for k in 0..out.indexes.len() {
+            let known = out.indexes[k].name.clone()
+            if t.switched[i].table.indexes.find_index({ x => !known.is_empty() && x.known == known }) is .Some(at) { out.indexes[k].name = t.switched[i].table.indexes[at].name.clone(); out.indexes[k].known = move known }
+        }
+        return out
+    }
+    o.clone()
 }
 
 /// Begins the numbers of a table again, whose next one is now `was`.

@@ -1,6 +1,7 @@
 /// `ALTER TABLE a SWITCH TO b`: all the rows of `a` go to `b`, which has none. No row moves. The two tables change
 /// pages, and each one keeps its name, its constraints, its defaults and the names of its indexes. So they
-/// have to be the same, and no other table may refer to them.
+/// have to be the same, and no other table may refer to them. Inside a transaction only this one sees it until
+/// the commit: what it writes in a table goes with the pages, whatever name they have.
 /// https://learn.microsoft.com/sql/t-sql/statements/alter-table-transact-sql#switch
 namespace firecrest
 
@@ -22,14 +23,35 @@ fn switch_to(mut db: firecrest.store.Db, a: firecrest.indexes.Table, to: str) ne
     let scan = start_scan(db, b, everything(), Vec.filled(b.columns.len(), false))?
     if next_match(db, mut scan)? is .Some(_) { fail refused(4905, "$to has rows, and has to be empty") }
     firecrest.store.exchange_numbers(mut db, a, b)?
-    if db.numbers.given == a.first { db.numbers.given = b.first } else if db.numbers.given == b.first { db.numbers.given = a.first }
     // First all get names that nobody has, as the ones of both may be the same.
     let (one, two) = ([a.indexes[p.0].clone() for p in pairs], [b.indexes[p.1].clone() for p in pairs])
-    db.tx.altered.push(leaving_names(a, one, "sys_switch 1"))
-    db.tx.altered.push(leaving_names(b, two, "sys_switch 2"))
-    let (first, second) = (in_place_of(db, a, b, two, "sys_switch 1")?, in_place_of(db, b, a, one, "sys_switch 2")?)
-    db.tx.altered.push(move first)
-    db.tx.altered.push(move second)
+    let changes: Vec<firecrest.tx.Altered> = [leaving_names(a, one, "sys_switch 1"), leaving_names(b, two, "sys_switch 2"), in_place_of(db, a, b, two, "sys_switch 1")?, in_place_of(db, b, a, one, "sys_switch 2")?]
+    db.tx.switch([seen_as(a, b, one, two), seen_as(b, a, two, one)], changes)
+}
+
+/// The table of `pages` with the name, constraints and names of indexes of `t`. The indexes `mine` of one are `theirs`
+/// of the other, in the same order.
+fn seen_as(pages: firecrest.indexes.Table, t: firecrest.indexes.Table, mine: Vec<firecrest.indexes.Index>, theirs: Vec<firecrest.indexes.Index>) -> firecrest.indexes.Table {
+    let out = pages.clone()
+    out.name = t.name.clone()
+    out.rules = t.rules.clone()
+    out.columns = columns_of_both(pages, t)
+    for i in 0..out.indexes.len() {
+        let name = out.indexes[i].name.clone()
+        let at = mine.find_index { x => x.name == name } ?? continue
+        out.indexes[i].known = out.indexes[i].own_name()
+        out.indexes[i].name = theirs[at].name.clone()
+    }
+    out
+}
+
+/// The columns of `t`, in the rows of `pages`, which still have the values of the ones that were dropped.
+fn columns_of_both(pages: firecrest.indexes.Table, t: firecrest.indexes.Table) -> Vec<firecrest.sql.Column> {
+    let live = [c.clone() for c in t.columns if !c.gone]
+    let out: Vec<firecrest.sql.Column> = []
+    let at: u64 = 0
+    for c in pages.columns { if c.gone { out.push(c.clone()) } else { out.push(live[at].clone()); at += 1 } }
+    out
 }
 
 fn refused(number: u32, why: str) -> firecrest.store.Error { .Numbered { number, code: "42809", msg: "ALTER TABLE SWITCH: $why" } }
@@ -48,18 +70,13 @@ fn leaving_names(t: firecrest.indexes.Table, indexes: Vec<firecrest.indexes.Inde
 
 /// The rows of `pages`, which is called `name` now, with what `t` is: its name, constraints and indexes.
 fn in_place_of(db: firecrest.store.Db, pages: firecrest.indexes.Table, t: firecrest.indexes.Table, indexes: Vec<firecrest.indexes.Index>, name: str) -> firecrest.tx.Altered needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    // The rows still have the values of the columns that were dropped.
-    let live = [c.clone() for c in t.columns if !c.gone]
-    let columns: Vec<firecrest.sql.Column> = []
-    let at: u64 = 0
-    for c in pages.columns { if c.gone { columns.push(c.clone()) } else { columns.push(live[at].clone()); at += 1 } }
     let renamed: Vec<(str, str, Vec<u8>)> = []
     for i in 0..indexes.len() {
         let x = indexes[i].said(t)
         x.included = included_in(db, t.name, x.name)?
         renamed.push((name.clone(), "sys_switch $i", firecrest.indexes.list_row(x)))
     }
-    firecrest.tx.Altered { table: pages.first, name: t.name.clone(), columns: firecrest.sql.show_table(columns, t.rules), renamed: move renamed }
+    firecrest.tx.Altered { table: pages.first, name: t.name.clone(), columns: firecrest.sql.show_table(columns_of_both(pages, t), t.rules), renamed: move renamed }
 }
 
 /// Fails unless the rows of `a` can be the ones of `b`. Answers the indexes with a name that are the same, by

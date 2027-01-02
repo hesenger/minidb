@@ -43,7 +43,11 @@ pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails {
 /// Puts a table in the place of what it was, maybe with another name.
 pub fn Catalog.put(mut c: Catalog, at: u64, move t: Table) {
     c.touch(at)
-    let _ = c.names.remove(c.tables[at].name)
+    let first = t.first
+    // The name that it has between two others in the same commit is of no one.
+    if c.tables[at].name != t.name && (c.past.find_index { p => p.table.first == first && p.until == NOW }) is .None { c.past.push(Past { table: c.tables[at].clone(), until: NOW }) }
+    // Of two that change names, the other one may have it already.
+    if c.named(c.tables[at].name) == .Some(at) { let _ = c.names.remove(c.tables[at].name) }
     c.names.insert(t.name.clone(), at)
     c.tables[at] = move t
 }
@@ -57,6 +61,7 @@ pub fn name_in(row: [u8]) -> str {
 pub fn Catalog.remove(mut c: Catalog, at: u64) {
     let all = std.mem.replace(mut c, new())
     for i in 0..all.tables.len() { if i != at { c.add(all.tables[i].clone()) } }
+    c.past = all.past.clone()
 }
 
 /// Whether a row of the list is of this index, or of any one of the table.
@@ -78,8 +83,9 @@ pub fn Catalog.listed(c: Catalog, row: [u8]) -> Option<(u64, u64)> {
     }
 }
 
-/// Forgets the trees that ended before any statement that is still running, since commit `oldest`.
+/// Forgets the trees and the names that ended before any statement that is still running, since commit `oldest`.
 pub fn Catalog.forget(mut c: Catalog, oldest: u64) {
+    c.past.retain { p => p.until > oldest }
     for i in 0..c.tables.len() { c.tables[i].indexes.retain { x => x.until == ALWAYS || x.until == NOW || x.until > oldest } }
 }
 
@@ -99,6 +105,8 @@ pub struct Index {
     pub only: str = ""
     conds: Vec<firecrest.sql.Expr> = []
     gates: Vec<firecrest.gates.Gates> = []
+    /// Its name for the others, when only this transaction sees the one that it has.
+    pub known: str = ""
 }
 
 /// An index of this table, without a tree.
@@ -210,9 +218,14 @@ pub struct Catalog {
     priv firsts: Map<u64, u64>
     /// The places of the tables that the commit in progress changed or added, or `.None` when any can be other.
     priv touched: Option<Vec<u64>>
+    /// The tables that got another name, as they were before commit `until`, the oldest first. A statement that
+    /// began before it still finds the rows that it sees by the name that they had.
+    priv past: Vec<Past>
 }
 
-pub fn new() -> Catalog { Catalog { tables: [], names: Map.new(), firsts: Map.new(), touched: .None } }
+struct Past { table: Table, until: u64 }
+
+pub fn new() -> Catalog { Catalog { tables: [], names: Map.new(), firsts: Map.new(), touched: .None, past: [] } }
 
 /// From now on it notes what changes in it.
 pub fn Catalog.begin(mut c: Catalog) { c.touched = .Some([]) }
@@ -225,6 +238,7 @@ pub fn Catalog.follow(mut c: Catalog, now: Catalog) -> bool {
     let .Some(changed) = now.touched else { return false }
     changed.sort()
     for at in changed { if at < c.tables.len() { c.put(at, now.tables[at].clone()) } else { c.add(now.tables[at].clone()) } }
+    c.past = now.past.clone()
     true
 }
 
@@ -245,6 +259,27 @@ pub fn Catalog.newest(c: Catalog, first: u64) -> Option<Table> {
     .Some(c.tables[i].as_of(firecrest.pool.NEWEST))
 }
 
+/// The table in this place as a statement that sees commit `at` sees it, if it was there.
+pub fn Catalog.seen(c: Catalog, i: u64, at: u64) -> Option<Table> {
+    for p in c.past { if p.until > at && p.table.first == c.tables[i].first { return .Some(p.table.as_of(at)) } }
+    if at != firecrest.pool.NEWEST && c.tables[i].since > at { .None } else { .Some(c.tables[i].as_of(at)) }
+}
+
+/// The one that had this name then.
+pub fn Catalog.seen_as(c: Catalog, name: str, at: u64) -> Option<Table> {
+    if c.past.is_empty() { return c.seen(c.named(name) ?? return .None, at) }
+    if c.named(name) is .Some(i) { if c.seen(i, at) is .Some(t) { if t.name == name { return .Some(t.clone()) } } }
+    for p in c.past { if p.until > at && p.table.name == name { if c.at(p.table.first) is .Some(i) { if c.seen(i, at) is .Some(t) { if t.name == name { return .Some(t.clone()) } } } } }
+    .None
+}
+
+/// Its index with this name then.
+pub fn Catalog.seen_index(c: Catalog, i: u64, name: str, at: u64) -> Option<Index> {
+    for p in c.past { if p.until > at && p.table.first == c.tables[i].first { for x in p.table.indexes { if x.name == name && x.is_seen(at) { return .Some(x.clone()) } }; return .None } }
+    for x in c.tables[i].indexes { if x.name == name && x.is_seen(at) { return .Some(x.clone()) } }
+    .None
+}
+
 /// Whether the tree with this root is of a unique index.
 pub fn Catalog.is_unique(c: Catalog, root: u64) -> bool {
     for t in c.tables { for x in t.indexes { if x.root == root && x.until == ALWAYS { return x.unique } } }
@@ -261,6 +296,7 @@ pub fn Catalog.stamp(mut c: Catalog, lsn: u64) {
         }
         c.tables[i].before = []
     }
+    for i in 0..c.past.len() { if c.past[i].until == NOW { c.past[i].until = lsn } }
 }
 
 /// A table from its row in the catalog. Its primary key, if it has one, is an index without a tree.
@@ -286,7 +322,10 @@ pub fn Table.as_of(t: Table, at: u64) -> Table {
 pub fn Index.is_same(a: Index, b: Index) -> bool { a.name == b.name }
 
 /// A number for the index, for the locks on its keys.
-pub fn Index.id(x: Index, table: u64) -> u64 { table ^ firecrest.locks.hash(x.name) << 32 }
+pub fn Index.id(x: Index, table: u64) -> u64 { table ^ firecrest.locks.hash(x.own_name()) << 32 }
+
+/// What the keys that a transaction notes go by. It stays the same when a `SWITCH` gives the index another name.
+pub fn Index.own_name(x: Index) -> str { if x.known.is_empty() { x.name.clone() } else { x.known.clone() } }
 
 /// How it is called in a message.
 pub fn Index.show(x: Index) -> str { if x.name.is_empty() { "the primary key" } else { "index ${x.name}" } }

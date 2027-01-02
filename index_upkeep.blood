@@ -284,49 +284,60 @@ fn is_unique(db: Db, root: u64) -> bool {
 
 /// A table by its name, as the current statement sees it.
 pub fn table_named(db: Db, name: str) -> Option<firecrest.indexes.Table> {
-    Shared.with_mutex(db.common) { mut c =>
-        let at = c.catalog.named(name) ?? return .None
-        if db.at != firecrest.pool.NEWEST && c.catalog.tables[at].since > db.at { return .None }
-        .Some(c.catalog.tables[at].as_of(db.at))
-    }
+    if db.tx.switched_as(name) is .Some(first) { return table_at(db, first, db.at) }
+    Shared.with_mutex(db.common) { mut c => c.catalog.seen_as(name, db.at) }
+}
+
+/// The one that begins in this page.
+fn table_at(db: Db, first: u64, at: u64) -> Option<firecrest.indexes.Table> {
+    let t: Option<firecrest.indexes.Table> = Shared.with_mutex(db.common) { mut c => if c.catalog.at(first) is .Some(i) { c.catalog.seen(i, at) } else { Option<firecrest.indexes.Table>.None } }
+    .Some(db.tx.as_switched(t ?? return .None))
+}
+
+/// All of them, also the ones of the system.
+fn tables_at(db: Db, at: u64) -> Vec<firecrest.indexes.Table> {
+    let out: Vec<firecrest.indexes.Table> = []
+    Shared.with_mutex(db.common) { mut c => for i in 0..c.catalog.tables.len() { if c.catalog.seen(i, at) is .Some(t) { out.push(t.clone()) } } }
+    if db.tx.switched.is_empty() { out } else { [db.tx.as_switched(t.clone()) for t in out] }
 }
 
 /// Every table that the current statement sees, except the ones of the system.
-pub fn all_tables(db: Db) -> Vec<firecrest.indexes.Table> {
-    Shared.with_mutex(db.common) { mut c => [t.as_of(db.at) for t in c.catalog.tables if (db.at == firecrest.pool.NEWEST || t.since <= db.at) && !t.name.starts_with("sys_")] }
-}
+pub fn all_tables(db: Db) -> Vec<firecrest.indexes.Table> { [t.clone() for t in tables_at(db, db.at) if !t.name.starts_with("sys_")] }
 
 /// The tables that have a constraint with this name. The one of a key without a name has the table's.
 pub fn tables_with(db: Db, name: str) -> Vec<firecrest.indexes.Table> {
-    Shared.with_mutex(db.common) { mut c =>
-        let out: Vec<firecrest.indexes.Table> = []
-        for t in c.catalog.tables {
-            if db.at != firecrest.pool.NEWEST && t.since > db.at { continue }
-            let has = (t.rules.find_index { r => r.name() == name }) is .Some(_) || (t.indexes.find_index { x => x.name == name }) is .Some(_)
-            for k in t.columns { if k.preset is .Some(d) { if d.name == name { has = true } } }
-            if has || name == "pk_${firecrest.sql.split_key(t.name).1}" { out.push(t.as_of(db.at)) }
-        }
-        out
+    let out: Vec<firecrest.indexes.Table> = []
+    for t in tables_at(db, db.at) {
+        let has = (t.rules.find_index { r => r.name() == name }) is .Some(_) || (t.indexes.find_index { x => x.name == name }) is .Some(_)
+        for k in t.columns { if k.preset is .Some(d) { if d.name == name { has = true } } }
+        if has || name == "pk_${firecrest.sql.split_key(t.name).1}" { out.push(t.clone()) }
     }
+    out
 }
 
 /// The tables that have a foreign key to this one, as they are now.
 pub fn tables_that_name(db: Db, name: str) -> Vec<firecrest.indexes.Table> {
+    if !db.tx.switched.is_empty() { return [t.clone() for t in tables_at(db, firecrest.pool.NEWEST) if t.refers_to(name)] }
     Shared.with_mutex(db.common) { mut c => [t.as_of(firecrest.pool.NEWEST) for t in c.catalog.tables if t.refers_to(name)] }
 }
 
 /// The constraints of a table as they are now.
 pub fn rules_now(db: Db, name: str) -> Vec<firecrest.sql.Rule> {
+    if db.tx.switched_as(name) is .Some(first) { return if table_at(db, first, firecrest.pool.NEWEST) is .Some(t) { t.rules.clone() } else { [] } }
     Shared.with_mutex(db.common) { mut c => if c.catalog.named(name) is .Some(i) { c.catalog.tables[i].rules.clone() } else { [] } }
 }
 
 /// An index as the current statement sees it, from how another one saw it.
 pub fn index_named(db: Db, table: u64, name: str) -> Option<firecrest.indexes.Index> {
-    Shared.with_mutex(db.common) { mut c =>
-        let at = c.catalog.at(table) ?? return .None
-        for x in c.catalog.tables[at].indexes { if x.name == name && x.is_seen(db.at) { return .Some(x.clone()) } }
-        .None
+    if db.tx.switched.is_empty() {
+        return Shared.with_mutex(db.common) { mut c =>
+            let i = c.catalog.at(table) ?? return .None
+            c.catalog.seen_index(i, name, db.at)
+        }
     }
+    let t = table_at(db, table, db.at) ?? return .None
+    let i = t.indexes.find_index { x => x.name == name } ?? return .None
+    .Some(t.indexes[i].clone())
 }
 
 /// Notes what a change of a row does to the indexes of its table. `was` and `now` are the row before
