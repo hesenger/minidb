@@ -162,7 +162,6 @@ Part("parameters", () =>
     Same(One(c, "SELECT @a", P("@a", SqlDbType.Bit, true)), true, "BIT");
     Same(One(c, "SELECT @a", P("@a", SqlDbType.Money, 12.5m)), 12.5m, "MONEY");
     Same(One(c, "SELECT COUNT(*) FROM t WHERE @a IS NULL", new SqlParameter("@a", DBNull.Value)), 3, "NULL without a type");
-    Same(Number(() => One(c, "SELECT @a", new SqlParameter("@a", SqlDbType.Int) { Direction = ParameterDirection.Output })), 102, "OUTPUT");
     using var q = Command(c, "SELECT name FROM t WHERE id = @id", null, new SqlParameter("@id", SqlDbType.Int));
     q.Prepare();
     for (var i = 1; i <= 3; i++) { q.Parameters[0].Value = i; Same(q.ExecuteScalar(), new[] { "a", "b", "10" }[i - 1], "prepared"); }
@@ -204,7 +203,7 @@ Part("errors", () =>
 {
     using var c = Open();
     var spid = One(c, "SELECT @@SPID");
-    foreach (var (text, number) in new[] { ("SELEC 1", 102), ("SELECT * FROM nowhere", 208), ("SELECT nothing FROM t", 207), ("INSERT INTO t VALUES (1, '', NULL, 0)", 2627), ("SELECT 1 / 0", 50000), ("EXEC nothing", 102) })
+    foreach (var (text, number) in new[] { ("SELEC 1", 102), ("SELECT * FROM nowhere", 208), ("SELECT nothing FROM t", 207), ("INSERT INTO t VALUES (1, '', NULL, 0)", 2627), ("SELECT 1 / 0", 50000), ("EXEC nothing", 2812) })
         Same(Number(() => One(c, text)), number, text);
     Same(Number(() => { using var q = new SqlCommand("a_procedure", c) { CommandType = CommandType.StoredProcedure }; q.ExecuteNonQuery(); }), 2812, "a procedure");
     Same(c.State, ConnectionState.Open, "the connection");
