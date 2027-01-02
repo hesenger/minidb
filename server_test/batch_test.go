@@ -322,6 +322,9 @@ func TestAlterView(t *testing.T) {
 	tdsDo(t, db, "CREATE VIEW more AS SELECT n FROM few")
 	tdsRefused(t, db, 4429, "ALTER VIEW few AS SELECT n FROM more")
 	tdsIs(t, ask(t, db, "SELECT n FROM more"), "8")
+	tdsRefused(t, db, 3701, "DROP VIEW nothing")
+	tdsRefused(t, db, 3701, "DROP INDEX nothing ON item")
+	tdsDo(t, db, "DROP VIEW IF EXISTS nothing; DROP INDEX IF EXISTS nothing ON item; CREATE CLUSTERED INDEX by_n ON item (n); DROP INDEX by_n ON item")
 	tdsDo(t, db, "CREATE TYPE dbo.id_list AS TABLE (id INT)")
 	tdsIs(t, ask(t, db, "SELECT IIF(TYPE_ID('dbo.id_list') IS NULL, 0, 1), TYPE_ID('dbo.nothing'), TYPE_ID('int'); SELECT name, is_table_type FROM sys.types WHERE is_user_defined = 1; SELECT NCHAR(233), 7 / 2., CAST(7 AS INT) / 100."), "1|<nil>|56\n--\nid_list|true\n--\né|3.500000|0.070000")
 }

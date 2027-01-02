@@ -122,11 +122,11 @@ pub enum Stmt {
     CreateIndex { index: IndexOf }
     /// `text` is the whole statement, which is what is kept of it.
     CreateView { name: str, view: Source, text: str, act: ModuleAct }
-    DropView { name: str }
+    DropView { name: str, lenient: bool }
     /// `lenient` is with `IF NOT EXISTS`, or `IF EXISTS`.
     CreateSchema { name: str, lenient: bool }
     DropSchema { name: str, lenient: bool }
-    DropIndex { name: str, table: str }
+    DropIndex { name: str, table: str, lenient: bool }
     Sequence { of: SequenceOf }
     Merge { of: Merge }
     /// `CALL` of a procedure, with its parameters in order.
@@ -534,11 +534,11 @@ pub fn key_of(columns: Vec<Column>) -> Vec<u64> {
     out
 }
 
-/// What follows `CREATE`: `[UNIQUE] [NONCLUSTERED] INDEX name ON table (a, b DESC) [INCLUDE (c)]`.
+/// What follows `CREATE`: `[UNIQUE] [CLUSTERED | NONCLUSTERED] INDEX name ON table (a, b DESC) [INCLUDE (c)]`.
 fn Parser.index(mut p: Parser) -> IndexOf fails { firecrest.store.Error } {
     let unique = p.take("unique")
-    if p.take("clustered") { fail bad("the rows are not kept in the order of an index: CLUSTERED is not supported") }
-    let plain = p.take("nonclustered")
+    // The rows are not kept in the order of any index, and a statement finds them by it all the same.
+    let plain = p.take("nonclustered") || p.take("clustered")
     if !p.take("index") { fail p.fail_at(if unique || plain { "INDEX" } else { "TABLE, INDEX or DATABASE" }) }
     let name = p.name()?
     p.expect("on")?
@@ -993,6 +993,13 @@ fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { firecrest.store.Err
     .Some(move stmt)
 }
 
+/// `IF EXISTS`, when it comes.
+fn Parser.if_exists(mut p: Parser) -> bool fails { firecrest.store.Error } {
+    let lenient = p.take("if")
+    if lenient { p.expect("exists")? }
+    lenient
+}
+
 /// `CREATE VIEW`, `ALTER VIEW` or `CREATE OR ALTER VIEW`, when it comes.
 fn Parser.view(mut p: Parser) -> Option<Stmt> fails { firecrest.store.Error } {
     let start = p.at
@@ -1038,22 +1045,18 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     }
     if p.take("drop") {
         if p.take("index") {
+            let lenient = p.if_exists()?
             let name = p.name()?
             p.expect("on")?
-            return .DropIndex { name: move name, table: p.table()? }
+            return .DropIndex { name: move name, table: p.table()?, lenient }
         }
-        if p.take("table") {
-            let lenient = p.take("if")
-            if lenient { p.expect("exists")? }
-            return .DropTable { table: p.table()?, lenient }
-        }
-        if p.take("view") { return .DropView(p.table()?) }
+        if p.take("table") { let lenient = p.if_exists()?; return .DropTable { table: p.table()?, lenient } }
+        if p.take("view") { let lenient = p.if_exists()?; return .DropView { name: p.table()?, lenient } }
         if p.take("schema") { return p.old_schema()? }
         if p.take("sequence") { return p.sequence(.Drop)? }
         let function = p.take("function")
         if function || p.take("procedure") {
-            let lenient = p.take("if")
-            if lenient { p.expect("exists")? }
+            let lenient = p.if_exists()?
             return .DropModule { name: p.table()?, kind: if function { "FN" } else { "P" }, lenient }
         }
         p.expect("database")?

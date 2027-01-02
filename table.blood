@@ -251,7 +251,7 @@ fn create_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source
     if name.starts_with("sys_") { fail .Sql("$name is read-only") }
     let (made, was) = check_view(mut db, name, view, act)?
     if !made { let _ = exec(mut db, firecrest.sql.parse("CREATE TABLE $VIEWS (name TEXT, piece INT, text TEXT, PRIMARY KEY (name, piece))")?, true)? }
-    if was { let _ = drop_view(mut db, name)? }
+    if was { let _ = drop_view(mut db, name, false)? }
     let marks: Vec<str> = []
     let values: Vec<firecrest.row.Value> = []
     let from: u64 = 0
@@ -267,8 +267,8 @@ fn create_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source
     0
 }
 
-fn drop_view(mut db: firecrest.store.Db, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
-    if !has_table(db, VIEWS)? || exec(mut db, firecrest.sql.parse("DELETE FROM $VIEWS WHERE name = ?", [.Text(name.clone())])?, true)? == 0 { fail .Sql("no view $name") }
+fn drop_view(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    if !has_table(db, VIEWS)? || exec(mut db, firecrest.sql.parse("DELETE FROM $VIEWS WHERE name = ?", [.Text(name.clone())])?, true)? == 0 { if !lenient { fail .Numbered { number: 3701, code: "42P01", msg: "no view $name" } } }
     0
 }
 
@@ -1222,7 +1222,7 @@ pub fn exec(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool =
 /// The same, with what it answers.
 pub fn save(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false) -> Changed needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if stmt is .CreateView { name, view, text, act } { return touched(create_view(mut db, name, view, text, act)?) }
-    if stmt is .DropView(name) { return touched(drop_view(mut db, name)?) }
+    if stmt is .DropView { name, lenient } { return touched(drop_view(mut db, name, lenient)?) }
     if stmt is .CreateSchema { name, lenient } { return touched(create_schema(mut db, name, lenient)?) }
     if stmt is .DropSchema { name, lenient } { return touched(drop_schema(mut db, name, lenient)?) }
     errdefer firecrest.store.rollback(mut db)
@@ -1272,10 +1272,10 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .AddToTable { table, add, trust } => touched(add_to_table(mut db, table, add, trust)?)
         .DropTable { table, lenient } => touched(drop_table(mut db, table, lenient)?)
         .CreateIndex(x) => touched(create_index(mut db, x)?)
-        .DropIndex { name, table } => {
+        .DropIndex { name, table, lenient } => {
             let t = open_table(db, table)?
             let at = t.indexes.find_index { x => x.name == name }
-            if at is .None { fail .Sql("no index $name on $table") }
+            if at is .None { if lenient { return touched(0) }; fail .Numbered { number: 3701, code: "42704", msg: "no index $name on $table" } }
             db.tx.index = .Some(.Gone { table: table.clone(), name: name.clone() })
             touched(0)
         }

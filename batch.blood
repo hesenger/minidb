@@ -164,9 +164,14 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
         return .Wait(p.asked(p.signed()?))
     }
     let here = p.at
+    // They are kept as the rows change.
+    if p.take("update") && p.take("statistics") {
+        while !p.is_ended() || p.at_word("with") { p.at += 1 }
+        return .Nothing
+    }
+    p.at = here
     if p.take("drop") && p.take("table") {
-        let lenient = p.take("if")
-        if lenient { p.expect("exists")? }
+        let lenient = p.if_exists()?
         let names: Vec<str> = [p.table()?]
         while p.take(",") { names.push(p.table()?) }
         return .DropTables { names: move names, lenient }
@@ -174,8 +179,7 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
     p.at = here
     if p.take("drop") && (p.take("procedure") || p.take("proc") || p.take("function") || p.take("type")) {
         let kind = if p.tokens[p.at - 1] is .Word(s) { match std.text.ascii_lower_str(s) { "function" => "FN", "type" => "TT", _ => "P" } } else { "P" }
-        let lenient = p.take("if")
-        if lenient { p.expect("exists")? }
+        let lenient = p.if_exists()?
         let names: Vec<str> = [p.table()?]
         while p.take(",") { names.push(p.table()?) }
         return .DropModules { names: move names, kind: move kind, lenient }
