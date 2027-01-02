@@ -890,6 +890,14 @@ fn Parser.source(mut p: Parser, applied: bool = false) -> Source fails { firecre
     }
     if p.peek() == .Symbol("(") { if p.tokens[p.at + 1] is .Word(s) { if std.text.eq_ignore_ascii_case(s, "values") { return p.listed_rows(lateral)? } } }
     if lateral && !applied { fail p.fail_at("(SELECT") }
+    if p.peek() is .Param(_) { if p.calls_xml(p.at + 1, "nodes") {
+        let of = p.nodes()?
+        let _ = p.take("as")
+        let alias = p.name()?
+        let titles = p.titles()?
+        if titles.len() != 1 { fail p.fail_at("the name of the column of $alias, as in $alias (node)") }
+        return Source { table: "", alias: move alias, titles: move titles, listed: .Some(move of) }
+    } }
     let plain = p.peek() == .End || p.tokens[p.at + 1] != .Symbol(".")
     let (table, name) = p.table_and_name()?
     if p.take("(") {

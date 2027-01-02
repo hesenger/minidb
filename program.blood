@@ -304,11 +304,14 @@ fn Parser.declaration(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.sto
     if p.table_type()? is .Some(of) { p.tables.push(Tabled { name: "@$name", design: .None, of: of.clone() }); return p.declare_table(n) }
     // Without parentheses, because a size alone is not read here.
     let variant = p.take("sql_variant")
-    let (kind, named): (Option<Type>, Alias) = if variant { (.None, .Plain) } else { let t = p.named_type(false, false)?; (.Some(t.0), t.1) }
+    let (kind, named): (Option<Type>, Alias) = if variant { (.None, .Plain) } else { let t = p.variable_type()?; (.Some(t.0), t.1) }
     p.declare(n, kind, named)
     p.start_statement()
     if p.peek() == .Symbol("=") { p.set_to(n, mut code)? }
 }
+
+/// The type of a variable or a parameter.
+fn Parser.variable_type(mut p: Parser) -> (Type, Alias) fails { firecrest.store.Error } { let is_xml = p.at_word("xml"); p.named_type(false, is_xml)? }
 
 fn Parser.declare_table(mut p: Parser, n: u64) {
     p.declare(n, .None, .Plain)
@@ -321,7 +324,7 @@ fn Parser.declare_table(mut p: Parser, n: u64) {
 fn Parser.table_type(mut p: Parser) -> Option<str> fails { firecrest.store.Error } {
     if p.at_word("sql_variant") { return .None }
     let start = p.at
-    let other: Option<firecrest.store.Error> = try { let _ = p.named_type(false, false)?; .None } catch { e => .Some(move e) }
+    let other: Option<firecrest.store.Error> = try { let _ = p.variable_type()?; .None } catch { e => .Some(move e) }
     let after = p.at
     p.at = start
     if other is .None || !p.at_name() { return .None }

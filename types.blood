@@ -63,6 +63,8 @@ fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) f
         "varbinary" => (.Binary, .VarBinary(p.length(cast)?))
         "bytea" => (.Binary, .Plain)
         "uniqueidentifier" | "uuid" => (.Text, .Uuid)
+        // Only of a variable or in a CAST, where it is a text that `.nodes()` and `.value()` read.
+        "xml" if cast => (.Text, .NVarChar(0))
         "date" => (.Date, .Plain)
         "datetime" => (.DateTime, .Plain)
         "datetime2" => (.DateTime, .DateTime2)

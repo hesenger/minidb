@@ -98,7 +98,7 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
             if !p.take(",") { break }
             continue
         }
-        let (kind, named): (Option<Type>, Alias) = if p.take("sql_variant") { (.None, .Plain) } else { let t = p.named_type(false, false)?; (.Some(t.0), t.1) }
+        let (kind, named): (Option<Type>, Alias) = if p.take("sql_variant") { (.None, .Plain) } else { let t = p.variable_type()?; (.Some(t.0), t.1) }
         let default: Option<firecrest.row.Value> = .None
         // They say nothing new.
         if !function { if p.take("not") { p.expect("null")? } else { let _ = p.take("null") } }

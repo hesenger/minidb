@@ -1,0 +1,30 @@
+namespace firecrest.xml_tests
+
+fn read(s: str, path: str, of_node: bool = false) -> str {
+    try { let p = firecrest.xml.path(path)?; firecrest.xml.value(s, p, of_node)? ?? "NULL" } catch {
+        firecrest.store.Error.Sql(msg) => "error: $msg"
+        firecrest.store.Error.Numbered { msg, .. } => "error: $msg"
+        _ => "error"
+    }
+}
+
+test "the values of an XML" {
+    let s = "<?xml version=\"1.0\"?><!-- <a/> -->\n<l k='1 &amp; \"2\"'>\n  <v g=\"7\">a<b>x</b>&lt;&#65;&#x42;</v>\n  <v g=\"8\"><![CDATA[<c>]]></v><v/><é>ã</é>\n</l>"
+    let all = [
+        ("/l/@k", "1 & \"2\""), ("(/l/v/@g)[1]", "7"), ("l/v[1]", "ax<AB"), ("/l/v/text()", "a"), ("/l/é", "ã"), ("/l/v/b", "x"), ("/l/@none", "NULL"), ("/l/none", "NULL"), (".", "ax<AB<c>ã")
+        ("//v", "error: the path '//v' is not supported: it has names of elements with / between them, and then maybe @name or text(), and [1]")
+        ("/l/v[2]", "error: the path '/l/v[2]' is not supported: it has names of elements with / between them, and then maybe @name or text(), and [1]")
+    ]
+    for c in all { assert read(s, c.0) == c.1 }
+    assert firecrest.xml.nodes(s, ["l", "v"])?.len() == 3
+    let node = firecrest.xml.nodes(s, ["l", "v"])?[0].clone()
+    for c in [(".", "ax<AB"), ("@g", "7"), ("./b", "x"), ("(b/text())[1]", "x"), ("text()", "a"), ("v", "NULL")] { assert read(node, c.0, true) == c.1 }
+    assert read("<a/>", ".", true) == ""
+    assert read("", "/a") == "NULL"
+}
+
+test "what is not XML" {
+    for s in ["<a>", "</a>", "<a></b>", "<a b></a>", "<a b=1/>", "<a b='1' b='2'/>", "<a", "<a b='", "<", "<1/>", "<a>&x;</a>", "<a>&</a>", "<a>&#0;</a>", "<!DOCTYPE a><a/>", "<a><![CDATA[</a>", "<!-- <a/>", "<a/><b>", "<a/", "<a / >"] {
+        assert read(s, "/a").starts_with("error: the text is not XML")
+    }
+}

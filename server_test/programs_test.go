@@ -255,3 +255,22 @@ func TestDefaultOfSequence(t *testing.T) {
 	}
 	tdsDo(t, db, "DROP TABLE doc; DROP SEQUENCE code_seq")
 }
+
+// A list of values that comes as XML.
+func TestXMLList(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, name NVARCHAR(50)); INSERT INTO item VALUES (1, 'Cup'), (2, 'Plate'), (3, 'Fork')")
+	tdsDo(t, db, "CREATE PROCEDURE some_of @ids XML = NULL AS SELECT i.name FROM item i WHERE i.id IN (SELECT x.v.value('.', 'bigint') FROM @ids.nodes('/l/v') x(v)) ORDER BY i.id")
+	for q, want := range map[string]string{
+		"DECLARE @x XML = N'<i v=\"1\"/><i v=\"3\"/>'; SELECT i.name FROM @x.nodes('/i') AS t(c) JOIN item i ON i.id = t.c.value('@v', 'bigint') ORDER BY i.id": "Cup\nFork",
+		"EXEC some_of N'<l><v>2</v><v>3</v></l>'": "Plate\nFork",
+		"EXEC some_of": "",
+		"DECLARE @x XML; SET @x = CONVERT(XML, N'<l><v k=\"5\" g=\"1\">a &amp; b</v><v k=\"6\"/></l>'); SELECT c.value('@k', 'INT') + 1, v.c.value('@g', 'INT'), v.c.value('.', 'NVARCHAR(3)'), @x.value('(/l/v/@k)[1]', 'INT') FROM @x.nodes('/l/v') AS v(c)": "6|1|a &|5\n7|<nil>||5",
+		"DECLARE @x XML = '<v>1</v>'; INSERT INTO item (id, name) SELECT 10 + t.c.value('.', 'INT'), 'new' FROM @x.nodes('v') t(c); DELETE i FROM item i JOIN @x.nodes('v') t(c) ON i.id = 10 + t.c.value('.', 'INT'); SELECT @@ROWCOUNT":                      "1",
+	} {
+		tdsIs(t, ask(t, db, q), want)
+	}
+	tdsRefused(t, db, 9400, "DECLARE @x XML = '<a>'; SELECT t.c.value('.', 'INT') FROM @x.nodes('/a') t(c)")
+	tdsRefused(t, db, 102, "DECLARE @x XML = '<a/>'; SELECT t.c.value('/a', 'INT') FROM @x.nodes('/a') t(c)")
+	tdsRefused(t, db, 102, "CREATE TABLE kept (a XML)")
+}

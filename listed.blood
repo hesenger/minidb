@@ -2,9 +2,9 @@
 namespace firecrest.listed
 
 /// `STRING_SPLIT`, with the place of each piece or without it, and `OPENJSON`, which has the columns
-/// of its `WITH`, or `key`, `value` and `type`.
+/// of its `WITH`, or `key`, `value` and `type`. `Nodes` is `.nodes()` of a text that is XML.
 @derive(Eq)
-pub enum Listed { Split { placed: bool }, Json { shape: Vec<Piece> } }
+pub enum Listed { Split { placed: bool }, Json { shape: Vec<Piece> }, Nodes { path: Vec<str> } }
 
 /// A column of `WITH`. `whole` is `AS JSON`: a list or an object as it is written.
 @derive(Eq)
@@ -15,6 +15,7 @@ fn text(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.c
 pub fn columns(of: Listed) -> Vec<firecrest.sql.Column> {
     match of {
         .Split { placed } => if placed { [text("value"), firecrest.sql.Column { name: "ordinal", kind: .Int, named: .BigInt }] } else { [text("value")] }
+        .Nodes(_) => [text("node")]
         .Json { shape } => if shape.is_empty() { [text("key"), text("value"), firecrest.sql.Column { name: "type", kind: .Int, named: .Int }] } else { [p.of.clone() for p in shape] }
     }
 }
@@ -33,6 +34,7 @@ pub fn rows(of: Listed, args: Vec<firecrest.row.Value>) -> Vec<Vec<firecrest.row
                 out.push(if placed { [.Text(piece.clone()), .Int(n)] } else { [.Text(piece.clone())] })
             }
         }
+        .Nodes(path) => { for n in firecrest.xml.nodes(texts[0], path)? { out.push([.Text(n.clone())]) } }
         .Json { shape } => {
             let s = texts[0].clone()
             let all = firecrest.json.whole(s)?
