@@ -413,7 +413,8 @@ fn Work.adopt(mut w: Work, dbs: firecrest.databases.Databases, history: str, p: 
 
 /// Finds the history of this server, or nothing when there is none that is surely its own.
 fn Work.find(mut w: Work, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
-    if w.history.is_empty() {
+    // One that this server began and sent nothing of is not worth more than one that another went on with.
+    if w.piece is .None {
         let all = histories(w.place, w.key)?
         let is_newest = true
         for i in 0..std.num.min(all.len(), LOOKS) {

@@ -153,6 +153,8 @@ func TestBackupOfAClusterAfterKills(t *testing.T) {
 	place, k := backUp(t, a.folder)
 	setting(t, a.folder, "full", "1")
 	configured(t, a, b)
+	// Until one of them sent something, each can begin a history without knowing of the other.
+	backedUp(t, a)
 	r := watched(t, a, b)
 	both := func() bool {
 		for _, s := range []*server{a, b} {
@@ -362,6 +364,32 @@ func TestBackupOfANodeThatKnowsLess(t *testing.T) {
 		a = restart(t, a)
 		inSync(t, a)
 	}
+	backedUp(t, a)
+	onlyHistory(t, k, place, a, b)
+}
+
+// A node that began a history and died before it sent anything comes back to one that the other began.
+func TestBackupThatSentNothing(t *testing.T) {
+	t.Parallel()
+	a, b := pair(t)
+	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY)")
+	place, k := backUp(t, a.folder)
+	configured(t, a, b)
+	backedUp(t, a)
+	a.kill()
+	b.kill()
+	file := filepath.Join(b.folder, "backup-state-0.txt")
+	state, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range [][2]string{{`history \S+-`, "history 20200101T000000-00000000-"}, {`piece .*`, "piece none"}, {`filling .*`, "filling 1"}} {
+		state = regexp.MustCompile("(?m)^"+line[0]).ReplaceAll(state, []byte(line[1]))
+	}
+	os.WriteFile(file, state, 0o600)
+	a, b = restart(t, a), restart(t, b)
+	inSync(t, a)
+	exec1(t, a, "main", "INSERT INTO t VALUES (1)")
 	backedUp(t, a)
 	onlyHistory(t, k, place, a, b)
 }
