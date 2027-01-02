@@ -45,7 +45,8 @@ func (r random) literal(column string) string {
 	case "d":
 		return fmt.Sprintf("'2026-0%d-1%d'", r.between(1, 3), r.between(0, 9))
 	}
-	return "'" + r.choice("", "x", "y", "é", "D''A") + "'"
+	// None with an accent, which Firecrest sorts beside its letter and SQLite after all of them.
+	return "'" + r.choice("", "x", "y", "ж", "D''A") + "'"
 }
 
 func (r random) value(column string) string {
@@ -113,7 +114,7 @@ func (r random) far(column string) string {
 	case "d":
 		return fmt.Sprintf("'%d-05-11'", r.between(1900, 2099))
 	default:
-		return fmt.Sprintf("'%s%d'", r.choice("", "x", "yy", "é"), n)
+		return fmt.Sprintf("'%s%d'", r.choice("", "x", "yy", "ж"), n)
 	}
 }
 
