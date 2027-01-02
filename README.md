@@ -193,7 +193,6 @@ Stop the server, put the new program in its place, and start it. **Update one ve
 - **Indexes** in a format that is not the one of the program are made again from the data, when the database opens. `sys_events` says so, and how long it took.
 - **Nodes** of a cluster talk with the version before too, so they can be [updated one at a time](CLUSTER.md#updating-without-stopping).
 - **Backups**: a restore refuses one of another format before it writes anything, and says which version made it. Restore with that version, and then update one at a time. After an update that changes the format, the server makes a new full backup at once. The older ones still need an older program, so keep it with them.
-
 - **Clusters**: change the nodes one at a time, and create no tables until all of them have the new program. The one before cannot read the names of types that it does not know: it keeps them, and reads them once it is updated.
 
 There are no releases yet, so a version is a commit, and what counts is whether it changed a format.

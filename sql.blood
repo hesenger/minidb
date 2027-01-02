@@ -313,6 +313,8 @@ fn Parser.parameter(mut p: Parser) -> Option<u64> fails { minidb.store.Error } {
         p.at += 1
         n = given
     } else { return .None }
+    // In a batch they have names, and only `?` and `$1` can be past the last.
+    if p.batch is .Some(b) { if n == 0 || n > b.given.len() { fail bad("a parameter of a batch has a name, such as @id") } }
     p.highest = std.num.max(p.highest, n)
     .Some(n)
 }
