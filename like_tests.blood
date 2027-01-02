@@ -1,0 +1,102 @@
+/// `LIKE`, and how texts are compared when capitals and accents do not count.
+namespace firecrest.like_tests
+
+fn is(s: str, pattern: str, exact: bool = false, escape: str = "") -> bool { (try { firecrest.like.pattern(pattern, exact, escape)?.has(s) }).ok() ?? false }
+
+test "a pattern says what a text has to be" {
+    for c in [
+        ("", "", true), ("", "%", true), ("", "_", false), ("a", "", false), ("  ", "", true), ("abc", "abc", true), ("abc", "ab", false), ("ab", "abc", false),
+        ("abc", "a%", true), ("abc", "%c", true), ("abc", "%b%", true), ("abc", "%d%", false), ("abc", "a%c", true), ("ab", "a%b%", true), ("aba", "a%a", true), ("a", "a%a", false),
+        ("abcabd", "%ab_", true), ("abcab", "%ab_", false), ("aab", "%ab", true), ("aaab", "a%aab", true), ("aab", "a%aab", false), ("mississippi", "m%iss%ip%i", true), ("mississippi", "%iss%iss%iss%", false),
+        ("abc", "%%%", true), ("abc", "_%_%_", true), ("ab", "_%_%_", false), ("abc", "___", true), ("abc  ", "abc", true), ("abc  ", "%c", true), ("abc", "abc ", false), ("abc x", "%c", false),
+        ("b", "[a-c]", true), ("d", "[a-c]", false), ("d", "[^a-c]", true), ("-", "[a-]", true), ("a-b", "a[-]b", true), ("x%", "x[%]", true), ("xy", "x[%]", false), ("x_y", "%[_]%", true), ("xzy", "%[_]%", false),
+        ("x[y", "x[[]y", true), ("x]", "x]", true), ("5", "[0-9]", true), ("n5x", "%[0-9]%", true), ("nx", "%[0-9]%", false),
+    ] { assert "${c.0} ${c.1} ${is(c.0, c.1)}" == "${c.0} ${c.1} ${c.2}"; assert "${c.0} ${c.1} ${is(c.0, c.1, true)}" == "${c.0} ${c.1} ${c.2}" }
+}
+
+test "capitals and accents do not count, unless they do" {
+    // Each with how it is when all counts.
+    for c in [
+        ("São João", "%sao%", true, false), ("SAO JOAO", "são joão", true, false), ("ÁÉÍÓÚÇÑÜ", "aeioucnu", true, false), ("açaí", "%CAI", true, false), ("Ação", "a__o", true, false), ("Ação", "A__o", true, true),
+        // The accent after its letter, which is a character of its own only when all counts.
+        ("Sa\u{303}o", "são", true, false), ("São", "sa\u{303}o", true, false), ("a\u{301}b", "a_", true, false), ("a\u{301}\u{327}b", "ab", true, false), ("a\u{301}b", "a_b", false, true), ("xe\u{301}", "%e", true, false),
+        // In a set, and at its ends.
+        ("É", "[a-f]", true, false), ("z", "[^É]", true, true), ("e", "[^É]", false, true), ("B", "[a-c]", true, false), ("ç", "[a-c]", true, false),
+        // Others that are not of Europe, and longer ones.
+        ("ЖУК", "жук", true, false), ("Ωμέγα", "ωμεγα", true, false), ("𝒳y", "_y", true, true), ("日本語", "%本%", true, true), ("日本語", "___", true, true), ("日本", "%語%", false, false), ("ế", "e", true, false),
+        // None of these is another.
+        ("ß", "ss", false, false), ("æ", "ae", false, false), ("o", "0", false, false), ("i", "í", true, false), ("ı", "x", false, false),
+        ("[", "{", false, false), ("@", "`", false, false), ("K", "k", true, false),
+    ] {
+        let s = c.0
+        assert "$s ${c.1} ${is(s, c.1)}" == "$s ${c.1} ${c.2}"
+        assert "exact $s ${c.1} ${is(s, c.1, true)}" == "exact $s ${c.1} ${c.3}"
+    }
+    assert firecrest.like.folded("Ação do SÃO João, 5ª É\u{301}") == "acao do sao joao, 5ª e"
+}
+
+test "the letters known by heart are the ones of the tables of Unicode" {
+    for c in 0xC0u32..0x180 { assert firecrest.like.plain(c) == firecrest.like.asked(c) }
+}
+
+test "ESCAPE makes a character only itself" {
+    assert is("50%", "50!%", false, "!") && !is("505", "50!%", false, "!") && is("a_b", "a\\_b", false, "\\") && !is("axb", "a\\_b", false, "\\")
+    assert is("a!b", "a!!b", false, "!") && is("x[1]", "x![1]", false, "!") && is("100%x", "%é%%", false, "é") && !is("100x", "%é%%", false, "é")
+    for c in [("a!", "!", "the pattern a! ends in its ESCAPE"), ("a", "!!", "ESCAPE takes one character, not '!!'"), ("[a", "", "unclosed [ in the pattern [a")] {
+        assert (try { let _ = firecrest.like.pattern(c.0, false, c.1)?; "" } catch { firecrest.store.Error.Sql(msg) => msg, firecrest.store.Error.Numbered { msg, .. } => msg, _ => "other" }) == c.2
+    }
+}
+
+/// The slow way: every place for every `%`, over the characters as they are compared.
+fn slow(s: Vec<str>, p: Vec<str>) -> bool {
+    if p.is_empty() { for c in s { if c != " " { return false } }; return true }
+    if p[0] == "%" { for i in 0..=s.len() { if slow(s.slice(i, s.len()), p.slice(1, p.len())) { return true } }; return false }
+    if s.is_empty() { return false }
+    let same = p[0] == "_" || s[0] == p[0] || (s[0] == "É" && p[0] == "e") || (s[0] == "e\u{301}" && p[0] == "e") || (s[0] == "A" && p[0] == "a")
+    same && slow(s.slice(1, s.len()), p.slice(1, p.len()))
+}
+
+@overflow(wrap)
+fn roll(mut seed: u64, below: u64) -> u64 {
+    seed = seed * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (seed >> 33) % below
+}
+
+test "any pattern answers as the slow way" (seed: u64) {
+    let seed = seed
+    for _ in 0..300u64 {
+        let s: Vec<str> = []
+        for _ in 0..roll(mut seed, 9) { s.push(["a", "b", "A", "É", "e\u{301}", "e", " ", "日"][roll(mut seed, 8)].clone()) }
+        let p: Vec<str> = []
+        for _ in 0..roll(mut seed, 6) { p.push(["%", "_", "a", "b", "e", "%", " ", "日"][roll(mut seed, 8)].clone()) }
+        let (text, pattern) = (std.text.join(s, ""), std.text.join(p, ""))
+        assert "$text $pattern ${is(text, pattern)}" == "$text $pattern ${slow(s, p)}"
+    }
+}
+
+test "a statement says how it compares" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        let _ = firecrest.exec(mut db, firecrest.sql.parse("CREATE TABLE item (id INT, name TEXT, mark TEXT, raw TEXT, digits AS (REPLACE(REPLACE((raw) COLLATE Latin1_General_BIN2, '-', ''), ' ', '')))")?)?
+        let _ = firecrest.exec(mut db, firecrest.sql.parse("INSERT INTO item (id, name, mark, raw) VALUES (1, 'Maçã', '%ma%', '12-3 45'), (2, 'maca', 'MA_A', NULL), (3, 'cup', 'c', ''), (4, NULL, '%', '')")?)?
+        for c in [
+            ("name LIKE 'mac%'", "1;2"), ("name LIKE '%ÇA'", "1;2"), ("name NOT LIKE '%a%'", "3"), ("name LIKE mark", "1;2"), ("name LIKE 'm!aca' ESCAPE '!'", "1;2"), ("name = 'maca'", "2"),
+            ("name COLLATE Latin1_General_BIN2 LIKE 'mac%'", "2"), ("name LIKE 'mac%' COLLATE Latin1_General_100_BIN2", "2"), ("REPLACE(name COLLATE Latin1_General_BIN2, '-', '') LIKE N'%up%'", "3"), ("REPLACE(name COLLATE Latin1_General_BIN2, 'x', '') LIKE N'%UP%'", ""),
+            ("name COLLATE Latin1_General_BIN2 LIKE mark", ""), ("name COLLATE Latin1_General_CI_AI LIKE 'MACA'", "1;2"),
+            ("name COLLATE Latin1_General_CI_AI = 'MACA'", "1;2"), ("name COLLATE Latin1_General_BIN2 = 'maca'", "2"), ("'MAÇA' = name COLLATE Latin1_General_CI_AI", "1;2"), ("name COLLATE Latin1_General_CI_AI <> 'maca'", "3"),
+            ("name COLLATE Latin1_General_CI_AI IN ('CUP', 'MACÃ')", "1;2;3"), ("name IN ('CUP', 'maca')", "2"), ("UPPER(name COLLATE Latin1_General_CI_AI) = 'cup'", "3"), ("digits = '12345'", "1"),
+            ("PATINDEX('%CA%', name) = 3", "1;2"), ("name COLLATE Latin1_General_CS_AS = 'x'", "448: collation latin1_general_cs_as is not supported: only the ones that end in _BIN2, where everything counts, and in _CI_AI, where capitals and accents do not"),
+            ("name COLLATE Latin1_General_CI_AI = mark COLLATE Latin1_General_BIN2", "468: a comparison has two collations"), ("id COLLATE Latin1_General_CI_AI = 1", "error: COLLATE takes a text, not INT"),
+        ] {
+            let got = try {
+                let rows = firecrest.select(db, firecrest.sql.parse("SELECT id FROM item WHERE ${c.0} ORDER BY id")?)?
+                defer rows.close()
+                let out: Vec<str> = []
+                while rows.next(db)? is .Some(values) { out.push(firecrest.row.show(values[0])) }
+                std.text.join(out, ";")
+            } catch { std.sys.IoError { .. } => "io", firecrest.store.Error.Sql(msg) => "error: $msg", firecrest.store.Error.Numbered { number, msg, .. } => "$number: $msg", _ => "other" }
+            assert "${c.0}: $got" == "${c.0}: ${c.1}"
+        }
+    }
+}

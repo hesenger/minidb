@@ -108,6 +108,10 @@ func TestColumnRules(t *testing.T) {
 		}
 	}
 	var n sql.NullString
+	tdsDo(t, db, "INSERT INTO part (name) VALUES (N'São-João')")
+	tdsIs(t, ask(t, db, "SELECT id FROM part WHERE name LIKE @p1 AND REPLACE(name COLLATE Latin1_General_BIN2, N'-', N'') LIKE @p2", "%sao%", "%oJo%"), ask(t, db, "SELECT MAX(id) FROM part"))
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM part WHERE name COLLATE Latin1_General_CI_AI IN (@p1, @p2)", "SAO-JOAO", "PEN"), "2")
+	tdsRefused(t, db, 448, "DELETE FROM part WHERE name COLLATE Latin1_General_CS_AS = 'pen'")
 	if err := db.QueryRowContext(ctx, "SELECT MAX(name) FROM part WHERE qty = 3").Scan(&n); err != nil || n.String != "cup" {
 		t.Error(n, err)
 	}

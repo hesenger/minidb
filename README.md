@@ -110,7 +110,7 @@ There is one SQL for both protocols. It is neither the one of SQL Server nor the
 | `NULL` in `ORDER BY` | the least: first, and last with `DESC` | the same | the greatest |
 | `NULL` in a unique index | one row | the same | any number |
 | An error in a transaction | undoes the statement with TDS, unless `XACT_ABORT` is on, and all of it with the protocol of Postgres, where the clients expect it | the same as with TDS | undoes all of it, and refuses what comes until `ROLLBACK` |
-| Capitals and accents in texts | always count | depends on the collation, and often capitals do not | always count |
+| Capitals and accents in texts | count in every comparison, except in `LIKE` and `PATINDEX`, or where `COLLATE` says | depends on the collation, and often capitals do not | always count |
 | Spaces at the end of a text | do not count when comparing, and `LEN` leaves them out | the same | count, except in `CHAR` |
 | The order of texts | by the code of each character | by the collation | by the collation |
 | `7 / 2` | 3 | the same | the same |
@@ -286,7 +286,7 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 - Pages of a list: `ORDER BY a OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`, `LIMIT 20 OFFSET 40`, or a subquery with `ROW_NUMBER()` and a condition on the number. Only the rows of the page are built, and the sort keeps no more than the last one of them needs. Rows of a table that are equal in the order come in the order of an index that has it, or as they are stored, so that no page repeats or skips one while nobody writes. Ordering by a constant, as `(SELECT NULL)`, is the order of the table
 - `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` with `OVER ([PARTITION BY ..] [ORDER BY ..])`. With an order, a total goes from the first row of the part to the last equal of this one, or to this one with `ROWS UNBOUNDED PRECEDING`; there is no other frame
 - Subqueries: as a value, in `IN`, `EXISTS` and `FROM`, and also reading the row outside, which in `FROM` needs `APPLY` or `LATERAL`. One runs only when a row needs it, and what it gave is remembered for the next rows with the same values. When it only compares for equality with the row outside, it uses an index for the first different values, and after some of them, or without an index, it runs once for all the rows and is kept in a hash. Any other runs for each different value outside. `EXPLAIN` says which. The rows of one in `FROM` are held in memory, only with the columns in use, after the conditions from outside that mean the same inside
-- Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do.
+- Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `LIKE` and `PATINDEX` they do not: `'São' LIKE '%sao%'`; `ß` and `æ` are letters of their own. `LIKE .. ESCAPE '!'` is there too. `COLLATE` changes the rule of the comparison that it is in, whatever its place: one that ends in `_BIN2` makes everything count, also in `LIKE`, and one in `_CI_AI` makes capitals and accents not count, also in `=` and `IN`. Any other is an error, and so is one for a column.
 - Lists that come as texts, in `FROM`: `STRING_SPLIT(text, separator[, 1])`, whose separator is one character, and `OPENJSON(text[, path]) [WITH (id INT '$.id', rest NVARCHAR(MAX) AS JSON)]`. A number keeps the digits it was written with, names are exact, and what is not there is `NULL`. Paths with `strict` are refused
 - `CASE`, `IIF`, `COALESCE`, `ISNULL`, `NULLIF`, `CAST`, `TRY_CAST` and `TRY_CONVERT`, which are `NULL` when the value cannot change, `ISNUMERIC`, which says whether a text can be a `DECIMAL`, `CONVERT` with the styles 23, 103, 108, 112, 120, 121 and 126
 - Texts: `+`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LEN`, `REPLACE`, `TRIM`, `LTRIM`, `RTRIM`, `UPPER`, `LOWER`, `CHARINDEX`, `PATINDEX`, `STUFF`, `REVERSE`, `CHAR`, `REPLICATE`, `TRANSLATE`, `DATALENGTH` of a value whose type has a size
@@ -307,7 +307,7 @@ What is not supported is an error that says its name, and is never ignored. Wher
 - `DECIMAL` has 18 digits instead of 38. So `/` and `*` can give fewer decimals, never less than 6, and a result with more than 18 digits is an error
 - Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
 
-Not there yet: `ALTER TABLE`, `CUBE`, `GROUPING SETS`, users.
+Not there yet: `ALTER TABLE` to change or remove a column, `DROP TABLE` of one that is not temporary, `CUBE`, `GROUPING SETS`, users.
 
 ## Speed
 
@@ -326,6 +326,8 @@ A table of 500 thousand rows, with `bench indexes`:
 | Making an index | 0.15 s | 0.18 s |
 
 The indexes took 43 to 49 MB, for 107 to 114 MB of data.
+
+`LIKE` reads all of the table, but tries the pattern on the bytes of each row. With 125 thousand rows, in `bench like`, counting takes 5.2 ms with `name = '..'`, 4.8 ms with `LIKE 'zebra%'` and 9 to 11 ms with `LIKE '%zebra%'`.
 
 ## How it works
 
@@ -359,7 +361,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `paths.blood`: which index finds the rows of a statement, if one is better than reading the table
 - `databases.blood`, `server.blood`, `queue.blood`, `wire.blood`: the server
 - `phrase.blood`, `expr.blood`: expressions, as they are read and as they are worked out. What is known before the first row is worked out once
-- `calls.blood`, `texts.blood`: the functions
+- `calls.blood`, `texts.blood`, `like.blood`: the functions
 - `listed.blood`, `json.blood`: the functions that answer rows, and JSON as it is written
 - `rules.blood`, `constraints.blood`, `references.blood`, `identity.blood`, `alter.blood`: defaults, checks, foreign keys and numbers of a table, and how it changes
 - `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another

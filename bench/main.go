@@ -5,6 +5,7 @@
 //	go run . compare_sqlite [SECONDS] [SEED]  # random queries, and with -driver tds as a client of SQL Server
 //	go run . shop [SCALE]                     # reports on a small shop with made-up data
 //	go run . indexes [ROWS]                   # what an index gives and costs, 500000 rows by default
+//	go run . like [ROWS]                      # LIKE beside =, 125000 rows by default
 //	go run . backup [MEGABYTES]               # what the backups cost to commits, their size, and a restore
 //	go run . cluster [MEGABYTES]              # two nodes: commits, joining, and how long changes stop them
 //	go run . compare_pages NEW_FOLDER         # pages of 4, 8 and 16 KB
@@ -274,6 +275,7 @@ const usage = `usage: go run . [-firecrest PROGRAM] [-seconds N] [-driver firecr
        go run . [-firecrest PROGRAM] [-driver tds] compare_sqlite [SECONDS] [SEED]
        go run . [-firecrest PROGRAM] shop [SCALE]
        go run . [-firecrest PROGRAM] [-seconds N] [-driver firecrest|sqlite] indexes [ROWS]
+       go run . [-firecrest PROGRAM] like [ROWS]
        go run . [-firecrest PROGRAM] [-seconds N] cluster [MEGABYTES]
        go run . [-firecrest PROGRAM] [-seconds N] backup [MEGABYTES]
        go run . compare_pages NEW_FOLDER
@@ -318,6 +320,13 @@ func main() {
 			check(err)
 		}
 		indexes(*program, *only, max(count, 1000))
+	case command == "like" && flag.NArg() <= 2:
+		count, err := 125_000, error(nil)
+		if flag.NArg() > 1 {
+			count, err = strconv.Atoi(flag.Arg(1))
+			check(err)
+		}
+		like(*program, max(count, 1000))
 	case command == "cluster" && flag.NArg() <= 2:
 		megabytes := 300
 		if flag.NArg() == 2 {

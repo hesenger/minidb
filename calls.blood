@@ -5,6 +5,8 @@ namespace firecrest.calls
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
     CharIndex, Char, Replicate, Translate, Abs, Reverse, IsNumeric, Stuff, PatIndex
+    /// A text as it is compared when capitals and accents do not count.
+    Folded
     Round, Ceiling, Floor, Power
     /// A text as it is written in XML.
     Escape
@@ -158,7 +160,8 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
             let rest = if n > length - start { "" } else { firecrest.texts.slice(s, start + n, length.to_u64()) }
             .Text("${firecrest.texts.left(s, (start - 1).to_u64())}${text(args[3])}$rest")
         }
-        .PatIndex => .Int(firecrest.texts.place_like(s, text(args[1]))?.to_i64())
+        .Folded => .Text(firecrest.like.folded(s))
+        .PatIndex => .Int(firecrest.like.pattern(s, false)?.place(text(args[1])).to_i64())
         .DataLength { bytes, each } => if args[0] is .Binary(b) { .Int(b.len().to_i64()) } else { .Int((if each { firecrest.texts.units(s) * bytes } else { bytes }).to_i64()) }
         .Round => firecrest.numbers.round(args[0], if args.len() > 1 { int(args[1]) } else { 0 }, if args.len() > 2 { int(args[2]) != 0 } else { false })?
         .Ceiling => firecrest.numbers.whole_near(args[0], true)?

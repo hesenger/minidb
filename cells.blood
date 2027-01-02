@@ -179,7 +179,7 @@ fn cell_of(v: firecrest.row.Value) -> i64 {
 }
 
 /// The bytes of a text or a binary that is not null.
-fn Row.text(r: Row, column: u64) -> [u8] {
+pub fn Row.text(r: Row, column: u64) -> [u8] {
     if r.places[column].table == COMPUTED {
         if r.computed[r.places[column].cell] is .Text(s) {
             let b: [u8] = s

@@ -174,7 +174,7 @@ test "spaces at the end count for nothing in a comparison" {
         assert all(db, "SELECT id FROM city WHERE region NOT LIKE 'S'") == "2;4;5;6"
         assert all(db, "SELECT id FROM city WHERE id LIKE '[2-4]'") == "2;3;4"
         assert all(db, "SELECT id FROM city WHERE 'é' LIKE '_' AND 'aéb' LIKE 'a[é]b' AND id = 1") == "1"
-        assert all(db, "SELECT id FROM city WHERE name LIKE 'a' ESCAPE '!'") == "error: ESCAPE is not supported"
+        assert all(db, "SELECT id FROM city WHERE name LIKE 'p!orto%' ESCAPE '!'") == "2;4;6"
     }
 }
 
