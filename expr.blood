@@ -97,7 +97,7 @@ pub fn stronger(a: firecrest.sql.Type, b: firecrest.sql.Type) -> firecrest.sql.T
     if rank(a) >= rank(b) { a } else { b }
 }
 
-fn rank(kind: firecrest.sql.Type) -> u64 { match kind { .Text => 0, .Int => 1, .Decimal { .. } => 2, .Date => 3, .DateTime => 4 } }
+fn rank(kind: firecrest.sql.Type) -> u64 { match kind { .Text => 0, .Int => 1, .Decimal { .. } => 2, .Date => 3, .DateTime => 4, .Binary => 5 } }
 
 /// The type of a value that came without one.
 pub fn type_of(v: firecrest.row.Value) -> firecrest.sql.Type {
@@ -106,6 +106,7 @@ pub fn type_of(v: firecrest.row.Value) -> firecrest.sql.Type {
         .Text(_) => .Text
         .Date(_) => .Date
         .DateTime(_) => .DateTime
+        .Binary(_) => .Binary
         .Decimal { units, scale } => .Decimal { precision: std.num.max("$units".len() - (if units < 0 { 1 } else { 0 }), scale), scale }
     }
 }
@@ -254,6 +255,19 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         if !firecrest.numbers.is_number(a.kind) { fail .Sql("ABS needs a number, not ${firecrest.sql.show_type(a.kind)}") }
         let kind = a.kind
         return make(.Call(f), [move a], kind)
+    }
+    if f is .NewId { return firecrest.sql.Expr { what: .Call(f), args: e.args.clone(), kind: .Text, named: .Uuid } }
+    if f is .ToHex { prefix } {
+        let a = b.param(e.args[0], .Binary)?
+        if !(a.kind is .Binary) { fail .Sql("CONVERT does not support the style ${if prefix { "1" } else { "2" }} for ${firecrest.sql.show_type(a.kind)}") }
+        return make(.Call(f), [move a], .Text)
+    }
+    if f is .HashBytes { .. } {
+        let how = converted(b.param(e.args[0], .Text)?, .Text)
+        let a = b.value(e.args[1])?
+        if !(a.kind is .Text | .Binary) { fail .Sql("HASHBYTES needs a text or a binary, not ${firecrest.sql.show_type(a.kind)}; use CAST") }
+        let wide = name_of(a) is .NVarChar(_) | .NChar(_)
+        return make(.Call(.HashBytes { wide }), [move how, move a], .Binary)
     }
     let args: Vec<firecrest.sql.Expr> = []
     if f is .Format {
@@ -433,7 +447,7 @@ fn Binder.among(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fail
     if is_null(args[0]) { return make(.Known(.None), []) }
     let cells: Vec<i64> = []
     let unknown = false
-    let plain = args[0].what is .Column(_) && !(args[0].kind is .Text)
+    let plain = args[0].what is .Column(_) && !(args[0].kind is .Text | .Binary)
     for i in 1..args.len() {
         if is_null(args[i]) { unknown = true }
         // No row can have a value the column cannot hold.
@@ -464,7 +478,7 @@ fn settled(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
 
 /// The value itself when it does not depend on any row. One that fails is left for when a row needs it.
 fn folded(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
-    if e.args.is_empty() || e.what is .Total(_) | .Window { .. } { return e }
+    if e.args.is_empty() || e.what is .Total(_) | .Window { .. } | .Call(.NewId) { return e }
     for a in e.args { if !(a.what is .Value(_) | .Known(_)) { return e } }
     let none = firecrest.cells.new([], [])
     let out = try {
@@ -485,12 +499,12 @@ pub fn asks(e: firecrest.sql.Expr) -> bool { has(e, { w => w is .Answer { .. } }
 pub fn is_tied(e: firecrest.sql.Expr) -> bool { has(e, { w => w is .Outer(_) }) }
 
 /// Some value of a type.
-pub fn sample(kind: firecrest.sql.Type) -> firecrest.row.Value { if kind is .Text { .Text("") } else { value_of(0, kind) } }
+pub fn sample(kind: firecrest.sql.Type) -> firecrest.row.Value { match kind { .Text => .Text(""), .Binary => .Binary([]), _ => value_of(0, kind) } }
 
 /// What a cell of a column of this type is worth.
 fn value_of(cell: i64, kind: firecrest.sql.Type) -> firecrest.row.Value {
     match kind {
-        .Int | .Text => .Int(cell)
+        .Int | .Text | .Binary => .Int(cell)
         .Date => .Date(cell)
         .DateTime => .DateTime(cell)
         .Decimal { scale, .. } => .Decimal { units: cell, scale }

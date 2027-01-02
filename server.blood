@@ -172,7 +172,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
     dbs.stops.runs(c.number, true)
     defer dbs.stops.runs(c.number, false)
     let now = firecrest.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
-    let stmt = firecrest.sql.parse(p.text, p.params, now)?
+    let stmt = firecrest.sql.parse(p.text, p.params, now, dbs.status.seed())?
     if c.state == 'E' && !(stmt is .Commit | .Rollback) {
         fail firecrest.databases.Refused { code: "25P02", msg: "the transaction failed; it only accepts ROLLBACK" }
     }
@@ -526,6 +526,7 @@ pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, environment:
     let role = cluster.role()
     let dbs = open(folder, memory, role)?
     defer dbs.close()
+    dbs.status.set_seed(std.sys.Random.bytes(32) catch { _ => fail .Sql("this machine gives no random numbers") })
     firecrest.backup.prepare(folder, dbs)
     if role == .Alone { dbs.ready()? } else { cluster.start(dbs)? }
     let others = listen_too(tds)?

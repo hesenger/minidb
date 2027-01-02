@@ -14,6 +14,7 @@ pub enum Part {
     /// The number, the days or seconds of a date, or the units of a decimal.
     Number(i64)
     Text(str)
+    Binary(Vec<u8>)
 }
 
 /// `NULL` goes first. Descending is every bit the other way.
@@ -26,11 +27,12 @@ pub fn push_number(n: i64, descending: bool, mut key: std.bytes.Bytes) {
     key.push_u64_be(if descending { u ^ 0xffff_ffff_ffff_ffff } else { u })
 }
 
-pub fn push_text(s: [u8], descending: bool, mut key: std.bytes.Bytes) {
+/// A text, without what does not count when it is compared, or a binary.
+pub fn push_bytes(s: [u8], descending: bool, mut key: std.bytes.Bytes) {
     let flip: u8 = if descending { 0xff } else { 0 }
     key.push_byte(1u8 ^ flip)
-    // A zero inside a text is followed by 255, and two zeros end it.
-    for b in firecrest.row.unpadded(s) {
+    // A zero inside is followed by 255, and two zeros end it.
+    for b in s {
         key.push_byte(b ^ flip)
         if b == 0 { key.push_byte(255u8 ^ flip) }
     }
@@ -42,7 +44,8 @@ pub fn push(part: Part, descending: bool, mut key: std.bytes.Bytes) {
     match part {
         .Null => push_null(descending, mut key)
         .Number(n) => push_number(n, descending, mut key)
-        .Text(s) => push_text(s, descending, mut key)
+        .Text(s) => push_bytes(firecrest.row.unpadded(s), descending, mut key)
+        .Binary(b) => push_bytes(b.view_of(), descending, mut key)
     }
 }
 
@@ -55,6 +58,7 @@ pub fn part_of(v: firecrest.row.Value) -> Part {
         .DateTime(seconds) => .Number(seconds)
         .Decimal { units, .. } => .Number(units)
         .Text(s) => .Text(s.clone())
+        .Binary(b) => .Binary(b.clone())
     }
 }
 
@@ -77,9 +81,9 @@ pub fn is_cut(key: [u8]) -> bool { key.len > KEPT }
 pub fn is_whole(columns: Vec<firecrest.sql.Column>) -> bool {
     let most: u64 = 0
     for c in columns {
-        if c.kind is .Text && c.named.size() == 0 { return false }
-        // A character that counts for one has up to 3 bytes.
-        most += if c.kind is .Text { c.named.size() * 3 + 3 } else { 9 }
+        if c.kind is .Text | .Binary && c.named.size() == 0 { return false }
+        // A character that counts for one has up to 3 bytes, and a byte that is 0 takes two.
+        most += match c.kind { .Text => c.named.size() * 3 + 3, .Binary => c.named.size() * 2 + 3, _ => 9 }
     }
     most <= KEPT
 }
@@ -107,25 +111,26 @@ pub fn row_of(entry: [u8]) -> u64 {
 
 /// Where each column of a stored row begins, or 0 when it is null.
 pub fn starts(row: [u8], columns: Vec<firecrest.sql.Column>) -> Vec<u64> {
-    let stored = std.bytes.load_u16_le(row, 0).to_u64()
+    let stored = firecrest.row.count(row)
     let at = 2 + (stored + 7) / 8
     let out: Vec<u64> = Vec.with_capacity(columns.len())
     for i in 0..columns.len() {
         if i >= stored || (row[2 + i / 8] >> (i % 8).to_u8()) & 1 == 1 { out.push(0); continue }
         out.push(at)
-        at += match columns[i].kind { .Date => 4, .Text => 4 + std.bytes.load_u32_le(row, at).to_u64(), _ => 8 }
+        at += match columns[i].kind { .Date => 4, .Text | .Binary => firecrest.row.width(row, at), _ => 8 }
     }
     out
 }
 
-/// The key of a stored row, from `starts`. Each column comes with whether it descends.
+/// The key of a stored row that has all the values of the key in it, from `starts`. Each column comes with whether it descends.
 pub fn key(row: [u8], at: Vec<u64>, columns: Vec<firecrest.sql.Column>, by: Vec<(u64, bool)>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     for c in by {
         let start = at[c.0]
         if start == 0 { push_null(c.1, mut out); continue }
         match columns[c.0].kind {
-            .Text => push_text(row[start + 4..start + 4 + std.bytes.load_u32_le(row, start).to_u64()], c.1, mut out)
+            .Text => push_bytes(firecrest.row.unpadded(row[start + 4..start + firecrest.row.width(row, start)]), c.1, mut out)
+            .Binary => push_bytes(row[start + 4..start + firecrest.row.width(row, start)], c.1, mut out)
             .Date => push_number(std.bytes.load_i32_le(row, start).to_i64(), c.1, mut out)
             _ => push_number(std.bytes.load_i64_le(row, start), c.1, mut out)
         }

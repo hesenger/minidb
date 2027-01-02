@@ -62,6 +62,8 @@ const STATE: u64 = 24
 /// Since version 7, the one that leads says where the backups go: its `backup.txt`, with the key.
 const BACKUPS: u64 = 36
 const BACKS_UP: u64 = 7
+/// And the one that reads rows with values in pages apart.
+const SETS_APART: u64 = 8
 
 /// What `cluster.txt` says.
 struct Plan {
@@ -782,6 +784,11 @@ fn Cluster.attend(c: Cluster, dbs: firecrest.databases.Databases, move sock: std
         return
     }
     let node = l.peer.node
+    if l.version < SETS_APART {
+        l.refuse("the files of this version are others; update this node first")
+        c.note_refused(dbs, "node $node is of firecrest ${l.peer.program}, which does not read the files of this version; update it")
+        return
+    }
     try {
         if node == 0 { node = c.admit(dbs, mut l)? }
         let .Some(q) = c.plan() else { return }

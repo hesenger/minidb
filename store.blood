@@ -24,7 +24,7 @@ pub const CATALOG: u64 = 1
 pub const COPYING: u64 = 0xffff_fff0
 /// The version of the data files. What the first page says of the file is the size of the pages, and
 /// above it the version.
-const VERSION: u64 = 1
+const VERSION: u64 = 2
 const WRITTEN: u32 = (firecrest.page.SIZE | VERSION << 24).to_u32()
 const CHANGE_HEADER: u64 = 15
 const NEW_TABLE: u8 = 1
@@ -427,15 +427,6 @@ fn own(mut db: Db, n: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, 
     put(mut db, n, move copy, false)
 }
 
-/// Takes a new page, at the end of the file.
-fn alloc(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let head = own(mut db, 0)?
-    let n = firecrest.page.u32_at(db.changed[head].bytes.view_of(), 8)
-    db.changed[head].bytes.put_u32_le(8, (n + 1).to_u32())
-    let _ = put(mut db, n, firecrest.page.new(), true)
-    n
-}
-
 fn note(mut db: Db, kind: u8, table: u64, page: u64, slot: u64, row: [u8]) {
     db.changes.push_byte(kind)
     db.changes.push_u32_le(table.to_u32())
@@ -448,7 +439,7 @@ fn note(mut db: Db, kind: u8, table: u64, page: u64, slot: u64, row: [u8]) {
 /// Makes an empty table and answers its first page.
 fn new_table(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, NEW_TABLE, 0, 0, 0, [])
-    let n = alloc(mut db)?
+    let n = take_page(mut db, firecrest.page.new(), 0)?
     let i = own(mut db, n)?
     firecrest.page.set_last(mut db.changed[i].bytes, n)
     n
@@ -457,6 +448,10 @@ fn new_table(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Er
 /// Adds a row at the end of a table.
 fn insert(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, INSERT, table, 0, 0, row)
+    if firecrest.row.has_list(row) { let short = set_apart(mut db, row)?; insert_short(mut db, table, short.view_of())? } else { insert_short(mut db, table, row)? }
+}
+
+fn insert_short(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let to = append(mut db, table, row)?
     note_entries(mut db, table, [], 0, row, to)?
 }
@@ -464,14 +459,16 @@ fn insert(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sy
 fn update(mut db: Db, table: u64, page: u64, slot: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, UPDATE, table, page, slot, row)
     let was = row_at(db, page, slot)?
+    let now = if firecrest.row.has_list(row) { set_apart(mut db, row)? } else { row.to_vec() }
     let from = firecrest.locks.row(page, slot)
     let to = from
     let i = own(mut db, page)?
-    if !firecrest.page.update(mut db.changed[i].bytes, slot, row) {
-        to = append(mut db, table, row)?
+    if !firecrest.page.update(mut db.changed[i].bytes, slot, now.view_of()) {
+        to = append(mut db, table, now.view_of())?
         db.moved.push((from, to))
     }
-    note_entries(mut db, table, was.view_of(), from, row, to)?
+    note_entries(mut db, table, was.view_of(), from, now.view_of(), to)?
+    free_long(mut db, was.view_of(), now.view_of())?
 }
 
 /// A row as the commit in progress has it, or nothing when it was deleted.
@@ -485,6 +482,7 @@ fn delete(mut db: Db, table: u64, page: u64, slot: u64) needs { std.sys.Fs } fai
     note_entries(mut db, table, was.view_of(), firecrest.locks.row(page, slot), [], 0)?
     let i = own(mut db, page)?
     firecrest.page.delete(mut db.changed[i].bytes, slot)
+    free_long(mut db, was.view_of(), [])?
 }
 
 /// Puts a row in the table's last page, or in a new page linked after it, and answers where.
@@ -492,7 +490,7 @@ fn append(mut db: Db, table: u64, row: [u8]) -> u64 needs { std.sys.Fs } fails {
     let n = view(db, table) { p => firecrest.page.last(p.view_of()) }?
     let i = own(mut db, n)?
     if !firecrest.page.insert(mut db.changed[i].bytes, row) {
-        let fresh = alloc(mut db)?
+        let fresh = take_page(mut db, firecrest.page.new(), 0)?
         firecrest.page.set_next(mut db.changed[i].bytes, fresh)
         let first = own(mut db, table)?
         firecrest.page.set_last(mut db.changed[first].bytes, fresh)

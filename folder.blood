@@ -6,7 +6,7 @@
 /// the folder from then on, and does not miss what it cannot see.
 namespace firecrest.folder
 
-const FORMAT: u64 = 1
+const FORMAT: u64 = 2
 
 /// Refuses a folder that is not of this version or of the one before, and says that it is of this
 /// one from now on.

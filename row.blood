@@ -1,6 +1,22 @@
 /// Values and how a row is laid out: `[ncols u16][null bitmap][value]..`, without the null ones.
-/// `INT`, `DECIMAL` and `DATETIME` take 8 bytes, `DATE` 4, and `TEXT` its length in 4 bytes and then UTF-8.
+/// `INT`, `DECIMAL` and `DATETIME` take 8 bytes, `DATE` 4, and `TEXT` and `BINARY` their length in 4 bytes and
+/// then what they are. `ncols` is how many columns the table had when the row was written.
+///
+/// A long value is not in the page of its row, but in pages of its own. Then `ncols` has its highest bit, and
+/// after the values comes the list of the ones apart: `[column u16][offset u32].. [how many u16]`. The value
+/// at that offset is `[length u32, with its highest bit][first page u32]`. In a transaction and in the log
+/// the bytes of a new one are still there, without that bit, and whoever puts the row in a page takes them out.
 namespace firecrest.row
+
+/// A longer value always goes apart. Others only do when the row would not fit in a page.
+pub const LONG: u64 = 1000
+/// The longest value.
+pub const LONGEST: u64 = 67_108_864
+const LISTED: u64 = 0x8000
+const APART: u64 = 0x8000_0000
+/// What is kept of a value that is apart, and what the list takes for it.
+const AWAY: u64 = 8
+const ENTRY: u64 = 6
 
 /// The digits a `DECIMAL` can hold.
 pub const MAX_DIGITS: u64 = 18
@@ -16,11 +32,44 @@ pub enum Value {
     DateTime { seconds: i64 }
     /// `units / 10^scale`, exact: `12.50` is `1250` with scale 2.
     Decimal { units: i64, scale: u64 }
+    Binary { bytes: Vec<u8> }
 }
 
-pub fn encode(values: Vec<Value>) -> Vec<u8> {
+/// A value that is in pages of its own and stays there.
+pub struct Kept { pub column: u64, pub size: u64, pub page: u64 }
+
+/// What a value takes in a row.
+fn size_of(v: Value) -> u64 { match v { .Null => 0, .Date(_) => 4, .Text(s) => 4 + s.len(), .Binary(b) => 4 + b.len(), _ => 8 } }
+
+/// The values that go apart: the long ones, and then the largest until the row fits in a page.
+fn choose(values: Vec<Value>, kept: Vec<Kept>) -> Vec<bool> {
+    let size = 2 + (values.len() + 7) / 8
+    for v in values { size += size_of(v) }
+    let out: Vec<bool> = Vec.filled(values.len(), false)
+    if kept.is_empty() && size <= LONG { return out }
+    size += 2
+    for i in 0..values.len() {
+        if size_of(values[i]) <= 4 + LONG && (kept.find_index { k => k.column == i }) is .None { continue }
+        out[i] = true
+        size = size + AWAY + ENTRY - size_of(values[i])
+    }
+    while size > firecrest.page.MAX_ROW {
+        let most = AWAY + ENTRY
+        let largest: Option<u64> = .None
+        for i in 0..values.len() { if !out[i] && size_of(values[i]) > most { most = size_of(values[i]); largest = .Some(i) } }
+        let .Some(i) = largest else { break }
+        out[i] = true
+        size = size + AWAY + ENTRY - most
+    }
+    out
+}
+
+/// The row as a transaction and the log have it. The values of `kept` are not written again.
+pub fn encode(values: Vec<Value>, kept: Vec<Kept> = []) -> Vec<u8> {
+    let apart = choose(values, kept)
+    let list = std.bytes.Bytes.new()
     let b = std.bytes.Bytes.new()
-    b.push_u16_le(values.len().to_u16())
+    b.push_u16_le((values.len() | (if apart.contains(true) { LISTED } else { 0 })).to_u16())
     for start in 0..(values.len() + 7) / 8 {
         let bits: u8 = 0
         for i in 0..8u64 {
@@ -29,8 +78,17 @@ pub fn encode(values: Vec<Value>) -> Vec<u8> {
         }
         b.push_byte(bits)
     }
-    for v in values {
-        match v {
+    for i in 0..values.len() {
+        if apart[i] {
+            list.push_u16_le(i.to_u16())
+            list.push_u32_le(b.len().to_u32())
+            if (kept.find_index { k => k.column == i }) is .Some(k) {
+                b.push_u32_le((kept[k].size | APART).to_u32())
+                b.push_u32_le(kept[k].page.to_u32())
+                continue
+            }
+        }
+        match values[i] {
             .Null => {}
             .Int(n) => b.push_u64_le(n.to_u64())
             .Decimal { units, .. } => b.push_u64_le(units.to_u64())
@@ -40,15 +98,90 @@ pub fn encode(values: Vec<Value>) -> Vec<u8> {
                 b.push_u32_le(s.len().to_u32())
                 b.push_str(s)
             }
+            .Binary(x) => {
+                b.push_u32_le(x.len().to_u32())
+                b.push_bytes(x.view_of())
+            }
         }
+    }
+    if !list.is_empty() {
+        b.push_bytes(list.view_of())
+        b.push_u16_le((list.len() / ENTRY).to_u16())
     }
     b.into_vec()
 }
 
-/// Reads a row of a table with these columns; the ones not `needed` come back as `NULL`.
-/// A row written before a column existed has `NULL` there.
+/// How many columns the row was written with.
+@inline
+pub fn count(row: [u8]) -> u64 { std.bytes.load_u16_le(row, 0).to_u64() & (LISTED - 1) }
+
+/// Whether it has values apart, or that will be.
+@inline
+pub fn has_list(row: [u8]) -> bool { std.bytes.load_u16_le(row, 0).to_u64() & LISTED != 0 }
+
+/// What the text or the binary at `at` takes in the row.
+@inline
+pub fn width(row: [u8], at: u64) -> u64 {
+    let n = std.bytes.load_u32_le(row, at).to_u64()
+    if n & APART != 0 { AWAY } else { 4 + n }
+}
+
+/// A value of the list: its column, where it is in the row, its size, and its first page, or 0 while its
+/// bytes are in the row.
+@derive(Copy)
+pub struct Long { pub column: u64, pub at: u64, pub size: u64, pub page: u64 }
+
+pub fn list(row: [u8]) -> Vec<Long> {
+    if !has_list(row) { return [] }
+    let out: Vec<Long> = []
+    let from = end_of_values(row)
+    for i in 0..(row.len - 2 - from) / ENTRY {
+        let at = std.bytes.load_u32_le(row, from + i * ENTRY + 2).to_u64()
+        let n = std.bytes.load_u32_le(row, at).to_u64()
+        let gone = n & APART != 0
+        out.push(Long { column: std.bytes.load_u16_le(row, from + i * ENTRY).to_u64(), at, size: n & (APART - 1), page: if gone { std.bytes.load_u32_le(row, at + 4).to_u64() } else { 0 } })
+    }
+    out
+}
+
+fn end_of_values(row: [u8]) -> u64 { if has_list(row) { row.len - 2 - ENTRY * std.bytes.load_u16_le(row, row.len - 2).to_u64() } else { row.len } }
+
+/// The row with another thing in the place of each value of its list, which `write` adds. `listed` is
+/// whether they are still apart.
+pub fn rewrite(row: [u8], listed: bool, write: |Long, mut std.bytes.Bytes| fails E) -> Vec<u8> fails E {
+    let out = std.bytes.Bytes.with_capacity(row.len)
+    let places = std.bytes.Bytes.new()
+    out.push_u16_le((count(row) | (if listed { LISTED } else { 0 })).to_u16())
+    let from: u64 = 2
+    for v in list(row) {
+        out.push_bytes(row[from..v.at])
+        places.push_u16_le(v.column.to_u16())
+        places.push_u32_le(out.len().to_u32())
+        write(v, mut out)?
+        from = v.at + width(row, v.at)
+    }
+    out.push_bytes(row[from..end_of_values(row)])
+    if listed { out.push_bytes(places.view_of()); out.push_u16_le((places.len() / ENTRY).to_u16()) }
+    out.into_vec()
+}
+
+/// Writes where a value is, in the place of its bytes.
+pub fn push_away(size: u64, page: u64, mut out: std.bytes.Bytes) {
+    out.push_u32_le((size | APART).to_u32())
+    out.push_u32_le(page.to_u32())
+}
+
+/// What the row takes in a page, without the values that go apart.
+pub fn size_in_page(row: [u8]) -> u64 {
+    let out = row.len
+    for v in list(row) { if v.page == 0 { out = out + AWAY - 4 - v.size } }
+    out
+}
+
+/// Reads a row of a table with these columns, with every value in it; the ones not `needed` come back as
+/// `NULL`. A row written before a column existed has `NULL` there.
 pub fn decode(bytes: [u8], columns: Vec<firecrest.sql.Column>, needed: Vec<bool>) -> Vec<Value> fails { std.Malformed } {
-    let stored = std.bytes.load_u16_le(bytes, 0).to_u64()
+    let stored = count(bytes)
     let at = 2 + (stored + 7) / 8
     let out: Vec<Value> = Vec.with_capacity(columns.len())
     for i in 0..columns.len() {
@@ -58,7 +191,7 @@ pub fn decode(bytes: [u8], columns: Vec<firecrest.sql.Column>, needed: Vec<bool>
         }
         let size = match columns[i].kind {
             .Date => 4u64
-            .Text => 4 + std.bytes.load_u32_le(bytes, at).to_u64()
+            .Text | .Binary => width(bytes, at)
             _ => 8
         }
         if !needed[i] {
@@ -70,6 +203,7 @@ pub fn decode(bytes: [u8], columns: Vec<firecrest.sql.Column>, needed: Vec<bool>
                 .Date => out.push(.Date(std.bytes.load_i32_le(bytes, at).to_i64()))
                 .DateTime => out.push(.DateTime(std.bytes.load_i64_le(bytes, at)))
                 .Text => out.push(.Text(std.text.from_utf8_slice(bytes[at + 4..at + size])?))
+                .Binary => out.push(.Binary(bytes[at + 4..at + size].to_vec()))
             }
         }
         at += size
@@ -106,6 +240,9 @@ pub fn parse_number(s: str) -> Option<Value> {
     .Some(.Decimal { units: if negative { -units } else { units }, scale })
 }
 
+/// The bytes of what `show` writes of a `BINARY`, which is how Postgres writes one.
+pub fn parse_binary(s: str) -> Option<Vec<u8>> { if s.starts_with("\\x") { (try std.text.from_hex(s[2..s.len()])).ok() } else { .None } }
+
 pub fn show(v: Value) -> str {
     match v {
         .Null => "NULL"
@@ -120,6 +257,7 @@ pub fn show(v: Value) -> str {
             let sign = if units < 0 { "-" } else { "" }
             if scale == 0 { "$sign$digits" } else { "$sign${digits[0..cut]}.${digits[cut..digits.len()]}" }
         }
+        .Binary(b) => "\\x${std.text.to_hex(b)}"
     }
 }
 
@@ -129,6 +267,11 @@ pub fn for_compare(v: Value, kind: firecrest.sql.Type) -> Option<Value> {
     if v is .Null { return .Some(.Null) }
     match kind {
         .Text => if v is .Text(_) { .Some(v.clone()) } else { .None }
+        .Binary => match v {
+            .Binary(_) => .Some(v.clone())
+            .Text(s) => if parse_binary(s) is .Some(b) { .Some(.Binary(b.clone())) } else { .None }
+            _ => .None
+        }
         .Date => match v {
             .Date(days) => .Some(.Date(days))
             .Text(s) => if firecrest.dates.parse(s) is .Some(t) { .Some(.Date(firecrest.dates.day_of(t))) } else { .None }
@@ -144,7 +287,7 @@ pub fn for_compare(v: Value, kind: firecrest.sql.Type) -> Option<Value> {
         }
         _ => match v {
             .Text(s) => parse_number(s)
-            .Date(_) | .DateTime(_) => .None
+            .Date(_) | .DateTime(_) | .Binary(_) => .None
             _ => .Some(v.clone())
         }
     }
@@ -207,6 +350,7 @@ pub fn compare(a: Value, b: Value) -> Option<Ordering> {
     match (a, b) {
         (.Int(x), .Int(y)) => .Some(x.cmp(y))
         (.Text(x), .Text(y)) => .Some(std.bytes.cmp(unpadded(x), unpadded(y)))
+        (.Binary(x), .Binary(y)) => .Some(std.bytes.cmp(x.view_of(), y.view_of()))
         (.Date(x), .Date(y)) => .Some(x.cmp(y))
         (.DateTime(x), .DateTime(y)) => .Some(x.cmp(y))
         (.Date(x), .DateTime(y)) => .Some((x * firecrest.dates.DAY).cmp(y))
@@ -234,5 +378,6 @@ pub fn push_key(mut key: std.bytes.Bytes, v: Value) {
         .Date(days) => { key.push_byte(2); key.push_u64_le(days.to_u64()) }
         .DateTime(t) => { key.push_byte(4); key.push_u64_le(t.to_u64()) }
         .Text(s) => { let plain = unpadded(s); key.push_byte(3); key.push_u64_le(plain.len); key.push_bytes(plain) }
+        .Binary(b) => { key.push_byte(5); key.push_u64_le(b.len()); key.push_bytes(b.view_of()) }
     }
 }

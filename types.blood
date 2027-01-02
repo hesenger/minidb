@@ -1,4 +1,4 @@
-/// The names of the types. Inside there are only the five of `Type`, and every other name is one of
+/// The names of the types. Inside there are only the six of `Type`, and every other name is one of
 /// them, with the limit that it puts on what is stored. The name is kept, for the clients: each protocol says of a
 /// column what was declared.
 namespace firecrest.sql
@@ -11,6 +11,8 @@ pub enum Alias {
     BigInt, Int, SmallInt, TinyInt, Bit
     Money
     VarChar { size: u64 }, NVarChar { size: u64 }, Char { size: u64 }, NChar { size: u64 }
+    /// The number is how many bytes fit.
+    Binary { size: u64 }, VarBinary { size: u64 }
     Uuid
     DateTime2, SmallDateTime, Timestamp
 }
@@ -52,6 +54,9 @@ fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) f
         }
         "char" => (.Text, .Char(p.fixed_length(cast)?))
         "nchar" => (.Text, .NChar(p.fixed_length(cast)?))
+        "binary" => (.Binary, .Binary(p.fixed_length(cast)?))
+        "varbinary" => (.Binary, .VarBinary(p.length(cast)?))
+        "bytea" => (.Binary, .Plain)
         "uniqueidentifier" | "uuid" => (.Text, .Uuid)
         "date" => (.Date, .Plain)
         "datetime" => (.DateTime, .Plain)
@@ -71,12 +76,12 @@ fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) f
     (kind, named)
 }
 
-/// The `(n)` or `(MAX)` of a text, which is 0. SQL Server makes a column of one character when it does
+/// The `(n)` or `(MAX)` of a text or a binary, which is 0. SQL Server makes a column of one character when it does
 /// not say, and others one without a limit.
 fn Parser.length(mut p: Parser, cast: bool) -> u64 fails { firecrest.store.Error } {
     if p.peek() != .Symbol("(") {
         if cast { return TEXT_SIZE }
-        fail bad("say how many characters fit, as in VARCHAR(50) or VARCHAR(MAX)")
+        fail bad("say how many fit, as in VARCHAR(50) or VARCHAR(MAX)")
     }
     p.at += 1
     let n: u64 = if p.take("max") { 0 } else { p.characters()? }
@@ -93,7 +98,7 @@ fn Parser.fixed_length(mut p: Parser, cast: bool) -> u64 fails { firecrest.store
 
 fn Parser.characters(mut p: Parser) -> u64 fails { firecrest.store.Error } {
     let n = p.size()?
-    if n == 0 || n > 8000 { fail bad("a text has from 1 to 8000 characters, or MAX") }
+    if n == 0 || n > 8000 { fail bad("a size goes from 1 to 8000, or is MAX") }
     n
 }
 
@@ -116,6 +121,8 @@ pub fn show_named(kind: Type, named: Alias) -> str {
         .NVarChar(n) => sized("NVARCHAR", n)
         .Char(n) => sized("CHAR", n)
         .NChar(n) => sized("NCHAR", n)
+        .Binary(n) => sized("BINARY", n)
+        .VarBinary(n) => sized("VARBINARY", n)
         .Uuid => "UNIQUEIDENTIFIER"
         .DateTime2 => "DATETIME2"
         .SmallDateTime => "SMALLDATETIME"
@@ -134,8 +141,8 @@ pub fn Alias.range(n: Alias) -> Option<(i64, i64)> {
     }
 }
 
-/// How many characters fit, or 0 when there is no limit.
-pub fn Alias.size(n: Alias) -> u64 { match n { .VarChar(k) | .NVarChar(k) | .Char(k) | .NChar(k) => k, _ => 0 } }
+/// How many characters or bytes fit, or 0 when there is no limit.
+pub fn Alias.size(n: Alias) -> u64 { match n { .Binary(k) | .VarBinary(k) => k, .VarChar(k) | .NVarChar(k) | .Char(k) | .NChar(k) => k, _ => 0 } }
 
 fn is_wide(n: Alias, kind: Type) -> bool { kind is .Int && n is .Plain | .BigInt }
 

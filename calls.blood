@@ -12,6 +12,13 @@ pub enum Function {
     Format
     /// How the catalog calls the table with this name.
     TableKey
+    /// The digits of a binary, and the other way around. `prefix` is whether `0x` goes before them.
+    ToHex { prefix: bool }
+    FromHex { prefix: bool }
+    /// `wide` is for the types with an N, whose bytes are others.
+    HashBytes { wide: bool }
+    /// Its argument is the secret that it begins from.
+    NewId
 }
 
 /// The function with this name, in lower case, and the fewest and the most arguments it takes.
@@ -35,6 +42,7 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "translate" => (.Translate, 3, 3)
         "abs" => (.Abs, 1, 1)
         "format" => (.Format, 2, 3)
+        "hashbytes" => (.HashBytes { wide: false }, 2, 2)
         "year" => (.DatePart(.Year), 1, 1)
         "month" => (.DatePart(.Month), 1, 1)
         "day" => (.DatePart(.Day), 1, 1)
@@ -71,12 +79,14 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
 
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
 pub fn gives(f: Function) -> firecrest.sql.Type {
-    match f { .Len | .CharIndex | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, _ => .Text }
+    match f { .Len | .CharIndex | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
 }
 
 fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
 
 fn int(v: firecrest.row.Value) -> i64 { if v is .Int(n) { n } else { 0 } }
+
+fn binary(v: firecrest.row.Value) -> Vec<u8> { if v is .Binary(b) { b.clone() } else { [] } }
 
 /// In seconds, also for a date.
 fn moment(v: firecrest.row.Value) -> i64 { match v { .DateTime(t) => t, .Date(days) => days * firecrest.dates.DAY, _ => 0 } }
@@ -125,8 +135,42 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         .DateDiff(part) => .Int(firecrest.dates.between(part, moment(args[0]), moment(args[1])))
         .DatePart(part) => .Int(firecrest.dates.part_of(part, moment(args[0])))
         .DateFromParts => .Date(firecrest.dates.from_parts(int(args[0]), int(args[1]), int(args[2])) ?? fail .Sql("there is no date ${int(args[0])}-${int(args[1])}-${int(args[2])}"))
+        .ToHex { prefix } => .Text("${if prefix { "0x" } else { "" }}${std.text.ascii_upper_str(std.text.to_hex(binary(args[0])))}")
+        .FromHex { prefix } => {
+            let digits = if !prefix { s } else if s.starts_with("0x") || s.starts_with("0X") { s[2..s.len()].clone() } else { fail .Sql("$s does not begin with 0x, as the style 1 wants") }
+            .Binary(std.text.from_hex(digits) catch { _ => fail .Sql("$s is not hexadecimal") })
+        }
+        .HashBytes { wide } => .Binary(hashed(s, args[1], wide)?)
+        .NewId => .Text(new_id(binary(args[0])))
         _ => fail .Sql("this function is not ready")
     }
+}
+
+fn hashed(how: str, v: firecrest.row.Value, wide: bool) -> Vec<u8> fails { firecrest.store.Error } {
+    let b = std.bytes.Bytes.new()
+    if v is .Text(s) { if wide { firecrest.tds.push_utf16(mut b, s) } else { b.push_str(s) } }
+    if v is .Binary(x) { b.push_bytes(x.view_of()) }
+    match std.text.ascii_upper_str(how) {
+        "MD5" => std.crypto.md5(b.view_of()).to_vec()
+        "SHA" | "SHA1" => std.crypto.sha1(b.view_of()).to_vec()
+        "SHA2_256" => std.crypto.sha256(b.view_of()).to_vec()
+        "SHA2_512" => std.crypto.sha512(b.view_of()).to_vec()
+        _ => fail .Sql("HASHBYTES does not support $how")
+    }
+}
+
+/// An identifier that no other has: a hash of the secret of this process, the time and a number that
+/// does not repeat.
+fn new_id(seed: Vec<u8>) -> str {
+    let what = std.bytes.Bytes.new()
+    what.push_u64_le(std.perf.now_ns())
+    what.push_u64_le(std.sync.next_unique_id())
+    let out = std.crypto.hmac_sha256(seed.view_of(), what.view_of()).to_vec()
+    out.truncate(16)
+    // Version 4, and the variant that all of them have.
+    out[6] = (out[6] & 0x0F) | 0x40
+    out[8] = (out[8] & 0x3F) | 0x80
+    firecrest.convert.uuid_of(out.view_of())
 }
 
 /// Whether a pattern of `FORMAT` is for a date.

@@ -223,6 +223,13 @@ pub fn Writes.at(w: Writes, page: u64, slot: u64) -> Option<u64> {
     (try w.places.get(firecrest.locks.row(page, slot))).ok()
 }
 
+/// What this transaction left in a row, or nothing when it did not change it.
+pub fn Writes.now(w: Writes, page: u64, slot: u64) -> Option<Vec<u8>> {
+    if page == OWN { return w.added[slot].clone() }
+    let at = w.at(page, slot) ?? return .None
+    w.changes[at].row.clone()
+}
+
 /// Notes the new contents of a row, and answers the ones that the transaction had given it.
 fn Writes.set(mut w: Writes, page: u64, slot: u64, move row: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
     if page == OWN { return .Some(std.mem.replace(mut w.added[slot], move row)) }

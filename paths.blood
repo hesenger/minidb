@@ -43,15 +43,20 @@ fn fact(e: firecrest.sql.Expr, column: u64) -> Option<Fact> {
         .Among { cells, .. } => .Some(Fact { op: .Eq, parts: [firecrest.entries.Part.Number(c) for c in cells] })
         .IsNull => .Some(Fact { op: .Eq, parts: [.Null] })
         .Compare(op) => {
-            if op == .Ne || !(e.args[0].kind is .Text) { return .None }
-            if e.args[1].what is .Value(.Text(s)) { .Some(Fact { op, parts: [.Text(s.clone())] }) } else { .None }
+            if op == .Ne || !(e.args[0].kind is .Text | .Binary) { return .None }
+            match e.args[1].what {
+                .Value(.Text(s)) => .Some(Fact { op, parts: [.Text(s.clone())] })
+                .Value(.Binary(b)) => .Some(Fact { op, parts: [.Binary(b.clone())] })
+                _ => .None
+            }
         }
         .In => {
-            if !(e.args[0].kind is .Text) { return .None }
+            if !(e.args[0].kind is .Text | .Binary) { return .None }
             let parts: Vec<firecrest.entries.Part> = []
             for i in 1..e.args.len() {
                 match e.args[i].what {
                     .Value(.Text(s)) => parts.push(.Text(s.clone()))
+                    .Value(.Binary(b)) => parts.push(.Binary(b.clone()))
                     .Value(.Null) => {}
                     _ => return .None
                 }

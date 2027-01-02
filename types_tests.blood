@@ -50,7 +50,7 @@ test "the catalog keeps the names and the limits of the types" {
         for c in [
             ("a FLOAT", "type FLOAT is not supported: it rounds without saying so; use DECIMAL(p,s)"), ("a real", "type REAL is not supported: it rounds without saying so; use DECIMAL(p,s)")
             ("a datetimeoffset(3)", "type DATETIMEOFFSET is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamp with time zone", "type TIMESTAMP WITH TIME ZONE is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamptz", "type TIMESTAMPTZ is not supported: there are no time zones; use DATETIME, in UTC")
-            ("a rowversion", "type ROWVERSION is not supported: there are no versions of rows"), ("a varbinary(10)", "type VARBINARY is not supported"), ("a VARCHAR", "say how many characters fit, as in VARCHAR(50) or VARCHAR(MAX)"), ("a VARCHAR(0)", "a text has from 1 to 8000 characters, or MAX"), ("a VARCHAR(8001)", "a text has from 1 to 8000 characters, or MAX")
+            ("a rowversion", "type ROWVERSION is not supported: there are no versions of rows"), ("a varbinary", "say how many fit, as in VARCHAR(50) or VARCHAR(MAX)"), ("a xml", "type XML is not supported"), ("a VARCHAR", "say how many fit, as in VARCHAR(50) or VARCHAR(MAX)"), ("a VARCHAR(0)", "a size goes from 1 to 8000, or is MAX"), ("a VARCHAR(8001)", "a size goes from 1 to 8000, or is MAX")
         ] { assert said(mut again, "CREATE TABLE bad (${c.0})")? == "error: ${c.1}" }
     }
 }

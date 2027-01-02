@@ -5,8 +5,7 @@
 /// numbers from `INDEX` on.
 ///
 /// The first page: `[crc u32]["IDX1"][version u32][pages u32][free u32][last commit u64][crc of the
-/// first page of the data u32]`. `free` is the first page of a list of pages that no tree uses:
-/// `[crc u32][next u32][count u32][page u32]..`
+/// first page of the data u32]`. `free` is the first page of the list in `free_pages.blood`.
 namespace firecrest.store
 
 /// Added to the numbers of the pages of this file.
@@ -14,8 +13,6 @@ pub const INDEX: u64 = 1 << 31
 const INDEX_MAGIC: u64 = 0x3158_4449
 /// Changes with the layout of the pages and of the entries, and with how keys compare.
 const INDEX_VERSION: u64 = 1
-/// Numbers in a page of the list of free ones.
-const LISTED: u64 = (firecrest.page.SIZE - 12) / 4
 
 /// Where the indexes of the database at `path` are.
 pub fn index_path(path: str) -> str { if path.ends_with(".db") { "${path[0..path.len() - 3]}.idx" } else { "${path}.idx" } }
@@ -99,47 +96,6 @@ fn index_fault(db: Db, saved: u64) -> str needs { std.sys.Fs } fails { std.sys.I
 pub fn edit<R>(mut db: Db, n: u64, use: |mut std.bytes.Bytes| -> R) -> R needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let i = own(mut db, n)?
     use(mut db.changed[i].bytes)
-}
-
-/// Puts a page in the index file, where one is free or at the end, and answers its number.
-pub fn take_page(mut db: Db, move page: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let list = view(db, INDEX) { p => firecrest.page.u32_at(p.view_of(), 16) }?
-    if list == 0 {
-        let n = index_end(mut db)?
-        keep_past(mut db, n + 1)?
-        let _ = put(mut db, n, move page, true)
-        return n
-    }
-    let count = view(db, list) { p => firecrest.page.u32_at(p.view_of(), 8) }?
-    let n = list
-    if count > 0 {
-        n = edit(mut db, list) { mut p => p.put_u32_le(8, (count - 1).to_u32()); firecrest.page.u32_at(p.view_of(), 8 + count * 4) }?
-    } else {
-        // A list with nothing left is itself a free page.
-        let next = view(db, list) { p => firecrest.page.u32_at(p.view_of(), 4) }?
-        edit(mut db, INDEX) { mut p => p.put_u32_le(16, next.to_u32()) }?
-    }
-    if (try db.places.get(n)).ok() is .Some(i) { db.changed[i].bytes = move page } else { let _ = put(mut db, n, move page, false) }
-    n
-}
-
-/// Lets a page of the index file be used again. Who still reads it as it was finds the old version.
-pub fn give_page(mut db: Db, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let list = view(db, INDEX) { p => firecrest.page.u32_at(p.view_of(), 16) }?
-    if list != 0 {
-        let noted = edit(mut db, list) { mut p =>
-            let count = firecrest.page.u32_at(p.view_of(), 8)
-            if count == LISTED { return false }
-            p.put_u32_le(12 + count * 4, n.to_u32())
-            p.put_u32_le(8, (count + 1).to_u32())
-            true
-        }?
-        if noted { return }
-    }
-    let fresh = firecrest.page.blank()
-    fresh.put_u32_le(4, list.to_u32())
-    edit(mut db, n) { mut p => p = fresh.clone() }?
-    edit(mut db, INDEX) { mut p => p.put_u32_le(16, n.to_u32()) }?
 }
 
 /// The number after the last page of the index file.

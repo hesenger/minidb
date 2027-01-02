@@ -53,8 +53,8 @@ fn Session.state(s: Session, db: firecrest.store.Db, name: str) -> firecrest.row
 fn clock() -> i64 needs { std.sys.Clock } { firecrest.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000) }
 
 /// Reads all of a text before any of it runs, as SQL Server does.
-fn read_program(text: str, move given: Vec<firecrest.sql.Given>) -> firecrest.sql.Program needs { std.sys.Clock } fails { firecrest.store.Error, Fault } {
-    firecrest.sql.program(text, move given, clock()) catch {
+fn read_program(text: str, move given: Vec<firecrest.sql.Given>, seed: Vec<u8>) -> firecrest.sql.Program needs { std.sys.Clock } fails { firecrest.store.Error, Fault } {
+    firecrest.sql.program(text, move given, clock(), seed) catch {
         // All that it cannot read, which is also what it does not support.
         firecrest.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
         e => fail e
@@ -319,7 +319,7 @@ fn run_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
     let values = if call.args.is_empty() { [] } else { values_of(mut db, dbs, call.values)? }
     if call.name.is_empty() {
         let text = match values[0] { .Text(t) => t.clone(), .Null => "", v => firecrest.row.show(v) }
-        let inner = read_program(text, [])?
+        let inner = read_program(text, [], dbs.status.seed())?
         let _ = run_program(sock, mut s, mut db, dbs, place, mut inner, 0xFF)?
         s.done(0xFE, more, 0, 0)
         return
@@ -383,7 +383,7 @@ fn execute(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fir
 fn run_with(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, text: str, declarations: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let (given, places) = bind(declarations, sent.view_of())?
-    let g = read_program(text, move given)?
+    let g = read_program(text, move given, dbs.status.seed())?
     let status = run_program(sock, mut s, mut db, dbs, place, mut g, 0xFF)?
     (status, outputs(g, sent, places))
 }

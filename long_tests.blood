@@ -1,0 +1,227 @@
+/// Values that are not in the page of their row, binaries and identifiers.
+namespace firecrest.long_tests
+
+fn run(mut db: firecrest.store.Db, text: str, params: Vec<firecrest.row.Value> = []) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } { firecrest.exec(mut db, firecrest.sql.parse(text, params, 0, std.bytes.of_str("secret").view_of().to_vec())?)? }
+
+fn all(db: firecrest.store.Db, text: str, params: Vec<firecrest.row.Value> = []) -> str needs { std.sys.Fs } {
+    try {
+        let rows = firecrest.select(db, firecrest.sql.parse(text, params, 0, std.bytes.of_str("secret").view_of().to_vec())?)?
+        defer rows.close()
+        let out: Vec<str> = []
+        while rows.next(db)? is .Some(values) { out.push(std.text.join([firecrest.row.show(v) for v in values], "|")) }
+        std.text.join(out, ";")
+    } catch { firecrest.store.Error.Sql(m) => "error: $m", firecrest.store.Error.Corrupt(m) => "corrupt: $m", _ => "other" }
+}
+
+fn said(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { "${run(mut db, text)?}" } catch { firecrest.store.Error.Sql(m) => "error: $m", firecrest.store.Error.Duplicate { msg, .. } => "twice: $msg", _ => "other" }
+}
+
+/// What each page of the data file is for. Every one must be for one thing.
+fn pages(db: firecrest.store.Db) -> str needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let uses: Set<u64> = Set.new()
+    let _ = uses.insert(0)
+    let firsts: Vec<u64> = [firecrest.store.CATALOG]
+    {
+        let rows = firecrest.select(db, firecrest.sql.parse("SELECT first_page FROM sys_tables")?)?
+        defer rows.close()
+        while rows.next(db)? is .Some(v) { if v[0] is .Int(n) { firsts.push(n.to_u64()) } }
+    }
+    let twice = ""
+    let values: u64 = 0
+    for first in firsts {
+        let n = first
+        while n != 0 {
+            if !uses.insert(n) { twice = "$twice $n" }
+            let longs: Vec<u64> = []
+            n = firecrest.store.view(db, n) { p =>
+                for i in 0..firecrest.page.nslots(p.view_of()) { if firecrest.page.row(p.view_of(), i) is .Some(row) { for v in firecrest.row.list(row) { longs.push(v.page) } } }
+                firecrest.page.next(p.view_of())
+            }?
+            for v in longs {
+                values += 1
+                let at = v
+                while at != 0 {
+                    if !uses.insert(at) { twice = "$twice $at" }
+                    at = firecrest.store.view(db, at) { p => firecrest.page.next(p.view_of()) }?
+                }
+            }
+        }
+    }
+    let (count, list) = firecrest.store.view(db, 0) { p => (firecrest.page.u32_at(p.view_of(), 8), firecrest.page.u32_at(p.view_of(), 24)) }?
+    while list != 0 {
+        if !uses.insert(list) { twice = "$twice $list" }
+        let free: Vec<u64> = []
+        list = firecrest.store.view(db, list) { p =>
+            for i in 0..firecrest.page.u32_at(p.view_of(), 8) { free.push(firecrest.page.u32_at(p.view_of(), 12 + i * 4)) }
+            firecrest.page.next(p.view_of())
+        }?
+        for f in free { if !uses.insert(f) { twice = "$twice $f" } }
+    }
+    if !twice.is_empty() { "pages used twice:$twice" } else if uses.len() != count { "$count pages and ${uses.len()} used" } else { "$values apart" }
+}
+
+fn free_pages(db: firecrest.store.Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let list = firecrest.store.view(db, 0) { p => firecrest.page.u32_at(p.view_of(), 24) }?
+    let count: u64 = 0
+    while list != 0 { list = firecrest.store.view(db, list) { p => count += 1 + firecrest.page.u32_at(p.view_of(), 8); firecrest.page.next(p.view_of()) }? }
+    count
+}
+
+test "a long value goes to pages of its own, comes back whole and leaves them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE doc (id INT PRIMARY KEY, n INT, body VARCHAR(MAX), note VARCHAR(MAX))")?
+        for size in [0u64, 1, 999, 1000, 1001, 4083, 4084, 4085, 8168, 8169, 70_000, 300_000] {
+            let text = "é".repeat(size / 2)
+            run(mut db, "INSERT INTO doc VALUES ($size, 1, '$text', 'n$size')")?
+            assert all(db, "SELECT body FROM doc WHERE id = $size") == text
+            assert all(db, "SELECT note, LEN(body) FROM doc WHERE id = $size") == "n$size|${size / 2}"
+        }
+        assert pages(db)? == "7 apart"
+        assert all(db, "SELECT id FROM doc WHERE body LIKE 'é%' AND n = 1 AND id > 9000 ORDER BY body") == "70000;300000"
+        // What does not change stays where it is.
+        let before = free_pages(db)?
+        run(mut db, "UPDATE doc SET n = 2, note = 'other' WHERE id = 300000")?
+        assert free_pages(db)? == before && pages(db)? == "7 apart"
+        assert all(db, "SELECT LEN(body), note, n FROM doc WHERE id = 300000") == "150000|other|2"
+        run(mut db, "UPDATE doc SET body = 'short' WHERE id = 300000")?
+        assert free_pages(db)? == before + 74 && pages(db)? == "6 apart"
+        run(mut db, "DELETE FROM doc WHERE id > 4000")?
+        assert pages(db)? == "0 apart"
+        // And the pages are used again.
+        let free = free_pages(db)?
+        run(mut db, "INSERT INTO doc VALUES (5, 1, '${"b".repeat(9000)}', NULL)")?
+        assert free_pages(db)? == free - 3 && pages(db)? == "1 apart"
+        assert all(db, "SELECT body FROM doc WHERE id = 5") == "b".repeat(9000)
+    }
+}
+
+test "the largest values go apart when the row would not fit, and only them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE wide (id INT, ${std.text.join(["t$i VARCHAR(MAX)" for i in 0u64..8], ", ")})")?
+        run(mut db, "INSERT INTO wide VALUES (1, ${std.text.join(["'${"$i".repeat(500)}'" for i in 0u64..8], ", ")})")?
+        assert pages(db)? == "0 apart"
+        run(mut db, "INSERT INTO wide VALUES (2, ${std.text.join(["'${"$i".repeat(if i == 3 { 700 } else { 560 })}'" for i in 0u64..8], ", ")})")?
+        assert pages(db)? == "1 apart"
+        assert all(db, "SELECT t3, t7 FROM wide WHERE id = 2") == "${"3".repeat(700)}|${"7".repeat(560)}"
+        run(mut db, "CREATE TABLE ints (${std.text.join(["a$i BIGINT" for i in 0u64..600], ", ")})")?
+        assert said(mut db, "INSERT INTO ints VALUES (${std.text.join(["1" for _ in 0u64..600], ", ")})") == "error: row of 4877 bytes; the limit is 4076"
+        // The definition of a table is a long value too.
+        assert all(db, "SELECT LEN(columns) FROM sys_tables WHERE name = 'ints'") == "7688"
+    }
+}
+
+test "a transaction sees its long values, and the others the ones of before" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        let (x, y) = ("x".repeat(5000), "y".repeat(6000))
+        run(mut db, "CREATE TABLE doc (id INT PRIMARY KEY, n INT, body VARCHAR(MAX))")?
+        run(mut db, "INSERT INTO doc VALUES (1, 1, '$x'), (2, 1, '$x')")?
+        let other = firecrest.store.share(db)?
+        defer firecrest.store.close(move other)
+        firecrest.store.begin(mut other)
+        let _ = firecrest.change(mut db, firecrest.sql.parse("UPDATE doc SET n = 2 WHERE id = 1")?)?
+        let _ = firecrest.change(mut db, firecrest.sql.parse("UPDATE doc SET n = 3 WHERE id = 1")?)?
+        let _ = firecrest.change(mut db, firecrest.sql.parse("UPDATE doc SET body = '$y' WHERE id = 2")?)?
+        let _ = firecrest.change(mut db, firecrest.sql.parse("UPDATE doc SET n = 9 WHERE id = 2")?)?
+        let _ = firecrest.change(mut db, firecrest.sql.parse("INSERT INTO doc VALUES (3, 1, '$y')")?)?
+        let _ = firecrest.change(mut db, firecrest.sql.parse("UPDATE doc SET n = 7 WHERE id = 3")?)?
+        assert all(db, "SELECT id, n, body FROM doc ORDER BY id") == "1|3|$x;2|9|$y;3|7|$y"
+        firecrest.store.commit(mut db)?
+        run(mut db, "DELETE FROM doc WHERE id = 1")?
+        run(mut db, "INSERT INTO doc VALUES (4, 1, '${"z".repeat(9000)}')")?
+        assert all(other, "SELECT id, n, body FROM doc ORDER BY id") == "1|1|$x;2|1|$x"
+        firecrest.store.end(mut other)
+        assert all(other, "SELECT id, n, LEN(body) FROM doc ORDER BY id") == "2|9|6000;3|7|6000;4|1|9000"
+        assert pages(db)? == "3 apart"
+    }
+}
+
+test "long values are as a list through any changes, and after opening again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for seed in 1u64..6 {
+            let s = seed
+            let want: Map<u64, (str, str)> = Map.new()
+            for _ in 0u64..4 {
+                let db = firecrest.store.open("/t$seed.db")?
+                defer firecrest.store.close(move db)
+                if want.is_empty() && !firecrest.has_table(db, "doc")? { run(mut db, "CREATE TABLE doc (id INT PRIMARY KEY, a VARCHAR(MAX), b VARBINARY(MAX))")?; run(mut db, "CREATE INDEX by_a ON doc (a)")? }
+                for _ in 0u64..60 {
+                    let id = roll(mut s, 25)
+                    let (a, b) = (text(mut s), firecrest.row.show(.Binary(std.bytes.of_str(text(mut s)).view_of().to_vec())))
+                    let has = want.lookup(id) is .Some(_)
+                    match roll(mut s, 5) {
+                        0 => { run(mut db, "DELETE FROM doc WHERE id = $id")?; let _ = want.remove(id) ?? ("", "") }
+                        1 if has => { run(mut db, "UPDATE doc SET a = '$a' WHERE id = $id")?; want.insert(id, (a.clone(), (want.lookup(id) ?? ("", "")).1)) }
+                        2 if has => { run(mut db, "UPDATE doc SET b = '$b' WHERE a = '${(want.lookup(id) ?? ("", "")).0}' AND id = $id")?; want.insert(id, ((want.lookup(id) ?? ("", "")).0, b.clone())) }
+                        _ => if !has { run(mut db, "INSERT INTO doc VALUES ($id, '$a', '$b')")?; want.insert(id, (a.clone(), b.clone())) }
+                    }
+                }
+                let rows: Vec<str> = []
+                for id in 0u64..25 { if want.lookup(id) is .Some(v) { rows.push("$id|${v.0}|${v.1}") } }
+                assert all(db, "SELECT id, a, b FROM doc ORDER BY id") == std.text.join(rows, ";")
+                assert pages(db)?.ends_with(" apart")
+                for c in firecrest.store.check_indexes(db)? { assert c.problem == "" }
+                if roll(mut s, 2) == 0 { firecrest.store.checkpoint(mut db)? }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn roll(mut seed: u64, below: u64) -> u64 {
+    seed = seed * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    std.hash.mix64(seed) % below
+}
+
+fn text(mut s: u64) -> str { ["a", "bc", "def"][roll(mut s, 3)].repeat([roll(mut s, 20), roll(mut s, 2000), roll(mut s, 9000)][roll(mut s, 3)]) }
+
+test "binaries are kept, compared and converted by their bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE secret (id BIGINT PRIMARY KEY, hash VARBINARY(4), fixed BINARY(3), code UNIQUEIDENTIFIER, rest BYTEA)")?
+        run(mut db, "INSERT INTO secret VALUES (1, 0x0102, 0x01, 'AABBCCDD-0000-1111-2222-333344445555', 0x), (2, 0x010203, 0xffffff, NULL, 0xabc), (3, NULL, NULL, NULL, '\\x00ff')")?
+        assert all(db, "SELECT hash, fixed, code, rest FROM secret ORDER BY id") == "\\x0102|\\x010000|aabbccdd-0000-1111-2222-333344445555|\\x;\\x010203|\\xffffff|NULL|\\x0abc;NULL|NULL|NULL|\\x00ff"
+        assert all(db, "SELECT columns FROM sys_tables WHERE name = 'secret'") == "id BIGINT PRIMARY KEY, hash VARBINARY(4), fixed BINARY(3), code UNIQUEIDENTIFIER, rest BYTEA"
+        for c in [
+            ("SELECT 0x0102", "\\x0102"), ("SELECT id FROM secret WHERE hash = 0x0102", "1"), ("SELECT id FROM secret WHERE hash > 0x0102", "2"), ("SELECT id FROM secret WHERE hash IN (0x0102, 0x010203) ORDER BY id", "1;2")
+            ("SELECT id FROM secret WHERE hash = '\\x0102'", "1"), ("SELECT id FROM secret ORDER BY hash DESC", "2;1;3"), ("SELECT hash, COUNT(*) FROM secret GROUP BY hash ORDER BY hash", "NULL|1;\\x0102|1;\\x010203|1")
+            ("SELECT a.id FROM secret a JOIN secret b ON a.hash = b.hash ORDER BY a.id", "1;2"), ("SELECT MAX(hash), MIN(hash) FROM secret", "\\x010203|\\x0102")
+            ("SELECT CONVERT(VARCHAR(10), 0xabcd, 2)", "ABCD"), ("SELECT CONVERT(VARCHAR(10), 0xabcd, 1)", "0xABCD"), ("SELECT CONVERT(VARCHAR(3), 0xabcd, 2)", "ABC"), ("SELECT CONVERT(VARBINARY(10), 'abCD', 2)", "\\xabcd"), ("SELECT CONVERT(VARBINARY(10), '0xabCD', 1)", "\\xabcd")
+            ("SELECT CONVERT(VARBINARY(10), 'abCD', 1)", "error: abCD does not begin with 0x, as the style 1 wants"), ("SELECT CONVERT(VARBINARY(10), 'xy', 2)", "error: xy is not hexadecimal"), ("SELECT CONVERT(VARCHAR(10), 7, 2)", "error: CONVERT does not support the style 2 for INT")
+            ("SELECT CAST('abc' AS VARBINARY(2))", "\\x6162"), ("SELECT CAST('a' AS BINARY(3))", "\\x610000"), ("SELECT CAST(0x616263 AS VARCHAR(10))", "abc"), ("SELECT CAST('\\x6162' AS BYTEA)", "\\x6162")
+            ("SELECT LEN(0x6162)", "error: cannot convert \\x6162 to TEXT without a CAST or a CONVERT"), ("SELECT id FROM secret WHERE hash = 'ab'", "error: cannot convert ab to BYTEA without a CAST or a CONVERT"), ("SELECT id FROM secret WHERE hash = 5", "error: cannot compare BYTEA with INT")
+            ("SELECT HASHBYTES('MD5', 'abc')", "\\x900150983cd24fb0d6963f7d28e17f72"), ("SELECT HASHBYTES('sha1', 'abc')", "\\xa9993e364706816aba3e25717850c26c9cd0d89d")
+            ("SELECT CONVERT(CHAR(64), HASHBYTES('SHA2_256', 'abc'), 2)", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"), ("SELECT HASHBYTES('SHA2_256', 0x616263)", "\\xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            // The types with an N have two bytes in each character.
+            ("SELECT HASHBYTES('MD5', CAST('abc' AS NVARCHAR(10)))", "\\xce1473cf80c6b3fda8e3dfc006adc315"), ("SELECT HASHBYTES('CRC', 'abc')", "error: HASHBYTES does not support CRC"), ("SELECT HASHBYTES('MD5', 5)", "error: HASHBYTES needs a text or a binary, not INT; use CAST")
+        ] { assert "${c.0} = ${all(db, c.0)}" == "${c.0} = ${c.1}" }
+        assert said(mut db, "INSERT INTO secret (id, hash) VALUES (4, 0x0102030405)") == "error: \\x0102030405 does not fit column hash, which is VARBINARY(4)"
+        assert said(mut db, "INSERT INTO secret (id, hash) VALUES (4, 'abc')") == "error: abc does not fit column hash"
+        assert said(mut db, "INSERT INTO secret (id, hash) VALUES (4, 0xzz)") == "error: 0xzz is not hexadecimal"
+        run(mut db, "CREATE UNIQUE INDEX by_hash ON secret (hash DESC, id)")?
+        run(mut db, "INSERT INTO secret (id, hash) VALUES ${std.text.join(["($i, 0xff00${100 + i})" for i in 10u64..400], ", ")}")?
+        assert all(db, "EXPLAIN SELECT id FROM secret WHERE hash = 0x0102").contains("by_hash")
+        assert all(db, "SELECT id FROM secret WHERE hash = 0x0102") == "1"
+        assert all(db, "SELECT id FROM secret WHERE hash >= 0x0102 AND id < 10 ORDER BY id") == "1;2"
+    }
+}
+
+test "every identifier is new" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE item (id INT)")?
+        run(mut db, "INSERT INTO item VALUES (1), (2), (3)")?
+        let seen: Set<str> = Set.new()
+        for _ in 0u64..3 { for u in all(db, "SELECT NEWID() FROM item").split(";") { assert seen.insert(u.clone()); assert u.len() == 36 && u.byte(14) == '4' && firecrest.convert.uuid(u) == .Some(u.clone()) } }
+        assert all(db, "SELECT gen_random_uuid()").len() == 36
+        assert seen.len() == 9
+    }
+}

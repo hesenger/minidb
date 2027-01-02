@@ -21,6 +21,9 @@ struct Scan {
     /// Whether `row` has where each row is stored.
     marks: bool
     row: firecrest.cells.Row
+    /// The columns that `row` has, and whether some row had a long value apart.
+    needed: Vec<bool>
+    long: bool
     page_no: u64
     /// The slots of the rows found in this page, and the next one to answer.
     found: Vec<u64>
@@ -275,7 +278,7 @@ fn start_scan(db: firecrest.store.Db, t: firecrest.indexes.Table, move conds: fi
     let own = db.tx.find(t.first)
     let added = if own is .Some(i) { db.tx.tables[i].added.len() } else { 0 }
     Scan {
-        gates: move gates, filter: move filter, keep: false, marks: false, row: firecrest.cells.new(t.columns, needed),
+        gates: move gates, filter: move filter, keep: false, marks: false, row: firecrest.cells.new(t.columns, needed), needed: needed.clone(), long: false,
         page_no: 0, found: [], at: 0, next: if !path.is_empty() { FOUND } else if t.first < firecrest.tx.TEMP { t.first } else if added > 0 { firecrest.tx.OWN } else { 0 }, own, added,
         path: move path, change: 0, changes: if own is .Some(i) { db.tx.tables[i].changes.len() } else { 0 },
         rows: move rows,
@@ -291,8 +294,8 @@ fn next_match(db: firecrest.store.Db, mut s: Scan) -> Option<Found> needs { std.
         s.page_no = s.next
         s.found.clear()
         s.at = 0
-        if s.page_no == FOUND { s.read_found(db)? } else if s.page_no == CHANGED { s.read_changed(db.tx)? } else if s.page_no == STATUS { s.read_rows()? } else if s.page_no == firecrest.tx.OWN { s.read_added(db.tx)? } else {
-            (firecrest.store.view(db, s.page_no) { p => try s.read_page(p.view_of(), db.tx) }?)?
+        if s.page_no == FOUND { s.read_found(db)? } else if s.page_no == CHANGED { s.read_changed(db)? } else if s.page_no == STATUS { s.read_rows(db)? } else if s.page_no == firecrest.tx.OWN { s.read_added(db)? } else {
+            go_on_with(firecrest.store.view(db, s.page_no) { p => s.stops_at(p.view_of(), [], db) }?)?
         }
     }
     s.row.at[0] = s.row.count(0) - s.found.len() + s.at
@@ -316,21 +319,49 @@ fn Scan.read_found(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fai
     }
     s.path[0].at = at
     s.page_no = first
-    (firecrest.store.view(db, s.page_no) { p => try {
-        for slot in slots {
-            if s.own is .Some(i) { if db.tx.tables[i].at(s.page_no, slot) is .Some(_) { continue } }
-            let .Some(bytes) = firecrest.page.row(p.view_of(), slot) else { fail firecrest.store.Error.Corrupt("an index has a row that is not there; remove the .idx file with the server stopped") }
-            s.read_row(bytes, slot)?
-        }
-    } }?)?
+    go_on_with(firecrest.store.view(db, s.page_no) { p => s.stops_at(p.view_of(), slots, db) }?)?
+}
+
+/// Why a page could not be read to its end. Who lends the page does not let a failure through.
+enum Stop {
+    Io { e: std.sys.IoError }
+    Other { e: firecrest.store.Error }
+}
+
+fn go_on_with(move s: Option<Stop>) fails { std.sys.IoError, firecrest.store.Error } {
+    match move s {
+        .None => {}
+        .Some(.Io(e)) => fail e
+        .Some(.Other(e)) => fail e
+    }
+}
+
+/// Reads these rows of a page, or without any all of them.
+fn Scan.stops_at(mut s: Scan, page: [u8], slots: Vec<u64>, db: firecrest.store.Db) -> Option<Stop> needs { std.sys.Fs } {
+    try {
+        if slots.is_empty() { s.read_page(page, db)? } else { s.read_slots(page, slots, db)? }
+        .None
+    } catch {
+        std.sys.IoError { path, kind } => .Some(.Io(std.sys.IoError { path, kind }))
+        e => .Some(.Other(e))
+    }
+}
+
+/// Reads the rows that an index found in a page.
+fn Scan.read_slots(mut s: Scan, page: [u8], slots: Vec<u64>, db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    for slot in slots {
+        if s.own is .Some(i) { if db.tx.tables[i].at(s.page_no, slot) is .Some(_) { continue } }
+        let .Some(bytes) = firecrest.page.row(page, slot) else { fail .Corrupt("an index has a row that is not there; remove the .idx file with the server stopped") }
+        s.read_row(db, bytes, slot)?
+    }
 }
 
 /// Reads the next row that the transaction had changed.
-fn Scan.read_changed(mut s: Scan, tx: firecrest.tx.Tx) fails { firecrest.store.Error } {
+fn Scan.read_changed(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if s.change == s.changes { s.next = if s.added > 0 { firecrest.tx.OWN } else { 0 }; return }
     let .Some(i) = s.own else { return }
-    s.page_no = tx.tables[i].changes[s.change].page
-    if tx.tables[i].changes[s.change].row is .Some(mine) { s.read_row(mine.view_of(), tx.tables[i].changes[s.change].slot)? }
+    s.page_no = db.tx.tables[i].changes[s.change].page
+    if db.tx.tables[i].changes[s.change].row is .Some(mine) { s.read_row(db, mine.view_of(), db.tx.tables[i].changes[s.change].slot)? }
     s.change += 1
 }
 
@@ -341,39 +372,39 @@ fn Scan.after(s: Scan, page: [u8]) -> u64 {
 }
 
 /// Reads the rows of a page that pass the filter.
-fn Scan.read_page(mut s: Scan, page: [u8], tx: firecrest.tx.Tx) fails { firecrest.store.Error } {
+fn Scan.read_page(mut s: Scan, page: [u8], db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     firecrest.page.warm(page)
     s.next = s.after(page)
     for slot in 0..firecrest.page.nslots(page) {
         let .Some(bytes) = firecrest.page.row(page, slot) else { continue }
         if s.own is .Some(i) {
-            if tx.tables[i].at(s.page_no, slot) is .Some(c) {
-                if tx.tables[i].changes[c].row is .Some(mine) { s.read_row(mine.view_of(), slot)? }
+            if db.tx.tables[i].at(s.page_no, slot) is .Some(c) {
+                if db.tx.tables[i].changes[c].row is .Some(mine) { s.read_row(db, mine.view_of(), slot)? }
                 continue
             }
         }
-        s.read_row(bytes, slot)?
+        s.read_row(db, bytes, slot)?
     }
 }
 
-fn Scan.read_added(mut s: Scan, tx: firecrest.tx.Tx) fails { firecrest.store.Error } {
+fn Scan.read_added(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     s.next = 0
     let .Some(i) = s.own else { return }
     for slot in 0..s.added {
-        if tx.tables[i].added[slot] is .Some(mine) { s.read_row(mine.view_of(), slot)? }
+        if db.tx.tables[i].added[slot] is .Some(mine) { s.read_row(db, mine.view_of(), slot)? }
     }
 }
 
-fn Scan.read_rows(mut s: Scan) fails { firecrest.store.Error } {
+fn Scan.read_rows(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     s.next = 0
     let rows = std.mem.replace(mut s.rows, [])
-    for slot in 0..rows.len() { s.read_row(rows[slot].view_of(), slot)? }
+    for slot in 0..rows.len() { s.read_row(db, rows[slot].view_of(), slot)? }
 }
 
 @inline
-fn Scan.read_row(mut s: Scan, bytes: [u8], slot: u64) fails { firecrest.store.Error } {
+fn Scan.read_row(mut s: Scan, db: firecrest.store.Db, bytes: [u8], slot: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !s.gates.pass(bytes) { return }
-    s.row.read(bytes)
+    if firecrest.row.has_list(bytes) { s.long = true; s.row.read(firecrest.store.whole(db, bytes, s.needed)?.view_of()) } else { s.row.read(bytes) }
     if !s.filter.passes(s.row)? { s.row.unread(); return }
     s.found.push(slot)
     if s.marks { s.row.mark(firecrest.locks.row(s.page_no, slot)) }
@@ -1189,9 +1220,12 @@ fn insert(mut db: firecrest.store.Db, name: str, columns: Vec<str>, rows: Vec<Ve
     rows.len()
 }
 
-fn encode(values: Vec<firecrest.row.Value>) -> Vec<u8> fails { firecrest.store.Error } {
-    let bytes = firecrest.row.encode(values)
-    if bytes.len() > firecrest.page.MAX_ROW { fail .Sql("row of ${bytes.len()} bytes; the limit is ${firecrest.page.MAX_ROW}") }
+/// `apart` are the values that are in pages apart already.
+fn encode(values: Vec<firecrest.row.Value>, apart: Vec<firecrest.row.Kept> = []) -> Vec<u8> fails { firecrest.store.Error } {
+    let bytes = firecrest.row.encode(values, apart)
+    for v in firecrest.row.list(bytes.view_of()) { if v.size > firecrest.row.LONGEST { fail .Sql("a value of ${v.size} bytes; the limit is ${firecrest.row.LONGEST}") } }
+    let size = firecrest.row.size_in_page(bytes.view_of())
+    if size > firecrest.page.MAX_ROW { fail .Sql("row of $size bytes; the limit is ${firecrest.page.MAX_ROW}") }
     bytes
 }
 
@@ -1262,25 +1296,36 @@ fn remove_key(mut db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecre
 
 fn repeated(t: firecrest.indexes.Table, x: firecrest.indexes.Index, what: str) -> firecrest.store.Error { .Duplicate { msg: "$what already exists in ${t.name}", primary: x.name.is_empty() } }
 
-/// A row this transaction can change, and what it has now.
-struct Claimed { page: u64, slot: u64, values: Vec<firecrest.row.Value> }
+/// A row this transaction can change, what it has now, and which of that is in pages apart.
+struct Claimed { page: u64, slot: u64, values: Vec<firecrest.row.Value>, apart: Vec<firecrest.row.Kept> }
+
+/// The values of a stored row that are in pages apart.
+fn apart_of(row: [u8]) -> Vec<firecrest.row.Kept> { [firecrest.row.Kept { column: v.column, size: v.size, page: v.page } for v in firecrest.row.list(row) if v.page > 0] }
+
+/// The same for a row that no one else can change now.
+fn apart_at(db: firecrest.store.Db, table: u64, page: u64, slot: u64) -> Vec<firecrest.row.Kept> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if db.tx.find(table) is .Some(i) { if db.tx.tables[i].now(page, slot) is .Some(own) { return apart_of(own.view_of()) } }
+    if firecrest.store.newest(db, page, slot)?.0 is .Some(bytes) { apart_of(bytes.view_of()) } else { [] }
+}
 
 /// Locks a row that `scan` found. When someone else changed it since the statement began, takes the
 /// row as it is now, if `again` says it still passes; `.None` when it does not or was deleted.
-fn claim(mut db: firecrest.store.Db, scan: Scan, mut again: Scan, f: Found) -> Option<Claimed> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+fn claim(mut db: firecrest.store.Db, table: u64, scan: Scan, mut again: Scan, f: Found) -> Option<Claimed> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let page = f.page_no
     let slot = f.slot
-    if page == firecrest.tx.OWN { return .Some(Claimed { page, slot, values: scan.row.values()? }) }
-    let is_new = db.locks.take(firecrest.locks.row(page, slot))?
-    if !is_new || !firecrest.store.may_have_changed(db, page) { return .Some(Claimed { page, slot, values: scan.row.values()? }) }
+    let is_new = page != firecrest.tx.OWN && db.locks.take(firecrest.locks.row(page, slot))?
+    if !is_new || !firecrest.store.may_have_changed(db, page) { return .Some(Claimed { page, slot, values: scan.row.values()?, apart: if scan.long { apart_at(db, table, page, slot)? } else { [] } }) }
     while true {
         let (now, to) = firecrest.store.newest(db, page, slot)?
         if now is .Some(bytes) {
             again.row.clear()
             again.found.clear()
-            again.read_row(bytes.view_of(), slot)?
+            // Its long values may be newer than the statement too.
+            let before = firecrest.store.look_now(mut db)
+            defer firecrest.store.look_back(mut db, before)
+            again.read_row(db, bytes.view_of(), slot)?
             if again.found.is_empty() { return .None }
-            return .Some(Claimed { page, slot, values: again.row.values()? })
+            return .Some(Claimed { page, slot, values: again.row.values()?, apart: apart_of(bytes.view_of()) })
         }
         let .Some(there) = to else { return .None }
         let place = firecrest.locks.place(there)
@@ -1308,8 +1353,8 @@ fn update(mut db: firecrest.store.Db, name: str, sets: Vec<firecrest.sql.Assign>
     let keys = new_keys(t)
     keys.retain { k => k.index.columns.find_index { c => targets.contains(c.0) } is .Some(_) }
     while next_match(db, mut scan)? is .Some(found) {
-        let .Some(c) = claim(mut db, scan, mut again, found)? else { continue }
-        let Claimed { page, slot, values } = move c
+        let .Some(c) = claim(mut db, t.first, scan, mut again, found)? else { continue }
+        let Claimed { page, slot, values, apart } = move c
         let was = values.clone()
         for i in 0..sets.len() { values[targets[i]] = changes[i].clone() }
         for k in 0..keys.len() {
@@ -1318,7 +1363,7 @@ fn update(mut db: firecrest.store.Db, name: str, sets: Vec<firecrest.sql.Assign>
             remove_key(mut db, t, keys[k].index, before.view_of())?
             keys[k].add(t, values)?
         }
-        db.tx.set(t.first, page, slot, .Some(encode(values)?))
+        db.tx.set(t.first, page, slot, .Some(encode(values, [k.clone() for k in apart if !targets.contains(k.column)])?))
         count += 1
     }
     // After all the old ones left.
@@ -1334,7 +1379,7 @@ fn delete(mut db: firecrest.store.Db, name: str, conds: Option<firecrest.sql.Exp
     let count: u64 = 0
     let keys = new_keys(t)
     while next_match(db, mut scan)? is .Some(found) {
-        let .Some(c) = claim(mut db, scan, mut again, found)? else { continue }
+        let .Some(c) = claim(mut db, t.first, scan, mut again, found)? else { continue }
         for k in keys { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? }
         db.tx.set(t.first, c.page, c.slot, .None)
         count += 1

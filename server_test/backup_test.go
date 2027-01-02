@@ -59,7 +59,7 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const magic, header = "firecrest backup 3\n", 44
+	const magic, header = "firecrest backup 4\n", 44
 	if len(sealed) < header+16 || string(sealed[:len(magic)]) != magic {
 		t.Fatalf("%s is not of a backup", name)
 	}
@@ -197,7 +197,7 @@ func (k keys) restored(t *testing.T, place, history string, i int) string {
 		case "database":
 			file, part = w[1], 0
 		case "part":
-			b := k.open(t, place, fmt.Sprintf("%s/data/%020d-3/%s-%08d-%s", history, from, file, part, w[1]))
+			b := k.open(t, place, fmt.Sprintf("%s/data/%020d-4/%s-%08d-%s", history, from, file, part, w[1]))
 			f, err := os.OpenFile(filepath.Join(folder, file+".db"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 			if err != nil {
 				t.Fatal(err)

@@ -1,0 +1,73 @@
+/// The values that are not in the page of their row: in pages of their own, linked one after the other,
+/// `[crc u32][next u32][bytes in it u32][bytes]`. `firecrest.row` says which ones, and how the row refers to
+/// them. They belong to one row, and go away with it or when it gets another value.
+namespace firecrest.store
+
+const PIECE_HEADER: u64 = 12
+const PIECE: u64 = firecrest.page.SIZE - PIECE_HEADER
+
+/// Puts the new long values of a row in pages, and answers the row as its page has it.
+fn set_apart(mut db: Db, row: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let first: Vec<u64> = []
+    for v in firecrest.row.list(row) { first.push(if v.page == 0 { write_long(mut db, row[v.at + 4..v.at + 4 + v.size])? } else { v.page }) }
+    let i: u64 = 0
+    firecrest.row.rewrite(row, true) { v, mut out =>
+        firecrest.row.push_away(v.size, first[i], mut out)
+        i += 1
+    }
+}
+
+fn write_long(mut db: Db, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let first: u64 = 0
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len {
+        let size = std.num.min(bytes.len - at, PIECE)
+        let p = firecrest.page.blank()
+        p.put_u32_le(8, size.to_u32())
+        let _ = std.slice.copy_bytes(mut p.slice_mut(PIECE_HEADER, PIECE_HEADER + size), bytes[at..at + size])
+        let n = take_page(mut db, move p, 0)?
+        if first == 0 { first = n } else { edit(mut db, last) { mut p => firecrest.page.set_next(mut p, n) }? }
+        last = n
+        at += size
+    }
+    first
+}
+
+/// Adds the value of `size` bytes that begins in this page to `out`.
+fn read_long(db: Db, first: u64, size: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let end = out.len() + size
+    let n = first
+    while n != 0 && out.len() < end {
+        n = view(db, n) { p =>
+            out.push_bytes(p.view_range(PIECE_HEADER, PIECE_HEADER + std.num.min(firecrest.page.u32_at(p.view_of(), 8), PIECE)))
+            firecrest.page.next(p.view_of())
+        }?
+    }
+    if out.len() != end || n != 0 { fail .Corrupt("a long value, which begins in page $first, is not whole") }
+}
+
+/// The row with the long values in it that are `needed`, by column, and the others empty. Without a list
+/// of them, with all.
+pub fn whole(db: Db, row: [u8], needed: Vec<bool> = []) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    firecrest.row.rewrite(row, false) { v, mut out =>
+        let wanted = needed.is_empty() || (v.column < needed.len() && needed[v.column])
+        out.push_u32_le(if wanted { v.size.to_u32() } else { 0 })
+        if wanted { if v.page == 0 { out.push_bytes(row[v.at + 4..v.at + 4 + v.size]) } else { read_long(db, v.page, v.size, mut out)? } }
+    }?
+}
+
+/// Gives back the pages of the long values that `was` has and `now`, if there is one, does not.
+fn free_long(mut db: Db, was: [u8], now: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if was.len == 0 || !firecrest.row.has_list(was) { return }
+    let kept = if now.len > 0 { firecrest.row.list(now) } else { [] }
+    for v in firecrest.row.list(was) {
+        if (kept.find_index { k => k.page == v.page }) is .Some(_) { continue }
+        let n = v.page
+        while n != 0 {
+            let next = view(db, n) { p => firecrest.page.next(p.view_of()) }?
+            give_page(mut db, n)?
+            n = next
+        }
+    }
+}

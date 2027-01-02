@@ -254,6 +254,16 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
             let of = p.before_conversion()?
             if p.take(",") {
                 let style = p.size()?
+                if style == 1 || style == 2 {
+                    let f: firecrest.calls.Function = match to.kind {
+                        .Text => .ToHex { prefix: style == 1 }
+                        .Binary => .FromHex { prefix: style == 1 }
+                        _ => fail bad("CONVERT with the style $style is only between a binary and a text")
+                    }
+                    p.expect(")")?
+                    to.args = [expr(.Call(f), [move of])]
+                    return to
+                }
                 let pattern = match style { 103 => "dd/MM/yyyy", 108 => "HH:mm:ss", 112 => "yyyyMMdd", _ => fail bad("CONVERT does not support the style $style") }
                 if !(to.kind is .Text) { fail bad("CONVERT only supports a style to make a text") }
                 of = expr(.Call(.Format), [move of, expr(.Value(.Text(move pattern)), [])])
@@ -281,6 +291,15 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     if is_clock(name) {
         p.expect(")")?
         return p.time()
+    }
+    if name == "newid" || name == "gen_random_uuid" {
+        p.expect(")")?
+        if p.seed.is_empty() && !p.preparing { fail bad("${std.text.ascii_upper_str(name)}() is not supported here") }
+        // Equal expressions are worked out once, and two of these must not be equal.
+        let own = p.seed.clone()
+        own.push((p.at & 0xFF).to_u8())
+        own.push((p.at >> 8 & 0xFF).to_u8())
+        return Expr { what: .Call(.NewId), args: [expr(.Value(.Binary(move own)), [])], named: .Uuid }
     }
     if name == "dateadd" || name == "datediff" || name == "datepart" {
         let word = p.name()?

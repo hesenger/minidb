@@ -284,6 +284,7 @@ fn Kind.of(k: Kind) -> Option<firecrest.sql.Type> {
         0x3A | 0x3D | 0x6F | 0x2A | 0x2B => .Some(.DateTime)
         0x28 => .Some(.Date)
         0x24 | 0xA7 | 0xAF | 0xE7 | 0xEF | 0x23 | 0x63 => .Some(.Text)
+        0xA5 | 0xAD => .Some(.Binary)
         0x6A | 0x6C | 0x3C | 0x7A | 0x6E => .Some(.Decimal { precision: 18, scale: std.num.min(if k.id == 0x6A || k.id == 0x6C { k.scale } else { 4 }, 18) })
         _ => .None
     }
@@ -320,9 +321,13 @@ fn read_value(mut f: Input, k: Kind) -> (firecrest.row.Value, i64) fails { Fault
             return (.Text(if wide { from_utf16(bytes.view_of())? } else { from_varchar(bytes.view_of(), k.collation)? }), 0)
         }
         0xA5 | 0xAD => {
-            let empty = if k.max { f.pieces()? is .None } else { let size = f.u16()?; if size != 0xFFFF { f.skip(size)? }; size == 0xFFFF }
-            if !empty { fail unsupported("parameters of type VARBINARY") }
-            return (.Null, 0)
+            let bytes: std.bytes.Bytes = if k.max { f.pieces()? ?? return (.Null, 0) } else {
+                let size = f.u16()?
+                if size == 0xFFFF { return (.Null, 0) }
+                if size > k.size { fail .Broken("a binary is longer than its type") }
+                f.take(size)?
+            }
+            return (.Binary(bytes.into_vec()), 0)
         }
         0x1F => return (.Null, 0)
         _ => {}
@@ -669,6 +674,10 @@ fn push_kind(mut out: std.bytes.Bytes, kind: firecrest.sql.Type, named: firecres
             out.push_u16_le(if is_short(named) { (named.size() * 2).to_u16() } else { 0xFFFF })
             out.push_bytes(COLLATION)
         }
+        .Binary => {
+            out.push_byte(if named is .Binary(_) { 0xAD } else { 0xA5 })
+            out.push_u16_le(if named.size() > 0 { named.size().to_u16() } else { 0xFFFF })
+        }
     }
 }
 
@@ -733,6 +742,16 @@ fn push_value(mut out: std.bytes.Bytes, v: firecrest.row.Value, kind: firecrest.
             if size == 0 { return }
             out.put_u64_le(at, size)
             out.put_u32_le(at + 8, size.to_u32())
+            out.push_u32_le(0)
+        }
+        (.Binary(b), .Binary) if named.size() > 0 => {
+            if b.len() > named.size() { fail .Sql("a binary of an answer does not fit ${firecrest.sql.say_named(kind, named)}") }
+            out.push_u16_le(b.len().to_u16())
+            out.push_bytes(b.view_of())
+        }
+        (.Binary(b), .Binary) => {
+            out.push_u64_le(b.len())
+            if !b.is_empty() { out.push_u32_le(b.len().to_u32()); out.push_bytes(b.view_of()) }
             out.push_u32_le(0)
         }
         (.Date(days), .Date) => { out.push_byte(3); out.push_u24_le((days + YEAR_1).to_u32()) }

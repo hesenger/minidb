@@ -10,15 +10,17 @@ const BUILDING: u64 = 33_554_432
 /// An entry to take out of a tree or to put in.
 struct Entry { root: u64, bytes: Vec<u8> }
 
-/// The rows of a table, page by page. `each` gets the place of each one.
+/// The rows of a table, with all their values, page by page. `each` gets the place of each one.
 fn walk_rows(db: Db, first: u64, each: |u64, [u8]|) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let n = first
     while n != 0 {
+        let rows: Vec<(u64, Vec<u8>)> = []
         n = view(db, n) { p =>
             let b = p.view_of()
-            for slot in 0..firecrest.page.nslots(b) { if firecrest.page.row(b, slot) is .Some(row) { each(firecrest.locks.row(n, slot), row) } }
+            for slot in 0..firecrest.page.nslots(b) { if firecrest.page.row(b, slot) is .Some(row) { rows.push((firecrest.locks.row(n, slot), row.to_vec())) } }
             firecrest.page.next(b)
         }?
+        for r in rows { each(r.0, whole(db, r.1.view_of())?.view_of()) }
     }
 }
 
@@ -80,15 +82,17 @@ fn build(mut db: Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, str
     let n = t.first
     while n != 0 {
         let keys: Vec<Vec<u8>> = []
+        let apart: Vec<(u64, Vec<u8>)> = []
         n = view(db, n) { p =>
             let b = p.view_of()
             for slot in 0..firecrest.page.nslots(b) {
                 let .Some(row) = firecrest.page.row(b, slot) else { continue }
-                let at = firecrest.entries.starts(row, t.columns)
-                keys.push(firecrest.entries.entry(firecrest.entries.key(row, at, t.columns, x.columns).view_of(), firecrest.locks.row(n, slot)))
+                let place = firecrest.locks.row(n, slot)
+                if firecrest.row.has_list(row) { apart.push((place, row.to_vec())) } else { keys.push(entry_of(t, x, row, place)) }
             }
             firecrest.page.next(b)
         }?
+        for r in apart { keys.push(entry_of(t, x, with_keys(db, t, r.1.view_of())?.view_of(), r.0)) }
         for k in keys { sorter.add_key(k.view_of())? }
     }
     sorter.finish()?
@@ -107,6 +111,18 @@ fn build(mut db: Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, str
     line.push_u32_be(root.to_u32())
     let _ = firecrest.tree.insert(mut db, DIRECTORY, line.view_of())?
     root
+}
+
+/// The entry of a row in one index.
+fn entry_of(t: firecrest.indexes.Table, x: firecrest.indexes.Index, row: [u8], place: u64) -> Vec<u8> {
+    firecrest.entries.entry(firecrest.entries.key(row, firecrest.entries.starts(row, t.columns), t.columns, x.columns).view_of(), place)
+}
+
+/// The row with every value that an index of the table has in its key.
+fn with_keys(db: Db, t: firecrest.indexes.Table, row: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let needed: Vec<bool> = Vec.filled(t.columns.len(), false)
+    for x in t.indexes { for c in x.columns { needed[c.0] = true } }
+    whole(db, row, needed)?
 }
 
 /// The table with this first page, as the commit in progress leaves it.
@@ -215,11 +231,17 @@ pub fn index_named(db: Db, table: u64, name: str) -> Option<firecrest.indexes.In
 /// and after, empty when there is none, with their places.
 fn note_entries(mut db: Db, table: u64, was: [u8], from: u64, now: [u8], to: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if db.index is .None { return }
-    if table == CATALOG { if now.len > 0 { new_listed(mut db, now)? }; return }
+    if table == CATALOG { if now.len > 0 { let all = whole(db, now)?; new_listed(mut db, all.view_of())? }; return }
     table_now(mut db, table)?
     let .Some(t) = db.table else { return }
-    if t.name == firecrest.indexes.LIST { list_changed(mut db, was, now)?; return }
+    if t.name == firecrest.indexes.LIST {
+        let (before, after) = (if was.len > 0 { whole(db, was)? } else { [] }, if now.len > 0 { whole(db, now)? } else { [] })
+        list_changed(mut db, before.view_of(), after.view_of())?
+        return
+    }
     if t.indexes.is_empty() { return }
+    if was.len > 0 && firecrest.row.has_list(was) { let all = with_keys(db, t, was)?; note_entries(mut db, table, all.view_of(), from, now, to)?; return }
+    if now.len > 0 && firecrest.row.has_list(now) { let all = with_keys(db, t, now)?; note_entries(mut db, table, was, from, all.view_of(), to)?; return }
     let before = if was.len > 0 { firecrest.entries.starts(was, t.columns) } else { [] }
     let after = if now.len > 0 { firecrest.entries.starts(now, t.columns) } else { [] }
     for x in t.indexes {
@@ -286,14 +308,17 @@ fn check_index(db: Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index) -
     let n = t.first
     while n != 0 {
         let wanted: Vec<Vec<u8>> = []
+        let apart: Vec<(u64, Vec<u8>)> = []
         n = view(db, n) { p =>
             let b = p.view_of()
             for slot in 0..firecrest.page.nslots(b) {
                 let .Some(row) = firecrest.page.row(b, slot) else { continue }
-                wanted.push(firecrest.entries.entry(firecrest.entries.key(row, firecrest.entries.starts(row, t.columns), t.columns, x.columns).view_of(), firecrest.locks.row(n, slot)))
+                let place = firecrest.locks.row(n, slot)
+                if firecrest.row.has_list(row) { apart.push((place, row.to_vec())) } else { wanted.push(entry_of(t, x, row, place)) }
             }
             firecrest.page.next(b)
         }?
+        for r in apart { wanted.push(entry_of(t, x, with_keys(db, t, r.1.view_of())?.view_of(), r.0)) }
         for e in wanted {
             rows += 1
             if c.problem.is_empty() && !firecrest.tree.has(db, x.root, e.view_of())? { c.problem = "it lacks a row" }

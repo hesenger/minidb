@@ -226,7 +226,7 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
             for bytes in before { if met.insert(key_of_row(r.columns, bytes)?) { out.push(bytes.clone()) } }
         }
         while r.next(db, subs, mut memo)? is .Some(found) {
-            for v in found { if v is .Text(s) { if s.len() > 65_535 { fail .Sql("a text of ${s.len()} bytes in a subquery of FROM; the limit is 65535") } } }
+            for v in found { if v is .Text(s) { if s.len() > firecrest.row.LONGEST { fail .Sql("a text of ${s.len()} bytes in a subquery of FROM; the limit is ${firecrest.row.LONGEST}") } } }
             if once {
                 let key = std.bytes.Bytes.new()
                 for v in found { firecrest.row.push_key(mut key, v) }
@@ -271,10 +271,11 @@ fn wanted_in(columns: Vec<firecrest.sql.Column>, w: firecrest.paths.Wanted) -> V
             match r[k] {
                 .Number(c) => cells.cells.push(c)
                 .Text(s) => cells.texts.push(firecrest.expr.constant(.Text(s.clone()), .Text))
+                .Binary(b) => cells.texts.push(firecrest.expr.constant(.Binary(b.clone()), .Binary))
                 .Null => {}
             }
         }
-        if kind is .Text { out.push(firecrest.expr.make(.In, cells.texts.clone())); continue }
+        if kind is .Text | .Binary { out.push(firecrest.expr.make(.In, cells.texts.clone())); continue }
         cells.cells.sort()
         cells.cells.dedup()
         out.push(firecrest.expr.make(.Among { cells: cells.cells.clone(), unknown: false }, [move column]))

@@ -96,7 +96,7 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 - **Giving the arbiter** leaves `arbiter.txt` in the folder, also with the server stopped. The server removes it when the arbiter has the state and the cluster has the arbiter. Another arbiter in place of a lost one needs promoting by hand first.
 - **Questions to the arbiter** go one at a time and wait 2 seconds. With nothing to change each node asks every 30 seconds, only to know that it could. After 5 seconds without an answer there is an alert. There is another when the arbiter knows less than the node, as if it had been put back from a copy: then it accepts nothing, which is safe, and a node that fails stops the commits.
 - **Trust.** The certificate has to be good for the system, or for the authority in the file that `SSL_CERT_FILE` names. Without HTTPS only `127.0.0.1` is accepted, for the tests.
-- **A program that cannot take over** is refused in a cluster that has an arbiter, and is told to update. So update the follower first. Without an arbiter both versions work together.
+- **A program that cannot take over** is refused in a cluster that has an arbiter, and is told to update. So update the follower first. Without an arbiter an older leader and a newer follower work together.
 - **The arbiter speaks HTTPS**, and there is a client in Blood: the package `http`, with the TLS 1.3 of AWS-LC, in C. The library comes built, checked by its hash, and makes the program 2.5 MB larger. The authors of the package say that it was not audited. So nothing will depend on it alone: requests and answers of the arbiter are also signed with HMAC-SHA256, with a key that both know and a number that is used once. Whoever could break the TLS would read who leads, and could delay or drop messages, but not invent an answer.
 
 ## Updating without stopping
@@ -110,7 +110,7 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 So that this is always possible, every step below obeys:
 
 - The program opens the files of the version before it, also after a `kill -9`, and a test does that with the binary of the last commit.
-- Nodes say their versions when they connect. Versions next to each other work together.
+- Nodes say their versions when they connect. Versions next to each other work together, with one exception: when a version changed the files, its leader does not feed a follower of the one before, which is refused and told to update. That is why the follower goes first.
 - A new format of the log or of the messages is only used when every member understands it, which is what `format` in the state says.
 - The commit says whether the version before can open the files again.
 

@@ -31,13 +31,15 @@ struct State {
     backups: Vec<Vec<firecrest.row.Value>>
     /// Lines for the error output.
     unsaid: Vec<str>
+    /// A secret of this process, which makes what `NEWID()` gives impossible to guess.
+    seed: Vec<u8>
 }
 
 pub linear struct Status { priv state: Shared<Mutex<State>> }
 
 /// The status of the server of a folder, or of none when it is empty.
 pub fn new(folder: str) -> Status {
-    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], nodes: [], backups: Vec.filled(firecrest.vault.MOST, []), unsaid: [] }) }
+    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], nodes: [], backups: Vec.filled(firecrest.vault.MOST, []), unsaid: [], seed: [] }) }
 }
 
 pub fn Status.share(s: Status) -> Status { Status { state: s.state.share() } }
@@ -58,6 +60,14 @@ pub fn moment(ms: u64) -> str {
 
 /// One line, whatever is in it.
 fn plain(text: str) -> str { text.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+/// Gives it random bytes that no one knows.
+pub fn Status.set_seed(s: Status, move seed: Vec<u8>) {
+    let fresh = move seed
+    Shared.with_mutex(s.state) { mut t => t.seed = fresh.clone() }
+}
+
+pub fn Status.seed(s: Status) -> Vec<u8> { Shared.with_mutex(s.state) { mut t => t.seed.clone() } }
 
 /// Who this node is, for what it writes from now on.
 pub fn Status.set_node(s: Status, node: u64, epoch: u64) { Shared.with_mutex(s.state) { mut t => t.node = node; t.epoch = epoch } }

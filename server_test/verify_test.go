@@ -124,7 +124,7 @@ func TestVerify(t *testing.T) {
 	}
 	fulls := fullsOf(t, place, h)
 	data := func(place string, full int) string {
-		folder := filepath.Join(place, h, "data", strings.Split(fulls[full], "-")[0]+"-3")
+		folder := filepath.Join(place, h, "data", strings.Split(fulls[full], "-")[0]+"-4")
 		if n := names(t, folder); len(n) > 0 {
 			return filepath.Join(folder, n[rand.IntN(len(n))])
 		}
@@ -187,7 +187,7 @@ func (k keys) lacks(t *testing.T, place, history, full string) string {
 		case "database":
 			file, part = x[1], 0
 		case "part":
-			name := fmt.Sprintf("%s-3/%s-%08d-%s", full[:20], file, part, x[1])
+			name := fmt.Sprintf("%s-4/%s-%08d-%s", full[:20], file, part, x[1])
 			if _, err := os.Stat(filepath.Join(place, history, "data", name)); err != nil {
 				return name
 			}
@@ -267,7 +267,7 @@ func TestRemovingOldBackups(t *testing.T) {
 		t.Fatalf("%v", first)
 	}
 	// What is not of Firecrest stays, wherever it is.
-	mine := []string{"notes.txt", "data/notes.txt", "data/" + strings.Split(first[0], "-")[0] + "-3/main-1-x", "full/0-0-0", "log/1-2-3-4", "checked/a-b-c"}
+	mine := []string{"notes.txt", "data/notes.txt", "data/" + strings.Split(first[0], "-")[0] + "-4/main-1-x", "full/0-0-0", "log/1-2-3-4", "checked/a-b-c"}
 	for _, n := range mine {
 		os.MkdirAll(filepath.Dir(filepath.Join(place, h, n)), 0o755)
 		if err := os.WriteFile(filepath.Join(place, h, n), []byte("mine"), 0o644); err != nil {
@@ -276,7 +276,7 @@ func TestRemovingOldBackups(t *testing.T) {
 	}
 	// Another node may be making one.
 	data := filepath.Join(place, h, "data")
-	making := filepath.Join(data, "00000000000099999999-3", names(t, filepath.Join(data, first[len(first)-1][:20]+"-3"))[0])
+	making := filepath.Join(data, "00000000000099999999-4", names(t, filepath.Join(data, first[len(first)-1][:20]+"-4"))[0])
 	os.Mkdir(filepath.Dir(making), 0o755)
 	if err := os.WriteFile(making, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -302,7 +302,7 @@ func TestRemovingOldBackups(t *testing.T) {
 	}
 	from := strings.Split(good, "-")[0]
 	for _, n := range names(t, filepath.Join(place, h, "data")) {
-		if n < from && n != strings.Split(first[0], "-")[0]+"-3" {
+		if n < from && n != strings.Split(first[0], "-")[0]+"-4" {
 			t.Error("it stays: ", n)
 		}
 	}
@@ -385,7 +385,7 @@ func TestRemovingKeepsWhatIsWhole(t *testing.T) {
 	anotherFull(t, a)
 	verify(t, k, place)
 	all := fullsOf(t, place, h)
-	folder := filepath.Join(place, h, "data", strings.Split(all[len(all)-1], "-")[0]+"-3")
+	folder := filepath.Join(place, h, "data", strings.Split(all[len(all)-1], "-")[0]+"-4")
 	for _, n := range names(t, folder) {
 		if strings.HasPrefix(n, "x-") {
 			os.Remove(filepath.Join(folder, n))

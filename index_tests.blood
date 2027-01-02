@@ -65,7 +65,7 @@ fn change(mut s: u64, table: str) -> str {
         0 => "DELETE FROM $table WHERE ${condition(mut s)}"
         1 | 2 => {
             let c = ["a", "b", "c", "d", "e", "filler"][roll(mut s, 6)]
-            "UPDATE $table SET $c = ${if c == "filler" { "'${"w".repeat(roll(mut s, 900))}'" } else { literal(mut s, c) }} WHERE ${condition(mut s)}"
+            "UPDATE $table SET $c = ${if c == "filler" { "'${"w".repeat(roll(mut s, if roll(mut s, 5) == 0 { 9000 } else { 900 }))}'" } else { literal(mut s, c) }} WHERE ${condition(mut s)}"
         }
         _ => {
             let c = if roll(mut s, 4) == 0 { "NULL" } else { literal(mut s, "c") }

@@ -5,7 +5,7 @@ namespace firecrest.sql
 const MAX_PARAMS: u64 = 65_535
 
 @derive(Copy, Eq)
-pub enum Type { Int, Text, Date, DateTime, Decimal { precision: u64, scale: u64 } }
+pub enum Type { Int, Text, Date, DateTime, Decimal { precision: u64, scale: u64 }, Binary }
 
 @derive(Eq)
 pub struct Column {
@@ -121,6 +121,8 @@ enum Token {
     Name { s: str }
     Number { s: str }
     Text { s: str }
+    /// `0x0102`, without the `0x`.
+    Binary { s: str }
     Symbol { s: str }
     /// `$1` is 1.
     Param { n: u64 }
@@ -157,6 +159,8 @@ struct Parser {
     slots: Vec<Slot>
     /// What `GETDATE()` gives, the same in all of the statement.
     now: i64
+    /// The secret that `NEWID()` begins from, or empty where it cannot be used.
+    seed: Vec<u8>
     /// Levels of the expression being read, and queries inside queries.
     depth: u64
     inside: u64
@@ -192,8 +196,8 @@ struct Parser {
     written: str
 }
 
-fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None) -> Parser fails { firecrest.store.Error } {
-    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
+fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None, seed: Vec<u8> = []) -> Parser fails { firecrest.store.Error } {
+    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, seed: seed.clone(), depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
     let places: Vec<u64> = []
     p.tokens = scan(text, batch is .Some(_), mut places)?
     if batch is .Some(b) { p.hold(b, text, places) }
@@ -270,6 +274,10 @@ fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecre
             while i < s.len() && s.byte(i) == '#' { i += 1 }
             while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) && !is_wide_space(s, i) { i += 1 }
             out.push(.Word(s[start..i].clone()))
+        } else if c == '0' && i + 1 < s.len() && (s.byte(i + 1) | 32) == 'x' {
+            i += 2
+            while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
+            out.push(.Binary(s[start + 2..i].clone()))
         } else if is_digit(c) {
             while i < s.len() && is_digit(s.byte(i)) { i += 1 }
             if i + 1 < s.len() && s.byte(i) == '.' && is_digit(s.byte(i + 1)) {
@@ -313,6 +321,7 @@ fn Token.show(t: Token) -> str {
         .Name(s) => "[$s]"
         .Number(s) => s.clone()
         .Text(s) => "'$s'"
+        .Binary(s) => "0x$s"
         .Symbol(s) => s.clone()
         .Param(n) => "$$${n}"
         .Variable(s) => "@$s"
@@ -385,6 +394,11 @@ fn Parser.literal(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.
         .Text(s) if sign.is_empty() => {
             p.at += 1
             .Text(s.clone())
+        }
+        .Binary(s) if sign.is_empty() => {
+            p.at += 1
+            // Without an even number of digits, a zero goes before them.
+            .Binary(std.text.from_hex(if s.len() % 2 == 1 { "0$s" } else { s }) catch { _ => fail bad("0x$s is not hexadecimal") })
         }
         _ => fail p.fail_at("a value")
     }
@@ -922,9 +936,9 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     fail p.fail_at("CREATE, DROP, INSERT, SELECT, UPDATE or DELETE")
 }
 
-/// `now` is in seconds since 1970, for `GETDATE()`.
-pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0) -> Stmt fails { firecrest.store.Error } {
-    let p = Parser.new(text, params, false, now)?
+/// `now` is in seconds since 1970, for `GETDATE()`, and `seed` is for `NEWID()`.
+pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0, seed: Vec<u8> = []) -> Stmt fails { firecrest.store.Error } {
+    let p = Parser.new(text, params, false, now, .None, seed)?
     let stmt = p.whole()?
     if p.highest < p.params.len() { fail bad("too many parameters") }
     if stmt is .CreateView { name, view, .. } { return .CreateView { name: name.clone(), view: view.clone(), text: text.clone() } }
@@ -958,6 +972,7 @@ pub fn show_type(kind: Type) -> str {
     match kind {
         .Int => "INT"
         .Text => "TEXT"
+        .Binary => "BYTEA"
         .Date => "DATE"
         .DateTime => "DATETIME"
         .Decimal { precision, scale } => "DECIMAL($precision,$scale)"

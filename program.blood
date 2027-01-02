@@ -72,8 +72,8 @@ pub fn named_lock(name: str) -> Option<(str, bool)> {
 }
 
 /// Reads all of a batch.
-pub fn program(text: str, move given: Vec<Given>, now: i64) -> Program fails { firecrest.store.Error } {
-    let p = Parser.new(text, [], false, now, .Some(batch_of(move given)))?
+pub fn program(text: str, move given: Vec<Given>, now: i64, seed: Vec<u8> = []) -> Program fails { firecrest.store.Error } {
+    let p = Parser.new(text, [], false, now, .Some(batch_of(move given)), seed)?
     let code: Vec<Instr> = []
     while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? }
     Program { p: move p, code: move code, changes: 0 }

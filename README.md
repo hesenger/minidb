@@ -40,7 +40,7 @@ DROP DATABASE copy;                     -- for good, when no client is connected
 
 ### Types
 
-Inside there are five, and the other names are one of them with a limit. The name stays with the column, and each protocol tells the client what was declared: a column `INT` is read with `GetInt32`, and one `BIGINT` with `GetInt64`.
+Inside there are six, and the other names are one of them with a limit. The name stays with the column, and each protocol tells the client what was declared: a column `INT` is read with `GetInt32`, and one `BIGINT` with `GetInt64`.
 
 | Inside | Names |
 | --- | --- |
@@ -49,13 +49,18 @@ Inside there are five, and the other names are one of them with a limit. The nam
 | a text | `TEXT`, `VARCHAR(n)`, `NVARCHAR(n)`, `CHAR(n)`, `NCHAR(n)`, and `UNIQUEIDENTIFIER` or `UUID` |
 | a date with time | `DATETIME`, `DATETIME2`, `TIMESTAMP`, and `SMALLDATETIME`, to the nearest minute |
 | a date | `DATE` |
+| bytes | `VARBINARY(n)`, `BINARY(n)` and `BYTEA` |
 
 - **The limits hold when a row is written**: an `INT` refuses what needs more than 32 bits, and a `VARCHAR(50)` a text with 51 characters, also when the last ones are spaces. Nothing is cut. `CAST` to a shorter text cuts it, as in SQL Server
 - A text counts as in UTF-16, so that what fits here fits there: an emoji is two. `VARCHAR` holds any character. Without a size it is an error in a column and 30 in `CAST`. `CHAR(n)` is filled with spaces
 - A `UNIQUEIDENTIFIER` is kept in small letters with dashes, however it was written. It sorts as a text, which is not the order of SQL Server
 - A `BIT` is 0 or 1, and also takes the texts `'true'` and `'false'`. Another number is an error, except in `CAST`, where it is 1
 - `TIMESTAMP` is a date with time, as in Postgres. In SQL Server it is the version of a row, and here `ROWVERSION` is an error
-- `FLOAT`, `REAL`, and the types with a time zone are refused, because they lose something without a word. There is no type for bytes yet
+- `FLOAT`, `REAL`, and the types with a time zone are refused, because they lose something without a word
+- **Bytes** are written `0x0102`, or `'\x0102'` as in Postgres, and come back as bytes by both protocols. They compare byte by byte, so `0x01` is not `0x0100`, which in SQL Server it is. Nothing becomes bytes by itself: `CAST('abc' AS VARBINARY(10))` gives the ones of the text in UTF-8, `CAST(hash AS VARCHAR(10))` the text, and `CONVERT` with the style 1 or 2 the hexadecimal digits, with and without `0x`, both ways
+- **`HASHBYTES`** has `MD5`, `SHA1`, `SHA2_256` and `SHA2_512`. What is declared `NVARCHAR` or `NCHAR` is hashed as UTF-16, as in SQL Server, and any other text, also one written `N'..'`, as UTF-8
+- **Long values**: a text or a binary can have up to 64 MB. One of more than 1,000 bytes is not with its row but in pages of its own, which are only read when it is asked for, and not written again when other columns change. A row takes at most 4,076 bytes without them: if it would be longer, its largest values go apart too. `VARCHAR(n)` and `VARCHAR(MAX)` are kept in the same way
+- **`NEWID()`** and `gen_random_uuid()` give a new identifier for each row
 - An `INT` of a table from before the names keeps its 64 bits and is told to clients as a `BIGINT`. In `sys_tables` that one is `INT`, and one of now is `INTEGER`
 
 **What an expression is**: a column, a `CAST`, and the `MIN`, `MAX` or subquery of one have its type. An integer worked out from others, with `+`, `SUM` or `ABS`, is an `INT`, or a `BIGINT` when one of them is; `COUNT`, `LEN`, `YEAR` and the like are an `INT`, and so is a number in the text that fits. A parameter is what the client declares, and a `BIGINT` when it does not, as in Postgres. In `CASE`, `COALESCE` and `UNION`, equal types stay, and different integers follow the same rule. Any other text is `NVARCHAR(MAX)`, any other decimal `DECIMAL(p,s)`, and any other date with time `DATETIME`. An `INT` that comes out with more than 32 bits is an error: `SUM(CAST(n AS BIGINT))`.
@@ -107,7 +112,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - A `DATETIME` has whole seconds: the fraction of a parameter is cut. One before 1753 cannot be answered
 - Numbers have up to 18 digits
 
-**What is refused**, with an error that says so: procedures, cursors, tables as parameters, tables `##a` for every connection, `SELECT INTO` a table that stays, `VARBINARY`, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+**What is refused**, with an error that says so: procedures, cursors, tables as parameters, tables `##a` for every connection, `SELECT INTO` a table that stays, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
 
 **Batches** have `DECLARE`, `SET @a = ..` and `+=`, `SELECT @a = ..`, `IF` and `ELSE`, `BEGIN` and `END`, `WHILE` with `BREAK` and `CONTINUE`, `RETURN`, `PRINT`, `EXEC ('text')`, `sp_executesql` with `OUTPUT`, `@@ROWCOUNT`, `@@ERROR`, `TRY` and `CATCH` with `ERROR_NUMBER()` and the others, `THROW`, `RAISERROR`, `XACT_STATE()`, `SAVE TRAN` and `ROLLBACK TRAN name`, and the locks with a name, `sp_getapplock` and `sp_releaseapplock`, only in the mode `Exclusive`.
 
@@ -265,6 +270,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 ## How it works
 
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
+- `long_values.blood`, `free_pages.blood`: the values that have pages of their own, and the pages to use again
 - `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
 - `decide.blood`, `sim.blood`: who leads and whose disk counts, as code without network, disk or clock, and the simulator that tries it against everything that fails. `cluster.blood` does what they say

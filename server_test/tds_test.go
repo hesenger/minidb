@@ -300,6 +300,7 @@ func TestTDSParameters(t *testing.T) {
 	one("<nil>", "SELECT @p1 + 1", nil)
 	one("2|1.50|true", "SELECT @p1, CAST(@p2 AS DECIMAL(9,2)), 'true'", 2, 1.5)
 	one("true", "SELECT @p1", true)
+	one("\x01\x02", "SELECT @p1", []byte{1, 2})
 	one("3", "SELECT COUNT(*) FROM t WHERE id IN (@p1, @p2, @p3)", 1, 2, 3)
 	one("0", "SELECT COUNT(*) FROM t WHERE name = @p1", "' OR 1 = 1 --")
 
@@ -307,7 +308,6 @@ func TestTDSParameters(t *testing.T) {
 	if _, err := db.Exec("SET @p1 = @p1 + 41", sql.Named("p1", sql.Out{Dest: &back, In: true})); err != nil || back != 42 {
 		t.Error(back, err)
 	}
-	tdsRefused(t, db, 50000, "SELECT @p1", []byte{1, 2})
 	tdsRefused(t, db, 137, "SELECT @nothing")
 	tdsRefused(t, db, 2812, "my_procedure", 1)
 

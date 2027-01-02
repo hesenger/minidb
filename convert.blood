@@ -5,9 +5,14 @@ fn wrong(v: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.store.Er
     .Sql("cannot convert ${firecrest.row.show(v)} to ${firecrest.sql.show_type(kind)}")
 }
 
+/// A binary becomes nothing else, nor anything else a binary, without a `CAST` that says it.
+fn is_binary(v: firecrest.row.Value, kind: firecrest.sql.Type) -> bool { kind is .Binary || v is .Binary(_) }
+
 /// `v` as a value of this type. Decimals are rounded, halves away from zero, except to `INT`, which
 /// cuts them. The time is cut off a date, and the empty text is 0 or 1900-01-01.
 pub fn to(v: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.row.Value fails { firecrest.store.Error } {
+    if v is .Null { return .Null }
+    if is_binary(v, kind) { return firecrest.row.for_store(v, kind) ?? fail .Sql("cannot convert ${firecrest.row.show(v)} to ${firecrest.sql.show_type(kind)} without a CAST or a CONVERT") }
     if v is .Text(s) {
         if kind is .Text { return v.clone() }
         let text = s.trim()
@@ -42,12 +47,26 @@ fn decimal(v: firecrest.row.Value, units: i64, from: u64, precision: u64, scale:
 
 /// `v` as `CAST` gives it. Only a text that already was one is cut to its size.
 pub fn cast(v: firecrest.row.Value, kind: firecrest.sql.Type, named: firecrest.sql.Alias) -> firecrest.row.Value fails { firecrest.store.Error } {
-    let out = to(special(v, named) ?? v.clone(), kind)?
+    let out = match (v, named) {
+        // The bytes of a text, in UTF-8, and back.
+        (.Text(s), .Binary(_)) | (.Text(s), .VarBinary(_)) => firecrest.row.Value.Binary(std.bytes.of_str(s).view_of().to_vec())
+        (.Binary(b), _) if kind is .Text && named != .Plain => firecrest.row.Value.Text(std.text.from_utf8_slice(b.view_of()) catch { _ => fail .Sql("${firecrest.row.show(v)} is not a text in UTF-8; for its digits use CONVERT with the style 1 or 2") })
+        _ => to(special(v, named) ?? v.clone(), kind)?
+    }
+    if out is .Binary(b) { return .Binary(sized(b, named)) }
     // Any number but 0 is 1, as in SQL Server.
     if named is .Bit { if out is .Int(n) { return .Int(if n == 0 { 0 } else { 1 }) } }
     if limited(out.clone(), named) is .Some(fits) { return fits }
     if out is .Text(s) { if v is .Text(_) && named.size() > 0 { return .Text(firecrest.texts.left_units(s, named.size())) } }
     fail .Sql("${firecrest.row.show(v)} does not fit ${firecrest.sql.say_named(kind, named)}")
+}
+
+/// A binary with the size of its type: cut, or with zeros after it.
+fn sized(b: Vec<u8>, named: firecrest.sql.Alias) -> Vec<u8> {
+    let out = b.clone()
+    if named.size() > 0 { out.truncate(std.num.min(out.len(), named.size())) }
+    if named is .Binary(n) { while out.len() < n { out.push(0) } }
+    out
 }
 
 /// What is written in a way that only the types with this name know.
@@ -65,7 +84,7 @@ const LEAST_SMALL: i64 = -2_208_988_800
 const MOST_SMALL: i64 = 3_453_321_540
 
 /// `v`, which is of its type already, when it is within the limits of the name. `CHAR` is filled
-/// with spaces, and `SMALLDATETIME` has whole minutes.
+/// with spaces, `BINARY` with zeros, and `SMALLDATETIME` has whole minutes.
 pub fn limited(move v: firecrest.row.Value, named: firecrest.sql.Alias) -> Option<firecrest.row.Value> {
     if v is .Int(n) { if named.range() is .Some(most) { if n < most.0 || n > most.1 { return .None } } }
     if named is .SmallDateTime {
@@ -74,6 +93,7 @@ pub fn limited(move v: firecrest.row.Value, named: firecrest.sql.Alias) -> Optio
         let at = firecrest.dates.floor(t + 30, 60) * 60
         return if at >= LEAST_SMALL && at <= MOST_SMALL { .Some(.DateTime(at)) } else { .None }
     }
+    if v is .Binary(b) { return if named.size() > 0 && b.len() > named.size() { .None } else { .Some(.Binary(sized(b, named))) } }
     let .Text(s) = v else { return .Some(v) }
     if named is .Uuid { return if uuid(s) is .Some(u) { .Some(.Text(u)) } else { .None } }
     let size = named.size()

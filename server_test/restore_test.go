@@ -503,7 +503,7 @@ func TestBackupOfTheVersionBefore(t *testing.T) {
 	now := names(t, filepath.Join(place, h[0], "full"))
 	made := 0
 	for _, n := range now {
-		if strings.HasSuffix(n, "-3-"+version(t)) {
+		if strings.HasSuffix(n, "-4-"+version(t)) {
 			made++
 		}
 	}

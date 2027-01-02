@@ -90,7 +90,6 @@ test "a failed statement changes nothing" {
         run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
         assert exec_error(mut db, "INSERT INTO a VALUES (1, 'ok'), ('no', 'ok')") == "no does not fit column id"
         assert exec_error(mut db, "INSERT INTO a VALUES (1)") == "2 columns but 1 values"
-        assert exec_error(mut db, "INSERT INTO a VALUES (1, '${"z".repeat(firecrest.page.SIZE)}')").starts_with("row of ")
         assert exec_error(mut db, "DELETE FROM sys_tables") == "sys_tables is read-only"
         assert exec_error(mut db, "CREATE TABLE a (id INT)") == "table a already exists"
         assert exec_error(mut db, "DELETE FROM nope") == "no table nope"
@@ -567,7 +566,7 @@ test "files of another version are refused and not touched" {
         let data = std.sys.Fs.read("/t.db")?
         // What the next version would write in the first page.
         let later = std.bytes.Bytes.from_vec(data.clone())
-        later.put_u32_le(20, (firecrest.page.SIZE | 2 << 24).to_u32())
+        later.put_u32_le(20, (firecrest.page.SIZE | 3 << 24).to_u32())
         let crc = std.hash.crc32c(later.view_range(4, firecrest.page.SIZE))
         later.put_u32_le(0, crc)
         std.sys.Fs.write("/t.db", later.view_of().to_vec())?
@@ -592,10 +591,10 @@ test "a folder that a later version used is refused" {
         // The version before did not write it.
         firecrest.folder.take("/f")?
         let own = std.bytes.Bytes.from_vec(std.sys.Fs.read("/f/version.txt")?).to_str() ?? ""
-        assert own == "format 1\nprogram ${firecrest.status.VERSION}\n"
+        assert own == "format 2\nprogram ${firecrest.status.VERSION}\n"
         assert taken(own)? == "taken"
-        assert taken("format 2\nprogram 9.1.0\n")? == "/f was used by a later version, program 9.1.0, and this is ${firecrest.status.VERSION}, which could damage it; use that one or a later one, and not touched"
-        assert taken("format 2\nprogram 9.1.0\nmore\n")?.ends_with("not touched")
+        assert taken("format 3\nprogram 9.1.0\n")? == "/f was used by a later version, program 9.1.0, and this is ${firecrest.status.VERSION}, which could damage it; use that one or a later one, and not touched"
+        assert taken("format 3\nprogram 9.1.0\nmore\n")?.ends_with("not touched")
         for bad in ["", "format\n", "format x\nprogram 1\n", "format 0\nprogram 1\n"] { assert taken(bad)? == "/f/version.txt makes no sense, and not touched" }
     }
 }

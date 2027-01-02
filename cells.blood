@@ -13,8 +13,11 @@ const COMPUTED: u64 = NONE - 1
 @derive(Copy)
 struct Step { size: u64, text: bool, cell: u64 }
 
+/// How many values a cell has for the length of a text.
+const LENGTHS: u64 = 1 << 27
+
 /// Rows of one table. A cell is the number, the days or seconds of a date, the units of a decimal, or where
-/// a text is in `text`: `offset * 65536 + length`.
+/// a text or a binary is in `text`: `offset * LENGTHS + length`.
 struct Batch { steps: Vec<Step>, width: u64, len: u64, cells: Vec<i64>, nulls: Vec<bool>, text: std.bytes.Bytes
     /// Where each row is stored, when someone asked for it.
     places: Vec<u64>
@@ -43,7 +46,7 @@ pub fn new(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>) -> Row {
         let kind = columns[i].kind
         let cell = if needed[i] { width } else { NONE }
         places.push(Place { table: 0, cell, kind })
-        steps.push(Step { size: if kind is .Date { 4 } else { 8 }, text: kind is .Text, cell })
+        steps.push(Step { size: if kind is .Date { 4 } else { 8 }, text: kind is .Text | .Binary, cell })
         if needed[i] { width += 1; used = i + 1 }
     }
     // Nothing after the last used column needs reading.
@@ -87,14 +90,14 @@ pub fn Row.clear(mut r: Row) {
     r.batches[0].places.clear()
 }
 
-/// Reads a stored row, as `firecrest.row.encode` wrote it, onto the first table, and stands on it.
+/// Reads a stored row, with all its values in it, onto the first table, and stands on it.
 pub fn Row.read(mut r: Row, bytes: [u8]) {
     r.at[0] = r.batches[0].len
     r.batches[0].read(bytes)
 }
 
 fn Batch.read(mut b: Batch, bytes: [u8]) {
-    let stored = std.bytes.load_u16_le(bytes, 0).to_u64()
+    let stored = firecrest.row.count(bytes)
     let at = 2 + (stored + 7) / 8
     b.len += 1
     for i in 0..b.steps.len() {
@@ -107,7 +110,7 @@ fn Batch.read(mut b: Batch, bytes: [u8]) {
         if s.text {
             let size = std.bytes.load_u32_le(bytes, at).to_u64()
             if s.cell != NONE {
-                b.cells.push((b.text.len() * 65_536 + size).to_i64())
+                b.cells.push((b.text.len() * LENGTHS + size).to_i64())
                 b.nulls.push(false)
                 b.text.push_bytes(bytes[at + 4..at + 4 + size])
             }
@@ -135,7 +138,7 @@ pub fn Row.unread(mut r: Row) {
     // Its first text, if any, is where the texts of the row begin.
     for s in r.batches[0].steps {
         if s.text && s.cell != NONE && !r.batches[0].nulls[from + s.cell] {
-            let start = r.batches[0].cells[from + s.cell].to_u64() / 65_536
+            let start = r.batches[0].cells[from + s.cell].to_u64() / LENGTHS
             r.batches[0].text.truncate(start)
             break
         }
@@ -164,7 +167,7 @@ pub fn Row.cell(r: Row, column: u64) -> i64 {
 
 fn cell_of(v: firecrest.row.Value) -> i64 {
     match v {
-        .Null | .Text(_) => 0
+        .Null | .Text(_) | .Binary(_) => 0
         .Int(n) => n
         .Date(days) => days
         .DateTime(seconds) => seconds
@@ -172,17 +175,21 @@ fn cell_of(v: firecrest.row.Value) -> i64 {
     }
 }
 
-/// The bytes of a text that is not null.
+/// The bytes of a text or a binary that is not null.
 fn Row.text(r: Row, column: u64) -> [u8] {
     if r.places[column].table == COMPUTED {
         if r.computed[r.places[column].cell] is .Text(s) {
             let b: [u8] = s
             return b
         }
+        if r.computed[r.places[column].cell] is .Binary(b) { return b.view_of() }
     }
     let c = r.cell(column).to_u64()
-    r.batches[r.places[column].table].text.view_range(c / 65_536, c / 65_536 + c % 65_536)
+    r.batches[r.places[column].table].text.view_range(c / LENGTHS, c / LENGTHS + c % LENGTHS)
 }
+
+/// What counts of them when they are compared.
+fn Row.compared(r: Row, column: u64) -> [u8] { if r.places[column].kind is .Text { firecrest.row.unpadded(r.text(column)) } else { r.text(column) } }
 
 pub fn Row.value(r: Row, column: u64) -> firecrest.row.Value fails { firecrest.store.Error } {
     if r.places[column].table == COMPUTED { return r.computed[r.places[column].cell].clone() }
@@ -193,6 +200,7 @@ pub fn Row.value(r: Row, column: u64) -> firecrest.row.Value fails { firecrest.s
         .Date => .Date(r.cell(column))
         .DateTime => .DateTime(r.cell(column))
         .Text => .Text(std.text.from_utf8_slice(r.text(column)) catch { _ => fail firecrest.store.Error.Corrupt("a text is not UTF-8") })
+        .Binary => .Binary(r.text(column).to_vec())
     }
 }
 
@@ -213,9 +221,8 @@ pub fn Row.values(r: Row) -> Vec<firecrest.row.Value> fails { firecrest.store.Er
 /// `.None` when either side is `NULL`.
 pub fn Row.compare(r: Row, column: u64, v: firecrest.row.Value) -> Option<Ordering> fails { firecrest.store.Error } {
     if r.is_null(column) { return .None }
-    if v is .Text(s) {
-        return .Some(std.bytes.cmp(firecrest.row.unpadded(r.text(column)), firecrest.row.unpadded(s)))
-    }
+    if v is .Text(s) { return .Some(std.bytes.cmp(r.compared(column), firecrest.row.unpadded(s))) }
+    if v is .Binary(b) { return .Some(std.bytes.cmp(r.compared(column), b.view_of())) }
     firecrest.row.compare(r.value(column)?, v)
 }
 
@@ -231,7 +238,7 @@ fn Row.alike(r: Row, a: u64, b: u64) -> bool {
 /// Whether two columns that are not null are equal.
 pub fn Row.same(r: Row, a: u64, b: u64) -> bool fails { firecrest.store.Error } {
     if r.alike(a, b) { return r.cell(a) == r.cell(b) }
-    if r.places[a].kind is .Text { return std.bytes.eq(firecrest.row.unpadded(r.text(a)), firecrest.row.unpadded(r.text(b))) }
+    if r.places[a].kind is .Text | .Binary { return std.bytes.eq(r.compared(a), r.compared(b)) }
     firecrest.row.compare(r.value(a)?, r.value(b)?) == .Some(.Equal)
 }
 
@@ -242,7 +249,7 @@ pub fn Row.hash(r: Row, columns: Vec<u64>) -> Option<u64> {
     for c in columns {
         if r.is_null(c) { return .None }
         let x = match r.places[c].kind {
-            .Text => firecrest.locks.hash(firecrest.row.unpadded(r.text(c)))
+            .Text | .Binary => firecrest.locks.hash(r.compared(c))
             .Decimal { scale, .. } => {
                 // `5.00` as `5`.
                 let units = r.cell(c)
@@ -273,7 +280,7 @@ pub fn Row.pack(r: Row, columns: Vec<u64>, mut out: std.bytes.Bytes) {
         if r.is_null(c) { continue }
         match r.places[c].kind {
             .Date => out.push_u32_le(r.cell(c).to_i32().to_u32())
-            .Text => {
+            .Text | .Binary => {
                 let t = r.text(c)
                 out.push_u32_le(t.len.to_u32())
                 out.push_bytes(t)
@@ -287,6 +294,6 @@ pub fn Row.pack(r: Row, columns: Vec<u64>, mut out: std.bytes.Bytes) {
 /// first; descending is every bit the other way.
 pub fn Row.push_order(r: Row, column: u64, descending: bool, mut key: std.bytes.Bytes) {
     if r.is_null(column) { firecrest.entries.push_null(descending, mut key) }
-    else if r.places[column].kind is .Text { firecrest.entries.push_text(r.text(column), descending, mut key) }
+    else if r.places[column].kind is .Text | .Binary { firecrest.entries.push_bytes(r.compared(column), descending, mut key) }
     else { firecrest.entries.push_number(r.cell(column), descending, mut key) }
 }

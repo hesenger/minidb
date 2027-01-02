@@ -7,7 +7,7 @@ const VARIES: u64 = std.u64.MAX
 
 /// How to find one column in a stored row.
 pub struct Spot {
-    /// The bytes of each column before it; 0 is a text, which says its own.
+    /// The bytes of each column before it; 0 is a text or a binary, which says its own.
     before: Vec<u64>
     /// The bytes of them all, when none is a text or null, or `VARIES`.
     skip: u64
@@ -39,7 +39,7 @@ pub fn spot(columns: Vec<firecrest.sql.Column>, column: u64) -> Spot {
     let before: Vec<u64> = []
     let skip: u64 = 0
     for i in 0..column {
-        let size: u64 = match columns[i].kind { .Text => 0, .Date => 4, _ => 8 }
+        let size: u64 = match columns[i].kind { .Text | .Binary => 0, .Date => 4, _ => 8 }
         before.push(size)
         skip = if size == 0 || skip == VARIES { VARIES } else { skip + size }
     }
@@ -103,7 +103,7 @@ pub fn has(cells: Vec<i64>, n: i64) -> bool {
 @inline
 fn Spot.find(s: Spot, bytes: [u8]) -> u64 {
     let column = s.before.len()
-    let stored = std.bytes.load_u16_le(bytes, 0).to_u64()
+    let stored = firecrest.row.count(bytes)
     // A row written before a column existed has `NULL` there.
     if column >= stored { return 0 }
     let nulls = bytes[2 + column / 8].to_u64() & ((2u64 << (column % 8)) - 1)
@@ -117,7 +117,7 @@ fn Spot.walk(s: Spot, bytes: [u8], start: u64) -> u64 {
     let at = start
     for i in 0..s.before.len() {
         if (bytes[2 + i / 8] >> (i % 8).to_u8()) & 1 == 1 { continue }
-        at += if s.before[i] == 0 { 4 + std.bytes.load_u32_le(bytes, at).to_u64() } else { s.before[i] }
+        at += if s.before[i] == 0 { firecrest.row.width(bytes, at) } else { s.before[i] }
     }
     at
 }

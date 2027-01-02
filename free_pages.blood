@@ -1,0 +1,63 @@
+/// The pages of the data file and of the index file that no one uses any more, to use again.
+///
+/// The first page of each file says how many pages it has, and the first one of a list of free ones:
+/// `[crc u32][next u32][count u32][page u32]..`. Who still reads a page as it was before it was free finds the
+/// old version in memory.
+namespace firecrest.store
+
+/// Numbers in a page of the list.
+const LISTED: u64 = (firecrest.page.SIZE - 12) / 4
+
+/// The first page of a file, and where it has the number of pages and the first of the list.
+@derive(Copy)
+struct Ends { head: u64, pages: u64, free: u64 }
+
+fn ends_of(n: u64) -> Ends { if n >= INDEX { Ends { head: INDEX, pages: 12, free: 16 } } else { Ends { head: 0, pages: 8, free: 24 } } }
+
+/// Puts a page in a file, the one of the page `file`, where one is free or at the end, and answers its
+/// number.
+pub fn take_page(mut db: Db, move page: std.bytes.Bytes, file: u64 = INDEX) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let ends = ends_of(file)
+    let list = view(db, ends.head) { p => firecrest.page.u32_at(p.view_of(), ends.free) }?
+    if list == 0 {
+        let n = ends.head + view(db, ends.head) { p => firecrest.page.u32_at(p.view_of(), ends.pages) }?
+        edit(mut db, ends.head) { mut p =>
+            p.put_u32_le(ends.pages, (n + 1 - ends.head).to_u32())
+            // The file of an earlier version is of this one from now on.
+            if ends.head == 0 { p.put_u32_le(20, WRITTEN) }
+        }?
+        let _ = put(mut db, n, move page, true)
+        return n
+    }
+    let count = view(db, list) { p => firecrest.page.u32_at(p.view_of(), 8) }?
+    let n = list
+    if count > 0 {
+        n = edit(mut db, list) { mut p => p.put_u32_le(8, (count - 1).to_u32()); firecrest.page.u32_at(p.view_of(), 8 + count * 4) }?
+    } else {
+        // A list with nothing left is itself a free page.
+        let next = view(db, list) { p => firecrest.page.u32_at(p.view_of(), 4) }?
+        edit(mut db, ends.head) { mut p => p.put_u32_le(ends.free, next.to_u32()) }?
+    }
+    if (try db.places.get(n)).ok() is .Some(i) { db.changed[i].bytes = move page } else { let _ = put(mut db, n, move page, false) }
+    n
+}
+
+/// Lets a page be used again.
+pub fn give_page(mut db: Db, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let ends = ends_of(n)
+    let list = view(db, ends.head) { p => firecrest.page.u32_at(p.view_of(), ends.free) }?
+    if list != 0 {
+        let noted = edit(mut db, list) { mut p =>
+            let count = firecrest.page.u32_at(p.view_of(), 8)
+            if count == LISTED { return false }
+            p.put_u32_le(12 + count * 4, n.to_u32())
+            p.put_u32_le(8, (count + 1).to_u32())
+            true
+        }?
+        if noted { return }
+    }
+    let fresh = firecrest.page.blank()
+    fresh.put_u32_le(4, list.to_u32())
+    edit(mut db, n) { mut p => p = fresh.clone() }?
+    edit(mut db, ends.head) { mut p => p.put_u32_le(ends.free, n.to_u32()) }?
+}

@@ -62,25 +62,21 @@ func TestUpdateOneByOne(t *testing.T) {
 	bothHave(t, a, b, 4)
 }
 
-// The leader first, and a follower of the version before.
+// The leader first: it does not send its files to a follower of the version before, which would not
+// read them, and goes on alone until that one is updated.
 func TestUpdateLeaderFirst(t *testing.T) {
 	old := before(t)
 	a, b := oldPair(t, old)
 	a.kill()
 	a = restart(t, a)
-	inSync(t, a)
 	exec1(t, a, "main", "INSERT INTO t VALUES (1, 'new leader')")
-	b.kill()
 	nodes(t, a, "1 leader in sync;2 follower away")
-	exec1(t, a, "main", "INSERT INTO t VALUES (2, 'alone')")
-	b = startWith(t, old, b.folder)
-	inSync(t, a)
-	exec1(t, a, "main", "INSERT INTO t VALUES (3, 'again')")
+	exec1(t, a, "main", "INSERT INTO t VALUES (2, '"+strings.Repeat("long", 1000)+"')")
 	b.kill()
 	b = restart(t, b)
 	inSync(t, a)
-	exec1(t, a, "main", "INSERT INTO t VALUES (4, 'both new')")
-	bothHave(t, a, b, 5)
+	exec1(t, a, "main", "INSERT INTO t VALUES (3, 'both new')")
+	bothHave(t, a, b, 4)
 }
 
 // Both killed while they write, and both new.
