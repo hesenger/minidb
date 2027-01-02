@@ -138,6 +138,7 @@ Each database has a data file in the folder and its own locks. They share one lo
 - A connection may have a fourth of what is for the statements: 96 MB of the 1024. It is what its statement uses, what its transaction changed, and its temporary tables, cursors and prepared statements. Everything comes back when each of them ends, also after an error, a cancel or a lost connection
 - Sorting goes to temporary files when it needs more, and so do the rows that `INSERT .. SELECT`, `UPDATE`, `DELETE`, `SELECT .. INTO`, cursors and subqueries in `FROM` have to hold
 - Joins keep all tables but the first in memory. One that does not fit goes to temporary files with what was joined before it, both in parts by the values that have to be equal, and one part at a time is joined. `EXPLAIN` says `in parts`. A value that repeats too much, or an `ON` without `=`, takes longer and still works
+- Groups, the different rows of `DISTINCT` and `COUNT(DISTINCT ..)`, and the rows of a part of `OVER` go to temporary files too, and so does what is remembered of a subquery. `INTERSECT` and `EXCEPT` read the first rows again for each lot of the second ones. The text that `STRING_AGG` gives for one group has to fit
 - Anything else that needs more ends with error 701, or `53200` in Postgres, and only that statement. An open transaction that is too large is undone. A row that it adds or changes takes some 200 bytes besides its text, and 700 with a unique key, so 96 MB are some 100,000 rows with a key: change more than that in parts
 - The temporary files may have 16 times the memory. Past that, or without room in the disk, the statement ends with error 1105. They have no names, so nothing of them stays, whatever ends the process
 - `SELECT * FROM sys_memory` has the bytes in use, the most there were, the limits, and how many statements were refused
@@ -308,7 +309,7 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 - `CROSS APPLY (..)` and `OUTER APPLY (..)`, or `JOIN LATERAL (..) ON ..` and `LEFT JOIN LATERAL`: a subquery in `FROM` that reads the row before it, as the last sale of each shop. `(VALUES (1, a), (2, b)) v (id, x)` goes in `FROM` too, and there it can read that row. It runs as the subqueries below, so for a few rows it goes by an index, and for many it may read its table once
 - Pages of a list: `ORDER BY a OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`, `LIMIT 20 OFFSET 40`, or a subquery with `ROW_NUMBER()` and a condition on the number. Only the rows of the page are built, and the sort keeps no more than the last one of them needs. Rows of a table that are equal in the order come in the order of an index that has it, or as they are stored, so that no page repeats or skips one while nobody writes. Ordering by a constant, as `(SELECT NULL)`, is the order of the table
 - `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` with `OVER ([PARTITION BY ..] [ORDER BY ..])`. With an order, a total goes from the first row of the part to the last equal of this one, to this one with `ROWS UNBOUNDED PRECEDING`, or to the last of the part with `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`; there is no other frame
-- `LAG` and `LEAD`, with how many rows and what there is without one, and `FIRST_VALUE` and `LAST_VALUE`, which go as far as a total does. `IGNORE NULLS` is refused. The rows of a part wait in memory for `LAG` and `LEAD`
+- `LAG` and `LEAD`, with how many rows and what there is without one, and `FIRST_VALUE` and `LAST_VALUE`, which go as far as a total does. `IGNORE NULLS` is refused.
 - `DATEADD(MILLISECOND, ..)` takes whole seconds, as 2000, and refuses -3: a date has no parts of a second, so the last moment of a day would be another one. `sold < @day_after` says all of a day
 - Subqueries: as a value, in `IN`, `EXISTS` and `FROM`, and also reading the row outside, which in `FROM` needs `APPLY` or `LATERAL`. One runs only when a row needs it, and what it gave is remembered for the next rows with the same values. When it only compares for equality with the row outside, it uses an index for the first different values, and after some of them, or without an index, it runs once for all the rows and is kept in a hash. Any other runs for each different value outside. `EXPLAIN` says which. The rows of one in `FROM` are held, only with the columns in use, after the conditions from outside that mean the same inside
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `LIKE` and `PATINDEX` they do not: `'São' LIKE '%sao%'`; `ß` and `æ` are letters of their own. `LIKE .. ESCAPE '!'` is there too.
@@ -388,6 +389,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `dml.blood`, `write.blood`, `merge.blood`, `merging.blood`: reading and running the statements that write
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins, also when `ON` is an `OR` of equalities
 - `joining.blood`: joins of tables that do not fit in memory
+- `parts.blood`, `different.blood`, `filed.blood`: rows in files by the hash of a value, for joins and groups, the different rows, and what a subquery gives in the order of a key
 - `sort.blood`: `ORDER BY`, going to a temporary file when the rows do not fit
 - `memory.blood`, `files.blood`: how much each connection has, and the temporary files
 - `index_file.blood`, `index_upkeep.blood`: `NAME.idx`, the indexes of each database in a file that is made again when it is missing or in doubt, and how they follow the rows. The plan is in [INDEXES.md](INDEXES.md)
@@ -404,8 +406,6 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `types.blood`: the names of the types and their limits
 - `sql.blood`, `plan.blood`, `filter.blood`, `report.blood`, `window.blood`: the parser, what a `SELECT` has to do, `WHERE`, totals, and values over several rows
 - `subquery.blood`, `apply.blood`: subqueries that read the row outside, and what they gave before
-
-Groups and the different rows of `DISTINCT` have to fit in the memory of a connection.
 
 ## Tests
 

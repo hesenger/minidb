@@ -22,10 +22,12 @@ struct Applied {
     /// What was taken for the rows, and the bytes of `places`.
     held: u64
     keys: u64
+    /// With `whole`, the rows when they do not fit in memory. Then only the ones of the last values are there.
+    filed: Vec<Filed>
 }
 
 fn applied(e: firecrest.sql.Expr) -> Applied {
-    Applied { n: if e.what is .Answer { n, .. } { n } else { 0 }, args: e.args.clone(), places: Map.new(), first: [], whole: false, left: .None, nothing: .None, held: 0, keys: 0 }
+    Applied { n: if e.what is .Answer { n, .. } { n } else { 0 }, args: e.args.clone(), places: Map.new(), first: [], whole: false, left: .None, nothing: .None, held: 0, keys: 0, filed: [] }
 }
 
 fn Applied.find(a: Applied, key: [u8]) -> Option<u64> { if a.places.index_of_slice_opt(key) is .Some(i) { .Some(a.first[i]) } else { .None } }
@@ -49,7 +51,7 @@ fn apply(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, 
         let .Some(tied) = subs[n].tied else { return work_out_rows(db, subs, mut memo, mut r, t, outer, key.view_of())? }
         if r.sides[t - 1].applied[0].left != .Some(0) { return work_out_rows(db, subs, mut memo, mut r, t, outer, key.view_of())? }
         r.forget(t)
-        work_out_every(db, subs, mut memo, mut r, t, tied)?
+        if !work_out_every(db, subs, mut memo, mut r, t, tied)? { r.forget(t); file_every(db, subs, mut memo, mut r, t, tied)? }
     }
     let .Some(tied) = subs[n].tied else { return firecrest.cells.NONE }
     key.clear()
@@ -61,7 +63,19 @@ fn apply(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, 
         if v is .Null { equal = false }
         firecrest.row.push_key(mut key, v)
     }
-    if equal { if r.sides[t - 1].applied[0].find(key.view_of()) is .Some(at) { return at } }
+    if equal {
+        if r.sides[t - 1].applied[0].filed.is_empty() { if r.sides[t - 1].applied[0].find(key.view_of()) is .Some(at) { return at } } else {
+            let rows = r.sides[t - 1].applied[0].filed[0].find(key.view_of(), db.memory)?
+            r.forget(t)
+            r.sides[t - 1].applied[0].nothing = .None
+            let (first, last) = (firecrest.cells.NONE, firecrest.cells.NONE)
+            for values in rows {
+                last = r.push_row(t, values, last, db.memory)?
+                if first == firecrest.cells.NONE { first = last }
+            }
+            if !rows.is_empty() { return first }
+        }
+    }
     if r.sides[t - 1].applied[0].nothing is .Some(at) { return at }
     // A total over nothing is a row too.
     let none = subs[n].parts[0].clone()
@@ -83,6 +97,8 @@ fn Joined.forget(mut r: Joined, t: u64) {
     r.sides[t - 1].applied[0].keys = 0
 }
 
+fn Joined.applied_size(r: Joined, t: u64) -> u64 { r.scan.row.size(t) + r.scan.row.count(t) * 16 + r.sides[t - 1].applied[0].keys }
+
 /// Adds a row after the last one that was given for the same, and answers its place.
 fn Joined.push_row(mut r: Joined, t: u64, values: Vec<firecrest.row.Value>, last: u64, memory: firecrest.memory.Account) -> u64 fails { firecrest.store.Error } {
     for v in values { if v is .Text(s) { if s.len() > firecrest.row.LONGEST { fail .Sql("a text of ${s.len()} bytes in a subquery of FROM; the limit is ${firecrest.row.LONGEST}") } } }
@@ -90,7 +106,7 @@ fn Joined.push_row(mut r: Joined, t: u64, values: Vec<firecrest.row.Value>, last
     r.scan.row.add(t, firecrest.row.encode(values).view_of())
     r.sides[t - 1].after.push(firecrest.cells.NONE)
     if last != firecrest.cells.NONE { r.sides[t - 1].after[last] = at }
-    if at % 64 == 0 { memory.reach(mut r.sides[t - 1].applied[0].held, r.scan.row.size(t) + at * 16 + r.sides[t - 1].applied[0].keys)? }
+    if at % 64 == 0 { memory.reach(mut r.sides[t - 1].applied[0].held, r.applied_size(t))? }
     at
 }
 
@@ -150,8 +166,31 @@ fn only_answers(p: firecrest.plan.Plan) -> bool {
     p.from.len() == 1 && p.from[0].table.name.is_empty() && p.from[0].derived.is_empty() && p.conds.parts.is_empty() && !p.grouped && !p.is_cut() && !p.numbered && p.windows.is_empty() && p.wholes.is_empty() && !p.asks()
 }
 
-/// Runs the subquery once for every row outside.
-fn work_out_every(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, tied: firecrest.plan.Tied) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+/// The same as `work_out_every`, in a file.
+fn file_every(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, tied: firecrest.plan.Tied) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let keys = tied.by.len()
+    memo.depth += 1
+    let of = begin_query(db, subs, mut memo, tied.all, [])?
+    defer of.close()
+    let f = filing(db, [e.kind for e in tied.all.outputs.slice(keys, tied.all.names.len())])
+    defer f.close()
+    let key = std.bytes.Bytes.new()
+    while of.next(db, subs, mut memo)? is .Some(values) {
+        key.clear()
+        let equal = true
+        for i in 0..keys {
+            if values[i] is .Null { equal = false }
+            firecrest.row.push_key(mut key, values[i])
+        }
+        if equal { f.add(key.view_of(), values.slice(keys, values.len()))? }
+    }
+    r.sides[t - 1].applied[0].filed = [f.finish(subs[r.sides[t - 1].applied[0].n].parts[0].most()?, db.memory)?]
+    memo.depth -= 1
+    r.sides[t - 1].applied[0].whole = true
+}
+
+/// Runs the subquery once for every row outside, or answers `false` when what it gives does not fit.
+fn work_out_every(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, tied: firecrest.plan.Tied) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let most = subs[r.sides[t - 1].applied[0].n].parts[0].most()?
     memo.depth += 1
     let of = begin_query(db, subs, mut memo, tied.all, [])?
@@ -169,6 +208,7 @@ fn work_out_every(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut mem
         }
         // A NULL is equal to nothing.
         if !equal { continue }
+        if r.scan.row.count(t) % 64 == 63 && !db.memory.fit(mut r.sides[t - 1].applied[0].held, r.applied_size(t), db.memory.room()) { memo.depth -= 1; return false }
         if r.sides[t - 1].applied[0].places.index_of_slice_opt(key.view_of()) is .Some(i) {
             // They come in order, and only the first ones are answered.
             if found[i].0 == most { continue }
@@ -182,4 +222,5 @@ fn work_out_every(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut mem
     }
     memo.depth -= 1
     r.sides[t - 1].applied[0].whole = true
+    true
 }

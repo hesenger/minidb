@@ -60,3 +60,24 @@ test "windows over parts that do not fit in memory" {
         ] { assert same_with_little(db, "SELECT id, $w FROM sale", 3000) == "" }
     }
 }
+
+test "subqueries that give more than fits in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE item (id INT PRIMARY KEY, code INT, name VARCHAR(20))")?
+        run(mut db, "CREATE TABLE sale (id INT PRIMARY KEY, item INT, qty INT, note VARCHAR(20))")?
+        fill_with(mut db, "item", 1000) { i => "$i, ${if i % 9 == 0 { "NULL" } else { "${i * 3}" }}, 'note ${i * 2}'" }?
+        fill_with(mut db, "sale", 3000) { i => "$i, ${if i % 401 == 0 { "NULL" } else { "${i * 2}" }}, ${i % 13}, 'note ${i * 11 % 2500}${if i % 2 == 0 { " " } else { "" }}'" }?
+        for q in [
+            "SELECT id FROM item WHERE code IN (SELECT item FROM sale)", "SELECT id FROM item WHERE code IN (SELECT item FROM sale WHERE item IS NOT NULL)", "SELECT id, CASE WHEN code NOT IN (SELECT item FROM sale WHERE item > 0) THEN 1 ELSE 0 END FROM item",
+            "SELECT id FROM item WHERE name IN (SELECT note FROM sale)", "SELECT id FROM item i WHERE EXISTS (SELECT 1 FROM sale s WHERE s.item = i.code)", "SELECT id FROM item i WHERE NOT EXISTS (SELECT 1 FROM sale s WHERE s.item = i.code AND s.qty > 3)",
+            "SELECT id, (SELECT qty FROM sale s WHERE s.item = i.code) FROM item i", "SELECT id, (SELECT SUM(qty) FROM sale s WHERE s.note = i.name), (SELECT COUNT(*) FROM sale s WHERE s.note = i.name) FROM item i", "SELECT id, (SELECT TOP 1 id FROM sale s WHERE s.note = i.name ORDER BY qty DESC, id) FROM item i",
+            "SELECT id FROM item i WHERE 5 IN (SELECT qty FROM sale s WHERE s.item = i.code)", "SELECT id, CASE WHEN 5 NOT IN (SELECT NULLIF(qty, 4) FROM sale s WHERE s.item = i.code) THEN 'no' END FROM item i",
+            "SELECT i.id, x.id, x.qty FROM item i CROSS APPLY (SELECT TOP 2 s.id, s.qty FROM sale s WHERE s.note = i.name ORDER BY s.id DESC) x", "SELECT i.id, x.n, x.m FROM item i OUTER APPLY (SELECT COUNT(*) AS n, MAX(s.qty) AS m FROM sale s WHERE s.item = i.code) x", "SELECT i.id, x.id FROM item i OUTER APPLY (SELECT s.id FROM sale s WHERE s.item = i.code) x",
+            "SELECT note FROM sale UNION SELECT name FROM item", "SELECT item FROM sale UNION SELECT code FROM item UNION ALL SELECT id FROM item", "SELECT item FROM sale UNION ALL SELECT code FROM item UNION SELECT id FROM item",
+            "SELECT item FROM sale INTERSECT SELECT code FROM item", "SELECT item FROM sale EXCEPT SELECT code FROM item", "SELECT qty, item FROM sale EXCEPT SELECT qty, item FROM sale WHERE id % 2 = 0", "SELECT id FROM item INTERSECT SELECT id FROM sale EXCEPT SELECT item FROM sale",
+            "SELECT id + 1, COUNT(*) OVER () FROM item UNION SELECT id, 7 FROM sale",
+        ] { assert same_with_little(db, q, 30) == "" }
+    }
+}

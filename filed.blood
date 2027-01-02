@@ -1,0 +1,111 @@
+/// What a subquery gives for every row outside, when it does not fit in memory: rows in a temporary file, in
+/// the order of a key, with the first key of each block in memory.
+namespace firecrest
+
+/// A block is read at once.
+const BLOCK: u64 = 4096
+
+struct Filed {
+    columns: Vec<firecrest.sql.Column>
+    file: u64
+    /// For each block, its first key, and where it is and its length.
+    blocks: Vec<(Vec<u8>, u64, u64)>
+    held: u64
+    /// The block that was read last, and what it has.
+    now: u64
+    text: Vec<u8>
+}
+
+/// Takes rows in any order. The ones with the same key stay in the order they came.
+linear struct Filing { sorter: firecrest.sort.Sorter, row: firecrest.cells.Row, columns: Vec<firecrest.sql.Column> }
+
+fn filing(db: firecrest.store.Db, kinds: Vec<firecrest.sql.Type>) -> Filing {
+    let row = firecrest.cells.new([], [])
+    let columns: Vec<firecrest.sql.Column> = [firecrest.sql.Column { name: "", kind: .Binary }]
+    for k in kinds { columns.push(firecrest.sql.Column { name: "", kind: k }) }
+    for c in columns { let _ = row.compute(c.kind) }
+    Filing { sorter: firecrest.sort.new(db.path, columns, [i for i in 0..columns.len()], [(0, false)], std.u64.MAX, db.memory.share()), row: move row, columns: move columns }
+}
+
+fn Filing.close(move f: Filing) needs { std.sys.Fs } {
+    let Filing { sorter, .. } = move f
+    sorter.close()
+}
+
+fn Filing.add(mut f: Filing, key: [u8], values: Vec<firecrest.row.Value>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    f.row.set(0, .Binary(key.to_vec()))
+    for i in 0..values.len() { f.row.set(i + 1, values[i].clone()) }
+    f.sorter.add(f.row)?
+}
+
+/// No more rows. Of each key only the first `most` stay.
+fn Filing.finish(mut f: Filing, most: u64, a: firecrest.memory.Account) -> Filed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    f.sorter.finish()?
+    let out = Filed { columns: f.columns.clone(), file: a.new_file(.Statement)?, blocks: [], held: 0, now: firecrest.cells.NONE, text: [] }
+    let text = std.bytes.Bytes.new()
+    let (first, last): (Vec<u8>, Vec<u8>) = ([], [])
+    let count: u64 = 0
+    while f.sorter.next()? is .Some(values) {
+        let .Binary(key) = values[0] else { continue }
+        if count > 0 && key == last { count += 1; if count > most { continue } } else {
+            // All the rows of a key are in one block.
+            if text.len() >= BLOCK { out.write(first, text.view_of(), a)?; text.clear() }
+            count = 1
+            last = key.clone()
+            if text.is_empty() { first = key.clone() }
+        }
+        let row = firecrest.row.encode(values)
+        text.push_u32_le(row.len().to_u32())
+        text.push_bytes(row.view_of())
+    }
+    if !text.is_empty() { out.write(first, text.view_of(), a)? }
+    out
+}
+
+fn Filed.write(mut f: Filed, first: Vec<u8>, text: [u8], a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    // Little next to the rows, and without it there is no way to go on.
+    a.take_anyway(SEEN + first.len())
+    f.held += SEEN + first.len()
+    f.blocks.push((first.clone(), a.append(f.file, text)?, text.len))
+}
+
+/// The rows of a key, without it.
+fn Filed.find(mut f: Filed, key: [u8], a: firecrest.memory.Account) -> Vec<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    // The last block that does not begin after the key.
+    let (low, high): (u64, u64) = (0, f.blocks.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if std.bytes.cmp(f.blocks[middle].0.view_of(), key) is .Greater { high = middle } else { low = middle + 1 }
+    }
+    if low == 0 { return [] }
+    if f.now != low - 1 {
+        f.text = a.read(f.file, f.blocks[low - 1].1, f.blocks[low - 1].2)?
+        f.now = low - 1
+    }
+    let out: Vec<Vec<firecrest.row.Value>> = []
+    let only: Vec<bool> = [i == 0 for i in 0..f.columns.len()]
+    let at: u64 = 0
+    while at < f.text.len() {
+        let end = at + 4 + std.bytes.load_u32_le(f.text.view_of(), at).to_u64()
+        let .Binary(own) = f.decode(at + 4, end, only)?[0] else { break }
+        match std.bytes.cmp(own.view_of(), key) {
+            .Less => {}
+            .Equal => {
+                let values = f.decode(at + 4, end, Vec.filled(f.columns.len(), true))?
+                out.push(values.slice(1, values.len()))
+            }
+            .Greater => break
+        }
+        at = end
+    }
+    out
+}
+
+fn Filed.decode(f: Filed, from: u64, to: u64, needed: Vec<bool>) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
+    firecrest.row.decode(f.text[from..to], f.columns, needed) catch { _ => fail firecrest.store.Error.Corrupt("a temporary file of a subquery") }
+}
+
+fn Filed.free(mut f: Filed, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    a.give(f.held)
+    a.close_file(f.file)
+}
