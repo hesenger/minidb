@@ -436,6 +436,13 @@ func TestBackupAfterKills(t *testing.T) {
 		}
 		s = start(t, s.folder)
 	}
+	// On a busy disk all but the first full backup may have been cut short. The last server lives on.
+	for range patience {
+		if all := histories(t, place); len(all) != 1 || len(names(t, filepath.Join(place, all[0], "full"))) > 1 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	setting(t, s.folder, "full", "1000000")
 	backedUp(t, s)
 	all := histories(t, place)

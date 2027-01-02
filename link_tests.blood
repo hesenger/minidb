@@ -45,6 +45,9 @@ test "nodes meet only with the same key, cluster and a version in common" {
     }
 }
 
+/// Milliseconds for each message: 20 MB take long while other tests use the processor.
+const PATIENT: u64 = 60_000
+
 test "messages arrive whole and in order, in both directions" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -59,10 +62,10 @@ test "messages arrive whole and in order, in both directions" {
                     let l = firecrest.link.answer(move sock, key.view_of(), hello("c", 1, 1, 1), 5)?
                     defer l.close()
                     while true {
-                        let m = l.receive(5000)?
+                        let m = l.receive(PATIENT)?
                         if m.kind == 99 { std.tasks.sleep(std.time.millis(150)) catch { _ => {} } }
                         if m.kind == 100 { l.refuse("enough"); break }
-                        l.send(m.kind + 1, m.body.view_of(), 5000)?
+                        l.send(m.kind + 1, m.body.view_of(), PATIENT)?
                     }
                     "done"
                 } catch { e => reason(e) }
@@ -75,19 +78,19 @@ test "messages arrive whole and in order, in both directions" {
                 // The last one does not fit in any buffer of the network.
                 for size in [0u64, 1, 15, 4096, 70_000, 20_000_000] {
                     let body = Vec.filled(size, (size % 251).to_u8())
-                    l.send(20, body.view_of(), 5000)?
-                    let m = l.receive(5000)?
+                    l.send(20, body.view_of(), PATIENT)?
+                    let m = l.receive(PATIENT)?
                     if m.kind != 21 || m.body.view_of() != body.view_of() { wrong += 1 }
                 }
                 // Several on the way at once.
-                for i in 0..50u64 { l.send(30 + i, std.bytes.of_str("$i").view_of(), 5000)? }
-                for i in 0..50u64 { let m = l.receive(5000)?; if m.kind != 31 + i || (m.body.to_str() ?? "") != "$i" { wrong += 1 } }
+                for i in 0..50u64 { l.send(30 + i, std.bytes.of_str("$i").view_of(), PATIENT)? }
+                for i in 0..50u64 { let m = l.receive(PATIENT)?; if m.kind != 31 + i || (m.body.to_str() ?? "") != "$i" { wrong += 1 } }
                 // A wait that ends early loses nothing.
-                l.send(99, std.bytes.of_str("late").view_of(), 5000)?
+                l.send(99, std.bytes.of_str("late").view_of(), PATIENT)?
                 let early = try { let _ = l.receive(20)?; "no" } catch { e => reason(e) }
-                let late = l.receive(5000)?
-                l.send(100, std.bytes.of_str("").view_of(), 5000)?
-                let end = try { let _ = l.receive(5000)?; "no" } catch { e => reason(e) }
+                let late = l.receive(PATIENT)?
+                l.send(100, std.bytes.of_str("").view_of(), PATIENT)?
+                let end = try { let _ = l.receive(PATIENT)?; "no" } catch { e => reason(e) }
                 "$wrong wrong, $early, ${late.body.to_str() ?? ""}, $end"
             } catch { e => reason(e) }
             assert said == "0 wrong, timeout, late, refused: enough"

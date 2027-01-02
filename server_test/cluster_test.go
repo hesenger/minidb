@@ -85,11 +85,15 @@ func nodesOf(a *server) string {
 	return strings.Join(all, ";")
 }
 
+// patience is how many times, 50 milliseconds apart, something is looked for that has to happen: a
+// minute, because a full copy takes long while other tests use the disk.
+const patience = 1200
+
 // nodes waits until the leader sees them like this.
 func nodes(t *testing.T, a *server, want string) {
 	t.Helper()
 	got := ""
-	for range 200 {
+	for range patience {
 		if got = nodesOf(a); got == want {
 			return
 		}
@@ -150,7 +154,7 @@ func events(t *testing.T, folder string) string {
 
 func happened(t *testing.T, folder, what string) {
 	t.Helper()
-	for range 200 {
+	for range patience {
 		if strings.Contains(events(t, folder), what) {
 			return
 		}

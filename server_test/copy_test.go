@@ -304,10 +304,16 @@ func TestLogLimitDuringACopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	a = restart(t, a)
+	began := regexp.MustCompile(`log at entry (\d+)`).FindAllStringSubmatch(events(t, a.folder), -1)
+	last := int(entry(began[len(began)-1][1]))
 	b := start(t, filepath.Join(t.TempDir(), "b"), "--join", token)
 	happened(t, b.folder, "\tcopying\t")
 	signal(b, syscall.SIGSTOP)
-	rewrite(t, a, 0, 48, 1)
+	// Until the log has nothing of when the copy began. The node is not frozen for longer than needed, as
+	// one that takes nothing for 30 seconds is away, and that is not what this is about.
+	for m := 0; m < 48 && first(t, a.folder) <= last+1; m += 4 {
+		rewrite(t, a, m, 4, 1)
+	}
 	signal(b, syscall.SIGCONT)
 	happened(t, a.folder, "the log no longer has entry")
 	inSync(t, a)
