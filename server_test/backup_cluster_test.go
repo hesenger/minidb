@@ -70,7 +70,7 @@ func TestBackupOfACluster(t *testing.T) {
 	}
 	r := watched(t, a, b)
 	r.goesOn()
-	setting(t, a.folder, "full", "2")
+	setting(t, a.folder, "full", "1")
 	configured(t, a, b)
 	// Databases come and go while the node that follows copies them.
 	n := 1
@@ -84,7 +84,7 @@ func TestBackupOfACluster(t *testing.T) {
 			if n%3 == 0 {
 				exec1(t, s, "main", fmt.Sprintf("DROP DATABASE d%d", n))
 			}
-			time.Sleep(200 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	some(a)
@@ -289,10 +289,11 @@ func TestBackupAfterPromoting(t *testing.T) {
 	configured(t, b, a)
 	for i := range 20 {
 		exec1(t, b, "main", fmt.Sprintf("INSERT INTO t VALUES (%d)", 300+i))
-		time.Sleep(300 * time.Millisecond)
+		if i == 10 {
+			happened(t, a.folder, "goes on with "+all[1])
+		}
 	}
 	backedUp(t, b)
-	happened(t, a.folder, "goes on with "+all[1])
 	if got := histories(t, place); len(got) != 2 {
 		t.Errorf("histories: %v\n%s", got, events(t, a.folder))
 	}

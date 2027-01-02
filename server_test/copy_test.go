@@ -18,8 +18,32 @@ import (
 )
 
 // worn is a server whose log does not go back to its first entry any more. Its database x has rows
-// 0 to 9 in t, with 1000 in all, and some megabytes more.
+// 0 to 9 in t, with 1000 in all, and few megabytes more.
 func worn(t *testing.T) *server {
+	t.Helper()
+	s := beginning(t)
+	// More than a file of the log, which goes when the server starts, as that saves every database.
+	fill(t, s, 0, 8)
+	rewrite(t, s, 0, 8, 1)
+	rewrite(t, s, 0, 8, 0)
+	s.kill()
+	s = restart(t, s)
+	if first(t, s.folder) == 1 {
+		t.Fatal("the log still has everything")
+	}
+	return s
+}
+
+// large is the same with 40 megabytes more, so that a copy takes long enough for something to happen
+// meanwhile.
+func large(t *testing.T) *server {
+	t.Helper()
+	s := worn(t)
+	fill(t, s, 8, 40)
+	return s
+}
+
+func beginning(t *testing.T) *server {
 	t.Helper()
 	s := start(t, t.TempDir())
 	exec1(t, s, "main", "CREATE DATABASE x", "CREATE DATABASE quiet")
@@ -27,12 +51,6 @@ func worn(t *testing.T) *server {
 	exec1(t, s, "x", "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "CREATE TABLE big (id BIGINT PRIMARY KEY, x TEXT)", "CREATE INDEX by_v ON t (v)")
 	for i := range 10 {
 		exec1(t, s, "x", fmt.Sprintf("INSERT INTO t VALUES (%d, 100)", i))
-	}
-	for m := 0; first(t, s.folder) == 1; m += 8 {
-		if m > 200 {
-			t.Fatal("the log still has everything")
-		}
-		fill(t, s, m, 8)
 	}
 	return s
 }
@@ -48,6 +66,20 @@ func fill(t *testing.T, s *server, from, megabytes int) {
 			rows[i] = fmt.Sprintf("(%d, '%s')", m*330+i, strings.Repeat(string(rune('a'+m%26)), 3000))
 		}
 		if _, err := c.Exec(ctx, "INSERT INTO big VALUES "+strings.Join(rows, ", ")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// rewrite writes again what fill wrote, so the log grows and the database does not. Round 0 leaves it as
+// it was.
+func rewrite(t *testing.T, s *server, from, megabytes, round int) {
+	t.Helper()
+	c := s.on(t, "x")
+	defer c.Close(ctx)
+	for m := from; m < from+megabytes; m++ {
+		q := fmt.Sprintf("UPDATE big SET x = '%s' WHERE id >= %d AND id < %d", strings.Repeat(string(rune('a'+(m+round)%26)), 3000), m*330, (m+1)*330)
+		if _, err := c.Exec(ctx, q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -179,7 +211,7 @@ func move(c *pgx.Conn, r *rand.Rand, id int) error {
 // A server that ran for long gets a second node while clients write, and databases come and go.
 func TestJoiningByCopy(t *testing.T) {
 	t.Parallel()
-	a := worn(t)
+	a := large(t)
 	token := tokenOf(t, a.folder)
 	nodes(t, a, "1 leader in sync")
 	end := busy(t, a)
@@ -242,7 +274,11 @@ func TestAwayForTooLong(t *testing.T) {
 	a = restart(t, a)
 	had := first(t, a.folder)
 	exec1(t, a, "x", "INSERT INTO t VALUES (10, 0)")
-	fill(t, a, 300, 90)
+	for round := range 5 {
+		rewrite(t, a, 0, 8, round)
+	}
+	a.kill()
+	a = restart(t, a)
 	if first(t, a.folder) == had {
 		t.Fatal("the log was kept")
 	}
@@ -260,7 +296,7 @@ func TestAwayForTooLong(t *testing.T) {
 // The log passes its limit while a copy is on its way, so the copy is of no use, and another is made.
 func TestLogLimitDuringACopy(t *testing.T) {
 	t.Parallel()
-	a := worn(t)
+	a := large(t)
 	token := tokenOf(t, a.folder)
 	a.kill()
 	plan := regexp.MustCompile(`(?m)^keep .*`).ReplaceAllString(planOf(t, a.folder), "keep 20")
@@ -271,7 +307,7 @@ func TestLogLimitDuringACopy(t *testing.T) {
 	b := start(t, filepath.Join(t.TempDir(), "b"), "--join", token)
 	happened(t, b.folder, "\tcopying\t")
 	signal(b, syscall.SIGSTOP)
-	fill(t, a, 300, 60)
+	rewrite(t, a, 0, 48, 1)
 	signal(b, syscall.SIGCONT)
 	happened(t, a.folder, "the log no longer has entry")
 	inSync(t, a)
@@ -319,7 +355,7 @@ func TestComingBackWithOtherCommits(t *testing.T) {
 // Either side dies at any moment of a copy, and in the end both have the same.
 func TestCopyThatIsCut(t *testing.T) {
 	t.Parallel()
-	a := worn(t)
+	a := large(t)
 	token := tokenOf(t, a.folder)
 	end := busy(t, a)
 	folder := filepath.Join(t.TempDir(), "b")
@@ -606,7 +642,7 @@ func TestCopyOfFilesOfTheVersionBefore(t *testing.T) {
 // The one that leads changes while a third gets its copy, and the new one sends it.
 func TestLeaderChangesDuringACopy(t *testing.T) {
 	t.Parallel()
-	a := worn(t)
+	a := large(t)
 	b := joining(t, a)
 	inSync(t, a)
 	c := joining(t, a)
@@ -664,12 +700,12 @@ func smallDisk(t *testing.T, megabytes int) string {
 // stay there, and with more room it gets all of it.
 func TestFullDiskDuringACopy(t *testing.T) {
 	t.Parallel()
-	disk := smallDisk(t, 400)
+	disk := smallDisk(t, 220)
 	ballast := filepath.Join(disk, "ballast")
-	if err := os.WriteFile(ballast, make([]byte, 340<<20), 0o600); err != nil {
+	if err := os.WriteFile(ballast, make([]byte, 180<<20), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a := worn(t)
+	a := large(t)
 	token := tokenOf(t, a.folder)
 	end := busy(t, a)
 	b := start(t, filepath.Join(disk, "b"), "--join", token)
