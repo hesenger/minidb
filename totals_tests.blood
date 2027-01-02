@@ -1,0 +1,37 @@
+/// Totals that need more than a number for each group.
+namespace firecrest.totals_tests
+
+fn shop() -> firecrest.store.Db needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let db = firecrest.expr_tests.shop()?
+    errdefer firecrest.store.close(move db)
+    let _ = firecrest.exec(mut db, firecrest.sql.parse("INSERT INTO customer VALUES (5, 'A & <B>', 2, NULL, 0.50), (6, NULL, 2, NULL, 0.50)")?)?
+    db
+}
+
+fn wrong(db: firecrest.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs } { firecrest.subquery_tests.wrong(db, cases) }
+
+test "totals of the different values" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("SELECT COUNT(DISTINCT city), COUNT(city), SUM(DISTINCT city), AVG(DISTINCT credit), MAX(DISTINCT id) FROM customer", "2|5|3|31.083333|6"), ("SELECT COUNT(DISTINCT city) FROM customer WHERE id > 99", "0"), ("SELECT SUM(DISTINCT city) FROM customer WHERE id = 3", "NULL")
+            ("SELECT city, COUNT(DISTINCT credit), COUNT(*) FROM customer GROUP BY city ORDER BY city", "NULL|1|1;1|2|2;2|1|3"), ("SELECT city FROM customer GROUP BY city HAVING COUNT(DISTINCT name) > 1 ORDER BY 1", "1;2"), ("SELECT id, (SELECT COUNT(DISTINCT x.credit) FROM customer x WHERE x.city = c.id) FROM city c", "1|2;2|1;3|0")
+            ("SELECT COUNT(DISTINCT city) OVER () FROM customer", "error: OVER does not go with DISTINCT or STRING_AGG")
+        ]) == ""
+    }
+}
+
+test "texts of several rows in one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("SELECT city, STRING_AGG(name, ', ') WITHIN GROUP (ORDER BY name DESC) AS names FROM customer GROUP BY city ORDER BY city", "NULL|Cid;1|Dora, Ann;2|Bob, A & <B>"), ("SELECT STRING_AGG(name, '-') FROM customer", "Ann-Bob-Cid-Dora-A & <B>"), ("SELECT string_agg(name, '' ORDER BY city DESC, id DESC) FROM customer", "A & <B>BobDoraAnnCid"), ("SELECT STRING_AGG(name, ',') FROM customer WHERE id > 99", "NULL"), ("SELECT STRING_AGG(id, '+') FROM customer", "1+2+3+4+5+6")
+            // As it was done before there was STRING_AGG.
+            ("SELECT c.id, STUFF((SELECT ', ' + x.name FROM customer x WHERE x.city = c.id ORDER BY x.name FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, '') AS names FROM city c", "1|Ann, Dora;2|A & <B>, Bob;3|NULL"), ("SELECT (SELECT x.name + ';' FROM customer x WHERE x.city = 2 FOR XML PATH(''))", "Bob;A &amp; &lt;B&gt;;"), ("SELECT (SELECT name AS [text()] FROM customer WHERE id < 3 FOR XML PATH(''))", "AnnBob")
+            ("SELECT (SELECT DISTINCT ',' + CAST(city AS VARCHAR(9)) FROM customer ORDER BY 1 DESC FOR XML PATH(''))", ",2,1"), ("SELECT (SELECT TOP 2 ',' + name FROM customer ORDER BY id DESC FOR XML PATH(''), TYPE).value('.', 'VARCHAR(4)')", ",A &"), ("SELECT (SELECT '/' + CAST(COUNT(*) AS VARCHAR(9)) FROM customer GROUP BY city ORDER BY COUNT(*) DESC FOR XML PATH(''))", "/3/2/1"), ("SELECT id, (SELECT TOP 1 x.name + '' FROM customer x WHERE x.city = c.id ORDER BY x.id DESC FOR XML PATH('')) FROM city c WHERE id = 1", "1|Dora")
+            ("SELECT (SELECT name FROM customer FOR XML PATH(''))", "error: FOR XML PATH('') needs one column without a name, because a name would be a tag"), ("SELECT name FROM customer FOR XML PATH('')", "error: FOR XML is only supported in a subquery that is a value"), ("SELECT (SELECT 'a' FOR XML PATH('row'))", "error: FOR XML is only supported as FOR XML PATH('')")
+        ]) == ""
+    }
+}

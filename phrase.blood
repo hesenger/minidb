@@ -2,7 +2,14 @@
 namespace firecrest.sql
 
 @derive(Copy, Eq)
-pub enum Total { Count, Sum, Min, Max }
+pub enum Total {
+    Count, Sum, Min, Max
+    /// Of the different values.
+    CountDistinct, SumDistinct
+    /// `STRING_AGG`. After the text and what goes between two of them come the values that order them,
+    /// and bit `i` of `down` is whether the one in place `i` descends.
+    Join { down: u64 }
+}
 
 /// What `OVER` goes with.
 @derive(Copy, Eq)
@@ -31,6 +38,8 @@ pub enum What {
     Coalesce, Isnull
     /// To its type, with the limit of a name.
     Convert { to: Alias }
+    /// The same, but `NULL` when the value cannot change.
+    TryConvert { to: Alias }
     /// Without an argument it is `COUNT(*)`.
     Total { total: Total }
     /// The sum and the count of the same.
@@ -211,7 +220,7 @@ fn Parser.signed(mut p: Parser) -> Expr fails { firecrest.store.Error } {
         p.depth -= 1
         return expr(.Negate, [move a])
     }
-    if p.subquery()? is .Some(q) { return expr(.Subquery { how: .Value, of: [q.clone()] }, []) }
+    if p.single()? is .Some(e) { return e.clone() }
     if p.take("(") {
         let a = p.expr()?
         p.expect(")")?
@@ -254,37 +263,24 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         }
         // There are no assemblies to have one.
         "assemblyproperty" => { let _ = p.exprs()?; p.expect(")")?; return expr(.Value(.Null), []) }
-        "cast" => {
+        "cast" | "try_cast" => {
             let of = p.before_conversion()?
             p.expect("as")?
             let out = p.conversion(move of)?
             p.expect(")")?
-            return out
+            return if name == "cast" { out } else { tried(move out) }
         }
-        // The type goes first, and a style is a pattern of FORMAT.
-        "convert" => {
+        // The type goes first, and a style says how the text is.
+        "convert" | "try_convert" => {
             let to = p.conversion(expr(.Value(.Null), []))?
             p.expect(",")?
             let of = p.before_conversion()?
             if p.take(",") {
-                let style = p.size()?
-                if style == 1 || style == 2 {
-                    let f: firecrest.calls.Function = match to.kind {
-                        .Text => .ToHex { prefix: style == 1 }
-                        .Binary => .FromHex { prefix: style == 1 }
-                        _ => fail bad("CONVERT with the style $style is only between a binary and a text")
-                    }
-                    p.expect(")")?
-                    to.args = [expr(.Call(f), [move of])]
-                    return to
-                }
-                let pattern = match style { 103 => "dd/MM/yyyy", 108 => "HH:mm:ss", 112 => "yyyyMMdd", _ => fail bad("CONVERT does not support the style $style") }
-                if !(to.kind is .Text) { fail bad("CONVERT only supports a style to make a text") }
-                of = expr(.Call(.Format), [move of, expr(.Value(.Text(move pattern)), [])])
+                of = styled(move of, p.size()?, to.kind)?
             }
             p.expect(")")?
             to.args = [move of]
-            return to
+            return if name == "convert" { to } else { tried(move to) }
         }
         "coalesce" | "isnull" | "nullif" | "iif" => {
             let args = p.exprs()?
@@ -337,17 +333,29 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "over") { return p.over(match name { "rank" => .Rank, "dense_rank" => .DenseRank, _ => .Number }, [])? } }
         fail p.fail_at("OVER")
     }
-    if total_named(name) is .Some(_) && p.take("distinct") { fail bad("$name with DISTINCT is not supported") }
+    if name is "exp" | "log" | "log10" | "ln" | "sqrt" { fail bad("${std.text.ascii_upper_str(name)} is not supported: its result cannot be exact") }
+    if name == "checksum" { fail bad("CHECKSUM is not supported: what it gives may not be what SQL Server does") }
+    if name == "datalength" {
+        let of = p.expr()?
+        p.expect(")")?
+        // How many bytes, `firecrest.expr` knows.
+        return expr(.Call(.DataLength { bytes: 0, each: false }), [move of])
+    }
+    if name == "string_agg" { return p.join_texts()? }
+    let distinct = (name == "avg" || total_named(name) is .Some(_)) && p.take("distinct")
+    let (sums, counts): (Total, Total) = if distinct { (.SumDistinct, .CountDistinct) } else { (.Sum, .Count) }
     if name == "avg" {
         let of = p.expr()?
         p.expect(")")?
         let start = p.at
-        let sum = p.total(.Sum, [of.clone()])?
+        let sum = p.total(sums, [of.clone()])?
         // Both are over the same rows.
         p.at = start
-        return expr(.Average, [move sum, p.total(.Count, [move of])?])
+        return expr(.Average, [move sum, p.total(counts, [move of])?])
     }
-    let total = total_named(name) ?? return p.own_call(key_named("", name))?
+    let named = total_named(name) ?? return p.own_call(key_named("", name))?
+    // The least and the greatest are the same with the repeated values or without.
+    let total = match named { .Count => counts, .Sum => sums, other => other }
     if total == .Count && p.take("*") {
         p.expect(")")?
         return p.total(total, [])?
@@ -382,10 +390,148 @@ fn Parser.own_call(mut p: Parser, key: str) -> Expr fails { firecrest.store.Erro
 /// How a function is among the names that a query reads, where the others are tables.
 pub fn function_key(name: str) -> str { "$name()" }
 
+fn tried(move e: Expr) -> Expr { if e.what is .Convert { to } { e.what = .TryConvert { to } }; e }
+
+/// What `CONVERT` changes the type of, for a style: a date written in some way, a text that has one, or
+/// the digits of a binary.
+/// https://learn.microsoft.com/sql/t-sql/functions/cast-and-convert-transact-sql
+fn styled(move of: Expr, style: u64, to: Type) -> Expr fails { firecrest.store.Error } {
+    if style == 1 || style == 2 {
+        let f: firecrest.calls.Function = match to {
+            .Text => .ToHex { prefix: style == 1 }
+            .Binary => .FromHex { prefix: style == 1 }
+            _ => fail bad("CONVERT with the style $style is only between a binary and a text")
+        }
+        return expr(.Call(f), [move of])
+    }
+    if to is .Date | .DateTime {
+        return match style {
+            103 => expr(.Call(.DayFirst), [move of])
+            23 | 112 | 120 | 121 | 126 => of
+            _ => fail bad("CONVERT to a date does not support the style $style")
+        }
+    }
+    if !(to is .Text) { fail bad("CONVERT only supports a style with dates") }
+    let function: firecrest.calls.Function = match style {
+        103 | 108 | 112 => {
+            let pattern = match style { 103 => "dd/MM/yyyy", 108 => "HH:mm:ss", _ => "yyyyMMdd" }
+            return expr(.Call(.Format), [move of, expr(.Value(.Text(move pattern)), [])])
+        }
+        23 => return expr(.Call(.Format), [move of, expr(.Value(.Text("yyyy-MM-dd")), [])])
+        120 => .Iso { t: false, thousandths: false }
+        121 => .Iso { t: false, thousandths: true }
+        126 => .Iso { t: true, thousandths: false }
+        _ => fail bad("CONVERT does not support the style $style")
+    }
+    expr(.Call(function), [move of])
+}
+
 /// A total of a group, or with `OVER` one of some rows.
 fn Parser.total(mut p: Parser, total: Total, move args: Vec<Expr>) -> Expr fails { firecrest.store.Error } {
-    if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "over") { return p.over(.Total(total), move args)? } }
+    if p.at_word("over") {
+        if total is .CountDistinct | .SumDistinct | .Join(_) { fail bad("OVER does not go with DISTINCT or STRING_AGG") }
+        return p.over(.Total(total), move args)?
+    }
     expr(.Total(total), move args)
+}
+
+/// What follows `STRING_AGG(`. The order goes after it, as SQL Server says, or inside, as Postgres.
+fn Parser.join_texts(mut p: Parser) -> Expr fails { firecrest.store.Error } {
+    if p.take("distinct") { fail bad("STRING_AGG with DISTINCT is not supported") }
+    let args: Vec<Expr> = [p.expr()?]
+    p.expect(",")?
+    args.push(p.expr()?)
+    let down: u64 = 0
+    let inside = p.at_word("order")
+    if !inside { p.expect(")")? }
+    if inside || p.take("within") {
+        if !inside { p.expect("group")?; p.expect("(")? }
+        p.expect("order")?
+        p.expect("by")?
+        for o in p.order()? {
+            if o.descending { down |= 1u64 << (args.len() - 2) }
+            args.push(o.by.clone())
+        }
+        if args.len() > 60 { fail bad("STRING_AGG with more than 58 values in its order") }
+        p.expect(")")?
+    }
+    p.total(.Join { down }, move args)?
+}
+
+/// What follows `ORDER BY`.
+fn Parser.order(mut p: Parser) -> Vec<Order> fails { firecrest.store.Error } {
+    let out: Vec<Order> = []
+    while true {
+        let by = p.expr()?
+        let descending = p.take("desc")
+        if !descending { let _ = p.take("asc") }
+        out.push(Order { by: move by, descending })
+        if !p.take(",") { break }
+    }
+    out
+}
+
+/// `FOR XML PATH('')`, which is how texts were joined before `STRING_AGG`. It is the only use of it.
+/// `typed` is whether it goes on with `, TYPE`.
+fn Parser.xml(mut p: Parser) -> bool fails { firecrest.store.Error } {
+    p.expect("path")?
+    p.expect("(")?
+    if p.peek() != .Text("") { fail bad("FOR XML is only supported as FOR XML PATH('')") }
+    p.at += 1
+    p.expect(")")?
+    if !p.take(",") { return false }
+    p.expect("type")?
+    true
+}
+
+/// The query of `(SELECT ', ' + name .. FOR XML PATH(''))` as one that joins the texts.
+fn joined_texts(q: Query) -> Query fails { firecrest.store.Error } {
+    if q.outputs.len() != 1 || !(q.outputs[0].name is "" | "text()") || star(q.outputs[0].item) is .Some(_) { fail bad("FOR XML PATH('') needs one column without a name, because a name would be a tag") }
+    let out = q.clone()
+    let of = q.outputs[0].item.clone()
+    let order = q.order.clone()
+    if q.distinct || q.limit is .Some(_) || q.offset is .Some(_) || !q.group.is_empty() || q.having is .Some(_) || has_total(of) {
+        // The rows come first, in their order, which only a query with a limit keeps.
+        out.outputs[0].name = "text"
+        if q.limit is .None { out.limit = .Some(constant(.Int(std.i64.MAX))) }
+        out = everything_of(Source { table: "", alias: "rows", parts: [Part { q: move out, all: true }] })
+        of = expr(.Name(ColumnRef { table: "rows", name: "text" }), [])
+        order = []
+    }
+    let args: Vec<Expr> = [move of, constant(.Text(""))]
+    let down: u64 = 0
+    for o in order { if o.descending { down |= 1u64 << (args.len() - 2) }; args.push(o.by.clone()) }
+    out.outputs = [Output { item: expr(.Total(.Join { down }), move args), name: "" }]
+    out.order = []
+    out
+}
+
+fn has_total(e: Expr) -> bool {
+    if e.what is .Total(_) | .Window { .. } { return true }
+    for a in e.args { if has_total(a) { return true } }
+    false
+}
+
+/// A subquery between parentheses as a value, when one comes.
+fn Parser.single(mut p: Parser) -> Option<Expr> fails { firecrest.store.Error } {
+    let .Some(q) = p.subquery(true)? else { return .None }
+    let typed = std.mem.replace(mut p.xml, .None)
+    let .Some(t) = typed else { return .Some(expr(.Subquery { how: .Value, of: [q.clone()] }, [])) }
+    let out = expr(.Subquery { how: .Value, of: [joined_texts(q)?] }, [])
+    if !t || p.peek() != .Symbol(".") { return .Some(expr(.Call(.Escape), [move out])) }
+    // `.value('.', 'NVARCHAR(MAX)')` gives back the text as it was.
+    p.at += 1
+    p.expect("value")?
+    p.expect("(")?
+    if p.peek() != .Text(".") { fail p.fail_at("'.'") }
+    p.at += 1
+    p.expect(",")?
+    let .Text(kind) = p.peek() else { fail p.fail_at("a type between quotes") }
+    p.at += 1
+    p.expect(")")?
+    let other = Parser.new(kind, [], false)?
+    let (to, named) = other.named_type(false, true)?
+    .Some(Expr { what: .Convert { to: named }, args: [move out], kind: to })
 }
 
 /// `OVER ([PARTITION BY a, b] [ORDER BY c DESC])`.
@@ -400,13 +546,7 @@ fn Parser.over(mut p: Parser, of: Ranked, move args: Vec<Expr>) -> Expr fails { 
     let down: Vec<bool> = []
     if p.take("order") {
         p.expect("by")?
-        while true {
-            args.push(p.expr()?)
-            let descending = p.take("desc")
-            if !descending { let _ = p.take("asc") }
-            down.push(descending)
-            if !p.take(",") { break }
-        }
+        for o in p.order()? { args.push(o.by.clone()); down.push(o.descending) }
     }
     let rows = p.take("rows")
     if rows || p.take("range") {

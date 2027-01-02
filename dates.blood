@@ -28,6 +28,9 @@ fn digits(s: str, from: u64, to: u64) -> Option<i64> {
     .Some(n)
 }
 
+/// The seconds of the day that is `n` days after 1900-01-01.
+pub fn from_1900(n: i64) -> Option<i64> { if n > -1_000_000 && n < 10_000_000 && is_day(n - 25_567) { .Some((n - 25_567) * DAY) } else { .None } }
+
 /// The days of a date, or `.None` when there is no such date.
 pub fn from_parts(year: i64, month: i64, day: i64) -> Option<i64> {
     if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }

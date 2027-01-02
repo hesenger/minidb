@@ -214,6 +214,8 @@ struct Parser {
     catches: u64
     /// How many sources keep their rows locked.
     locks: u64
+    /// After a subquery that ends in `FOR XML PATH('')`, whether it goes on with `, TYPE`.
+    xml: Option<bool> = .None
     /// The last name as it was written.
     written: str
 }
@@ -569,7 +571,7 @@ fn Parser.output(mut p: Parser) -> Output fails { firecrest.store.Error } {
     let name = if has_alias { p.name()? } else {
         match item.what {
             .Name(c) => c.name.clone()
-            .Total(total) => match total { .Count => "count", .Sum => "sum", .Min => "min", .Max => "max" }
+            .Total(total) => match total { .Count | .CountDistinct => "count", .Sum | .SumDistinct => "sum", .Min => "min", .Max => "max", .Join(_) => "string_agg" }
             _ => ""
         }
     }
@@ -591,7 +593,7 @@ fn Parser.ends_select(p: Parser) -> bool {
 const MAX_INSIDE: u64 = 32
 
 /// What follows `SELECT`, with what `UNION` adds to it.
-fn Parser.query(mut p: Parser) -> Query fails { firecrest.store.Error } {
+fn Parser.query(mut p: Parser, value: bool = false) -> Query fails { firecrest.store.Error } {
     p.inside += 1
     if p.inside > MAX_INSIDE { fail bad("more than $MAX_INSIDE queries one inside another") }
     let q = p.one_select()?
@@ -608,18 +610,18 @@ fn Parser.query(mut p: Parser) -> Query fails { firecrest.store.Error } {
     }
     if p.take("order") {
         p.expect("by")?
-        while true {
-            let by = p.expr()?
-            let descending = p.take("desc")
-            if !descending { let _ = p.take("asc") }
-            q.order.push(Order { by: move by, descending })
-            if !p.take(",") { break }
-        }
+        q.order = p.order()?
     }
     p.page(mut q)?
     p.options()?
     if p.take("union") { fail bad("ORDER BY and LIMIT go after the last UNION") }
     if p.take("for") {
+        if p.take("xml") {
+            if !value { fail bad("FOR XML is only supported in a subquery that is a value") }
+            p.xml = .Some(p.xml()?)
+            p.inside -= 1
+            return q
+        }
         if !p.take("update") { fail bad("FOR is not supported") }
         for word in ["of", "nowait", "skip"] { if p.take(word) { fail bad("FOR UPDATE ${std.text.ascii_upper_str(word)} is not supported") } }
         q.from.lock = .Rows
@@ -658,13 +660,13 @@ fn everything_of(move from: Source) -> Query {
     Query { distinct: false, outputs: [everything()], from: move from, joins: [], conds: .None, group: [], having: .None, order: [], limit: .None }
 }
 
-/// The query between parentheses, when one comes.
-fn Parser.subquery(mut p: Parser) -> Option<Query> fails { firecrest.store.Error } {
+/// The query between parentheses, when one comes. `value` is whether it goes where a value does.
+fn Parser.subquery(mut p: Parser, value: bool = false) -> Option<Query> fails { firecrest.store.Error } {
     if p.peek() != .Symbol("(") { return .None }
     let .Word(s) = p.tokens[p.at + 1] else { return .None }
     if !std.text.eq_ignore_ascii_case(s, "select") { return .None }
     p.at += 2
-    let q = p.query()?
+    let q = p.query(value)?
     p.expect(")")?
     .Some(move q)
 }

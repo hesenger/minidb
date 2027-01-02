@@ -4,7 +4,17 @@ namespace firecrest.calls
 @derive(Copy, Eq)
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
-    CharIndex, Char, Replicate, Translate, Abs
+    CharIndex, Char, Replicate, Translate, Abs, Reverse, Stuff, PatIndex
+    Round, Ceiling, Floor, Power
+    /// A text as it is written in XML.
+    Escape
+    /// The bytes that SQL Server would need: the same for every value, or for each character.
+    DataLength { bytes: u64, each: bool }
+    /// A date as `2026-12-31`, and with its time when it has one, after a space or a `T`. With
+    /// `thousandths` there are three zeros more.
+    Iso { t: bool, thousandths: bool }
+    /// A text with the day first as one with the year first, which is how dates are read.
+    DayFirst
     DateAdd { part: firecrest.dates.Part }
     DateDiff { part: firecrest.dates.Part }
     DatePart { part: firecrest.dates.Part }
@@ -41,6 +51,13 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "replicate" => (.Replicate, 2, 2)
         "translate" => (.Translate, 3, 3)
         "abs" => (.Abs, 1, 1)
+        "reverse" => (.Reverse, 1, 1)
+        "stuff" => (.Stuff, 4, 4)
+        "patindex" => (.PatIndex, 2, 2)
+        "round" => (.Round, 1, 3)
+        "ceiling" | "ceil" => (.Ceiling, 1, 1)
+        "floor" => (.Floor, 1, 1)
+        "power" => (.Power, 2, 2)
         "format" => (.Format, 2, 3)
         "hashbytes" => (.HashBytes { wide: false }, 2, 2)
         "year" => (.DatePart(.Year), 1, 1)
@@ -63,13 +80,14 @@ pub fn named_with_part(name: str, part: firecrest.dates.Part) -> Option<(Functio
 
 /// Whether the argument `i` is a date, with or without time.
 pub fn wants_date(f: Function, i: u64) -> bool {
-    match f { .DateAdd(_) => i == 1, .DateDiff(_) | .DatePart(_) => true, _ => false }
+    match f { .DateAdd(_) => i == 1, .DateDiff(_) | .DatePart(_) | .Iso { .. } => true, _ => false }
 }
 
 /// The type that the argument `i` must have when it is not a date.
 pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
     let number = match f {
-        .Substring | .Left | .Right | .Replicate => i > 0
+        .Substring | .Left | .Right | .Replicate | .Round | .Power => i > 0
+        .Stuff => i == 1 || i == 2
         .CharIndex => i == 2
         .Char | .DateFromParts | .DateAdd(_) => true
         _ => false
@@ -79,7 +97,7 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
 
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
 pub fn gives(f: Function) -> firecrest.sql.Type {
-    match f { .Len | .CharIndex | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
+    match f { .Len | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
 }
 
 fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
@@ -100,6 +118,8 @@ fn count(v: firecrest.row.Value) -> u64 fails { firecrest.store.Error } {
 /// What `f` gives for these arguments, which have the types it wants.
 pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value fails { firecrest.store.Error } {
     if f is .Concat | .ConcatWs { return joined(f, args) }
+    // Without a new text, the old one only goes away.
+    if f is .Stuff { if args[3] is .Null { return run(f, [args[0].clone(), args[1].clone(), args[2].clone(), .Text("")])? } }
     for a in args { if a is .Null { return .Null } }
     let s = text(args[0])
     match f {
@@ -126,6 +146,27 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
             .Decimal { units, scale } => .Decimal { units: if units < 0 { -units } else { units }, scale }
             _ => fail .Sql("${firecrest.row.show(args[0])} is not a number")
         }
+        .Escape => .Text(s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#x0D;"))
+        .Reverse => .Text(firecrest.texts.reversed(s))
+        .Stuff => {
+            let (start, n, length) = (int(args[1]), int(args[2]), firecrest.texts.length(s).to_i64())
+            if start < 1 || start > length || n < 0 { return .Null }
+            let rest = if n > length - start { "" } else { firecrest.texts.slice(s, start + n, length.to_u64()) }
+            .Text("${firecrest.texts.left(s, (start - 1).to_u64())}${text(args[3])}$rest")
+        }
+        .PatIndex => .Int(firecrest.texts.place_like(s, text(args[1]))?.to_i64())
+        .DataLength { bytes, each } => if args[0] is .Binary(b) { .Int(b.len().to_i64()) } else { .Int((if each { firecrest.texts.units(s) * bytes } else { bytes }).to_i64()) }
+        .Round => firecrest.numbers.round(args[0], if args.len() > 1 { int(args[1]) } else { 0 }, if args.len() > 2 { int(args[2]) != 0 } else { false })?
+        .Ceiling => firecrest.numbers.whole_near(args[0], true)?
+        .Floor => firecrest.numbers.whole_near(args[0], false)?
+        .Power => firecrest.numbers.power(args[0], int(args[1]))?
+        .Iso { t: with_t, thousandths } => {
+            if args[0] is .Date(days) { return .Text(firecrest.dates.show_day(days)) }
+            let t = moment(args[0])
+            .Text("${firecrest.dates.show_day(firecrest.dates.day_of(t))}${if with_t { "T" } else { " " }}${firecrest.dates.show_time(t)}${if thousandths { ".000" } else { "" }}")
+        }
+        // One that is not like that stays so that it cannot be read as another day.
+        .DayFirst => .Text(if s.len() >= 10 && s.byte(2) == '/' && s.byte(5) == '/' { "${s[6..10]}-${s[3..5]}-${s[0..2]}${s[10..s.len()]}" } else { "$s, as dd/MM/yyyy," })
         .Format => .Text(formatted(args[0], text(args[1]), if args.len() == 3 { text(args[2]) } else { "en-us" })?)
         .TableKey => .Text(firecrest.sql.key_of_text(s)?)
         .DateAdd(part) => {

@@ -1,0 +1,43 @@
+/// Functions, each with what SQL Server gives unless it says otherwise.
+namespace firecrest.calls_tests
+
+fn wrong(db: firecrest.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    firecrest.subquery_tests.wrong(db, [("SELECT ${c.0} FROM city WHERE id = 1", c.1.clone()) for c in cases])
+}
+
+test "numbers near another, and powers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("ROUND(2.345, 2)", "2.350"), ("ROUND(-2.345, 2)", "-2.350"), ("ROUND(2.344, 2)", "2.340"), ("ROUND(2.349, 2, 1)", "2.340"), ("ROUND(748.58, -1)", "750.00"), ("ROUND(748.58, -3)", "1000.00"), ("ROUND(748.58, -4)", "0.00"), ("ROUND(1250, -2)", "1300"), ("ROUND(1250, -2, 1)", "1200"), ("ROUND(99.9, 0)", "100.0"), ("ROUND(1.5, 9)", "1.5"), ("ROUND(NULL, 1)", "NULL"), ("ROUND(2.5)", "3.0"), ("ROUND('a', 1)", "error: expected a number, found TEXT")
+            ("CEILING(1.01)", "2"), ("CEILING(-1.99)", "-1"), ("FLOOR(1.99)", "1"), ("FLOOR(-1.01)", "-2"), ("FLOOR(7)", "7"), ("CEILING(3.00)", "3"), ("CEIL(0.5)", "1")
+            ("POWER(10, 3)", "1000"), ("POWER(2, 0)", "1"), ("POWER(1.05, 3)", "1.157625"), ("POWER(-0.5, 2)", "0.25"), ("POWER(1, 9000000000)", "1"), ("POWER(10, 30)", "error: the result does not fit INT"), ("POWER(1.0001, 12)", "error: the result has more than 18 digits"), ("POWER(10, -1)", "error: POWER needs an exponent that is not negative"), ("POWER(2, 0.5)", "error: POWER with an exponent that is not an INT is not supported: its result cannot be exact"), ("SQRT(4)", "error: SQRT is not supported: its result cannot be exact"), ("EXP(1)", "error: EXP is not supported: its result cannot be exact"), ("LOG(2)", "error: LOG is not supported: its result cannot be exact")
+        ]) == ""
+    }
+}
+
+test "texts and how long they are" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("STUFF('abcdef', 2, 3, 'XY')", "aXYef"), ("STUFF(', a, b', 1, 2, '')", "a, b"), ("STUFF('abc', 2, 99, '-')", "a-"), ("STUFF('abc', 0, 1, 'x')", "NULL"), ("STUFF('abc', 4, 1, 'x')", "NULL"), ("STUFF('abc', 3, 1, NULL)", "ab"), ("STUFF('abc', 1, 0, 'x')", "xabc"), ("STUFF('abc', 1, -1, 'x')", "NULL"), ("STUFF('ação', 2, 2, 'zz')", "azzo")
+            ("REVERSE('ação')", "oãça"), ("REVERSE('')", ""), ("PATINDEX('%[0-9]%', 'ab12')", "3"), ("PATINDEX('%b_d%', 'abcd')", "2"), ("PATINDEX('b%', 'abc')", "0"), ("PATINDEX('a%', 'abc')", "1"), ("PATINDEX('%c', 'abc')", "3"), ("PATINDEX('%[^0-9]%', '123')", "0")
+            ("DATALENGTH(CAST('ab ' AS VARCHAR(9)))", "3"), ("DATALENGTH(CAST('ab ' AS NVARCHAR(9)))", "6"), ("DATALENGTH(0x0102)", "2"), ("DATALENGTH(id)", "4"), ("DATALENGTH(CAST(1 AS BIGINT))", "8"), ("DATALENGTH(name)", "error: DATALENGTH needs a value whose type says how many bytes it has, as a column VARCHAR(50)"), ("CHECKSUM(1)", "error: CHECKSUM is not supported: what it gives may not be what SQL Server does")
+        ]) == ""
+    }
+}
+
+test "conversions that may fail, and dates as texts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("TRY_CAST('12' AS INT)", "12"), ("TRY_CAST('x' AS INT)", "NULL"), ("TRY_CONVERT(INT, '1.5')", "NULL"), ("TRY_CONVERT(DATE, '2026-02-30')", "NULL"), ("TRY_CAST(name AS INT)", "NULL"), ("TRY_CAST('99999' AS SMALLINT)", "NULL"), ("TRY_CAST(1 / (id - 1) AS INT)", "error: division by zero"), ("ISNULL(TRY_CAST('x' AS INT), 0) + 1", "1")
+            ("CONVERT(VARCHAR(10), CAST('2026-03-04 05:06:07' AS DATETIME), 120)", "2026-03-04"), ("CONVERT(VARCHAR, CAST('2026-03-04 05:06:07' AS DATETIME), 120)", "2026-03-04 05:06:07"), ("CONVERT(VARCHAR(30), CAST('2026-03-04 05:06:07' AS DATETIME), 126)", "2026-03-04T05:06:07"), ("CONVERT(VARCHAR(30), CAST('2026-03-04 05:06:07' AS DATETIME), 121)", "2026-03-04 05:06:07.000"), ("CONVERT(CHAR(10), CAST('2026-03-04 05:06:07' AS DATETIME), 23)", "2026-03-04"), ("CONVERT(VARCHAR(30), CAST('2026-03-04' AS DATE), 126)", "2026-03-04"), ("CONVERT(VARCHAR(30), CAST('2026-03-04' AS DATE), 7)", "error: CONVERT does not support the style 7")
+            ("CONVERT(DATE, '04/03/2026', 103)", "2026-03-04"), ("CONVERT(DATETIME, '04/03/2026 10:20', 103)", "2026-03-04 10:20:00"), ("TRY_CONVERT(DATE, '31/02/2026', 103)", "NULL"), ("TRY_CONVERT(DATE, '03-04-2026', 103)", "NULL"), ("CONVERT(DATE, '20260304', 112)", "2026-03-04")
+            ("DATEADD(MONTH, DATEDIFF(MONTH, 0, CAST('2026-03-19 10:00:00' AS DATETIME)), 0)", "2026-03-01 00:00:00"), ("DATEADD(DAY, 1, 0)", "1900-01-02 00:00:00"), ("DATEDIFF(DAY, 0, CAST('1900-01-31' AS DATE))", "30")
+        ]) == ""
+    }
+}

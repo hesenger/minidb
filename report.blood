@@ -6,31 +6,40 @@ namespace firecrest.report
 pub struct Groups {
     priv keys: u64
     priv totals: Vec<firecrest.sql.Total>
-    /// Which of the columns given to `add` is for each total. `COUNT(*)` has none.
-    priv inputs: Vec<Option<u64>>
+    /// Which of the columns given to `add` are for each total. `COUNT(*)` has none.
+    priv inputs: Vec<Vec<u64>>
     priv groups: Vec<Vec<firecrest.row.Value>>
     priv by_key: Map<Vec<u8>, u64>
     priv key: std.bytes.Bytes
     pub row: firecrest.cells.Row
     priv at: u64
+    /// For each group, the same for each total that needs more than one value to go on.
+    priv more: Vec<Vec<More>>
 }
 
+/// The different values there were, or the texts to join with what goes before each.
+struct More { met: Set<Vec<u8>>, texts: Vec<Piece> }
+
+struct Piece { order: Vec<u8>, at: u64, before: str, text: str }
+
 pub fn new(keys: Vec<firecrest.sql.Expr>, totals: Vec<firecrest.sql.Expr>) -> Groups {
-    let g = Groups { keys: keys.len(), totals: [], inputs: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0 }
+    let g = Groups { keys: keys.len(), totals: [], inputs: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0, more: [] }
     for k in keys { let _ = g.row.compute(k.kind) }
     let next = keys.len()
     for t in totals {
         let _ = g.row.compute(t.kind)
         if t.what is .Total(total) { g.totals.push(total) }
-        if t.args.is_empty() { g.inputs.push(.None) } else { g.inputs.push(.Some(next)); next += 1 }
+        g.inputs.push([next + i for i in 0..t.args.len()])
+        next += t.args.len()
     }
     g
 }
 
 fn Groups.start(mut g: Groups, move keys: Vec<firecrest.row.Value>) {
     let first = move keys
-    for total in g.totals { first.push(if total == .Count { .Int(0) } else { .Null }) }
+    for total in g.totals { first.push(if total is .Count | .CountDistinct { .Int(0) } else { .Null }) }
     g.groups.push(move first)
+    g.more.push([More { met: Set.new(), texts: [] } for total in g.totals if needs_more(total)])
 }
 
 /// Adds a row that has in `columns` what it is grouped by, and then the arguments of the totals.
@@ -45,12 +54,44 @@ pub fn Groups.add(mut g: Groups, row: firecrest.cells.Row, columns: [u64]) fails
     }
     for i in 0..g.totals.len() {
         let at = g.keys + i
-        let next = match g.inputs[i] {
-            .None => plus(g.groups[n][at], .Int(1))?
-            .Some(input) => totalled(g.totals[i], g.groups[n][at], row.value(columns[input])?)?
+        let next = if g.inputs[i].is_empty() { plus(g.groups[n][at], .Int(1))? } else {
+            let v = row.value(columns[g.inputs[i][0]])?
+            if needs_more(g.totals[i]) { if !g.add_more(n, i, v, row, columns)? { continue } }
+            totalled(g.totals[i], g.groups[n][at], v)?
         }
         g.groups[n][at] = move next
     }
+}
+
+fn needs_more(total: firecrest.sql.Total) -> bool { total is .CountDistinct | .SumDistinct | .Join(_) }
+
+/// Keeps a value of a total, and answers whether the total changes with it.
+fn Groups.add_more(mut g: Groups, n: u64, i: u64, v: firecrest.row.Value, row: firecrest.cells.Row, columns: [u64]) -> bool fails { firecrest.store.Error } {
+    if v is .Null { return false }
+    let k: u64 = 0
+    for t in 0..i { if needs_more(g.totals[t]) { k += 1 } }
+    let key = std.bytes.Bytes.new()
+    let .Join { down } = g.totals[i] else {
+        firecrest.row.push_key(mut key, v)
+        return g.more[n][k].met.insert(key.into_vec())
+    }
+    let before = row.value(columns[g.inputs[i][1]])?
+    for o in 2..g.inputs[i].len() { row.push_order(columns[g.inputs[i][o]], (down >> (o - 2)) & 1 == 1, mut key) }
+    let at = g.more[n][k].texts.len()
+    if v is .Text(s) { g.more[n][k].texts.push(Piece { order: key.into_vec(), at, before: if before is .Text(b) { b.clone() } else { "" }, text: s.clone() }) }
+    false
+}
+
+/// The texts of a total in their order, or `NULL` when there were none.
+fn put_together(mut texts: Vec<Piece>) -> firecrest.row.Value {
+    if texts.is_empty() { return .Null }
+    texts.sort_by({ a, b => match std.bytes.cmp(a.order.view_of(), b.order.view_of()) { .Equal => a.at.cmp(b.at), other => other } })
+    let out = ""
+    for i in 0..texts.len() {
+        if i > 0 { out.push(texts[i].before) }
+        out.push(texts[i].text)
+    }
+    .Text(move out)
 }
 
 pub fn Groups.totals_count(g: Groups) -> u64 { g.totals.len() }
@@ -62,6 +103,12 @@ pub fn Groups.set_count(mut g: Groups, count: i64) { g.groups.push(Vec.filled(g.
 pub fn Groups.next(mut g: Groups) -> bool {
     if g.keys == 0 && g.groups.is_empty() { g.start([]) }
     if g.at == g.groups.len() { return false }
+    let k: u64 = 0
+    for i in 0..g.totals.len() {
+        if g.totals[i] is .Join(_) { g.groups[g.at][g.keys + i] = put_together(mut g.more[g.at][k].texts) }
+        if needs_more(g.totals[i]) { k += 1 }
+    }
+    if g.at < g.more.len() { g.more[g.at] = [] }
     for i in 0..g.groups[g.at].len() { g.row.set(i, std.mem.replace(mut g.groups[g.at][i], .Null)) }
     g.at += 1
     true
@@ -70,9 +117,9 @@ pub fn Groups.next(mut g: Groups) -> bool {
 /// `NULL` counts for nothing in every total.
 pub fn totalled(total: firecrest.sql.Total, so_far: firecrest.row.Value, v: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
     if v is .Null { return so_far.clone() }
-    if total is .Count { return plus(so_far, .Int(1))? }
+    if total is .Count | .CountDistinct { return plus(so_far, .Int(1))? }
     if so_far is .Null { return v.clone() }
-    if total is .Sum { return plus(so_far, v)? }
+    if total is .Sum | .SumDistinct { return plus(so_far, v)? }
     let wanted: Ordering = if total is .Min { .Less } else { .Greater }
     if firecrest.row.compare(v, so_far) == .Some(wanted) { v.clone() } else { so_far.clone() }
 }

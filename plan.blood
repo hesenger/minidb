@@ -458,7 +458,7 @@ pub fn Plan.reads(p: Plan) -> Vec<firecrest.sql.Expr> {
 /// What the groups need of each joined row.
 pub fn Plan.inputs(p: Plan) -> Vec<firecrest.sql.Expr> {
     let out = p.keys.clone()
-    for t in p.totals { if !t.args.is_empty() { out.push(t.args[0].clone()) } }
+    for t in p.totals { for a in t.args { out.push(a.clone()) } }
     out
 }
 

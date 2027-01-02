@@ -50,14 +50,14 @@ pub fn column(at: u64, c: firecrest.sql.Column) -> firecrest.sql.Expr { firecres
 pub fn name_of(e: firecrest.sql.Expr) -> firecrest.sql.Alias {
     if e.named != .Plain { return e.named }
     match e.what {
-        .Convert { to } => to
+        .Convert { to } | .TryConvert { to } => to
         // As in SQL Server, a NULL alone is an INT.
         .Value(.Null) => if e.kind is .Int { .Int } else { .Plain }
         .Total(.Min) | .Total(.Max) | .Window { of: .Total(.Min), .. } | .Window { of: .Total(.Max), .. } => name_of(e.args[0])
         .Window { of: .Total(.Sum), .. } => firecrest.sql.calculated(names_of([e.args[0].clone()], e.kind), e.kind)
-        .Window { of: .Total(.Count), .. } | .Total(.Count) => .Int
+        .Window { of: .Total(.Count), .. } | .Total(.Count) | .Total(.CountDistinct) => .Int
         .Window { .. } => .BigInt
-        .Total(.Sum) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) => firecrest.sql.calculated(names_of(e.args, e.kind), e.kind)
+        .Total(.Sum) | .Total(.SumDistinct) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) | .Call(.Round) | .Call(.Ceiling) | .Call(.Floor) | .Call(.Power) => firecrest.sql.calculated(names_of(e.args, e.kind), e.kind)
         .Call(_) => if e.kind is .Int { .Int } else { .Plain }
         .Coalesce | .Isnull => firecrest.sql.together(names_of(e.args, e.kind), e.kind)
         .Case => {
@@ -166,7 +166,7 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
             let kind = a.kind
             make(.Isnull, [move a, converted(move c, kind)], kind)
         }
-        .Convert { .. } => {
+        .Convert { .. } | .TryConvert { .. } => {
             let a = if e.args[0].what is .Param { n, v } {
                 b.seen(n, e.kind)
                 constant(v.clone(), type_of(v))
@@ -294,6 +294,11 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         let wide = name_of(a) is .NVarChar(_) | .NChar(_)
         return make(.Call(.HashBytes { wide }), [move how, move a], .Binary)
     }
+    if f is .Round | .Ceiling | .Floor | .Power { return b.rounded(e, f)? }
+    if f is .DataLength { .. } {
+        let a = b.value(e.args[0])?
+        return make(.Call(length_of(a)?), [move a], .Int)
+    }
     let args: Vec<firecrest.sql.Expr> = []
     if f is .Format {
         // The pattern says what a parameter is.
@@ -324,7 +329,6 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
     make(.Call(f), move args, firecrest.calls.gives(f))
 }
 
-/// A date, with or without time. A text is one with time.
 /// A function that the program made, as a subquery that reads its arguments of the row.
 fn Binder.own(mut b: Binder, name: str, args: Vec<firecrest.sql.Expr>) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let m = b.function(name)?
@@ -360,8 +364,54 @@ pub fn Binder.arguments(mut b: Binder, m: firecrest.sql.Module, args: Vec<firecr
     out
 }
 
+/// The functions that answer a number near another, or a power of it.
+fn Binder.rounded(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let args = [b.value(e.args[0])?]
+    let a = args[0].clone()
+    if !firecrest.numbers.is_number(a.kind) { fail .Sql("expected a number, found ${firecrest.sql.show_type(a.kind)}") }
+    let out: Vec<firecrest.sql.Expr> = [move a]
+    for i in 1..e.args.len() {
+        let n = b.param(e.args[i], .Int)?
+        if !(n.kind is .Int) { fail .Sql(if f is .Power { "POWER with an exponent that is not an INT is not supported: its result cannot be exact" } else { "expected an INT, found ${firecrest.sql.show_type(n.kind)}" }) }
+        out.push(move n)
+    }
+    let kind = out[0].kind
+    if kind is .Decimal { precision, scale } {
+        let most = firecrest.row.MAX_DIGITS
+        kind = match f {
+            .Round => .Decimal { precision: std.num.min(precision + 1, most), scale }
+            .Power => {
+                let .Value(v) = out[1].what else { fail .Sql("POWER of a DECIMAL needs its exponent written in the statement") }
+                let times = if v is .Int(n) { std.num.clamp(n, 0, 1000).to_u64() } else { 0 }
+                if scale * times > most { fail .Sql("the result has more than $most digits") }
+                .Decimal { precision: most, scale: scale * times }
+            }
+            _ => .Decimal { precision: std.num.min(precision - scale + 1, most), scale: 0 }
+        }
+    }
+    make(.Call(f), move out, kind)
+}
+
+/// `DATALENGTH`, which depends on what the type is called.
+fn length_of(a: firecrest.sql.Expr) -> firecrest.calls.Function fails { firecrest.store.Error } {
+    match (a.kind, name_of(a)) {
+        (.Text, .VarChar(_)) | (.Text, .Char(_)) => .DataLength { bytes: 1, each: true }
+        (.Text, .NVarChar(_)) | (.Text, .NChar(_)) => .DataLength { bytes: 2, each: true }
+        (.Int, .Bit) | (.Int, .TinyInt) => .DataLength { bytes: 1, each: false }
+        (.Int, .SmallInt) => .DataLength { bytes: 2, each: false }
+        (.Int, .Int) => .DataLength { bytes: 4, each: false }
+        (.Int, _) | (.DateTime, _) => .DataLength { bytes: 8, each: false }
+        (.Date, _) => .DataLength { bytes: 3, each: false }
+        (.Binary, _) => .DataLength { bytes: 0, each: false }
+        _ => fail .Sql("DATALENGTH needs a value whose type says how many bytes it has, as a column VARCHAR(50)")
+    }
+}
+
+/// A date, with or without time. A text is one with time, and a number that was written is the days
+/// from 1900-01-01, as in `DATEADD(MONTH, DATEDIFF(MONTH, 0, at), 0)`.
 fn Binder.moment(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let a = b.param(e, .DateTime)?
+    if e.what is .Value(_) { if a.what is .Value(.Int(n)) { return constant(.DateTime(firecrest.dates.from_1900(n) ?? fail .Sql("$n is not a day")), .DateTime) } }
     if a.kind is .Date | .DateTime { return a }
     if !(a.kind is .Text) && !is_plain_null(e) { fail .Sql("expected a date, found ${firecrest.sql.show_type(a.kind)}") }
     converted(move a, .DateTime)
@@ -389,23 +439,26 @@ pub fn converted(move e: firecrest.sql.Expr, kind: firecrest.sql.Type) -> firecr
 }
 
 fn Binder.total(mut b: Binder, e: firecrest.sql.Expr, total: firecrest.sql.Total) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    let name = match total { .Count => "COUNT", .Sum => "SUM", .Min => "MIN", .Max => "MAX" }
+    let name = match total { .Count | .CountDistinct => "COUNT", .Sum | .SumDistinct => "SUM", .Min => "MIN", .Max => "MAX", .Join(_) => "STRING_AGG" }
     if !b.place.is_empty() { fail .Sql("$name cannot be in ${b.place}") }
     if e.args.is_empty() { return make(.Total(total), []) }
     b.place = "another total"
-    let of = b.value(e.args[0])?
+    let args: Vec<firecrest.sql.Expr> = []
+    for a in e.args { args.push(b.value(a)?) }
     b.place = ""
-    let kind = total_kind(total, of.kind)?
-    make(.Total(total), [move of], kind)
+    // Only a text has something between two of them.
+    if total is .Join(_) { for i in 0..2 { args[i] = converted(args[i].clone(), .Text) } }
+    let kind = total_kind(total, args[0].kind)?
+    make(.Total(total), move args, kind)
 }
 
 fn total_kind(total: firecrest.sql.Total, of: firecrest.sql.Type) -> firecrest.sql.Type fails { firecrest.store.Error } {
     match (total, of) {
-        (.Count, _) => .Int
-        (.Sum, .Int) => .Int
+        (.Count, _) | (.CountDistinct, _) => .Int
+        (.Sum, .Int) | (.SumDistinct, .Int) => .Int
         // A sum has more digits than each value.
-        (.Sum, .Decimal { scale, .. }) => .Decimal { precision: firecrest.row.MAX_DIGITS, scale }
-        (.Sum, _) => fail .Sql("cannot SUM ${firecrest.sql.show_type(of)}")
+        (.Sum, .Decimal { scale, .. }) | (.SumDistinct, .Decimal { scale, .. }) => .Decimal { precision: firecrest.row.MAX_DIGITS, scale }
+        (.Sum, _) | (.SumDistinct, _) => fail .Sql("cannot SUM ${firecrest.sql.show_type(of)}")
         _ => of
     }
 }
@@ -686,6 +739,10 @@ pub fn value(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> firecrest.row.V
             .Null
         }
         .Convert { to } => firecrest.convert.cast(value(e.args[0], row)?, e.kind, to)?
+        .TryConvert { to } => {
+            let v = value(e.args[0], row)?
+            firecrest.convert.cast(v, e.kind, to) catch { _ => .Null }
+        }
         _ => fail not_ready()
     }
 }

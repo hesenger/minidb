@@ -626,7 +626,7 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let wanted = kept.clone()
     if sorts { for o in p.order { wanted.push(o.0.clone()) } }
     let added = wanted.len()
-    for t in p.wholes { if !t.args.is_empty() { wanted.push(t.args[0].clone()) } }
+    for t in p.wholes { for a in t.args { wanted.push(a.clone()) } }
     let last = firecrest.cells.new([], [])
     last.outer = outer.clone()
     let number: Option<u64> = .None

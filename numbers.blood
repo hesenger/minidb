@@ -93,6 +93,41 @@ fn whole(what: firecrest.sql.What, x: i64, y: i64) -> i64 fails { firecrest.stor
     }
 }
 
+/// With `decimals` of them, or without the last digits of the whole part when it is negative: halves
+/// away from zero, or cut. The type keeps the decimals that it had.
+pub fn round(v: firecrest.row.Value, decimals: i64, cut: bool) -> firecrest.row.Value fails { firecrest.store.Error } {
+    let (units, scale) = parts(v)?
+    if decimals >= scale.to_i64() { return v.clone() }
+    let drop = scale.to_i64() - std.num.max(decimals, -40)
+    if drop > DIGITS.to_i64() { return with_units(v, 0) }
+    let by = firecrest.row.power(drop.to_u64())
+    let kept = if cut { units / by } else { rescale(units, drop.to_u64(), 0)? }
+    with_units(v, std.i64.checked_mul(kept, by) catch { _ => fail too_large() })
+}
+
+fn with_units(v: firecrest.row.Value, units: i64) -> firecrest.row.Value { if v is .Decimal { scale, .. } { .Decimal { units, scale } } else { .Int(units) } }
+
+/// The nearest whole number that is not less, or not more.
+pub fn whole_near(v: firecrest.row.Value, above: bool) -> firecrest.row.Value fails { firecrest.store.Error } {
+    let .Decimal { units, scale } = v else { return v.clone() }
+    let by = firecrest.row.power(scale)
+    let n = units / by
+    if units % by > 0 && above { n += 1 }
+    if units % by < 0 && !above { n -= 1 }
+    .Decimal { units: n, scale: 0 }
+}
+
+/// `v` multiplied by itself, with every decimal, or an error when they are more than 18 digits.
+pub fn power(v: firecrest.row.Value, n: i64) -> firecrest.row.Value fails { firecrest.store.Error } {
+    if n < 0 { fail .Sql("POWER needs an exponent that is not negative") }
+    let (units, scale) = parts(v)?
+    let out: i64 = 1
+    if units != 1 && units != 0 && units != -1 {
+        for _ in 0..n { out = if v is .Int(_) { whole(.Multiply, out, units)? } else { checked(std.i64.checked_mul(out, units) catch { _ => fail too_large() })? } }
+    } else if n > 0 { out = if n % 2 == 0 { units * units } else { units } }
+    if v is .Int(_) { .Int(out) } else { .Decimal { units: out, scale: scale * n.to_u64() } }
+}
+
 fn size_of(n: i64) -> u64 { if n < 0 { (-(n + 1)).to_u64() + 1 } else { n.to_u64() } }
 
 /// `x * y` without its last `drop` decimals, rounded. The product itself can have 128 bits.
