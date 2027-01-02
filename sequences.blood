@@ -25,33 +25,49 @@ pub fn next_number(mut db: firecrest.store.Db, name: str, count: u64) -> i64 nee
     apart(mut db, s, count)?
 }
 
-/// An `INSERT` whose query draws from sequences, with its rows instead: they are read first, and then
-/// each sequence gives as many numbers as there are rows.
+/// An `INSERT` that draws from sequences, in its query or by the default of a column that it does not
+/// name, with its rows instead: they are read first, and then each sequence gives as many numbers as
+/// there are rows.
 pub fn drawn(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Option<firecrest.sql.Stmt> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
-    let .Insert { table, alias, columns, source, answer, .. } = stmt else { return .None }
-    let .Some(q) = source else { return .None }
+    let .Insert { table, alias, columns: given, rows: values, source, answer } = stmt else { return .None }
+    // The columns of the rows that take a number, and the sequence of each.
+    let draws: Vec<(u64, str)> = []
+    let columns: Vec<str> = []
     let rows: Vec<Vec<firecrest.row.Value>> = []
-    if (q.outputs.find_index { o => !o.draws.is_empty() }) is .None { return .None }
     {
         firecrest.store.begin(mut db)
         defer firecrest.store.end(mut db)
-        let t = open_writable(db, table)?
-        rows = rows_from(db, q, [t.columns[i].clone() for i in targets_of(t, columns)?])?
+        let .Some(t) = find_table(db, table)? else { return .None }
+        if source is .Some(q) { for i in 0..q.outputs.len() { if !q.outputs[i].draws.is_empty() { draws.push((i, q.outputs[i].draws.clone())) } } }
+        let inside = draws.len()
+        let targets: Vec<u64> = if values.len() == 1 && values[0].is_empty() { [] } else { targets_of(t, given)? }
+        let extra: Vec<u64> = []
+        for i in 0..t.columns.len() {
+            if t.columns[i].gone || targets.contains(i) { continue }
+            if t.columns[i].preset is .Some(d) { if d.sequence()? is .Some(name) { draws.push((targets.len() + extra.len(), name.clone())); extra.push(i) } }
+        }
+        if draws.is_empty() { return .None }
+        rows = if source is .Some(q) { rows_from(db, q, [t.columns[i].clone() for i in targets])? } else { values.clone() }
+        // The statement itself says what is wrong.
+        for r in rows { if r.len() != targets.len() { return .None } }
+        // The place in the order of the rows, as the query numbers them.
+        for r in 0..rows.len() { for _ in inside..draws.len() { rows[r].push(.Int(r.to_i64() + 1)) } }
+        for i in targets { columns.push(t.columns[i].name.clone()) }
+        for i in extra { columns.push(t.columns[i].name.clone()) }
     }
     let firsts: Map<str, (i64, i64)> = Map.new()
-    for i in 0..q.outputs.len() {
-        let name = q.outputs[i].draws.clone()
-        if name.is_empty() || rows.is_empty() { continue }
+    for d in draws {
+        if rows.is_empty() { break }
         // Two columns of the same sequence have the same number.
-        if (try firsts.get(name)).ok() is .None {
-            let first = next_number(mut db, name, rows.len())?
-            let of = sequences(db, .Some(name.clone()))?
-            firsts.insert(name.clone(), (first, if of.is_empty() { 1 } else { of[0].step }))
+        if (try firsts.get(d.1)).ok() is .None {
+            let first = next_number(mut db, d.1, rows.len())?
+            let of = sequences(db, .Some(d.1.clone()))?
+            firsts.insert(d.1.clone(), (first, if of.is_empty() { 1 } else { of[0].step }))
         }
-        let (first, step) = firsts.get(name) catch { _ => continue }
-        for r in 0..rows.len() { rows[r][i] = .Int(first + (int_of(rows[r][i]) - 1) * step) }
+        let (first, step) = firsts.get(d.1) catch { _ => continue }
+        for r in 0..rows.len() { rows[r][d.0] = .Int(first + (int_of(rows[r][d.0]) - 1) * step) }
     }
-    .Some(.Insert { table: table.clone(), alias: alias.clone(), columns: columns.clone(), rows: move rows, source: .None, answer: answer.clone() })
+    .Some(.Insert { table: table.clone(), alias: alias.clone(), columns: move columns, rows: move rows, source: .None, answer: answer.clone() })
 }
 
 /// A sequence as it is now. `given` is the last number, or nothing when there was none yet.
@@ -122,6 +138,9 @@ fn change_sequence(mut db: firecrest.store.Db, s: firecrest.sql.SequenceOf) -> i
         return 0
     }
     let .Some(now) = held_sequence(mut db, s.name)? else { if s.lenient { return 0 }; fail no_sequence(s.name) }
+    if s.act == .Drop {
+        for t in firecrest.store.all_tables(db) { for c in t.columns { if c.preset is .Some(d) { if d.sequence()? == .Some(s.name.clone()) { fail .Numbered { number: 3729, code: "2BP01", msg: "column ${c.name} of ${t.name} takes its numbers from ${s.name}" } } } } }
+    }
     if s.act == .Drop { let _ = exec(mut db, firecrest.sql.parse("DELETE FROM $SEQUENCES WHERE name = ?", [.Text(s.name.clone())])?, true)?; return 0 }
     let start = if s.restart { s.start ?? now.start } else { now.start }
     let (step, least, most) = (s.step ?? now.step, s.least ?? now.least, s.most ?? now.most)

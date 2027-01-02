@@ -102,6 +102,7 @@ fn fill_rows(mut db: firecrest.store.Db, t: firecrest.indexes.Table, next: firec
     if next.rules.is_empty() && filled.is_empty() && key.is_empty() && empty.is_empty() { return }
     let rules = rules_of(db, next)?
     rules.presets.retain { p => filled.contains(p.0) }
+    rules.drawing.retain { i => filled.contains(i) }
     if rules.counted is .Some(i) { if !filled.contains(i) { rules.counted = .None } }
     let asked = asked_by(db, next, [i for i in 0..next.columns.len()])?
     // What `SCOPE_IDENTITY()` gives is of the rows that a statement adds.

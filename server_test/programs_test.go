@@ -222,3 +222,36 @@ func TestNamesInTheCatalog(t *testing.T) {
 		t.Error(n, err)
 	}
 }
+
+// A column whose default is the next number of a sequence.
+func TestDefaultOfSequence(t *testing.T) {
+	dir := t.TempDir()
+	s := start(t, dir, "--tds", "0")
+	c := s.on(t, "main")
+	if _, err := c.Exec(ctx, "CREATE DATABASE x"); err != nil {
+		t.Fatal(err)
+	}
+	db := s.tdsDB(t, "")
+	tdsDo(t, db, "CREATE SEQUENCE dbo.code_seq START WITH 7")
+	tdsRefused(t, db, 208, "CREATE TABLE doc (id INT, code BIGINT DEFAULT (NEXT VALUE FOR nothing))")
+	tdsDo(t, db, "CREATE TABLE doc (id BIGINT IDENTITY PRIMARY KEY, name VARCHAR(20), code BIGINT NOT NULL CONSTRAINT df_code DEFAULT (NEXT VALUE FOR [dbo].[code_seq]))")
+	tdsIs(t, ask(t, db, "INSERT INTO doc DEFAULT VALUES; INSERT INTO doc (name) OUTPUT inserted.code VALUES ('a'), (CONCAT('b', 1)); SELECT id, name, code FROM doc ORDER BY id"), "8\n9\n--\n1|<nil>|7\n2|a|8\n3|b1|9")
+	tdsIs(t, ask(t, db, "INSERT INTO doc (name) SELECT name FROM doc WHERE name IS NOT NULL ORDER BY name DESC; INSERT INTO doc (code, name) VALUES (1, 'own'); SELECT name, code FROM doc WHERE id > 3 ORDER BY id"), "b1|10\na|11\nown|1")
+	tdsIs(t, ask(t, db, "INSERT INTO doc (name) VALUES (@p1); BEGIN TRAN; INSERT INTO doc (name) VALUES ('gone'); ROLLBACK; INSERT INTO doc (name) VALUES ('last'); SELECT name, code FROM doc WHERE code > 11 ORDER BY code", "given"), "given|12\nlast|14")
+	tdsRefused(t, db, 3729, "DROP SEQUENCE code_seq")
+	tdsRefused(t, db, 207, "INSERT INTO doc (nothing) VALUES (1)")
+	tdsRefused(t, db, 50000, "MERGE doc d USING (SELECT 'm' AS name) s ON d.name = s.name WHEN NOT MATCHED THEN INSERT (name) VALUES (s.name);")
+	tdsDo(t, db, "ALTER TABLE doc ADD other BIGINT NULL DEFAULT (NEXT VALUE FOR code_seq)")
+	tdsRefused(t, db, 50000, "ALTER TABLE doc ADD third BIGINT NOT NULL DEFAULT (NEXT VALUE FOR code_seq)")
+	// Two columns of one row take the same number, also after a restart.
+	s.kill()
+	s = start(t, dir, "--tds", "0")
+	db = s.tdsDB(t, "")
+	tdsIs(t, ask(t, db, "INSERT INTO doc (name) VALUES ('same'); SELECT code, other FROM doc WHERE name = 'same'"), "15|15")
+	pg := s.on(t, "x")
+	var n int
+	if err := pg.QueryRow(ctx, "INSERT INTO doc (name) VALUES ('pg') RETURNING code").Scan(&n); err != nil || n != 16 {
+		t.Error(n, err)
+	}
+	tdsDo(t, db, "DROP TABLE doc; DROP SEQUENCE code_seq")
+}

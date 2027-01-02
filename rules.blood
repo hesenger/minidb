@@ -269,8 +269,28 @@ fn Parser.kept_expression(mut p: Parser) -> str fails { firecrest.store.Error } 
     let start = p.at
     // Not a condition unless it is between parentheses: what follows can be `NOT NULL`.
     // In the catalog it always is, and was understood when it was written.
-    if p.stored { p.at = p.closes(start) + 1 } else { let _ = p.sum()? }
+    if p.stored { p.at = p.closes(start) + 1 } else if p.drawing()? is .None { let _ = p.sum()? }
     p.kept_text(start)?
+}
+
+/// The sequence of `(NEXT VALUE FOR name)`, when that is all that comes.
+fn Parser.drawing(mut p: Parser) -> Option<str> fails { firecrest.store.Error } {
+    let start = p.at
+    let open: u64 = 0
+    while p.take("(") { open += 1 }
+    if !p.pair("next", "value") { p.at = start; return .None }
+    p.expect("for")?
+    let name = p.table()?
+    for _ in 0..open { p.expect(")")? }
+    .Some(move name)
+}
+
+/// The sequence that a default takes its numbers from, if it is that.
+pub fn Preset.sequence(d: Preset) -> Option<str> fails { firecrest.store.Error } {
+    // Almost none is, and this is asked for each statement.
+    if !d.text.contains("FOR ") && !d.text.contains("for ") { return .None }
+    let p = Parser.new(d.text, [], false)?
+    p.drawing()?
 }
 
 /// The condition of the rows that an index has.
