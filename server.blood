@@ -14,8 +14,6 @@ pub const THREADS: u64 = 64
 const MAX_MESSAGE: u64 = 67_108_864
 /// Answered bytes gathered before sending.
 const BATCH: u64 = 65_536
-/// A client that stops reading keeps old pages in memory, so it is dropped after this long.
-const SEND_TIMEOUT_S: i64 = 30
 /// How long a client waits for a node that leads, in milliseconds.
 const PATIENCE: u64 = 5000
 
@@ -52,30 +50,25 @@ struct Client {
     bound: u64 = 0
 }
 
-fn receive(sock: std.os.Fd, mut c: Client) needs { std.sys.Net } fails { Gone } {
-    let n = std.sys.Net.recv_upto(sock, mut c.input, BATCH) catch { std.sys.IoError { .. } => fail Gone {} }
-    if n == 0 { fail Gone {} }
+fn receive(sock: firecrest.socket.Socket, mut c: Client) needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
+    if sock.receive(mut c.input) == 0 { fail Gone {} }
 }
 
-fn flush(sock: std.os.Fd, mut c: Client) needs { std.sys.Net, std.tasks.Tasks } fails { Gone } {
+fn flush(sock: firecrest.socket.Socket, mut c: Client) needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
     if c.output.is_empty() { return }
-    try {
-        with_timeout(std.time.seconds(SEND_TIMEOUT_S)) { std.sys.Net.send(sock, c.output.view_of())? }
-    } catch {
-        std.sys.IoError { .. } | std.tasks.Timeout { .. } => fail Gone {}
-    }
+    sock.send(c.output.view_of()) catch { _ => fail Gone {} }
     c.output.clear()
 }
 
 /// The same with what the statements of the client did, once the disk has all that they saw.
-fn reply(sock: std.os.Fd, mut c: Client, db: firecrest.store.Db) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { Gone } {
+fn reply(sock: firecrest.socket.Socket, mut c: Client, db: firecrest.store.Db) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
     if c.output.is_empty() { return }
     firecrest.store.confirm_shown(db) catch { _ => fail Gone {} }
     flush(sock, mut c)?
 }
 
 /// Waits for `n` bytes and takes them out of the input.
-fn take(sock: std.os.Fd, mut c: Client, n: u64) -> firecrest.wire.Fields needs { std.sys.Net } fails { Gone } {
+fn take(sock: firecrest.socket.Socket, mut c: Client, n: u64) -> firecrest.wire.Fields needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
     while c.input.len() < n { receive(sock, mut c)? }
     let f = firecrest.wire.Fields.of(c.input.view_range(0, n))
     c.input.consume(n)
@@ -83,7 +76,7 @@ fn take(sock: std.os.Fd, mut c: Client, n: u64) -> firecrest.wire.Fields needs {
 }
 
 /// Throws away the next `n` bytes that come.
-fn skip(sock: std.os.Fd, mut c: Client, n: u64) needs { std.sys.Net } fails { Gone } {
+fn skip(sock: firecrest.socket.Socket, mut c: Client, n: u64) needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
     let left = n
     while left > 0 {
         if c.input.is_empty() { receive(sock, mut c)? }
@@ -95,7 +88,7 @@ fn skip(sock: std.os.Fd, mut c: Client, n: u64) needs { std.sys.Net } fails { Go
 
 /// Reads up to the end of the startup message and answers the database asked for, `main` unless
 /// given, or `.None` when the client only came to cancel.
-fn greet(sock: std.os.Fd, mut c: Client, dbs: firecrest.databases.Databases) -> Option<str> needs { std.sys.Net, std.tasks.Tasks } fails { Gone, firecrest.wire.Fault } {
+fn greet(sock: firecrest.socket.Socket, mut c: Client, dbs: firecrest.databases.Databases) -> Option<str> needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone, firecrest.wire.Fault } {
     while true {
         let head = take(sock, mut c, 4)?
         let size = head.int32()?.to_u64()
@@ -193,8 +186,8 @@ pub fn is_status(stmt: firecrest.sql.Stmt) -> bool {
 }
 
 /// Sends the rows, and answers how many there were.
-fn send_rows(sock: std.os.Fd, mut c: Client, db: firecrest.store.Db, move rows: firecrest.Rows, p: Portal, described: bool) -> u64
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, Gone } {
+fn send_rows(sock: firecrest.socket.Socket, mut c: Client, db: firecrest.store.Db, move rows: firecrest.Rows, p: Portal, described: bool) -> u64
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, Gone } {
     defer rows.close()
     let count: u64 = 0
     let named = if described { rows.named.clone() } else { firecrest.wire.as_described(p.columns, rows.kinds, rows.named)? }
@@ -208,8 +201,8 @@ fn send_rows(sock: std.os.Fd, mut c: Client, db: firecrest.store.Db, move rows: 
 }
 
 /// Runs one statement and answers its rows and how it ended. `described` sends the columns first.
-fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, p: Portal, described: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Gone } {
+fn run(sock: firecrest.socket.Socket, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, p: Portal, described: bool)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Gone } {
     if firecrest.sql.is_blank(p.text)? { firecrest.wire.push_empty(mut c.output, 'I'); return }
     db.locks.stop(db.locks.me, false)
     dbs.stops.runs(c.number, true)
@@ -362,8 +355,8 @@ fn describe(mut c: Client, mut f: firecrest.wire.Fields) fails { firecrest.store
 }
 
 /// Answers one message. True when what follows an error must be skipped until `Sync`.
-fn answer(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, kind: u8, mut f: firecrest.wire.Fields)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, firecrest.wire.Fault, Gone } {
+fn answer(sock: firecrest.socket.Socket, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, kind: u8, mut f: firecrest.wire.Fields)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, firecrest.wire.Fault, Gone } {
     match kind {
         'Q' => {
             let p = Portal { text: f.text()?, params: [], columns: [], formats: [] }
@@ -390,8 +383,8 @@ fn answer(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firec
 }
 
 /// Talks to one client until it leaves.
-fn talk(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Gone, firecrest.wire.Fault } {
+fn talk(sock: firecrest.socket.Socket, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { Gone, firecrest.wire.Fault } {
     let skipping = false
     while true {
         let head = take(sock, mut c, 5)?
@@ -450,18 +443,18 @@ pub enum Passed { Done, Here, Refused(str) }
 
 /// Passes a client to the node that leads, when this one does not. Nobody may lead for a moment.
 /// `tds` is for a client of SQL Server.
-pub fn pass(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, tds: bool) -> Passed needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+pub fn pass(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, tds: bool) -> Passed needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     let until = firecrest.databases.clock() + PATIENCE
     while !dbs.are_ready() {
-        let .Some(why) = cluster.pass(sock, tds) else { return .Done }
+        let .Some(why) = sock.with_fd { fd => cluster.pass(fd, tds) } else { return .Done }
         if firecrest.databases.clock() > until { return .Refused(why) }
         std.tasks.sleep(std.time.millis(50)) catch { _ => return .Refused(why) }
     }
     .Here
 }
 
-fn attend(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new(), state: 'I', number: 0, calls: firecrest.tds.new_session() }
     let passed = pass(sock, cluster, dbs, false)
     if passed is .Done { return }
@@ -510,9 +503,10 @@ pub fn secret() -> u64 needs { std.sys.Random } fails { firecrest.store.Error } 
 }
 
 /// Says what is wrong, until the process ends.
-fn look_after(dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn look_after(dbs: firecrest.databases.Databases, door: firecrest.socket.Door) needs { std.sys.Fs, tls.Tls, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while true {
         dbs.look_after()
+        if door.look_again() is .Some(n) { dbs.status.note(n.0, n.1) }
         for line in dbs.status.unsaid() { std.sys.Stdio.eprintln(line) }
         std.tasks.sleep(std.time.millis(500)) catch { _ => return }
     }
@@ -583,7 +577,7 @@ fn close_all(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } { for l in mo
 /// safe: opening a database replays its log. `memory` is for all of it, in bytes.
 /// Clients of SQL Server are served on the port `tds`, if it is given. `environment` is to start again
 /// with.
-pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, firecrest.store.Error } {
+pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, door: firecrest.socket.Door, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, firecrest.store.Error } {
     let why = firecrest.restore.in_the_way(folder)?
     if !why.is_empty() { fail .Sql(why) }
     // Each of these is there until the end, and one that does not fit would never begin.
@@ -607,6 +601,7 @@ pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, environment:
     let args: Vec<str> = [folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "--memory", "${memory / 1_048_576}"]
     let tds_port = if others.is_empty() { 0 } else { std.sys.Net.local_port(others[0]) ?? 0 }
     if tds_port > 0 { args.push("--tds"); args.push("$tds_port") }
+    for a in door.args() { args.push(a.clone()) }
     cluster.starts_again_with(args, environment)
     // On a terminal only errors are shown.
     if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
@@ -615,18 +610,18 @@ pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, environment:
     let groups: u64 = if tds_port > 0 { 4 } else { 2 }
     std.tasks.for_n_unordered(groups, groups) { group =>
         if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, folder, cluster, dbs) } } else if group > 1 {
-            std.tasks.for_n_unordered(firecrest.tds.THREADS / 2, firecrest.tds.THREADS / 2) { _ => receive_clients(others[0], cluster, dbs, others_clients, true) }
+            std.tasks.for_n_unordered(firecrest.tds.THREADS / 2, firecrest.tds.THREADS / 2) { _ => receive_clients(others[0], cluster, dbs, others_clients, true, door) }
         } else {
-            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs) } else if i == 1 { dbs.stops.watch(dbs) } else { receive_clients(listener, cluster, dbs, clients, false) } }
+            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs, door) } else if i == 1 { dbs.stops.watch(dbs, door) } else { receive_clients(listener, cluster, dbs, clients, false, door) } }
         }
     }
     std.sys.Net.close_quiet(move listener)
     close_all(move others)
 }
 
-fn receive_clients(listener: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>, tds: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn receive_clients(listener: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>, tds: bool, door: firecrest.socket.Door) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while true {
-        let sock = std.sys.Net.accept(listener) catch {
+        let fd = std.sys.Net.accept(listener) catch {
             // Out of descriptors, for example: wait for a client to leave.
             e => {
                 std.sys.Stdio.eprintln("accept: ${e.kind}")
@@ -634,7 +629,8 @@ fn receive_clients(listener: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs:
                 continue
             }
         }
-        if tds { firecrest.tds.attend(sock, cluster, dbs, clients) } else { attend(sock, cluster, dbs, clients) }
-        std.sys.Net.close_quiet(move sock)
+        let sock = firecrest.socket.of(move fd)
+        if tds { firecrest.tds.attend(sock, cluster, dbs, clients, door) } else { attend(sock, cluster, dbs, clients) }
+        sock.close()
     }
 }

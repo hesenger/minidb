@@ -24,6 +24,9 @@ import (
 // tdsDB is a pool of a driver of SQL Server, on the database x.
 func (s *server) tdsDB(t *testing.T, more string) *sql.DB {
 	t.Helper()
+	if overTLS != nil {
+		return s.strictDB(t, overTLS.cert, more)
+	}
 	db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.tds+"?database=x&encrypt=disable"+more)
 	if err != nil {
 		t.Fatal(err)
@@ -34,6 +37,9 @@ func (s *server) tdsDB(t *testing.T, more string) *sql.DB {
 
 func freshTDS(t *testing.T, args ...string) (*server, *sql.DB) {
 	t.Helper()
+	if overTLS != nil {
+		args = append(args, overTLS.args("--tls-only")...)
+	}
 	s := start(t, t.TempDir(), append([]string{"--tds", "0"}, args...)...)
 	c := s.on(t, "main")
 	if _, err := c.Exec(ctx, "CREATE DATABASE x"); err != nil {
@@ -294,7 +300,10 @@ func TestTDSParameters(t *testing.T) {
 	one("1", "SELECT id FROM t WHERE name = @p1", mssql.VarChar("a"))
 	one("3", "SELECT id FROM t WHERE name = @p1", mssql.NChar("10"))
 	// A moment with its zone is compared as the moment that it is.
-	one("1", "SELECT id FROM t WHERE at = @p1", time.Date(2026, 2, 1, 7, 0, 0, 0, time.FixedZone("", -3*3600)))
+	// In version 8.0 of TDS this driver takes the server for an old one, and leaves the zone out.
+	if overTLS == nil {
+		one("1", "SELECT id FROM t WHERE at = @p1", time.Date(2026, 2, 1, 7, 0, 0, 0, time.FixedZone("", -3*3600)))
+	}
 	one("1", "SELECT id FROM t WHERE at = @p1", time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC))
 	one("2026-02-01 07:00:00", "SELECT CAST(@p1 AS DATETIME)", time.Date(2026, 2, 1, 7, 0, 0, 0, time.FixedZone("", -3*3600)))
 	one("<nil>", "SELECT @p1 + 1", nil)
@@ -494,7 +503,7 @@ func TestTDSLogin(t *testing.T) {
 	for more, want := range map[string]string{
 		"database=x&encrypt=disable": "", "database=x": "", "database=x&encrypt=false": "", "database=X&encrypt=false&TrustServerCertificate=true": "",
 		"encrypt=disable": "", "database=x&encrypt=disable&packet+size=512": "", "database=x&encrypt=disable&packet+size=32767": "",
-		"database=nowhere&encrypt=disable": "nowhere", "database=x&encrypt=true": "encrypt", "database=x&encrypt=strict": "EOF",
+		"database=nowhere&encrypt=disable": "nowhere", "database=x&encrypt=true": "encrypt", "database=x&encrypt=strict": "handshake failure",
 	} {
 		db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.tds+"?"+more+"&dial+timeout=3")
 		if err != nil {

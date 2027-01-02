@@ -1,4 +1,4 @@
-/// TDS, the protocol of SQL Server, versions 7.3 and 7.4: how values and messages are laid out. The
+/// TDS, the protocol of SQL Server, versions 7.3, 7.4 and 8.0: how values and messages are laid out. The
 /// names of the parts are the ones of [MS-TDS],
 /// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
 ///
@@ -23,6 +23,8 @@ pub const RESET_KEEPING: u8 = 16
 /// Versions, as they come in `LOGIN7`.
 const TDS73B: u32 = 0x730B0003
 const TDS74: u32 = 0x74000004
+/// The one that goes inside TLS.
+const TDS80: u32 = 0x08000000
 
 /// From 0001-01-01 and from 1900-01-01 to 1970-01-01, in days.
 const YEAR_1: i64 = 719_162
@@ -147,12 +149,17 @@ pub fn read_prelogin(mut f: Input) -> Prelogin fails { Fault } {
     out
 }
 
+/// What the client and the server say of encryption. Inside TLS it means nothing.
+pub const ENCRYPT_ON: u8 = 1
+pub const ENCRYPT_NONE: u8 = 2
+pub const ENCRYPT_REQUIRED: u8 = 3
+
 /// Whether the client goes on without encryption, when told that there is none.
 pub fn Prelogin.accepts_clear(p: Prelogin) -> bool { p.encryption == 0 || p.encryption == 2 }
 
-/// The version, no encryption, no instance and no MARS.
-pub fn push_prelogin(mut out: std.bytes.Bytes) {
-    let options: Vec<(u8, Vec<u8>)> = [(0, [16, 0, 0x03, 0xE8, 0, 0]), (1, [2]), (2, [0]), (3, []), (4, [0])]
+/// The version, the encryption, no instance and no MARS.
+pub fn push_prelogin(mut out: std.bytes.Bytes, encryption: u8) {
+    let options: Vec<(u8, Vec<u8>)> = [(0, [16, 0, 0x03, 0xE8, 0, 0]), (1, [encryption]), (2, [0]), (3, []), (4, [0])]
     let at = options.len() * 5 + 1
     for o in options {
         out.push_byte(o.0)
@@ -181,7 +188,7 @@ pub fn read_login(mut f: Input) -> Login fails { Fault } {
     let options = f.u8()?
     let _ = f.u8()?
     let more = f.u8()?
-    if version < TDS73B { fail .Refused { number: OTHER, msg: "a client older than SQL Server 2008 R2 is not supported" } }
+    if version < TDS73B && version != TDS80 { fail .Refused { number: OTHER, msg: "a client older than SQL Server 2008 R2 is not supported" } }
     if options & 0x80 != 0 { fail .Refused { number: 18_452, msg: "login failed: integrated security is not supported; give any user and password" } }
     if more & 1 != 0 { fail unsupported("changing a password, because there are none") }
     if f.field(82)?.0 > 0 { fail unsupported("attaching a file") }
@@ -639,7 +646,7 @@ pub fn push_was_reset(mut out: std.bytes.Bytes) {
 }
 
 /// The answer to a login.
-pub fn push_welcome(mut out: std.bytes.Bytes, database: str, packet: u64, asked: u64) {
+pub fn push_welcome(mut out: std.bytes.Bytes, database: str, packet: u64, asked: u64, secure: bool) {
     push_change(mut out, 1, database, "master")
     push_error(mut out, 5701, 10, "Changed database context to '$database'.")
     let at = begin(mut out, 0xE3)
@@ -651,7 +658,7 @@ pub fn push_welcome(mut out: std.bytes.Bytes, database: str, packet: u64, asked:
     let ack = begin(mut out, 0xAD)
     out.push_byte(1)
     // Big-endian here, and little-endian in the login.
-    out.push_u32_be(TDS74)
+    out.push_u32_be(if secure { TDS80 } else { TDS74 })
     push_short(mut out, "Microsoft SQL Server")
     out.push_bytes([16, 0, 0x03, 0xE8])
     end(mut out, ack)

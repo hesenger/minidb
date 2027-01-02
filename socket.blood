@@ -1,0 +1,409 @@
+/// The connection of a client, in clear or inside TLS. Who talks to the client sends and receives bytes
+/// and does not know which.
+///
+/// The TLS is 1.3, the one of AWS-LC. It begins with the first byte of the connection, as in version 8.0
+/// of TDS (`Encrypt=Strict`), and only for the protocol `tds/8.0`, so that no one can send here what
+/// was meant for a server of something else that has the same certificate.
+namespace firecrest.socket
+
+/// What begins a TLS connection, the record of a handshake. In clear a client begins with `PRELOGIN`.
+const HANDSHAKE: u8 = 22
+const PROTOCOL: str = "tds/8.0"
+/// How much comes or goes at once.
+const PIECE: u64 = 65_536
+/// A client whose first message does not end has this long.
+const MAX_HELLO: u64 = 65_536
+/// After this many bytes both sides change their keys. One may be used for some 24 million records.
+const REKEY: u64 = 268_435_456
+/// How long a goodbye may take, and how long a client may take nothing of what is sent, in milliseconds.
+/// Who stops reading keeps old pages in memory.
+const GOODBYE: u64 = 1000
+const STUCK: u64 = 30_000
+/// What the TLS of a connection takes, with its keys and what waits to be read or sent.
+pub const TLS_BYTES: u64 = 65_536
+const LEFT: str = "the client left in the middle of the handshake"
+const NO_PROTOCOL: str = "the client did not ask for the protocol tds/8.0"
+/// How often the same failed handshake is worth an event, in milliseconds.
+const AGAIN: u64 = 60_000
+
+/// The client left, its socket failed, or what it sent cannot be read.
+@derive(Copy)
+pub struct Gone {}
+
+/// Why a connection that began as TLS goes no further.
+pub struct Refused { pub why: str }
+
+linear struct Secure {
+    /// None in clear.
+    conn: Option<tls.Conn>
+    /// What came and is not a whole record yet, what was in the others, and what has to go before
+    /// anything else that is sent.
+    raw: Vec<u8>
+    plain: Vec<u8>
+    out: Vec<u8>
+    /// Bytes sent with the same key.
+    sent: u64
+    /// The client said that it ends, or sent something that is not of this connection.
+    ended: bool
+    /// When the client has to have said what it is being waited for, or 0.
+    until: u64
+}
+
+/// A handle of the connection. The last one that is closed closes it.
+pub linear struct Socket { priv fd: Shared<std.os.Fd>, priv secure: Shared<Mutex<Secure>> }
+
+pub fn of(move fd: std.os.Fd) -> Socket {
+    Socket { fd: Shared.new(move fd), secure: Shared.new_mutex(Secure { conn: .None, raw: [], plain: [], out: [], sent: 0, ended: false, until: 0 }) }
+}
+
+pub fn Socket.share(s: Socket) -> Socket { Socket { fd: s.fd.share(), secure: s.secure.share() } }
+
+/// Closes a handle that `share` gave.
+pub fn Socket.release(move s: Socket) needs { std.sys.Net, tls.Tls } {
+    let Socket { fd, secure } = move s
+    Shared.release_mutex_with(move secure) { move c =>
+        let Secure { conn, .. } = move c
+        match move conn { .Some(k) => tls.Tls.close(move k), .None => {} }
+    }
+    Shared.release_with(move fd) { move f => std.sys.Net.close_quiet(move f) }
+}
+
+/// Says goodbye and closes the connection.
+pub fn Socket.close(move s: Socket) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    let last = Shared.with_mutex(s.secure) { mut c => c.last_words() }
+    if !last.is_empty() { s.say(last) }
+    s.release()
+}
+
+/// The end of what is sent, which tells the client that nothing was cut.
+fn Secure.last_words(mut c: Secure) -> Vec<u8> needs { tls.Tls } {
+    if c.ended { return [] }
+    let out = std.mem.replace(mut c.out, [])
+    match std.mem.replace(mut c.conn, .None) { .Some(k) => { let _ = tls.Tls.close_notify(move k, mut out) }, .None => {} }
+    out
+}
+
+/// Sends something to who may not want it any more.
+fn Socket.say(s: Socket, bytes: [u8]) needs { std.sys.Net, std.tasks.Tasks } { let _ = s.push(bytes, GOODBYE) }
+
+/// Sends bytes as they are, and answers whether they went in `ms`.
+fn Socket.push(s: Socket, bytes: [u8], ms: u64) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    Shared.with(s.fd) { f =>
+        try { with_timeout(std.time.millis(ms.to_i64())) { std.sys.Net.send(f, bytes)? }; true } catch { _ => false }
+    }
+}
+
+/// Waits for bytes as they come. Answers how many, 0 when there are no more or it is too late.
+fn Socket.pull(s: Socket, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.tasks.Tasks } {
+    let until = Shared.with_mutex(s.secure) { mut c => c.until }
+    if until == 0 { return Shared.with(s.fd) { f => (try std.sys.Net.recv_upto(f, mut into, PIECE)).ok() ?? 0 } }
+    let now = firecrest.databases.clock()
+    if now >= until { return 0 }
+    let came: Vec<u8> = Shared.with(s.fd) { f =>
+        try { with_timeout(std.time.millis((until - now).to_i64())) { let b = std.bytes.Bytes.new(); let _ = std.sys.Net.recv_upto(f, mut b, PIECE)?; b.into_vec() } } catch { _ => [] }
+    }
+    into.push_bytes(came.view_of())
+    came.len()
+}
+
+/// From now on the client has this long, in milliseconds, for all that it sends, or with 0 as long as it
+/// wants.
+pub fn Socket.limit(s: Socket, ms: u64) {
+    let until = if ms == 0 { 0 } else { firecrest.databases.clock() + ms }
+    Shared.with_mutex(s.secure) { mut c => c.until = until }
+}
+
+pub fn Socket.is_late(s: Socket) -> bool {
+    let until = Shared.with_mutex(s.secure) { mut c => c.until }
+    until > 0 && firecrest.databases.clock() >= until
+}
+
+/// For who waits for the events of the connection.
+pub fn Socket.raw_fd(s: Socket) -> i32 { Shared.with(s.fd) { f => f.borrow().raw_fd() } }
+
+/// For who passes the connection on as it comes, before anything was read from it.
+pub fn Socket.with_fd(s: Socket, f: std.os.Fd -> Option<str> from { f }) -> Option<str> { Shared.with(s.fd) { fd => f(fd) } }
+
+/// Adds what came to `into`, and waits for something when there is nothing. Answers how much, 0 when there
+/// is no more.
+pub fn Socket.receive(s: Socket, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    while true {
+        let (is_clear, ended, here): (bool, bool, Vec<u8>) = Shared.with_mutex(s.secure) { mut c => (c.conn is .None && !c.ended, c.ended, std.mem.replace(mut c.plain, [])) }
+        if is_clear { return s.pull(mut into) }
+        if !here.is_empty() { into.push_bytes(here.view_of()); return here.len() }
+        if ended { return 0 }
+        s.gather()
+    }
+    0
+}
+
+/// Takes what came through TLS, and waits for it when there is nothing. Who waits has nothing locked.
+fn Socket.gather(s: Socket) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    let came = std.bytes.Bytes.new()
+    let n = s.pull(mut came)
+    Shared.with_mutex(s.secure) { mut c => if n == 0 { c.ended = true } else { c.take(came.view_of()) } }
+}
+
+/// Reads the whole records that there are.
+fn Secure.take(mut c: Secure, bytes: [u8]) needs { tls.Tls } {
+    let raw = std.mem.replace(mut c.raw, [])
+    let plain = std.mem.replace(mut c.plain, [])
+    let out = std.mem.replace(mut c.out, [])
+    raw.append_copy(bytes.to_vec())
+    if c.conn is .Some(k) {
+        while !c.ended {
+            // A change of keys is a record without anything for who reads, and its answer waits in `out`.
+            let what = tls.Tls.open_record(k, mut raw, mut plain, mut out) catch { _ => { c.ended = true; break } }
+            match what { .NeedMore => break, .PeerClosed => c.ended = true, .Data | .Handled => {} }
+        }
+    }
+    c.raw = move raw
+    c.plain = move plain
+    c.out = move out
+}
+
+/// As `Door.has_said`, for a connection with TLS.
+fn Socket.has_said(s: Socket) -> bool needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    s.gather()
+    Shared.with_mutex(s.secure) { mut c => c.ended || !c.plain.is_empty() }
+}
+
+fn Socket.is_clear(s: Socket) -> bool { Shared.with_mutex(s.secure) { mut c => c.conn is .None } }
+
+pub fn Socket.send(s: Socket, bytes: [u8]) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } fails { Gone } {
+    if s.is_clear() { if s.push(bytes, STUCK) { return } else { fail Gone {} } }
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(at + PIECE, bytes.len)
+        let sealed = Shared.with_mutex(s.secure) { mut c => c.seal(bytes[at..end]) } ?? fail Gone {}
+        if !s.push(sealed, STUCK) { fail Gone {} }
+        at = end
+    }
+}
+
+fn Secure.seal(mut c: Secure, bytes: [u8]) -> Option<Vec<u8>> needs { tls.Tls } {
+    let out = std.mem.replace(mut c.out, [])
+    let .Some(k) = c.conn else { return .None }
+    tls.Tls.seal(k, bytes, mut out) catch { _ => return .None }
+    c.sent += bytes.len
+    if c.sent >= REKEY {
+        c.sent = 0
+        tls.Tls.update_keys(k, .Requested, mut out) catch { _ => return .None }
+    }
+    .Some(move out)
+}
+
+/// How a client begins: what it sent, when it is in clear.
+pub enum Start { Clear { bytes: std.bytes.Bytes }, Secure }
+
+/// Waits for the first bytes, and when they are of TLS for all of its handshake.
+pub fn Socket.start(s: Socket, door: Door) -> Start needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Gone, Refused } {
+    let came = std.bytes.Bytes.new()
+    if s.pull(mut came) == 0 { fail Gone {} }
+    if came.view_of()[0] != HANDSHAKE { return .Clear { bytes: move came } }
+    let .Some(conn) = door.accept() else {
+        // `handshake_failure`, as it goes before there are keys.
+        s.say([21, 3, 3, 0, 2, 2, 40])
+        fail Refused { why: "the server has no certificate; it gets one with --tls-cert and --tls-key" }
+    }
+    let raw = came.into_vec()
+    let out: Vec<u8> = []
+    let heard = raw.len()
+    while true {
+        let what = tls.Tls.step(conn, mut raw, mut out) catch {
+            e => {
+                // With the alert that says why, when there is one.
+                s.say(out)
+                tls.Tls.close(move conn)
+                fail Refused { why: reason(e) }
+            }
+        }
+        if !out.is_empty() {
+            if !s.push(out, STUCK) { tls.Tls.close(move conn); fail Refused { why: LEFT } }
+            out = []
+        }
+        if what is .ServerEstablished { peer } {
+            if peer.alpn != .Some(PROTOCOL) {
+                let _ = tls.Tls.close_notify(move conn, mut out)
+                s.say(out)
+                fail Refused { why: NO_PROTOCOL }
+            }
+            break
+        }
+        let more = std.bytes.Bytes.new()
+        let n = s.pull(mut more)
+        heard += n
+        if n == 0 || heard > MAX_HELLO { tls.Tls.close(move conn); fail Refused { why: if s.is_late() { "the client took too long for the handshake" } else if n == 0 { LEFT } else { "the handshake is too long" } } }
+        raw.append_copy(more.into_vec())
+    }
+    let (kept, left) = (move conn, move raw)
+    Shared.with_mutex(s.secure) { mut c =>
+        match std.mem.replace(mut c.conn, .Some(move kept)) { .Some(k) => tls.Tls.close(move k), .None => {} }
+        // The client may have sent more already.
+        c.take(left.view_of())
+    }
+    .Secure
+}
+
+/// What to say of a handshake that failed. Nothing in it is secret.
+fn reason(e: tls.Error) -> str {
+    match e {
+        .Alert { code, .. } => match code {
+            42 | 43 | 44 | 45 | 46 | 48 => "the client does not accept the certificate (alert $code)"
+            70 => "the client has no version of TLS that serves (alert 70)"
+            _ => "the client ended the handshake with the alert $code"
+        }
+        .Protocol { rule, .. } => match rule {
+            .VersionDowngrade => "the client has no TLS 1.3"
+            .NoApplicationProtocol => NO_PROTOCOL
+            .NoCommonSuite | .NoCommonGroup | .NoCommonSignature => "the client and the server have no cipher, group or signature in common"
+            r => "what the client sent is not a handshake of TLS 1.3 ($r)"
+        }
+        .Truncated { .. } => LEFT
+        .Io { fault } => "the connection failed: ${fault.kind}"
+        _ => "the handshake failed"
+    }
+}
+
+/// The certificate of the server, and who may come in.
+pub linear struct Door { priv keys: Mutex<Keys>, priv inside: Mutex<Vec<Guest>>, priv cert: str, priv key: str, priv only: bool }
+
+/// The connection of the client `n`, while it is here.
+linear struct Guest { n: u64, sock: Socket }
+
+linear struct Keys {
+    server: Option<tls.Server>
+    /// How the files were when they were read.
+    seen: str
+    /// Each reason of a failed handshake, when it was last written down, and how many there were since.
+    told: Vec<(str, u64, u64)>
+}
+
+/// With the files of the certificate, with the ones of who signed it after it, and of its key, both as PEM.
+/// Without them there is no TLS. `only` is to refuse who comes in clear.
+pub fn door(cert: str, key: str, only: bool) -> Door needs { std.sys.Fs, tls.Tls } fails { firecrest.store.Error } {
+    if cert.is_empty() != key.is_empty() { fail .Sql("--tls-cert and --tls-key go together") }
+    if only && cert.is_empty() { fail .Sql("--tls-only needs --tls-cert and --tls-key") }
+    let seen = if cert.is_empty() { "" } else { stamp(cert, key) }
+    let server: Option<tls.Server> = if cert.is_empty() { .None } else { .Some(read(cert, key)?) }
+    Door { keys: Mutex.new(Keys { server: move server, seen: move seen, told: [] }), inside: Mutex.new(Vec.new_linear()), cert: cert.clone(), key: key.clone(), only }
+}
+
+pub fn Door.close(move d: Door) needs { std.sys.Net, tls.Tls } {
+    let Door { keys, inside, .. } = move d
+    Vec.drain_with(Mutex.into_inner(move inside)) { move g => g.end() }
+    let Keys { server, .. } = Mutex.into_inner(move keys)
+    match move server { .Some(s) => tls.Tls.close_server(move s), .None => {} }
+}
+
+/// The arguments that it came from.
+pub fn Door.args(d: Door) -> Vec<str> {
+    let out: Vec<str> = if d.cert.is_empty() { [] } else { ["--tls-cert", d.cert.clone(), "--tls-key", d.key.clone()] }
+    if d.only { out.push("--tls-only") }
+    out
+}
+
+fn Guest.end(move g: Guest) needs { std.sys.Net, tls.Tls } { let Guest { sock, .. } = move g; sock.release() }
+
+/// The client `n` came in through TLS.
+pub fn Door.enter(d: Door, n: u64, sock: Socket) {
+    let g = Guest { n, sock: sock.share() }
+    Mutex.with(d.inside) { mut all => all.push_linear(move g) }
+}
+
+pub fn Door.leave(d: Door, n: u64) needs { std.sys.Net, tls.Tls } {
+    let gone: Option<Guest> = Mutex.with(d.inside) { mut all =>
+        let found: Option<u64> = .None
+        for i in 0..all.len_linear() { if all.view_linear()[i].n == n { found = .Some(i) } }
+        if found is .Some(i) { all.try_remove(i) } else { .None }
+    }
+    match move gone { .Some(g) => g.end(), .None => {} }
+}
+
+/// Something came from the client `n`, while no one receives: whether it is for who talks to it, or the
+/// end. Inside TLS it can be only of the TLS, such as a change of keys.
+pub fn Door.has_said(d: Door, n: u64) -> bool needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    Mutex.with(d.inside) { mut all =>
+        for g in all.view_linear() { if g.n == n { return g.sock.has_said() } }
+        true
+    }
+}
+
+pub fn Door.is_only_tls(d: Door) -> bool { d.only }
+
+/// How the files are now. Following links, because some programs renew a certificate by changing one.
+fn stamp(cert: str, key: str) -> str needs { std.sys.Fs } {
+    let out = ""
+    for path in [cert.clone(), key.clone()] {
+        out.push(try { let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; "${s.modified.ns} ${s.inode} ${s.len} " } catch { _ => "none " })
+    }
+    out
+}
+
+fn read_file(path: str, secret: bool) -> Vec<u8> needs { std.sys.Fs } fails { firecrest.store.Error } {
+    let problem = ""
+    let out: Vec<u8> = []
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let s = std.sys.Fs.stat_fd(file)?
+        if secret && s.mode & 0o077 != 0 { problem = "others can read the key $path, or change it; chmod 600 leaves it only to its owner" } else if s.len > 1_048_576 { problem = "$path is not a PEM file" } else { out = std.sys.Fs.read_exact_at(file, 0, s.len)? }
+    } catch { e => problem = "cannot read $path: ${e.kind}" }
+    if !problem.is_empty() { fail .Sql(problem) }
+    out
+}
+
+fn read(cert: str, key: str) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { firecrest.store.Error } {
+    let chain = read_file(cert, false)?
+    let secret = read_file(key, true)?
+    // Apart, to say which of the files is wrong.
+    let _ = tls.cfg_chain_pem(chain) catch { _ => fail firecrest.store.Error.Sql("$cert has no certificate as PEM") }
+    let identity = tls.ServerIdentity.from_pem(chain, secret, []) catch {
+        tls.ServerConfigError.KeyMismatch => fail firecrest.store.Error.Sql("the key $key is not the one of the certificate $cert")
+        tls.ServerConfigError.EncryptedKey => fail firecrest.store.Error.Sql("the key $key has a password, which is not supported")
+        tls.ServerConfigError.UnsupportedKey => fail firecrest.store.Error.Sql("the key $key is of a kind that is not supported; RSA and EC P-256 are")
+        tls.ServerConfigError.BadPem => fail firecrest.store.Error.Sql("$key has no private key as PEM")
+        _ => fail firecrest.store.Error.Sql("the certificates of $cert do not serve: each one has to be signed by the next one")
+    }
+    tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: [PROTOCOL] }) catch {
+        _ => fail firecrest.store.Error.Sql("the certificate $cert and the key $key do not serve for TLS")
+    }
+}
+
+/// The TLS of one more connection, or none without a certificate. One that was renewed is read again
+/// here, and the connections of before go on with the other.
+fn Door.accept(d: Door) -> Option<tls.Conn> needs { std.sys.Random, tls.Tls } {
+    if d.cert.is_empty() { return .None }
+    let seed = std.sys.Random.bytes(32) catch { _ => return .None }
+    Mutex.with(d.keys) { mut k =>
+        if k.server is .Some(s) { (try tls.Tls.accept(s, tls.array32(seed))).ok() } else { .None }
+    }
+}
+
+/// Reads the files again when they changed, and answers what to write down, if anything. With a problem
+/// the certificate of before stays.
+pub fn Door.look_again(d: Door) -> Option<(str, str)> needs { std.sys.Fs, tls.Tls } {
+    if d.cert.is_empty() { return .None }
+    let now = stamp(d.cert, d.key)
+    let is_same = Mutex.with(d.keys) { mut k => k.seen == now }
+    if is_same { return .None }
+    let problem = ""
+    let fresh: Option<tls.Server> = try { .Some(read(d.cert, d.key)?) } catch { firecrest.store.Error.Sql(msg) => { problem = move msg; .None }, _ => .None }
+    let is_new = fresh is .Some(_)
+    let given = move fresh
+    let old = Mutex.with(d.keys) { mut k => k.seen = now.clone(); if is_new { std.mem.replace(mut k.server, move given) } else { move given } }
+    match move old { .Some(s) => tls.Tls.close_server(move s), .None => {} }
+    .Some(if is_new { ("TLS certificate renewed", "${d.cert} is used from now on") } else { ("TLS certificate not renewed", "$problem; the one of before is still used") })
+}
+
+/// What to write down of a failed handshake. Who tries all the time does not fill the disk.
+pub fn Door.told(d: Door, why: str) -> Option<str> {
+    let now = firecrest.databases.clock()
+    Mutex.with(d.keys) { mut k =>
+        let i = k.told.find_index { t => t.0 == why } ?? { k.told.push((why.clone(), 0, 0)); k.told.len() - 1 }
+        if k.told[i].1 != 0 && now < k.told[i].1 + AGAIN { k.told[i].2 += 1; return .None }
+        let more = k.told[i].2
+        k.told[i] = (why.clone(), now, 0)
+        .Some(if more > 0 { "$why; and $more more times since the last note of this" } else { why.clone() })
+    }
+}

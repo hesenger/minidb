@@ -76,8 +76,8 @@ fn read_program(mut s: Session, db: firecrest.store.Db, text: str, move given: V
 
 /// Runs the statements of a program and answers what it returns. Each ends with `token`, and the last
 /// one says that nothing follows unless it is inside a call.
-fn run_program(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, token: u8) -> i64
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Raised, Fault, Left } {
+fn run_program(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, token: u8) -> i64
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { Raised, Fault, Left } {
     let inside = token != 0xFD
     let (trying, caught) = (s.trying, s.caught.len())
     s.depth += 1
@@ -181,8 +181,8 @@ fn values_of(mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, q: 
 }
 
 /// Runs the step `at`, and answers where the program goes.
-fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, at: u64, states: Vec<(u64, str)>, token: u8, more: u64) -> Next
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+fn run_at(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, at: u64, states: Vec<(u64, str)>, token: u8, more: u64) -> Next
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     if s.depth > MAX_DEPTH { fail Fault.Refused { number: TOO_DEEP, msg: "more than $MAX_DEPTH calls one inside another" } }
     match g.code[at].act { .Jump(to) => return .At(to), .Try(_) => return .At(at + 1), _ => {} }
     firecrest.store.go_on(db)?
@@ -391,8 +391,8 @@ fn Session.copy_of(mut s: Session, mut db: firecrest.store.Db, name: str) -> Vec
 }
 
 /// `EXEC`.
-fn run_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, call: firecrest.sql.Run, more: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+fn run_exec(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, call: firecrest.sql.Run, more: u64)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let values = if call.args.is_empty() { [] } else { values_of(mut db, dbs, call.values)? }
     if call.is_text {
         let text = match values[0] { .Text(t) => t.clone(), .Null => "", v => firecrest.row.show(v) }
@@ -432,8 +432,8 @@ fn pause_of(v: firecrest.row.Value) -> i64 fails { Fault } {
 }
 
 /// The rows that it answers, one result after the other.
-fn rows_of_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, call: firecrest.sql.Run, more: u64) -> Vec<Vec<firecrest.row.Value>>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+fn rows_of_exec(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, call: firecrest.sql.Run, more: u64) -> Vec<Vec<firecrest.row.Value>>
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     if s.kept is .Some(_) { fail Fault.Refused { number: 8164, msg: "an INSERT .. EXEC cannot be inside another" } }
     s.kept = .Some([])
     let size = s.size
@@ -443,8 +443,8 @@ fn rows_of_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs
 }
 
 /// Runs a procedure, and answers what it returns and what it leaves in each parameter that was sent.
-fn execute(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, name: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+fn execute(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, name: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     match if name.starts_with("sys.") { name[4..name.len()].clone() } else { name.clone() } {
         "sp_executesql" => {
             if sent.is_empty() { fail Fault.Refused { number: MISSING_PARAMETER, msg: "sp_executesql takes a text" } }
@@ -510,8 +510,8 @@ fn Session.forget_modules(mut s: Session) { for name in s.modules.keys() { s.for
 fn Session.forget_module(mut s: Session, name: str) { if s.modules.remove(name) is .Some(r) { s.read -= r.size } }
 
 /// Runs a procedure of the database.
-fn run_module(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, name: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+fn run_module(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, name: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     if dbs.is_shared() { dbs.wait_to_answer()? }
     let stamp = firecrest.module_stamp(db, name)? ?? fail Fault.Refused { number: NO_PROCEDURE, msg: "there is no procedure $name" }
     // While it runs it is not there for the calls inside, which read it again.
@@ -582,8 +582,8 @@ fn type_of(mut db: firecrest.store.Db, name: str) -> firecrest.sql.Design needs 
 }
 
 /// Runs a text with parameters, and answers what it leaves in each of the ones that were sent.
-fn run_with(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, text: str, declarations: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+fn run_with(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, text: str, declarations: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let (given, places) = bind(declarations, sent.view_of())?
     let declared = firecrest.sql.declared(declarations)?
     for i in 0..sent.len() { if sent[i].rows is .Some(rows) { s.tables.push(("@${declared[places[i] - 1].name}", declared[places[i] - 1].table.clone(), rows.clone())) } }

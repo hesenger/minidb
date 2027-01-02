@@ -40,7 +40,7 @@ const LIST: u64 = 24
 
 /// What a connection keeps from one statement to the next.
 @derive(Copy, Eq)
-pub enum Kept { Transaction, Cursors, Rows, Statements, Message, Texts, Values, Bound }
+pub enum Kept { Transaction, Cursors, Rows, Statements, Message, Texts, Values, Bound, Tls }
 
 struct Total {
     /// For the pages, for the statements, for one connection, and for the temporary files.
@@ -121,7 +121,7 @@ pub linear struct Account {
 /// `path` is where its temporary files begin.
 pub fn Memory.account(m: Memory, path: str) -> Account {
     let parts: Vec<std.sync.Atomic<u64>> = []
-    for _ in 0..8u64 { parts.push(std.sync.Atomic.new(0u64)) }
+    for _ in 0..9u64 { parts.push(std.sync.Atomic.new(0u64)) }
     Account { total: m.total.share(), own: Shared.new(Own { work: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), parts: move parts, held: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), part: std.sync.Atomic.new(Shared.with(m.total) { t => t.part }), alone: std.sync.Atomic.new(false), too_much: std.sync.Atomic.new(false), files: std.sync.Atomic.new(0u64) }), files: no_files(), path: path.clone() }
 }
 
@@ -317,7 +317,7 @@ pub fn Account.try_keep(a: Account, what: Kept, now: u64) -> bool { a.keep_up_to
 pub fn Account.keep_anyway(a: Account, what: Kept, now: u64) { let _ = a.keep_up_to(what, now, .Always) }
 
 fn Account.keep_up_to(a: Account, what: Kept, now: u64, most: Most) -> bool {
-    let i = match what { .Transaction => 0u64, .Cursors => 1, .Rows => 2, .Statements => 3, .Message => 4, .Texts => 5, .Values => 6, .Bound => 7 }
+    let i = match what { .Transaction => 0u64, .Cursors => 1, .Rows => 2, .Statements => 3, .Message => 4, .Texts => 5, .Values => 6, .Bound => 7, .Tls => 8 }
     Shared.with(a.own) { o =>
         let was = o.parts[i].load(.Relaxed)
         if now == was { return true }

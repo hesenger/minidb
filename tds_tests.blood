@@ -13,7 +13,7 @@ const HEADERS: str = "16000000120000000200000000000000000001000000"
 /// Good messages, without the header of their packets.
 fn messages() -> Vec<std.bytes.Bytes> {
     let hello = std.bytes.Bytes.new()
-    push_prelogin(mut hello)
+    push_prelogin(mut hello, ENCRYPT_NONE)
     let login = std.bytes.Bytes.with_capacity(96)
     for _ in 0..94u64 { login.push_byte(0) }
     login.put_u32_le(4, TDS74)

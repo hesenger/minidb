@@ -24,8 +24,8 @@ fn code_of(number: u32) -> str {
 
 /// Runs a procedure, inside the transaction of the client when it has one, and answers the values of
 /// its `OUTPUT` parameters.
-pub fn call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, name: str, args: Vec<firecrest.row.Value>, inside: bool) -> Vec<firecrest.row.Value>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
+pub fn call(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, name: str, args: Vec<firecrest.row.Value>, inside: bool) -> Vec<firecrest.row.Value>
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
     s.quiet = true
     s.open = if inside { 1 } else { 0 }
     s.failed = false

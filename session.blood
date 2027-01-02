@@ -11,10 +11,12 @@ pub const MAX_CLIENTS: u64 = 100
 pub const THREADS: u64 = 104
 const MAX_MESSAGE: u64 = 67_108_864
 const MAX_LOGIN: u64 = 131_071
-/// Answered bytes gathered before sending, and how many come at once.
+/// How long a client has until the end of its login, also for the TLS, in milliseconds.
+const MAX_GREETING: u64 = 10_000
+/// As SQL Server, so that a packet fits in a record of TLS.
+const MAX_SECURE_PACKET: u64 = 16_383
+/// Answered bytes gathered before sending.
 const GATHER: u64 = 65_536
-/// As `firecrest.server`: who stops reading keeps old pages in memory, so it is dropped after this long.
-const SEND_TIMEOUT_S: i64 = 30
 /// What the statements that a connection prepared can take.
 const MAX_PREPARED: u64 = 1000
 
@@ -128,16 +130,15 @@ struct Told {
 }
 
 /// Waits for `n` bytes of input.
-fn wait_for(sock: std.os.Fd, mut s: Session, n: u64) needs { std.sys.Net } fails { Left } {
+fn wait_for(sock: firecrest.socket.Socket, mut s: Session, n: u64) needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Left } {
     while s.input.len() < n {
-        let got = std.sys.Net.recv_upto(sock, mut s.input, GATHER) catch { std.sys.IoError { .. } => fail Left {} }
-        if got == 0 { fail Left {} }
+        if sock.receive(mut s.input) == 0 { fail Left {} }
     }
 }
 
 /// Reads the packets of one message. A cancel can come in place of the rest of it. `room` answers whether
 /// there is memory for one of this size.
-fn read_message(sock: std.os.Fd, mut s: Session, most: u64, room: |u64| -> bool) -> Message needs { std.sys.Net } fails { Left, Fault } {
+fn read_message(sock: firecrest.socket.Socket, mut s: Session, most: u64, room: |u64| -> bool) -> Message needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Left, Fault } {
     let m = Message { kind: 0, status: 0, body: std.bytes.Bytes.new() }
     let first = true
     let length: u64 = 0
@@ -163,7 +164,7 @@ fn read_message(sock: std.os.Fd, mut s: Session, most: u64, room: |u64| -> bool)
 
 /// Sends what there is to answer in packets. Unless it is the `last` of a message, what does not fill
 /// one waits.
-fn send(sock: std.os.Fd, mut s: Session, last: bool) needs { std.sys.Net, std.tasks.Tasks } fails { Left } {
+fn send(sock: firecrest.socket.Socket, mut s: Session, last: bool) needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Left } {
     let room = s.packet - HEADER
     let out = std.bytes.Bytes.with_capacity(s.output.len() + (s.output.len() / room + 1) * HEADER)
     let at: u64 = 0
@@ -182,31 +183,46 @@ fn send(sock: std.os.Fd, mut s: Session, last: bool) needs { std.sys.Net, std.ta
     s.output.consume(at)
     if last { s.count = 0 }
     if out.is_empty() { return }
-    try {
-        with_timeout(std.time.seconds(SEND_TIMEOUT_S)) { std.sys.Net.send(sock, out.view_of())? }
-    } catch {
-        std.sys.IoError { .. } | std.tasks.Timeout { .. } => fail Left {}
-    }
+    sock.send(out.view_of()) catch { _ => fail Left {} }
 }
 
 /// Sends what the statements of the client did, once the disk has all that they saw.
-fn reply(sock: std.os.Fd, mut s: Session, db: firecrest.store.Db, last: bool) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { Left } {
+fn reply(sock: firecrest.socket.Socket, mut s: Session, db: firecrest.store.Db, last: bool) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Left } {
     firecrest.store.confirm_shown(db) catch { _ => fail Left {} }
     send(sock, mut s, last)?
 }
 
-/// Until the login of the client, which says the database.
-fn greet(sock: std.os.Fd, mut s: Session) -> Login needs { std.sys.Net, std.tasks.Tasks } fails { Left, Fault } {
+/// Until the login of the client, which says the database, and whether it came inside TLS.
+fn greet(sock: firecrest.socket.Socket, mut s: Session, door: firecrest.socket.Door) -> (Login, bool)
+    needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, tls.Tls } fails { Left, Fault, firecrest.socket.Refused } {
+    // Each client has a thread, so one that says nothing cannot keep it.
+    sock.limit(MAX_GREETING)
+    let begin = try { sock.start(door)? } catch { firecrest.socket.Gone {} => fail Left {}, firecrest.socket.Refused { why } => fail firecrest.socket.Refused { why: move why } }
+    let secure = match move begin {
+        .Clear { bytes } => { s.input = move bytes; false }
+        .Secure => true
+    }
     let hello = read_message(sock, mut s, MAX_LOGIN) { _ => true }?
     if hello.kind != PRELOGIN { fail .Broken("not a client of SQL Server") }
     let wanted = read_prelogin(mut Input.of(move hello.body))?
-    push_prelogin(mut s.output)
+    // Who would go on in clear has to stop before its login, which has a password.
+    let goes_clear = !secure && wanted.accepts_clear()
+    let refused = goes_clear && door.is_only_tls()
+    push_prelogin(mut s.output, if secure { ENCRYPT_ON } else if refused { ENCRYPT_REQUIRED } else { ENCRYPT_NONE })
     send(sock, mut s, true)?
+    if refused {
+        // It tries the TLS of before, inside of TDS, and hears there that it is not enough.
+        try { let _ = read_message(sock, mut s, MAX_LOGIN) { _ => true }? } catch { _ => {} }
+        sock.send([PRELOGIN, LAST, 0, 15, 0, 0, 0, 0, 21, 3, 3, 0, 2, 2, 71]) catch { _ => {} }
+        fail firecrest.socket.Refused { why: "the client came without TLS, and the server has --tls-only; it needs Encrypt=Strict" }
+    }
     // It knows by now that there is no encryption, and says so itself.
-    if !wanted.accepts_clear() { fail Left {} }
+    if !secure && !goes_clear { fail firecrest.socket.Refused { why: "the client asked for TLS inside of TDS, as Encrypt=True, which is not supported; it needs Encrypt=Strict" } }
     let m = read_message(sock, mut s, MAX_LOGIN) { _ => true }?
     if m.kind != LOGIN7 { fail .Broken("a login should come here") }
-    read_login(mut Input.of(move m.body))?
+    let login = read_login(mut Input.of(move m.body))?
+    sock.limit(0)
+    (move login, secure)
 }
 
 fn told_of_refused(code: str, msg: str) -> Told {
@@ -294,8 +310,8 @@ fn undone() -> Fault { .Refused { number: UNDONE, msg: "after the error before t
 fn outside() -> Fault { .Refused { number: OTHER, msg: "tables, views, indexes, procedures and databases are created and dropped outside a transaction, and sequences are changed and dropped there" } }
 
 /// Runs a statement that is not about the program itself. Answers the values that it gives to variables.
-fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64) -> Vec<(u64, firecrest.row.Value)>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
+fn run_step(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64) -> Vec<(u64, firecrest.row.Value)>
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
     let stmt = match step {
         .Run { stmt } => stmt.clone()
         other => {
@@ -353,8 +369,8 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
 }
 
 /// Sends the rows with their columns, and answers how many there were.
-fn send_rows(sock: std.os.Fd, mut s: Session, db: firecrest.store.Db, move rows: firecrest.Rows) -> u64
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, Fault, Left } {
+fn send_rows(sock: firecrest.socket.Socket, mut s: Session, db: firecrest.store.Db, move rows: firecrest.Rows) -> u64
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, Fault, Left } {
     defer rows.close()
     if s.kept is .Some(_) {
         let all = std.mem.replace(mut s.kept, .None) ?? []
@@ -441,8 +457,8 @@ fn Session.unprepare(mut s: Session, db: firecrest.store.Db, handle: u64) {
 }
 
 /// Runs one call, and answers what it returns, and what goes back in each parameter.
-fn run_call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, c: Call) -> (i64, Vec<Option<Out>>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+fn run_call(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, c: Call) -> (i64, Vec<Option<Out>>)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let name = std.text.ascii_lower_str(c.name)
     let what = if c.number > 0 { c.number } else {
         match if name.starts_with("sys.") { name[4..name.len()].clone() } else { name.clone() } { "sp_prepare" => 11u64, "sp_execute" => 12, "sp_prepexec" => 13, "sp_unprepare" => 15, _ => 0 }
@@ -490,8 +506,8 @@ fn after(n: u64, outs: Vec<Option<Out>>) -> Vec<Option<Out>> {
 }
 
 /// What a batch or a request for transactions says. Answers the calls of an RPC, which are run apart.
-fn read(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, kind: u8, mut f: Input, ended: bool) -> Vec<Call>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+fn read(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, kind: u8, mut f: Input, ended: bool) -> Vec<Call>
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let transaction = f.headers()?
     // One that ended by an error, which the client did not see yet: what comes is not for the next one.
     if !ended && transaction != 0 && (s.open == 0 || transaction != s.transaction) { fail Fault.Refused { number: TRANSACTION_ENDED, msg: "the transaction of this request has ended" } }
@@ -534,8 +550,8 @@ fn told_of_fault(f: Fault) -> Told fails { Fault } {
 }
 
 /// Answers one request.
-fn answer(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, move m: Message)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Fault, Left } {
+fn answer(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, move m: Message)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { Fault, Left } {
     let ended = false
     if m.status & (RESET | RESET_KEEPING) != 0 {
         s.reset(mut db, m.status & RESET == 0)
@@ -607,8 +623,8 @@ fn answer(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
 }
 
 /// Talks to one client until it leaves.
-fn talk(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Left, Fault } {
+fn talk(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { Left, Fault } {
     while true {
         let m = read_message(sock, mut s, MAX_MESSAGE) { n => (try db.memory.keep(.Message, n * READ)).ok() is .Some(_) }?
         if m.status & IGNORE != 0 { push_done(mut s.output, 0xFD, s.status(ERROR), 0, 0) } else {
@@ -636,13 +652,13 @@ pub fn new_session() -> Session {
 }
 
 /// Attends a client of SQL Server, from its first byte.
-pub fn attend(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>, door: firecrest.socket.Door)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let passed = firecrest.server.pass(sock, cluster, dbs, true)
     if passed is .Done { return }
     let s = new_session()
     let last: Option<Told> = try {
-        let login = greet(sock, mut s)?
+        let (login, secure) = greet(sock, mut s, door)?
         let n = clients.fetch_add(1, .AcqRel)
         defer { let _ = clients.fetch_sub(1, .AcqRel) }
         if n >= MAX_CLIENTS { fail Fault.Refused { number: 17_809, msg: "too many clients; the limit is $MAX_CLIENTS" } }
@@ -652,17 +668,20 @@ pub fn attend(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecres
         defer dbs.leave(place)
         let db = dbs.handle(place)?
         defer firecrest.store.close(move db)
-        s.number = dbs.stops.enter(place, db.locks.me, 0, sock.borrow().raw_fd())
+        s.number = dbs.stops.enter(place, db.locks.me, 0, sock.raw_fd())
         defer dbs.stops.leave(s.number)
+        if secure { db.memory.keep(.Tls, firecrest.socket.TLS_BYTES)?; door.enter(s.number, sock) }
+        defer door.leave(s.number)
         s.reset(mut db, false)
-        let packet = if login.packet == 0 { 4096u64 } else { std.num.clamp(login.packet, 512, 32_767) }
-        push_welcome(mut s.output, s.database, packet, login.packet)
+        let packet = if login.packet == 0 { 4096u64 } else { std.num.clamp(login.packet, 512, if secure { MAX_SECURE_PACKET } else { 32_767 }) }
+        push_welcome(mut s.output, s.database, packet, login.packet, secure && login.version == TDS80)
         send(sock, mut s, true)?
         s.packet = packet
         talk(sock, mut s, mut db, dbs, place)?
         .None
     } catch {
         Left {} => .None
+        firecrest.socket.Refused { why } => { if door.told(why) is .Some(text) { dbs.status.note("connection refused", text) }; .None }
         // It may not even speak this protocol, so there is nothing to tell it.
         Fault.Broken(_) => .None
         Fault.Refused { number, msg } => .Some(Told { number, severity: 16, msg: move msg })
