@@ -132,11 +132,13 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
             .Value(.Int(n)) => if n >= 1 && n.to_u64() <= outputs.len() { .Some(n.to_u64() - 1) } else { fail .Sql("ORDER BY $n, but ${outputs.len()} columns are answered") }
             _ => .None
         }
-        let by = if named is .Some(i) { outputs[i].clone() } else { b.value(o.by)? }
+        let (by, sorts) = if named is .Some(i) { (outputs[i].clone(), firecrest.expr.sorts_by(outputs[i])) } else { b.sorted(o.by)? }
         // One that is the same for all the rows sorts nothing: `ORDER BY (SELECT NULL)`.
         if named is .None && firecrest.expr.is_constant(by) { continue }
         if q.distinct && !outputs.contains(by) { fail .Sql("with DISTINCT, what ORDER BY sorts by must be answered") }
-        order.push((move by, o.descending))
+        // A text that has to be one value sorts nothing either, and then an index can have the order.
+        if sorts.len() > 1 && (conds.find_index { c => c.what is .Compare(.Eq) && c.args[0] == by && firecrest.expr.is_constant(c.args[1]) }) is .Some(_) { continue }
+        for s in sorts { order.push((s.clone(), o.descending)) }
     }
     b.place = "LIMIT, TOP or OFFSET"
     let limit: Option<firecrest.sql.Expr> = .None

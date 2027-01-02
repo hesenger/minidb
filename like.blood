@@ -198,13 +198,14 @@ fn asked(c: u32) -> u32 {
 
 /// A text as it is compared when capitals and accents do not count.
 pub fn folded(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
     let bytes: [u8] = s
-    let out = ""
+    let out = std.text.Builder.with_capacity(s.len())
     let at: u64 = 0
     while at < bytes.len {
         let (c, next) = read(bytes, at, false)
-        out.push_char(std.text.Char.check(c) ?? '?')
+        let _ = out.push_scalar(c)
         at = next
     }
-    out
+    out.finish()
 }

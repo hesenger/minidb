@@ -523,7 +523,8 @@ fn Parser.join_texts(mut p: Parser) -> Expr fails { firecrest.store.Error } {
             if o.descending { down |= 1u64 << (args.len() - 2) }
             args.push(o.by.clone())
         }
-        if args.len() > 60 { fail bad("STRING_AGG with more than 58 values in its order") }
+        // One bit for each, and a text is two.
+        if args.len() > 32 { fail bad("STRING_AGG with more than 30 values in its order") }
         p.expect(")")?
     }
     p.total(.Join { down }, move args)?
