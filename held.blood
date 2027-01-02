@@ -1,0 +1,46 @@
+/// Who has each lock. Nearly all of them have one owner and nobody in line, and a transaction that changes many
+/// rows has one or two for each, so those are only two numbers in a flat table. The others are apart.
+namespace firecrest.locks
+
+/// What each lock is about, and its owner times 2, plus 1 when it would share it.
+struct Held { few: firecrest.flat.Flat, others: Map<u64, Lock> }
+
+fn no_locks() -> Held { Held { few: firecrest.flat.new(), others: Map.new() } }
+
+/// The owner of a lock that only has one, and whether it would share it.
+fn Held.only(h: Held, what: u64) -> Option<(u64, bool)> {
+    let .Some(i) = h.few.find(what) else { return .None }
+    .Some((h.few.at(i) / 2, h.few.at(i) % 2 == 1))
+}
+
+/// Adds a lock that no one has.
+fn Held.add(mut h: Held, what: u64, owner: u64, shared: bool) { h.few.add(what, owner * 2 + if shared { 1 } else { 0 }) }
+
+/// Takes out a lock that only has one owner, and answers whether it was one.
+fn Held.drop_only(mut h: Held, what: u64) -> bool {
+    let .Some(i) = h.few.find(what) else { return false }
+    h.few.drop_at(i)
+    true
+}
+
+fn Held.remove(mut h: Held, what: u64) -> Option<Lock> {
+    let .Some((owner, shared)) = h.only(what) else { return h.others.remove(what) }
+    let _ = h.drop_only(what)
+    .Some(Lock { owners: [owner], shared, waiting: [] })
+}
+
+fn Held.insert(mut h: Held, what: u64, move lock: Lock) {
+    if lock.owners.len() == 1 && lock.waiting.is_empty() { h.add(what, lock.owners[0], lock.shared) } else { h.others.insert(what, move lock) }
+}
+
+/// What is known of a lock.
+fn Held.see(h: Held, what: u64) -> Option<Lock> {
+    if h.only(what) is .Some((owner, shared)) { return .Some(Lock { owners: [owner], shared, waiting: [] }) }
+    (try h.others.get(what)).ok()
+}
+
+fn Held.all(h: Held) -> Vec<u64> {
+    let out = h.others.keys()
+    for w in h.few.all() { out.push(w) }
+    out
+}
