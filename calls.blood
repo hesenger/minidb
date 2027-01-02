@@ -22,6 +22,7 @@ pub enum Function {
     WholeSeconds
     DateDiff { part: firecrest.dates.Part }
     DatePart { part: firecrest.dates.Part }
+    DateName { part: firecrest.dates.Part }
     DateFromParts
     Format
     /// How the catalog calls the table with this name.
@@ -97,13 +98,14 @@ pub fn named_with_part(name: str, part: firecrest.dates.Part) -> Option<(Functio
         "dateadd" => .Some((.DateAdd(part), 2))
         "datediff" | "datediff_big" => .Some((.DateDiff(part), 2))
         "datepart" => .Some((.DatePart(part), 1))
+        "datename" => .Some((.DateName(part), 1))
         _ => .None
     }
 }
 
 /// Whether the argument `i` is a date, with or without time.
 pub fn wants_date(f: Function, i: u64) -> bool {
-    match f { .DateAdd(_) => i == 1, .DateDiff(_) | .DatePart(_) | .Iso { .. } => true, _ => false }
+    match f { .DateAdd(_) => i == 1, .DateDiff(_) | .DatePart(_) | .DateName(_) | .Iso { .. } => true, _ => false }
 }
 
 /// The type that the argument `i` must have when it is not a date.
@@ -231,6 +233,7 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         }
         .DateDiff(part) => .Int(firecrest.dates.between(part, moment(args[0]), moment(args[1])))
         .DatePart(part) => .Int(firecrest.dates.part_of(part, moment(args[0])))
+        .DateName(part) => .Text(firecrest.dates.name_of(part, moment(args[0])))
         .DateFromParts => .Date(firecrest.dates.from_parts(int(args[0]), int(args[1]), int(args[2])) ?? fail .Sql("there is no date ${int(args[0])}-${int(args[1])}-${int(args[2])}"))
         .ToHex { prefix } => .Text("${if prefix { "0x" } else { "" }}${std.text.ascii_upper_str(std.text.to_hex(binary(args[0])))}")
         .FromHex { prefix } => {

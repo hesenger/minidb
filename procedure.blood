@@ -67,6 +67,15 @@ fn makes_module(text: str) -> bool {
     p.is_module()
 }
 
+/// What a parameter is when a call leaves it out. A word is a text, as in a call.
+fn Parser.default_value(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.Error } {
+    match p.peek() {
+        .Word(s) if !is_reserved(s) => { p.at += 1; .Text(s.clone()) }
+        .Name(s) => { p.at += 1; .Text(s.clone()) }
+        _ => p.literal()?
+    }
+}
+
 /// Reads all of `CREATE PROCEDURE`.
 pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.store.Error } {
     let p = Parser.new(text, [], false, now, .Some(batch_of([])), seed)?
@@ -91,7 +100,9 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
         }
         let (kind, named): (Option<Type>, Alias) = if p.take("sql_variant") { (.None, .Plain) } else { let t = p.named_type(false, false)?; (.Some(t.0), t.1) }
         let default: Option<firecrest.row.Value> = .None
-        if p.take("=") { let v = p.literal()?; default = .Some(if kind is .Some(k) { firecrest.convert.cast(v, k, named)? } else { move v }) }
+        // They say nothing new.
+        if !function { if p.take("not") { p.expect("null")? } else { let _ = p.take("null") } }
+        if p.take("=") { let v = p.default_value()?; default = .Some(if kind is .Some(k) { firecrest.convert.cast(v, k, named)? } else { move v }) }
         let output = p.take("output") || p.take("out")
         if function && output { fail bad("a parameter of a function cannot be OUTPUT") }
         if p.take("readonly") { fail bad("READONLY is for parameters that are tables") }

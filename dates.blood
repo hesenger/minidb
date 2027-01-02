@@ -81,7 +81,7 @@ pub fn parse(s: str) -> Option<i64> {
 }
 
 @derive(Copy, Eq)
-pub enum Part { Year, Month, Day, Hour, Minute, Second, Weekday }
+pub enum Part { Year, Month, Day, Hour, Minute, Second, Millisecond, Weekday }
 
 /// With the short names of SQL Server.
 pub fn part_named(name: str) -> Option<Part> {
@@ -92,6 +92,7 @@ pub fn part_named(name: str) -> Option<Part> {
         "hour" | "hh" => .Hour
         "minute" | "mi" | "n" => .Minute
         "second" | "ss" | "s" => .Second
+        "millisecond" | "ms" => .Millisecond
         "weekday" | "dw" => .Weekday
         _ => return .None
     })
@@ -108,6 +109,7 @@ fn count_to(part: Part, t: i64) -> i64 {
         .Hour => floor(t, 3600)
         .Minute => floor(t, 60)
         .Second => t
+        .Millisecond => t * 1000
     }
 }
 
@@ -120,6 +122,8 @@ pub fn part_of(part: Part, t: i64) -> i64 {
         .Hour => (t - day_of(t) * DAY) / 3600
         .Minute => (t - day_of(t) * DAY) / 60 % 60
         .Second => (t - day_of(t) * DAY) % 60
+        // Moments have whole seconds.
+        .Millisecond => 0
         // From 1, a Sunday, as SQL Server in English. 1970-01-01 was a Thursday.
         .Weekday => day_of(t) + 4 - floor(day_of(t) + 4, 7) * 7 + 1
     }
@@ -148,6 +152,8 @@ pub fn add(part: Part, n: i64, t: i64) -> Option<i64> {
         .Hour => if n > most / 3600 || n < -most / 3600 { return .None } else { t + n * 3600 }
         .Minute => if n > most / 60 || n < -most / 60 { return .None } else { t + n * 60 }
         .Second => t + n
+        // Whoever asks says it in seconds.
+        .Millisecond => return .None
     }
     if is_day(day_of(out)) { .Some(out) } else { .None }
 }
@@ -169,6 +175,13 @@ pub fn show_time(seconds: i64) -> str {
 
 pub fn show(seconds: i64) -> str { "${show_day(day_of(seconds))} ${show_time(seconds)}" }
 
+/// As `DATENAME`: the name of a month or of a day of the week, and the number of the others.
+pub fn name_of(part: Part, t: i64) -> str {
+    let n = part_of(part, t)
+    match part { .Month => MONTHS[n.to_u64() - 1], .Weekday => WEEKDAYS[n.to_u64() - 1], _ => "$n" }
+}
+
+const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 /// The names of the months, for `FORMAT`.
 const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 const MESES: [str; 12] = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]

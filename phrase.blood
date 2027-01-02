@@ -390,7 +390,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         own.push((p.at >> 8 & 0xFF).to_u8())
         return Expr { what: .Call(.NewId), args: [expr(.Value(.Binary(move own)), [])], named: .Uuid }
     }
-    if name == "dateadd" || name == "datediff" || name == "datediff_big" || name == "datepart" {
+    if name == "dateadd" || name == "datediff" || name == "datediff_big" || name == "datepart" || name == "datename" {
         let word = p.name()?
         // Moments have whole seconds here, so an amount that is not would leave something out.
         let thousandths = name == "dateadd" && word is "millisecond" | "ms"
@@ -509,7 +509,7 @@ fn styled(move of: Expr, style: u64, to: Type) -> Expr fails { firecrest.store.E
     if to is .Date | .DateTime {
         return match style {
             103 => expr(.Call(.DayFirst), [move of])
-            23 | 112 | 120 | 121 | 126 => of
+            20 | 21 | 23 | 112 | 120 | 121 | 126 => of
             _ => fail bad("CONVERT to a date does not support the style $style")
         }
     }
@@ -520,8 +520,8 @@ fn styled(move of: Expr, style: u64, to: Type) -> Expr fails { firecrest.store.E
             return expr(.Call(.Format), [move of, expr(.Value(.Text(move pattern)), [])])
         }
         23 => return expr(.Call(.Format), [move of, expr(.Value(.Text("yyyy-MM-dd")), [])])
-        120 => .Iso { t: false, thousandths: false }
-        121 => .Iso { t: false, thousandths: true }
+        20 | 120 => .Iso { t: false, thousandths: false }
+        21 | 121 => .Iso { t: false, thousandths: true }
         126 => .Iso { t: true, thousandths: false }
         _ => fail bad("CONVERT does not support the style $style")
     }

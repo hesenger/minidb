@@ -46,7 +46,7 @@ func TestBatchVariables(t *testing.T) {
 	tdsRefused(t, db, 102, "IF 1 = 1")
 	tdsRefused(t, db, 102, "BEGIN SELECT 1")
 	tdsRefused(t, db, 102, "; BREAK")
-	tdsRefused(t, db, 102, "EXEC ('SELEC 1')")
+	tdsRefused(t, db, 2812, "EXEC ('SELEC 1')")
 	tdsRefused(t, db, 2812, "EXEC nothing 1, @a = 2")
 	tdsRefused(t, db, 137, "DECLARE @a INT = 1; EXEC ('SELECT @a')")
 	// The first rows are not lost: it is refused.

@@ -47,6 +47,13 @@ END`)
 	tdsRefused(t, db, 2714, "CREATE PROC find_sale AS SELECT 1")
 	tdsRefused(t, db, 2812, "ALTER PROC nothing AS SELECT 1")
 	tdsRefused(t, db, 102, "CREATE PROC wrong AS SELEC 1")
+	tdsDo(t, db, "CREATE PROC few_of @a INT NOT NULL = +5, @b VARCHAR(9) NULL = word, @c DECIMAL(9,2) = -.5, @d VARCHAR(9) = [a b], @e DATE = '20260102', @f INT = NULL OUTPUT AS SELECT @a, @b, @c, @d, @e, @f")
+	// The first statement of a batch needs no EXEC.
+	tdsIs(t, ask(t, db, "few_of"), "5|word|-0.50|a b|2026-01-02 00:00:00|<nil>")
+	tdsIs(t, ask(t, db, "-- a\n[dbo].few_of 1, @f = 2 SELECT 7"), "1|word|-0.50|a b|2026-01-02 00:00:00|2\n--\n7")
+	tdsIs(t, ask(t, db, "EXEC ('dbo.few_of 1, DEFAULT, 3')"), "1|word|3.00|a b|2026-01-02 00:00:00|<nil>")
+	tdsRefused(t, db, 2812, "SELEC 1")
+	tdsRefused(t, db, 102, "SELECT 1; few_of 1")
 	tdsRefused(t, db, 102, "CREATE PROC wrong AS")
 	tdsRefused(t, db, 137, "CREATE PROC wrong AS SELECT @a")
 

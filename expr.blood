@@ -501,7 +501,7 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         if a.what is .Moment(zone) { if is_utc(zone) { return make(.Moment(zone.clone()), [folded(make(.Call(.DateAdd(part)), [converted(b.param(e.args[0], .Int)?, .Int), a.args[0].clone()], .DateTime))], .DateTime) } }
     }
     for i in 0..e.args.len() {
-        if f is .DatePart(_) && e.args[i].what is .AtZone(_) { args.push(clocks(b.loose(e.args[i])?)); continue }
+        if f is .DatePart(_) | .DateName(_) && e.args[i].what is .AtZone(_) { args.push(clocks(b.loose(e.args[i])?)); continue }
         if firecrest.calls.wants_date(f, i) { args.push(b.moment(e.args[i])?); continue }
         let kind = firecrest.calls.wanted(f, i)
         args.push(converted(b.param(e.args[i], kind)?, kind))

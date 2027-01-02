@@ -468,7 +468,7 @@ func TestTDSErrors(t *testing.T) {
 	tdsDo(t, db, "INSERT INTO t VALUES (1, 1, 'a')")
 	spid := ask(t, db, "SELECT @@SPID")
 	for q, want := range map[string]int32{
-		"SELEC 1":                                  102,
+		"SELEC 1":                                  2812,
 		"SELECT * FROM":                            102,
 		"SELECT * FROM nowhere":                    208,
 		"SELECT nothing FROM t":                    207,

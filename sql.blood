@@ -361,6 +361,11 @@ fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecre
             i += 2
             while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
             out.push(.Binary(s[start + 2..i].clone()))
+        } else if c == '.' && i + 1 < s.len() && is_digit(s.byte(i + 1)) && (out.is_empty() || !(out[out.len() - 1] is .Word(_) | .Name(_))) {
+            // `.5`
+            i += 1
+            while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+            out.push(.Number("0${s[start..i]}"))
         } else if is_digit(c) {
             while i < s.len() && is_digit(s.byte(i)) { i += 1 }
             if i + 1 < s.len() && s.byte(i) == '.' && is_digit(s.byte(i + 1)) {
@@ -471,7 +476,7 @@ fn Parser.given(p: Parser, n: u64) -> firecrest.row.Value fails { firecrest.stor
 
 fn Parser.literal(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.Error } {
     if p.take("null") { return .Null }
-    let sign = if p.take("-") { "-" } else { "" }
+    let sign = if p.take("-") { "-" } else { let _ = p.take("+"); "" }
     match p.peek() {
         .Number(s) => {
             p.at += 1

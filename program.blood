@@ -203,6 +203,7 @@ fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
         p.at += 2
         return
     } }
+    if first == 0 && p.calls() { code.push(p.instr(.Do, first, .Some(.Exec(p.run()?)))); return p.ended()? }
     if p.take("goto") {
         p.gotos.push((code.len(), p.name()?))
         code.push(p.jump(0))
@@ -238,6 +239,15 @@ fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
     }
     code.push(p.instr(.Do, first, .Some(move step)))
     p.ended()?
+}
+
+/// Whether a batch begins with the name of a procedure, which needs no `EXEC` there.
+fn Parser.calls(p: Parser) -> bool {
+    match p.peek() {
+        .Name(_) => true
+        .Word(s) => { let word = std.text.ascii_lower_str(s); !begins_statement(word) && !is_reserved(word) && !(word is "goto" | "call" | "explain" | "reindex" | "check" | "grant" | "deny" | "revoke" | "dbcc" | "bulk" | "kill" | "backup" | "restore") }
+        _ => false
+    }
 }
 
 /// After `BEGIN TRY`.
