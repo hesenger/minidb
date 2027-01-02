@@ -265,7 +265,9 @@ fn Binder.alike(mut b: Binder, es: Vec<firecrest.sql.Expr>, first: Option<firecr
     }
     let out: Vec<firecrest.sql.Expr> = []
     for i in 0..es.len() {
-        out.push(if ready[i] is .Some(a) { a.clone() } else { b.param(es[i], kind ?? .Text)? })
+        // A decimal stays one also among whole numbers, where 2.00 / 4 is not 0.
+        let of: firecrest.sql.Type = if es[i].what is .Param { v, .. } { if v is .Decimal { .. } && kind is .Some(.Int) { type_of(v) } else { kind ?? .Text } } else { .Text }
+        out.push(if ready[i] is .Some(a) { a.clone() } else { b.param(es[i], of)? })
     }
     for i in 0..es.len() { if es[i].what is .Param { .. } && !is_null(out[i]) { kind = .Some(if kind is .Some(k) { stronger(k, out[i].kind) } else { out[i].kind }) } }
     let .Some(k) = kind else { return out }
