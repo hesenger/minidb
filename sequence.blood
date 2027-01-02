@@ -1,0 +1,94 @@
+/// Sequences, as `CREATE SEQUENCE` and the others say them.
+namespace firecrest.sql
+
+@derive(Copy, Eq)
+pub enum SequenceAct { New, Change, Drop }
+
+/// What is not said is `.None`.
+pub struct SequenceOf {
+    /// As the catalog calls it.
+    pub name: str
+    pub act: SequenceAct
+    /// With `IF NOT EXISTS` or `IF EXISTS`.
+    pub lenient: bool
+    /// Where it begins, or begins again.
+    pub start: Option<i64>
+    pub restart: bool
+    pub step: Option<i64>
+    pub least: Option<i64>
+    pub most: Option<i64>
+    pub named: Alias
+}
+
+/// A whole number, maybe negative.
+fn Parser.integer(mut p: Parser) -> i64 fails { firecrest.store.Error } {
+    let minus = p.take("-")
+    if !minus { let _ = p.take("+") }
+    let .Number(s) = p.peek() else { fail p.fail_at("a whole number") }
+    p.at += 1
+    std.num.parse_i64(if minus { "-$s" } else { s.clone() }) catch { _ => fail bad("$s is not a whole number that fits") }
+}
+
+/// What follows `SEQUENCE`.
+fn Parser.sequence(mut p: Parser, act: SequenceAct) -> Stmt fails { firecrest.store.Error } {
+    let lenient = act != .Change && p.take("if")
+    if lenient { if act == .New { p.expect("not")? }; p.expect("exists")? }
+    let s = SequenceOf { name: p.table()?, act, lenient, start: .None, restart: false, step: .None, least: .None, most: .None, named: .Plain }
+    if act == .Drop { return .Sequence(move s) }
+    if act == .New && p.take("as") {
+        let (kind, named) = p.named_type(false, false)?
+        match kind { .Int => s.named = named, .Decimal { scale: 0, .. } => {}, _ => fail bad("a sequence is of whole numbers") }
+    }
+    while true {
+        if p.take("start") { let _ = p.take("with"); s.start = .Some(p.integer()?) }
+        else if act == .Change && p.take("restart") { s.restart = true; if p.take("with") || p.peek() is .Number(_) { s.start = .Some(p.integer()?) } }
+        else if p.take("increment") { let _ = p.take("by"); s.step = .Some(p.integer()?) }
+        else if p.take("minvalue") { s.least = .Some(p.integer()?) }
+        else if p.take("maxvalue") { s.most = .Some(p.integer()?) }
+        else if p.take("no") {
+            // Each number is kept before it is given, so there is nothing to hold ready.
+            if !p.take("cycle") && !p.take("cache") && !p.take("minvalue") { p.expect("maxvalue")? }
+        }
+        else if p.take("cache") { if p.peek() is .Number(_) { p.at += 1 } }
+        else if p.take("cycle") { fail bad("a sequence that begins again with CYCLE is not supported") }
+        else { break }
+    }
+    if s.step is .Some(n) { if n == std.i64.MIN { fail bad("INCREMENT BY $n is too much") } }
+    if s.step == .Some(0) { fail bad("INCREMENT BY 0 would give the same number for ever") }
+    .Sequence(move s)
+}
+
+/// What a batch calls the next number of a sequence, for the row `n` of the statement.
+const NEXT: str = "next value "
+
+/// After `NEXT`, when `VALUE FOR` follows. The number is a variable that gets its value before the
+/// statement runs. Two in the same row are the same number, and each row has its own.
+fn Parser.next_value(mut p: Parser) -> Expr fails { firecrest.store.Error } {
+    p.expect("value")?
+    p.expect("for")?
+    let name = p.table()?
+    if p.take("over") { fail bad("NEXT VALUE FOR .. OVER is not supported") }
+    let b = std.mem.replace(mut p.batch, .None) ?? fail bad("NEXT VALUE FOR is only supported in a batch of a client of SQL Server")
+    let n = b.number("$NEXT${p.row} $name")
+    b.given[n - 1].declared = true
+    b.given[n - 1].kind = .Some(.Int)
+    b.given[n - 1].named = .BigInt
+    p.batch = .Some(move b)
+    p.uses.push(n)
+    p.numbered = true
+    let .Some(now) = p.batch else { fail bad("there are no variables here") }
+    now.typed(n)?
+}
+
+/// The sequences whose numbers step `i` needs, and the variables that take them.
+pub fn Program.numbers(g: Program, i: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for n in g.code[i].uses {
+        let name = g.variable(n).name
+        if !name.starts_with(NEXT) || (out.find_index { o => o.0 == n }) is .Some(_) { continue }
+        let rest = name[NEXT.len()..name.len()].clone()
+        let space = rest.find(" ") catch { NotFound { .. } => continue }
+        out.push((n, rest[space + 1..rest.len()].clone()))
+    }
+    out
+}

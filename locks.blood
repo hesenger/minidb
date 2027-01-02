@@ -50,7 +50,10 @@ enum Answer { Had, Got, Wait, Deadlock }
 pub fn row(page: u64, slot: u64) -> u64 { (page << 16 | slot) + 1 }
 
 /// The page and slot of a row.
-pub fn place(row: u64) -> (u64, u64) { ((row - 1) >> 16, (row - 1) & 0xffff) }
+pub fn place(row: u64) -> (u64, u64) {
+    // The rows that a transaction added are not in a page, and can be more than fit in one.
+    if row > firecrest.tx.OWN << 16 { (firecrest.tx.OWN, row - 1 - (firecrest.tx.OWN << 16)) } else { ((row - 1) >> 16, (row - 1) & 0xffff) }
+}
 
 /// What identifies a key, or a name.
 pub fn hash(key: [u8]) -> u64 { std.hash.xxh64(key, 0) }
@@ -123,6 +126,11 @@ fn Locks.sleep(l: Locks, what: u64) -> bool {
         true
     }
 }
+
+/// Leaves the locks of the transaction for another one of the same connection, until `join`.
+pub fn Locks.set_apart(mut l: Locks) -> Vec<u64> { std.mem.replace(mut l.mine, []) }
+
+pub fn Locks.join(mut l: Locks, move mine: Vec<u64>) { l.mine = move mine }
 
 /// Gives back every lock, except the ones with a name that are for the connection.
 pub fn Locks.release(mut l: Locks) {

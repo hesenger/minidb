@@ -97,6 +97,8 @@ fn Parser.start_statement(mut p: Parser) {
     p.clocked = false
     p.assigns = []
     p.into = .None
+    p.row = 0
+    p.numbered = false
     p.depth = 0
     p.inside = 0
 }

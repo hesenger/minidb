@@ -304,7 +304,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
         .CreateDatabase { name, from } => dbs.create(place, mut db, name, from)?
         .DropDatabase(name) => dbs.drop(place, mut db, name)?
         _ => {
-            let n = if s.open > 0 { firecrest.change(mut db, stmt)? } else { let n = firecrest.exec(mut db, stmt)?; dbs.tidy()?; n }
+            let n = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; 0 } else if s.open > 0 { firecrest.change(mut db, stmt)? } else { let n = firecrest.exec(mut db, stmt)?; dbs.tidy()?; n }
             command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, _ => 0 }
             if command != 0 { count = .Some(n) }
         }

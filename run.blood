@@ -165,6 +165,7 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
         if now != g.variable(v.0).value { g.set(v.0, now) }
     }
     s.error = 0
+    for v in g.numbers(at) { let n = firecrest.next_number(mut db, v.1, 1)?; g.set(v.0, .Int(n)) }
     let step = g.read(at, clock()) catch {
         firecrest.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
         e => fail e
@@ -352,6 +353,28 @@ fn execute(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fir
         }
         "sp_getapplock" => (get_named_lock(s, mut db, sent)?, Vec.filled(sent.len(), .None))
         "sp_releaseapplock" => (release_named_lock(s, mut db, sent)?, Vec.filled(sent.len(), .None))
+        "sp_sequence_get_range" => {
+            let .Text(text) = sent_as(sent, "sequence_name", 0) else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "sp_sequence_get_range needs @sequence_name" } }
+            let .Int(count) = sent_as(sent, "range_size", 1) else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "sp_sequence_get_range needs @range_size" } }
+            if count < 1 { fail Fault.Refused { number: OTHER, msg: "@range_size is at least 1" } }
+            let key = firecrest.sql.key_of_text(text)?
+            let first = firecrest.next_number(mut db, key, count.to_u64())?
+            let of = firecrest.sequences(db, .Some(key))?
+            let out: Vec<Option<Out>> = []
+            for i in 0..sent.len() {
+                let n: Option<i64> = match if sent[i].name.is_empty() { ["", "", "range_first_value", "range_last_value", "range_cycle_count", "sequence_increment", "sequence_min_value", "sequence_max_value"][std.num.min(i, 7)].clone() } else { sent[i].name.clone() } {
+                    "range_first_value" => .Some(first)
+                    "range_last_value" => .Some(first + (count - 1) * of[0].step)
+                    "range_cycle_count" => .Some(0)
+                    "sequence_increment" => .Some(of[0].step)
+                    "sequence_min_value" => .Some(of[0].least)
+                    "sequence_max_value" => .Some(of[0].most)
+                    _ => .None
+                }
+                out.push(if n is .Some(v) { .Some(Out { value: .Int(v), kind: .Int, named: .BigInt }) } else { .None })
+            }
+            (0, move out)
+        }
         _ => fail Fault.Refused { number: NO_PROCEDURE, msg: "there is no procedure $name" }
     }
 }

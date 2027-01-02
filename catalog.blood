@@ -75,6 +75,7 @@ fn things(db: firecrest.store.Db, asked: Option<str>) -> Vec<Thing> needs { std.
     } }
     let tables: Vec<firecrest.indexes.Table> = if asked is .Some(key) { if firecrest.store.table_named(db, key) is .Some(t) { if key.starts_with("sys_") { [] } else { [t.clone()] } } else { [] } } else { firecrest.store.all_tables(db) }
     for t in tables { out.push(Thing { key: t.name.clone(), id: t.first.to_i64(), kind: "U" }) }
+    for s in sequences(db, asked)? { out.push(Thing { key: s.name.clone(), id: s.id, kind: "SO" }) }
     if find_table(db, VIEWS)? is .None { return out }
     let params: Vec<firecrest.row.Value> = if asked is .Some(key) { [.Text(key.clone())] } else { [] }
     let rows = select(db, firecrest.sql.parse("SELECT name FROM $VIEWS WHERE piece = 1${if params.is_empty() { "" } else { " AND name = ?" }}", params)?)?
@@ -83,7 +84,7 @@ fn things(db: firecrest.store.Db, asked: Option<str>) -> Vec<Thing> needs { std.
     out
 }
 
-fn kind_name(kind: str) -> str { if kind == "V" { "VIEW" } else { "USER_TABLE" } }
+fn kind_name(kind: str) -> str { match kind { "V" => "VIEW", "SO" => "SEQUENCE_OBJECT", _ => "USER_TABLE" } }
 
 /// The columns of a table or a view. One whose tables are gone has none.
 fn columns_of_thing(db: firecrest.store.Db, t: Thing) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -124,6 +125,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
         "sys.objects" | "sys.all_objects" | "sys.tables" | "sys.views" | "sys.known_objects" | "information_schema.tables" => {
             let all = schemas(db)?
             for t in things(db, asked)? {
+                if table == "information_schema.tables" && t.kind == "SO" { continue }
                 if table == "sys.tables" && t.kind != "U" || table == "sys.views" && t.kind != "V" { continue }
                 let (schema, name) = firecrest.sql.split_key(t.key)
                 rows.push(match table {
@@ -133,8 +135,16 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                 })
             }
         }
+        "sys.sequences" => {
+            let all = schemas(db)?
+            for s in sequences(db, .None)? {
+                let (schema, name) = firecrest.sql.split_key(s.name)
+                rows.push([.Text(name), .Int(s.id), .Int(schema_number(all, schema)), .Int(s.start), .Int(s.step), .Int(s.least), .Int(s.most), .Int(s.given ?? s.start), .Int(0)])
+            }
+        }
         "sys.columns" | "sys.all_columns" | "sys.known_columns" | "information_schema.columns" => {
             for t in things(db, asked)? {
+                if t.kind == "SO" { continue }
                 let (schema, table_name) = firecrest.sql.split_key(t.key)
                 let columns = columns_of_thing(db, t)?
                 for i in 0..columns.len() {

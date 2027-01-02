@@ -92,6 +92,7 @@ pub enum Stmt {
     CreateSchema { name: str, lenient: bool }
     DropSchema { name: str, lenient: bool }
     DropIndex { name: str, table: str }
+    Sequence { of: SequenceOf }
     /// Makes the indexes of a table again.
     Reindex { table: str }
     /// Compares every index with its table, and answers a row for each.
@@ -178,6 +179,9 @@ struct Parser {
     into: Option<str>
     tables: Vec<(str, Vec<Column>)>
     clocked: bool
+    /// The row of an `INSERT` that is being read, and whether a query asks for the numbers of a sequence.
+    row: u64
+    numbered: bool
     /// Blocks inside blocks, the step of the `TRY` around and how many `CATCH` are around.
     nested: u64
     guard: Option<u64>
@@ -189,7 +193,7 @@ struct Parser {
 }
 
 fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None) -> Parser fails { firecrest.store.Error } {
-    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
+    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
     let places: Vec<u64> = []
     p.tokens = scan(text, batch is .Some(_), mut places)?
     if batch is .Some(b) { p.hold(b, text, places) }
@@ -735,6 +739,7 @@ fn Parser.one_select(mut p: Parser) -> Query fails { firecrest.store.Error } {
     if !p.take("from") {
         if (outputs.find_index { o => star(o.item) is .Some(_) }) is .Some(_) || !p.ends_select() { p.expect("from")? }
     } else { from = p.source()? }
+    if p.numbered && !(from.table.is_empty() && from.parts.is_empty()) { fail bad("NEXT VALUE FOR is only supported in a SELECT without FROM") }
     let joins = p.joins()?
     let conds = p.where_clause()?
     let group: Vec<Expr> = []
@@ -828,6 +833,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
             return .CreateDatabase { name: move name, from: .Some(from.clone()) }
         }
         if p.take("schema") { return p.new_schema()? }
+        if p.take("sequence") { return p.sequence(.New)? }
         if p.take("view") {
             let (key, name) = p.table_and_name()?
             let titles = p.titles()?
@@ -853,8 +859,13 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         }
         if p.take("view") { return .DropView(p.table()?) }
         if p.take("schema") { return p.old_schema()? }
+        if p.take("sequence") { return p.sequence(.Drop)? }
         p.expect("database")?
         return .DropDatabase(p.name()?)
+    }
+    if p.take("alter") {
+        if !p.take("sequence") { fail bad("ALTER is only supported for a SEQUENCE") }
+        return p.sequence(.Change)?
     }
     if p.take("insert") {
         p.expect("into")?
@@ -869,6 +880,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         let rows: Vec<Vec<firecrest.row.Value>> = []
         while true {
             rows.push(p.row_values(columns)?)
+            p.row += 1
             if !p.take(",") { break }
         }
         p.options()?

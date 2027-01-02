@@ -129,6 +129,8 @@ fn push_ready(mut c: Client) {
 
 /// Runs a statement that changes rows, and commits it when it is not in a transaction.
 fn save(c: Client, dbs: firecrest.databases.Databases, mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    // It takes effect at once, and a number that was given does not come back.
+    if stmt is .Sequence(s) { firecrest.sequence(mut db, s)?; return 0 }
     if c.state != 'I' { return firecrest.change(mut db, stmt)? }
     let count = firecrest.exec(mut db, stmt)?
     dbs.tidy()?
@@ -208,6 +210,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
         .CreateIndex(_) => { let _ = save(c, dbs, mut db, stmt)?; "CREATE INDEX" }
         .DropIndex { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP INDEX" }
         .Reindex(_) => { let _ = save(c, dbs, mut db, stmt)?; "REINDEX" }
+        .Sequence(s) => { let _ = save(c, dbs, mut db, stmt)?; match s.act { .New => "CREATE SEQUENCE", .Change => "ALTER SEQUENCE", .Drop => "DROP SEQUENCE" } }
         .Insert { .. } => "INSERT 0 ${save(c, dbs, mut db, stmt)?}"
         .Update { .. } => "UPDATE ${save(c, dbs, mut db, stmt)?}"
         .Delete { .. } => "DELETE ${save(c, dbs, mut db, stmt)?}"

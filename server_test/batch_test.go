@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -212,4 +213,71 @@ func TestBatchTempTables(t *testing.T) {
 	tdsRefused(t, c, 137, "DECLARE @t TABLE (id INT); SELECT @t")
 	tdsRefused(t, c, 1087, "DECLARE @t TABLE (id INT); EXEC ('SELECT * FROM @t')")
 	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sys.tables"), "1")
+}
+
+func TestSequences(t *testing.T) {
+	s, db := freshTDS(t)
+	tdsDo(t, db, "CREATE SEQUENCE dbo.item_seq AS BIGINT START WITH 1 INCREMENT BY 1 MINVALUE 1 NO MAXVALUE NO CYCLE CACHE 50")
+	tdsIs(t, ask(t, db, "SELECT NEXT VALUE FOR dbo.item_seq; SELECT NEXT VALUE FOR item_seq AS n, NEXT VALUE FOR item_seq; DECLARE @n BIGINT = NEXT VALUE FOR item_seq; SELECT @n"), "1\n--\n2|2\n--\n3")
+	tdsIs(t, ask(t, db, "DECLARE @i INT = 0, @s INT = 0; WHILE @i < 5 BEGIN SET @s += NEXT VALUE FOR item_seq; SET @i += 1 END; SELECT @s"), "30")
+	tdsIs(t, ask(t, db, "BEGIN TRAN; SELECT NEXT VALUE FOR item_seq; ROLLBACK; SELECT NEXT VALUE FOR item_seq"), "9\n--\n10")
+	tdsIs(t, ask(t, db, `DECLARE @f SQL_VARIANT, @l SQL_VARIANT
+		EXEC sys.sp_sequence_get_range @sequence_name = N'dbo.item_seq', @range_size = 50, @range_first_value = @f OUTPUT, @range_last_value = @l OUTPUT
+		SELECT CAST(@f AS BIGINT), @l; SELECT NEXT VALUE FOR item_seq`), "11|60\n--\n61")
+	tdsIs(t, ask(t, db, "SELECT name, start_value, increment, current_value, SCHEMA_NAME(schema_id) FROM sys.sequences; SELECT COUNT(*) FROM sys.objects WHERE type = 'SO' AND object_id = OBJECT_ID('item_seq', 'SO')"), "item_seq|1|1|61|dbo\n--\n1")
+	tdsDo(t, db, "ALTER SEQUENCE item_seq RESTART WITH 5 INCREMENT BY -2 MINVALUE 1")
+	tdsIs(t, ask(t, db, "SELECT NEXT VALUE FOR item_seq; SELECT NEXT VALUE FOR item_seq; SELECT NEXT VALUE FOR item_seq"), "5\n--\n3\n--\n1")
+	tdsRefused(t, db, 11728, "SELECT NEXT VALUE FOR item_seq")
+	tdsRefused(t, db, 2714, "CREATE SEQUENCE item_seq")
+	tdsRefused(t, db, 2714, "CREATE TABLE item_seq (id INT)")
+	tdsRefused(t, db, 208, "SELECT NEXT VALUE FOR nothing")
+	tdsRefused(t, db, 102, "SELECT NEXT VALUE FOR item_seq FROM sys.tables")
+	// It is made at once, and the transaction goes on.
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY)")
+	tdsIs(t, ask(t, db, `BEGIN TRAN; INSERT INTO item VALUES (1)
+		BEGIN TRY CREATE SEQUENCE item_seq END TRY BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE() END CATCH
+		CREATE SEQUENCE other AS INT; SELECT NEXT VALUE FOR other; COMMIT; SELECT COUNT(*) FROM item`), "2714|1\n--\n1\n--\n1")
+	tdsDo(t, db, "DROP SEQUENCE other; DROP SEQUENCE IF EXISTS other")
+	tdsRefused(t, db, 208, "DROP SEQUENCE other")
+
+	// Asked by many at once, inside transactions that end either way, each one is given once.
+	tdsDo(t, db, "CREATE SEQUENCE code")
+	var wait sync.WaitGroup
+	seen := make(chan int64, 2000)
+	for w := range 8 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for i := range 20 {
+				tx, err := db.Begin()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				var n int64
+				if err := tx.QueryRow("SELECT NEXT VALUE FOR code").Scan(&n); err != nil {
+					t.Error(err)
+				}
+				seen <- n
+				if (w+i)%2 == 0 {
+					tx.Commit()
+				} else {
+					tx.Rollback()
+				}
+			}
+		}()
+	}
+	wait.Wait()
+	close(seen)
+	all := map[int64]bool{}
+	for n := range seen {
+		if all[n] || n < 1 || n > 160 {
+			t.Errorf("%d again", n)
+		}
+		all[n] = true
+	}
+	db.Close()
+	s.kill()
+	s = start(t, s.folder, "--tds", "0")
+	tdsIs(t, ask(t, s.tdsDB(t, ""), "SELECT NEXT VALUE FOR code"), "161")
 }

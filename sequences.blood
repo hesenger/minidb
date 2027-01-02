@@ -1,0 +1,104 @@
+/// The sequences of a database, each one a row of `sys_sequences`. A number is committed before it is
+/// given, apart from the transaction that asks for it, so it is never given twice, also after a
+/// crash, and a `ROLLBACK` does not give it back.
+namespace firecrest
+
+const SEQUENCES: str = "sys_sequences"
+
+/// Runs a change with a transaction of its own, and its own locks.
+fn apart(mut db: firecrest.store.Db, s: firecrest.sql.SequenceOf, count: u64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let tx = std.mem.replace(mut db.tx, firecrest.tx.new())
+    let locks = db.locks.set_apart()
+    defer {
+        firecrest.store.rollback(mut db)
+        db.tx = std.mem.replace(mut tx, firecrest.tx.new())
+        db.locks.join(std.mem.replace(mut locks, []))
+    }
+    if count > 0 { take_numbers(mut db, s.name, count)? } else { change_sequence(mut db, s)? }
+}
+
+pub fn sequence(mut db: firecrest.store.Db, s: firecrest.sql.SequenceOf) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } { let _ = apart(mut db, s, 0)? }
+
+/// The next number of a sequence, which takes `count` of them.
+pub fn next_number(mut db: firecrest.store.Db, name: str, count: u64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let s = firecrest.sql.SequenceOf { name: name.clone(), act: .Change, lenient: false, start: .None, restart: false, step: .None, least: .None, most: .None, named: .Plain }
+    apart(mut db, s, count)?
+}
+
+/// A sequence as it is now. `given` is the last number, or nothing when there was none yet.
+pub struct Sequence { pub name: str, pub id: i64, pub start: i64, pub step: i64, pub least: i64, pub most: i64, pub given: Option<i64> }
+
+/// The sequences, or only the one with this name.
+pub fn sequences(db: firecrest.store.Db, asked: Option<str>) -> Vec<Sequence> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let out: Vec<Sequence> = []
+    if find_table(db, SEQUENCES)? is .None { return out }
+    let params: Vec<firecrest.row.Value> = if asked is .Some(name) { [.Text(name.clone())] } else { [] }
+    let rows = select(db, firecrest.sql.parse("SELECT name, first, step, least, most, given FROM $SEQUENCES${if params.is_empty() { "" } else { " WHERE name = ?" }}", params)?)?
+    defer rows.close()
+    while rows.next(db)? is .Some(v) {
+        let .Text(name) = v[0] else { continue }
+        out.push(Sequence { name: name.clone(), id: number_by_name(name), start: int_of(v[1]), step: int_of(v[2]), least: int_of(v[3]), most: int_of(v[4]), given: if v[5] is .Int(n) { .Some(n) } else { .None } })
+    }
+    out
+}
+
+/// Whether a table, a view or a sequence has this name.
+fn is_taken(db: firecrest.store.Db, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    find_table(db, name)? is .Some(_) || view_named(db, name, 0)? is .Some(_) || !sequences(db, .Some(name.clone()))?.is_empty()
+}
+
+fn int_of(v: firecrest.row.Value) -> i64 { if v is .Int(n) { n } else { 0 } }
+
+fn no_sequence(name: str) -> firecrest.store.Error { .Missing { msg: "no sequence $name", column: false } }
+
+/// The sequence, which no one else changes until the commit.
+fn held_sequence(mut db: firecrest.store.Db, name: str) -> Option<Sequence> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    if !has_table(db, SEQUENCES)? || change(mut db, firecrest.sql.parse("UPDATE $SEQUENCES SET name = ? WHERE name = ?", [.Text(name.clone()), .Text(name.clone())])?, true)? == 0 { return .None }
+    firecrest.store.begin(mut db)
+    defer firecrest.store.end(mut db)
+    let found = sequences(db, .Some(name.clone()))?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+fn take_numbers(mut db: firecrest.store.Db, name: str, count: u64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let s = held_sequence(mut db, name)? ?? fail no_sequence(name)
+    let more = count.to_i64() - if s.given is .Some(_) { 0 } else { 1 }
+    let from = s.given ?? s.start
+    // How many steps there are until the end.
+    let left = if s.step > 0 { s.most.saturating_sub(from) / s.step } else { s.least.saturating_sub(from) / s.step }
+    if more > left { fail .Numbered { number: 11_728, code: "2200H", msg: "the sequence $name reached its last number" } }
+    let last = from + more * s.step
+    let _ = exec(mut db, firecrest.sql.parse("UPDATE $SEQUENCES SET given = ? WHERE name = ?", [.Int(last), .Text(name.clone())])?, true)?
+    last - (count.to_i64() - 1) * s.step
+}
+
+fn change_sequence(mut db: firecrest.store.Db, s: firecrest.sql.SequenceOf) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    if s.act == .New {
+        check_schema(db, s.name)?
+        have_table(mut db, SEQUENCES, "name TEXT PRIMARY KEY, kind TEXT, first BIGINT, step BIGINT, least BIGINT, most BIGINT, given BIGINT")?
+        if is_taken(db, s.name)? { if s.lenient { return 0 }; fail firecrest.store.exists("${s.name} already exists") }
+        let (low, high): (i64, i64) = match s.named { .TinyInt => (0, 255), .SmallInt => (-32_768, 32_767), .Int => (-2_147_483_648, 2_147_483_647), _ => (std.i64.MIN, std.i64.MAX) }
+        let step = s.step ?? 1
+        let least = s.least ?? low
+        let most = s.most ?? high
+        // SQL Server would begin at the lowest number that there is.
+        let start = s.start ?? if step > 0 { s.least ?? 1 } else { s.most ?? -1 }
+        if least < low || most > high || start < least || start > most { fail .Sql("the numbers of the sequence ${s.name} do not fit: it begins at $start and goes from $least to $most") }
+        let row: Vec<firecrest.row.Value> = [.Text(s.name.clone()), .Text(firecrest.system.described(.Int, s.named).0), .Int(start), .Int(step), .Int(least), .Int(most), .Null]
+        let _ = exec(mut db, firecrest.sql.parse("INSERT INTO $SEQUENCES VALUES (?, ?, ?, ?, ?, ?, ?)", row)?, true) catch {
+            // Someone else made it meanwhile.
+            firecrest.store.Error.Duplicate { .. } => { if s.lenient { return 0 }; fail firecrest.store.exists("${s.name} already exists") }
+            e => fail e
+        }
+        return 0
+    }
+    let .Some(now) = held_sequence(mut db, s.name)? else { if s.lenient { return 0 }; fail no_sequence(s.name) }
+    if s.act == .Drop { let _ = exec(mut db, firecrest.sql.parse("DELETE FROM $SEQUENCES WHERE name = ?", [.Text(s.name.clone())])?, true)?; return 0 }
+    let start = if s.restart { s.start ?? now.start } else { now.start }
+    let (step, least, most) = (s.step ?? now.step, s.least ?? now.least, s.most ?? now.most)
+    let given: firecrest.row.Value = if s.restart { .Null } else if now.given is .Some(n) { .Int(n) } else { .Null }
+    let from = if given is .Int(n) { n } else { start }
+    if from < least || from > most { fail .Sql("the numbers of the sequence ${s.name} do not fit: it is at $from and goes from $least to $most") }
+    let _ = exec(mut db, firecrest.sql.parse("UPDATE $SEQUENCES SET first = ?, step = ?, least = ?, most = ?, given = ? WHERE name = ?", [.Int(start), .Int(step), .Int(least), .Int(most), given, .Text(s.name.clone())])?, true)?
+    0
+}
