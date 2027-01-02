@@ -92,6 +92,8 @@ pub enum Step {
     Raise { what: Query }
     /// The number, the text and the state, or nothing to fail again with the error of `CATCH`.
     Throw { what: Option<Query> }
+    /// `INSERT .. EXEC`: an `INSERT` without rows, and what answers them.
+    Fill { stmt: Stmt, call: Run }
     Cursor { act: CursorAct }
     /// A whole procedure.
     Module { of: Module }
@@ -110,7 +112,9 @@ pub enum Step {
     XactAbort { on: bool }
     LockTimeout { ms: u64 }
     Use { database: str }
-    /// A `SET` that changes no answer.
+    /// `WAITFOR DELAY '00:00:05'`.
+    Wait { how_long: Query }
+    /// What changes no answer.
     Nothing
 }
 
@@ -155,7 +159,10 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
         if p.is_ended() { return .Throw(.None) }
         return .Throw(.Some(p.asked_all(p.exprs()?)))
     }
-    if p.take("waitfor") { fail bad("WAITFOR is not supported") }
+    if p.take("waitfor") {
+        p.expect("delay")?
+        return .Wait(p.asked(p.signed()?))
+    }
     let here = p.at
     if p.take("drop") && p.take("table") {
         let lenient = p.take("if")
@@ -191,6 +198,7 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
         let .Select(q) = stmt else { fail bad("INTO goes in the SELECT of a statement") }
         return .Into { q: q.clone(), table: table.clone() }
     }
+    if std.mem.replace(mut p.fill, .None) is .Some(call) { return .Fill { stmt: move stmt, call: call.clone() } }
     if !p.assigns.is_empty() {
         let .Select(q) = stmt else { fail bad("@name = value goes in the SELECT of a statement") }
         if p.assigns.len() != q.outputs.len() { fail bad("a SELECT that gives values to variables cannot answer others") }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 	"time"
@@ -150,6 +151,34 @@ func TestProceduresCall(t *testing.T) {
 	do("DROP PROCEDURE ends")
 	do("DROP PROCEDURE IF EXISTS ends")
 	refused("42883", "DROP PROCEDURE ends")
+}
+
+// The rows that a procedure answers, put in a table.
+func TestInsertExec(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, n INT); INSERT INTO item (item.id, n) VALUES (1, 7), (2, 8)")
+	tdsDo(t, db, "CREATE PROCEDURE few @a INT, @how INT = 0 OUTPUT AS BEGIN SET @how = 5; PRINT 'x'; SELECT id, n FROM item WHERE id >= @a; RETURN 3 END")
+	tdsIs(t, ask(t, db, "CREATE TABLE #t (id INT, n INT); INSERT INTO #t EXEC few 2; SELECT @@ROWCOUNT; SELECT * FROM #t"), "1\n--\n2|8")
+	tdsIs(t, ask(t, db, "DECLARE @t TABLE (n INT, id INT, k INT IDENTITY(1,1)), @h INT, @r INT; INSERT INTO @t (id, n) EXEC @r = few @a = 1, @how = @h OUTPUT; SELECT id, n, k, @h, @r FROM @t"), "1|7|1|5|3\n2|8|2|5|3")
+	tdsIs(t, ask(t, db, "DECLARE @t TABLE (id INT); INSERT @t EXEC ('SELECT id FROM item; SELECT n FROM item'); SELECT SUM(id) FROM @t"), "18")
+	tdsIs(t, ask(t, db, "DECLARE @t TABLE (id INT); INSERT @t EXEC sp_executesql N'SELECT id FROM item WHERE id = @a', N'@a INT', @a = 2; SELECT id FROM @t"), "2")
+	tdsRefused(t, db, 213, "DECLARE @t TABLE (id INT); INSERT INTO @t EXEC few 1")
+	tdsDo(t, db, "CREATE PROCEDURE all_of AS BEGIN DECLARE @t TABLE (id INT, n INT); INSERT INTO @t EXEC few 1; SELECT * FROM @t END")
+	tdsIs(t, ask(t, db, "EXEC all_of"), "1|7\n2|8")
+	tdsIs(t, ask(t, db, "DECLARE @t TABLE (id INT, n INT); BEGIN TRY INSERT INTO @t EXEC all_of END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH; SELECT COUNT(*) FROM @t"), "8164\n--\n0")
+
+	before := time.Now()
+	tdsIs(t, ask(t, db, "WAITFOR DELAY '00:00:00.300'; SELECT 1"), "1")
+	if took := time.Since(before); took < 300*time.Millisecond {
+		t.Error(took)
+	}
+	tdsRefused(t, db, 148, "WAITFOR DELAY 'soon'")
+	gone, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stop()
+	before = time.Now()
+	if _, err := db.ExecContext(gone, "WAITFOR DELAY '00:00:30'"); err == nil || time.Since(before) > 5*time.Second {
+		t.Error(err, time.Since(before))
+	}
 }
 
 // Tables as parameters, of a type that the program made.

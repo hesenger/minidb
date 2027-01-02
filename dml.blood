@@ -99,7 +99,10 @@ fn Parser.insert(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         if worked_out.len() == 1 { source = .Some(worked_out[0].clone()) }
         if worked_out.len() > 1 { source = .Some(everything_of(Source { table: "", alias: "", parts: [Part { q: q.clone(), all: true } for q in worked_out] })) }
         p.options()?
-    } else if p.subquery()? is .Some(q) { source = .Some(q.clone()) } else {
+    } else if p.subquery()? is .Some(q) { source = .Some(q.clone()) } else if p.batch is .Some(_) && p.inside == 0 && (p.take("exec") || p.take("execute")) {
+        // The rows come from what it answers.
+        p.fill = .Some(p.run()?)
+    } else {
         if !p.at_word("select") && !p.at_word("with") { fail p.fail_at("VALUES or SELECT") }
         p.fills = p.batch is .Some(_)
         let q = p.select()?

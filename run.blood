@@ -142,6 +142,7 @@ fn Session.finish(mut s: Session, mut db: firecrest.store.Db, token: u8, inside:
 
 /// The end of a statement.
 fn Session.done(mut s: Session, token: u8, status: u64, command: u64, count: u64) {
+    if s.kept is .Some(_) { return }
     // After an error there may be more to say, when it ends.
     let bits = if s.failed { status | MORE } else { status }
     s.goes_on = bits & MORE != 0
@@ -232,6 +233,21 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
             .DropModules { names, kind, lenient } => {
                 if s.open > 0 { fail outside() }
                 firecrest.drop_modules(mut db, names, kind, lenient)?
+                s.done(token, more, 0, 0)
+            }
+            .Fill { stmt, call } => {
+                let .Insert { table, alias, columns, answer, .. } = stmt else { return .At(at + 1) }
+                let rows = rows_of_exec(sock, mut s, mut db, dbs, place, mut g, call, more)?
+                run_step(sock, mut s, mut db, dbs, place, .Run { stmt: .Insert { table: table.clone(), alias: alias.clone(), columns: columns.clone(), rows: move rows, source: .None, answer: answer.clone() } }, token, more)?
+            }
+            .Wait(how_long) => {
+                let ms = pause_of(values_of(mut db, dbs, how_long)?[0])?
+                while ms > 0 {
+                    if db.locks.is_stopped() { fail firecrest.store.Error.Cancelled }
+                    let some = std.num.min(ms, 50)
+                    std.tasks.sleep(std.time.millis(some)) catch { _ => fail Left {} }
+                    ms -= some
+                }
                 s.done(token, more, 0, 0)
             }
             .Exec(call) => run_exec(sock, mut s, mut db, dbs, place, mut g, call, more)?
@@ -367,10 +383,38 @@ fn run_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
     let sent: Vec<Sent> = []
     for i in 0..values.len() { sent.push(Sent { name: call.args[i].name.clone(), output: call.args[i].back is .Some(_), missing: call.args[i].missing, rows: if call.args[i].table.is_empty() { .None } else { .Some(firecrest.rows_of_temp(mut db, call.args[i].table)?) }, value: values[i].clone(), local: values[i].clone(), kind: .None }) }
     let (status, outs) = execute(sock, mut s, mut db, dbs, place, call.name, sent)?
-    push_returned(mut s.output, (status & 0xFFFF_FFFF).to_u32())
+    if s.kept is .None { push_returned(mut s.output, (status & 0xFFFF_FFFF).to_u32()) }
     s.done(0xFE, more, 0, 0)
     for k in 0..call.args.len() { if call.args[k].back is .Some(to) { if outs[k] is .Some(o) { g.assign(to, o.value)? } } }
     if call.into is .Some(to) { g.assign(to, .Int(status))? }
+}
+
+/// The milliseconds of a text as `00:00:02.500`.
+fn pause_of(v: firecrest.row.Value) -> i64 fails { Fault } {
+    let text = if v is .Text(s) { s.clone() } else { "" }
+    let parts = text.trim().split(":")
+    let ms: i64 = -1
+    if parts.len() == 2 || parts.len() == 3 {
+        let last = parts[parts.len() - 1].split(".")[0].clone()
+        let rest = if last.len() + 1 < parts[parts.len() - 1].len() { parts[parts.len() - 1][last.len() + 1..parts[parts.len() - 1].len()].clone() } else { "0" }
+        let numbers: Vec<str> = if parts.len() == 3 { [parts[0].clone(), parts[1].clone(), last.clone()] } else { [parts[0].clone(), last.clone(), "0"] }
+        while rest.len() < 3 { rest = "${rest}0" }
+        let all = [std.num.parse_i64(n) ?? -1 for n in numbers]
+        let thousandths = std.num.parse_i64(rest[0..3]) ?? -1
+        if all[0] >= 0 && all[0] < 24 && all[1] >= 0 && all[1] < 60 && all[2] >= 0 && all[2] < 60 && thousandths >= 0 { ms = (all[0] * 3600 + all[1] * 60 + all[2]) * 1000 + thousandths }
+    }
+    if ms < 0 { fail .Refused { number: 148, msg: "$text is not a time for WAITFOR, as 00:00:02.500" } }
+    ms
+}
+
+/// The rows that it answers, one result after the other.
+fn rows_of_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, call: firecrest.sql.Run, more: u64) -> Vec<Vec<firecrest.row.Value>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+    if s.kept is .Some(_) { fail Fault.Refused { number: 8164, msg: "an INSERT .. EXEC cannot be inside another" } }
+    s.kept = .Some([])
+    defer { s.kept = .None }
+    run_exec(sock, mut s, mut db, dbs, place, mut g, call, more)?
+    std.mem.replace(mut s.kept, .None) ?? []
 }
 
 /// Runs a procedure, and answers what it returns and what it leaves in each parameter that was sent.

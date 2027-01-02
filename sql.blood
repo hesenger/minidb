@@ -254,6 +254,8 @@ struct Parser {
     written: str
     /// Whether it reads the query of an `INSERT`, and the sequences that it draws from.
     fills: bool = false
+    /// What an `INSERT .. EXEC` runs.
+    fill: Option<Run> = .None
     draws: Vec<str> = []
 }
 

@@ -474,7 +474,7 @@ func TestTDSErrors(t *testing.T) {
 		"SELECT nothing FROM t":                    207,
 		"INSERT INTO t VALUES (1, 2, '')":          2627,
 		"INSERT INTO t VALUES (2, 1, '')":          2601,
-		"SELECT 1 / 0":                             50000,
+		"SELECT 1 / 0":                             8134,
 		"BEGIN TRAN; CREATE TABLE z (id INT)":      50000,
 		"SELECT CAST('x' AS INT) FROM t":           50000,
 		"SELECT CAST('1700-01-01' AS DATETIME)":    50000,

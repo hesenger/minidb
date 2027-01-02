@@ -94,6 +94,8 @@ pub struct Session {
     modules: Map<str, Ready>
     /// For a client of Postgres, which hears nothing of what the procedure says.
     quiet: bool
+    /// The rows of an `INSERT .. EXEC`, which do not go to the client while it runs.
+    kept: Option<Vec<Vec<firecrest.row.Value>>> = .None
     /// Whether the last statement said that others follow.
     goes_on: bool
     prepared: Map<u64, Prepared>
@@ -328,6 +330,14 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
 fn send_rows(sock: std.os.Fd, mut s: Session, db: firecrest.store.Db, move rows: firecrest.Rows) -> u64
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, Fault, Left } {
     defer rows.close()
+    if s.kept is .Some(_) {
+        let all = std.mem.replace(mut s.kept, .None) ?? []
+        let before = all.len()
+        while rows.next(db)? is .Some(values) { all.push(values.clone()) }
+        let n = all.len() - before
+        s.kept = .Some(move all)
+        return n
+    }
     push_columns(mut s.output, rows.names, rows.titles, rows.kinds, rows.named)
     let n: u64 = 0
     while rows.next(db)? is .Some(values) {
