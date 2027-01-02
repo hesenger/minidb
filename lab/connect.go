@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net"
 	"net/url"
+	"sync"
 
 	mssql "github.com/microsoft/go-mssqldb"
 )
@@ -14,13 +16,40 @@ const notNow = 40613
 
 // connect opens one connection, which ends when it is closed.
 func connect(ctx context.Context, dsn string) (*sql.Conn, error) {
-	db, err := sql.Open("sqlserver", dsn)
+	from, err := mssql.NewConnector(dsn)
 	if err != nil {
 		return nil, err
 	}
+	// The driver does not look at the context while it waits for the answer to its login.
+	var door dialed
+	from.Dialer = &door
+	db := sql.OpenDB(from)
 	// The connection goes on without its pool, so it does not go back there.
 	defer db.Close()
+	defer context.AfterFunc(ctx, door.close)()
 	return db.Conn(ctx)
+}
+
+// dialed keeps the connection that the driver made, to close it.
+type dialed struct {
+	lock sync.Mutex
+	conn net.Conn
+}
+
+func (d *dialed) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	d.conn = c
+	return c, err
+}
+
+func (d *dialed) close() {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	if d.conn != nil {
+		d.conn.Close()
+	}
 }
 
 func addressOf(dsn string) string {
