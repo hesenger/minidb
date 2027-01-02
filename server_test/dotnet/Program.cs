@@ -203,7 +203,7 @@ Part("errors", () =>
 {
     using var c = Open();
     var spid = One(c, "SELECT @@SPID");
-    foreach (var (text, number) in new[] { ("SELEC 1", 102), ("SELECT * FROM nowhere", 208), ("SELECT nothing FROM t", 207), ("INSERT INTO t VALUES (1, '', NULL, 0)", 2627), ("SELECT 1 / 0", 50000), ("EXEC nothing", 2812) })
+    foreach (var (text, number) in new[] { ("SELEC 1", 102), ("SELECT * FROM nowhere", 208), ("SELECT nothing FROM t", 207), ("INSERT INTO t VALUES (1, '', NULL, 0)", 2627), ("SELECT 1 / 0", 8134), ("EXEC nothing", 2812) })
         Same(Number(() => One(c, text)), number, text);
     Same(Number(() => { using var q = new SqlCommand("a_procedure", c) { CommandType = CommandType.StoredProcedure }; q.ExecuteNonQuery(); }), 2812, "a procedure");
     Same(c.State, ConnectionState.Open, "the connection");
