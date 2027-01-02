@@ -240,7 +240,7 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
                 s.done(token, more, 0, 0)
             }
             .Back(name) => { s.back_to(mut db, name)?; s.done(token, more, 0, 0) }
-            _ => for v in run_step(sock, mut s, mut db, dbs, place, step, token, more)? { assign(mut g, v.0, v.1)? }
+            _ => for v in run_step(sock, mut s, mut db, dbs, place, step, token, more)? { g.assign(v.0, v.1)? }
         }
     }
     g.keep(at, move step)
