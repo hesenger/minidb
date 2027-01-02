@@ -81,7 +81,7 @@ fn quoted(s: str, mut at: u64) fails { firecrest.store.Error } {
             if at == s.len() { fail bad() }
             if s.byte(at) == 'u' {
                 for k in 1..5 { if at + k >= s.len() || digit(s.byte(at + k)) is .None { fail bad() } }
-            } else if !"\"\\/bfnrt".contains(s[at..at + 1]) { fail bad() }
+            } else if s.byte(at) >= 128 || !"\"\\/bfnrt".contains(s[at..at + 1]) { fail bad() }
         }
         at += 1
     }

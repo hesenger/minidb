@@ -347,7 +347,7 @@ fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecre
         } else if c == '$' {
             i += 1
             // What a row of MERGE went through.
-            if batch && i + 6 <= s.len() && std.text.eq_ignore_ascii_case(s[i..i + 6], "action") { i += 6; out.push(.Name("$$action")); continue }
+            if batch && i + 6 <= s.len() && s.is_char_boundary(i + 6) && std.text.eq_ignore_ascii_case(s[i..i + 6], "action") { i += 6; out.push(.Name("$$action")); continue }
             while i < s.len() && is_digit(s.byte(i)) { i += 1 }
             let n = std.num.parse_u64(s[start + 1..i]) catch { _ => fail bad("bad parameter at byte $start") }
             if n == 0 || n > MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }

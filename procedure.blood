@@ -60,7 +60,7 @@ fn Parser.is_module(mut p: Parser) -> bool {
 /// The same for a text that no one read yet.
 fn makes_module(text: str) -> bool {
     let start = text.trim_start()
-    if start.len() < 6 { return false }
+    if start.len() < 6 || !start.is_char_boundary(6) { return false }
     let first = std.text.ascii_lower_str(start[0..std.num.min(start.len(), 6)].clone())
     if !first.starts_with("create") && !first.starts_with("alter") { return false }
     let p = Parser.new(text, [], false, 0, .Some(batch_of([]))) catch { _ => return false }
