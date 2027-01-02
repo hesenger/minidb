@@ -203,7 +203,7 @@ test "a column leaves, and the others stay as they are" {
                     ("DROP COLUMN b", "5074: index one_b depends on column b of item"), ("DROP COLUMN none", "4924: no column none in item"), ("DROP CONSTRAINT none", "3728: none is not a constraint of item"),
                     ("DROP CONSTRAINT one_b", "ok"), ("DROP COLUMN a", "5074: column c depends on column a of item"), ("DROP COLUMN c", "ok"), ("DROP COLUMN a", "5074: ck_a depends on column a of item"),
                     ("DROP COLUMN b", "5074: df_b depends on column b of item"), ("DROP CONSTRAINT df_b, ck_a, COLUMN a, b", "ok"), ("DROP CONSTRAINT IF EXISTS df_b", "ok"), ("DROP COLUMN IF EXISTS a", "ok"),
-                    ("DROP COLUMN note", "ok"), ("CHECK CONSTRAINT fk_shop", "ok"), ("CHECK CONSTRAINT ck_a", "3728: ck_a is not a constraint of item"),
+                    ("DROP COLUMN note", "ok"), ("CHECK CONSTRAINT fk_shop", "ok"), ("CHECK CONSTRAINT ck_a", "4917: ck_a is not a constraint of item"),
                 ] { let got = said(mut db, "ALTER TABLE item ${c.0}"); assert "${c.0}: $got" == "${c.0}: ${c.1}" }
                 assert said(mut db, "ALTER TABLE shop DROP CONSTRAINT pk_shop") == "3725: pk_shop of shop is needed by fk_shop of item"
                 assert said(mut db, "ALTER TABLE item DROP COLUMN id, shop") == "5074: the primary key depends on column id of item"

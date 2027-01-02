@@ -1,4 +1,4 @@
-/// `ON DELETE` and `ON UPDATE`.
+/// `ON DELETE` and `ON UPDATE`, and constraints that are turned off.
 namespace firecrest.constraint_tests
 
 const LEVELS: [str; 5] = [
@@ -95,5 +95,61 @@ test "changes that could go in a circle, or by two ways, are refused" {
             ("ALTER TABLE a ADD CONSTRAINT fk_c FOREIGN KEY (c) REFERENCES c (id)", "ok"),
             ("ALTER TABLE b ALTER COLUMN a2 INT NOT NULL", "1761: fk_two cannot SET NULL: a2 does not allow it"),
         ] { assert "${c.0}: ${said(mut db, c.0)}" == "${c.0}: ${c.1}" }
+    }
+}
+
+const FK: str = "SELECT is_disabled, is_not_trusted FROM sys.foreign_keys WHERE name = 'fk_sale'"
+const CK: str = "SELECT is_disabled, is_not_trusted FROM sys.check_constraints WHERE name = 'ck_qty'"
+
+test "a constraint that is off is not looked at, and is trusted again only after the rows are" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            for c in [
+                ("CREATE TABLE shop (id INT PRIMARY KEY)", "ok"),
+                ("CREATE TABLE sale (id INT CONSTRAINT pk_sale PRIMARY KEY, shop INT, qty INT, code INT CONSTRAINT uq_code UNIQUE, CONSTRAINT fk_sale FOREIGN KEY (shop) REFERENCES shop (id) ON DELETE CASCADE, CONSTRAINT ck_qty CHECK (qty > 0))", "ok"),
+                ("INSERT INTO shop VALUES (1), (2)", "ok"), (FK, "0,0"), (CK, "0,0"),
+                // What was always on stays trusted.
+                ("ALTER TABLE sale CHECK CONSTRAINT ALL", "ok"), (FK, "0,0"),
+                ("ALTER TABLE sale NOCHECK CONSTRAINT fk_sale", "ok"), (FK, "1,1"), (CK, "0,0"),
+                ("INSERT INTO sale VALUES (1, 9, 0, 1)", "547: the CHECK constraint ck_qty of sale does not allow this row"),
+                ("INSERT INTO sale VALUES (1, 9, 1, 1), (2, 1, 1, 2)", "ok"),
+                ("ALTER TABLE sale NOCHECK CONSTRAINT ck_qty, fk_sale", "ok"), (CK, "1,1"),
+                ("UPDATE sale SET qty = -1 WHERE id = 2", "ok"),
+                // Nothing follows it while it is off, but the table is still needed.
+                ("DELETE FROM shop WHERE id = 1", "ok"), ("SELECT id, shop, qty FROM sale ORDER BY id", "1,9,1;2,1,-1"),
+                ("DROP TABLE shop", "3726: the table shop cannot be dropped: fk_sale of sale refers to it"), ("TRUNCATE TABLE shop", "4712: the table shop cannot be truncated: fk_sale of sale refers to it"),
+                // On again for the next rows only.
+                ("ALTER TABLE sale CHECK CONSTRAINT ALL", "ok"), (FK, "0,1"), (CK, "0,1"),
+                ("INSERT INTO sale VALUES (3, 9, 1, 3)", "547: fk_sale: shop 9 of sale is not in shop"), ("SELECT COUNT(*) FROM sale WHERE qty <= 0", "1"),
+                ("ALTER TABLE sale WITH CHECK CHECK CONSTRAINT fk_sale", "547: fk_sale: shop 9 of sale is not in shop"), (FK, "0,1"),
+                ("ALTER TABLE sale WITH CHECK CHECK CONSTRAINT ALL", "547: the CHECK constraint ck_qty of sale does not allow this row"),
+                ("UPDATE sale SET shop = 2, qty = 1", "ok"), (FK, "0,1"),
+                ("ALTER TABLE sale WITH CHECK CHECK CONSTRAINT ALL", "ok"), (FK, "0,0"), (CK, "0,0"),
+                ("DELETE FROM shop", "ok"), ("SELECT COUNT(*) FROM sale", "0"),
+                ("ALTER TABLE sale CHECK CONSTRAINT other", "4917: other is not a constraint of sale"), ("ALTER TABLE sale NOCHECK CONSTRAINT pk_sale", "11415: pk_sale of sale cannot be turned on or off: only CHECK and FOREIGN KEY can"),
+                ("ALTER TABLE sale NOCHECK CONSTRAINT uq_code", "11415: uq_code of sale cannot be turned on or off: only CHECK and FOREIGN KEY can"),
+                // A new one that did not look at the rows.
+                ("INSERT INTO sale VALUES (1, NULL, 5, 1)", "ok"), ("ALTER TABLE sale WITH NOCHECK ADD CONSTRAINT ck_more CHECK (qty > 10)", "ok"), ("ALTER TABLE sale NOCHECK CONSTRAINT ck_qty", "ok"),
+            ] { let got = if c.0.starts_with("SELECT") { all(db, c.0) } else { said(mut db, c.0) }; assert "${c.0}: $got" == "${c.0}: ${c.1}" }
+            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'sale'").contains("REFERENCES shop (id) ON DELETE CASCADE, CONSTRAINT ck_qty CHECK ( qty > 0 ) DISABLED, CONSTRAINT ck_more CHECK ( qty > 10 ) UNTRUSTED")
+        }
+        // As it was, when the database opens again and the table changes.
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "ALTER TABLE sale ADD note TEXT")?
+        assert all(db, "SELECT name, is_disabled, is_not_trusted, definition FROM sys.check_constraints ORDER BY name") == "ck_more,0,1,( qty > 10 );ck_qty,1,1,( qty > 0 )"
+        assert said(mut db, "CREATE TABLE x (a INT CHECK (a > 1) DISABLED)").starts_with("error: ")
+    }
+}
+
+test "the catalog says what the foreign keys are" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        for text in LEVELS { run(mut db, text)? }
+        assert all(db, "SELECT k.name, p.name, r.name, k.delete_referential_action, k.update_referential_action_desc, i.is_primary_key FROM sys.foreign_keys k JOIN sys.tables p ON p.object_id = k.parent_object_id JOIN sys.tables r ON r.object_id = k.referenced_object_id JOIN sys.indexes i ON i.object_id = k.referenced_object_id AND i.index_id = k.key_index_id ORDER BY k.name") == "fk_line_sale,line,sale,2,CASCADE,1;fk_mark_line,mark,line,0,NO_ACTION,1;fk_sale,sale,shop,1,CASCADE,0;fk_shop_area,shop,area,1,CASCADE,1"
+        assert all(db, "SELECT c.constraint_column_id, a.name, b.name FROM sys.foreign_keys k JOIN sys.foreign_key_columns c ON c.constraint_object_id = k.object_id JOIN sys.columns a ON a.object_id = c.parent_object_id AND a.column_id = c.parent_column_id JOIN sys.columns b ON b.object_id = c.referenced_object_id AND b.column_id = c.referenced_column_id WHERE k.name = 'fk_sale' ORDER BY 1") == "1,area,area;2,shop,id"
     }
 }

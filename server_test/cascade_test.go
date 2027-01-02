@@ -124,3 +124,38 @@ func TestCascadesAtOnce(t *testing.T) {
 		sound(t, s, "x")
 	}
 }
+
+// A procedure that fills the rows before the ones that they refer to.
+func TestConstraintOff(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, chain)
+	tdsDo(t, db, `CREATE PROCEDURE load_sales AS BEGIN
+			ALTER TABLE sale NOCHECK CONSTRAINT ALL;
+			INSERT INTO sale VALUES (10, 1, 'first'), (20, 2, 'first');
+			INSERT INTO shop VALUES (1, 'a');
+			BEGIN TRY ALTER TABLE sale WITH CHECK CHECK CONSTRAINT ALL END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH;
+			INSERT INTO shop VALUES (2, 'b');
+			SELECT is_disabled, is_not_trusted FROM sys.foreign_keys WHERE name = 'fk_shop';
+			ALTER TABLE sale WITH CHECK CHECK CONSTRAINT ALL;
+			SELECT is_disabled, is_not_trusted FROM sys.foreign_keys WHERE name = 'fk_shop';
+		END`)
+	tdsIs(t, ask(t, db, "EXEC load_sales"), "547\n--\ntrue|true\n--\nfalse|false")
+	// To be on again it waits for who is removing what the rows refer to.
+	tdsDo(t, db, "ALTER TABLE sale NOCHECK CONSTRAINT fk_shop")
+	c, _ := db.Conn(ctx)
+	defer c.Close()
+	tdsDo(t, c, "BEGIN TRAN; DELETE FROM shop WHERE id = 2")
+	done := make(chan error, 1)
+	go func() { _, err := db.Exec("ALTER TABLE sale WITH CHECK CHECK CONSTRAINT fk_shop"); done <- err }()
+	select {
+	case <-done:
+		t.Error("it did not wait")
+	case <-time.After(200 * time.Millisecond):
+	}
+	tdsDo(t, c, "COMMIT")
+	if err := <-done; number(err) != 547 {
+		t.Errorf("a row refers to one that left: %v", err)
+	}
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sale"), "2")
+	tdsRefused(t, db, 4917, "ALTER TABLE sale CHECK CONSTRAINT none")
+}

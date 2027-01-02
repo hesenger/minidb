@@ -301,6 +301,11 @@ pub fn tables_that_name(db: Db, name: str) -> Vec<firecrest.indexes.Table> {
     Shared.with_mutex(db.common) { mut c => [t.as_of(firecrest.pool.NEWEST) for t in c.catalog.tables if t.refers_to(name)] }
 }
 
+/// The constraints of a table as they are now.
+pub fn rules_now(db: Db, name: str) -> Vec<firecrest.sql.Rule> {
+    Shared.with_mutex(db.common) { mut c => if c.catalog.named(name) is .Some(i) { c.catalog.tables[i].rules.clone() } else { [] } }
+}
+
 /// An index as the current statement sees it, from how another one saw it.
 pub fn index_named(db: Db, table: u64, name: str) -> Option<firecrest.indexes.Index> {
     Shared.with_mutex(db.common) { mut c =>

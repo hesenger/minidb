@@ -127,7 +127,7 @@ fn check_path(all: Vec<firecrest.indexes.Table>, start: str, deleted: bool) fail
         let from = met[at].clone()
         at += 1
         for o in all { for r in o.rules {
-            let .Reference { name, columns, table, to, on_delete, on_update } = r else { continue }
+            let .Reference { name, columns, table, to, on_delete, on_update, .. } = r else { continue }
             let what = if from.deleted { on_delete } else { on_update }
             if table != from.table || what == .Nothing { continue }
             if !from.deleted && !from.columns.is_empty() && (to.find_index { c => from.columns.contains(c) }) is .None { continue }

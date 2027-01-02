@@ -15,15 +15,20 @@ pub struct Counter { pub from: i64, pub by: i64, pub open: bool }
 @derive(Copy, Eq)
 pub enum Action { Nothing, Cascade, SetNull }
 
+/// Whether a constraint is looked at. One that is `Off` is not, and with `Later` the rows that were there when
+/// it came, or when it was turned on again, were not looked at. So only what is `Always` is true of every row.
+@derive(Copy, Eq)
+pub enum Trust { Always, Later, Off }
+
 @derive(Eq)
 pub enum Rule {
     /// How the primary key is called, when it was said.
     Key { name: str }
     /// A condition that no row may make false.
-    Check { name: str, text: str }
+    Check { name: str, text: str, trust: Trust }
     /// Each row has one in `table` with these values in the columns `to`, unless one of them is `NULL`. Without
     /// `to` they are the ones of its primary key.
-    Reference { name: str, columns: Vec<str>, table: str, to: Vec<str>, on_delete: Action, on_update: Action }
+    Reference { name: str, columns: Vec<str>, table: str, to: Vec<str>, on_delete: Action, on_update: Action, trust: Trust }
 }
 
 /// What the parentheses of a `CREATE TABLE` say. The `UNIQUE` ones are indexes, whose `table` is empty.
@@ -39,6 +44,23 @@ pub struct Design {
 
 /// What `ON DELETE` or `ON UPDATE` says of it, when it is something.
 fn say_action(what: str, a: Action) -> str { match a { .Nothing => "", .Cascade => " ON $what CASCADE", .SetNull => " ON $what SET NULL" } }
+
+fn say_trust(t: Trust) -> str { match t { .Always => "", .Later => " UNTRUSTED", .Off => " DISABLED" } }
+
+/// What the catalog says after a constraint.
+fn Parser.trust(mut p: Parser) -> Trust { if !p.stored { .Always } else if p.take("untrusted") { .Later } else if p.take("disabled") { .Off } else { .Always } }
+
+/// Whether the rows are looked at. A primary key always is.
+pub fn Rule.trust(r: Rule) -> Trust { match r { .Key(_) => .Always, .Check { trust, .. } => trust, .Reference { trust, .. } => trust } }
+
+/// The same constraint, with this trust.
+pub fn Rule.trusted(r: Rule, trust: Trust) -> Rule {
+    match r {
+        .Key(name) => .Key(name.clone())
+        .Check { name, text, .. } => .Check { name: name.clone(), text: text.clone(), trust }
+        .Reference { name, columns, table, to, on_delete, on_update, .. } => .Reference { name: name.clone(), columns: columns.clone(), table: table.clone(), to: to.clone(), on_delete, on_update, trust }
+    }
+}
 
 pub fn Rule.name(r: Rule) -> str { match r { .Key(name) => name.clone(), .Check { name, .. } => name.clone(), .Reference { name, .. } => name.clone() } }
 
@@ -58,8 +80,9 @@ pub enum Reshape {
     Drop { columns: Vec<str>, rules: Vec<str>, lenient: bool }
     /// The column with its new type, and whether it can be null.
     Change { column: Column }
-    /// The constraints are always looked at, so this only asks whether it is there. Empty is all of them.
-    Check { rule: str }
+    /// Turns constraints on or off, all of them when it names none. With `verify` the rows that are there have
+    /// to pass them.
+    Turn { rules: Vec<str>, on: bool, verify: bool }
 }
 
 fn Parser.drop_parts(mut p: Parser) -> Reshape fails { firecrest.store.Error } {
@@ -91,10 +114,15 @@ fn Parser.alter_table(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     let table = p.table()?
     if p.take("drop") { return .Reshape { table: move table, act: p.drop_parts()? } }
     if p.pair("alter", "column") { return .Reshape { table: move table, act: p.change_column()? } }
-    if p.pair("check", "constraint") { return .Reshape { table: move table, act: .Check(if p.take("all") { "" } else { p.name()? }) } }
-    // Whether the rows that are there have to pass the new constraints, as they do unless it says no.
+    // Whether the rows that are there have to pass the constraints. The new ones they do unless it says no, and
+    // the ones that are turned on only when it says so.
     let trust = p.pair("with", "nocheck")
-    if !trust { let _ = p.pair("with", "check") }
+    let verify = !trust && p.pair("with", "check")
+    let on = p.pair("check", "constraint")
+    if on || p.pair("nocheck", "constraint") {
+        let rules: Vec<str> = if p.take("all") { [] } else { p.names()? }
+        return .Reshape { table: move table, act: .Turn { rules: move rules, on, verify } }
+    }
     p.expect("add")?
     let add = Design { columns: [], rules: [], uniques: [], adding: true }
     while true {
@@ -162,7 +190,7 @@ fn Parser.key_list(mut p: Parser, mut out: Design, name: str) fails { firecrest.
     if !name.is_empty() { out.rules.push(.Key(name.clone())) }
 }
 
-fn Parser.check(mut p: Parser, mut out: Design, name: str) fails { firecrest.store.Error } { out.rules.push(.Check { name: name.clone(), text: p.kept_expression()? }) }
+fn Parser.check(mut p: Parser, mut out: Design, name: str) fails { firecrest.store.Error } { out.rules.push(.Check { name: name.clone(), text: p.kept_expression()?, trust: p.trust() }) }
 
 /// What follows `REFERENCES`.
 fn Parser.reference(mut p: Parser, mut out: Design, name: str, move columns: Vec<str>) fails { firecrest.store.Error } {
@@ -175,7 +203,7 @@ fn Parser.reference(mut p: Parser, mut out: Design, name: str, move columns: Vec
     while p.take("on") {
         if p.take("delete") { on_delete = p.action()? } else { p.expect("update")?; on_update = p.action()? }
     }
-    out.rules.push(.Reference { name: name.clone(), columns: move columns, table: move table, to: move to, on_delete, on_update })
+    out.rules.push(.Reference { name: name.clone(), columns: move columns, table: move table, to: move to, on_delete, on_update, trust: p.trust() })
 }
 
 fn Parser.action(mut p: Parser) -> Action fails { firecrest.store.Error } {
@@ -369,8 +397,8 @@ pub fn show_table(columns: Vec<Column>, rules: Vec<Rule>) -> str {
     for r in rules {
         parts.push("CONSTRAINT ${show_name(r.name())} ${match r {
             .Key(_) => "PRIMARY KEY ($list)"
-            .Check { text, .. } => "CHECK $text"
-            .Reference { columns, table, to, on_delete, on_update, .. } => "FOREIGN KEY (${show_names(columns)}) REFERENCES ${show_name(table)} (${show_names(to)})${say_action("DELETE", on_delete)}${say_action("UPDATE", on_update)}"
+            .Check { text, trust, .. } => "CHECK $text${say_trust(trust)}"
+            .Reference { columns, table, to, on_delete, on_update, trust, .. } => "FOREIGN KEY (${show_names(columns)}) REFERENCES ${show_name(table)} (${show_names(to)})${say_action("DELETE", on_delete)}${say_action("UPDATE", on_update)}${say_trust(trust)}"
         }}")
     }
     std.text.join(parts, ", ")

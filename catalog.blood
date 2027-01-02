@@ -184,6 +184,10 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                 }
             }
         }
+        "sys.foreign_keys" | "sys.foreign_key_columns" | "sys.check_constraints" => {
+            let all = schemas(db)?
+            for t in firecrest.store.all_tables(db) { for r in t.rules { for row in rule_rows(db, table, all, t, r)? { rows.push(row.clone()) } } }
+        }
         "sys.indexes" | "sys.index_columns" => {
             for t in firecrest.store.all_tables(db) {
                 let id = t.first.to_i64()
@@ -204,6 +208,34 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
     }
     [firecrest.row.encode(r) for r in rows]
 }
+
+/// What `sys.foreign_keys`, its columns, or `sys.check_constraints` say of a constraint of `t`.
+fn rule_rows(db: firecrest.store.Db, list: str, all: Vec<(str, i64)>, t: firecrest.indexes.Table, r: firecrest.sql.Rule) -> Vec<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let (schema, _) = firecrest.sql.split_key(t.name)
+    let id = firecrest.row.Value.Int(number_by_name(firecrest.sql.key_named(schema, r.name())))
+    let (mine, within) = (firecrest.row.Value.Int(t.first.to_i64()), firecrest.row.Value.Int(schema_number(all, schema)))
+    let (off, doubted) = (yes_no(r.trust() == .Off), yes_no(r.trust() != .Always))
+    if r is .Check { name, text, .. } {
+        if list != "sys.check_constraints" { return [] }
+        return [[.Text(name.clone()), id, within, mine, .Text("C"), .Text("CHECK_CONSTRAINT"), .Int(0), .Int(0), .Text(text.clone()), off, doubted]]
+    }
+    let .Reference { name, columns, table, to, on_delete, on_update, .. } = r else { return [] }
+    if list == "sys.check_constraints" { return [] }
+    let other = if table == t.name { t.clone() } else { open_table(db, table)? }
+    let theirs = firecrest.row.Value.Int(other.first.to_i64())
+    if list == "sys.foreign_key_columns" {
+        let out: Vec<Vec<firecrest.row.Value>> = []
+        for i in 0..columns.len() { out.push([id.clone(), .Int(i.to_i64() + 1), mine.clone(), .Int(column_index(t, columns[i])?.to_i64() + 1), theirs.clone(), .Int(column_index(other, to[i])?.to_i64() + 1)]) }
+        return out
+    }
+    let found = reached(other, [0 for c in to], to)?
+    let index = if found is .Some(x) { other.indexes.find_index { o => o.name == x.0.name } ?? 0 } else { 0 }
+    let (gone, changed) = (numbered(on_delete), numbered(on_update))
+    [[.Text(name.clone()), id, within, mine, .Text("F"), .Text("FOREIGN_KEY_CONSTRAINT"), .Int(0), theirs, .Int(index.to_i64() + 2), off, doubted, .Int(gone.0), .Text(gone.1), .Int(changed.0), .Text(changed.1)]]
+}
+
+/// An action as SQL Server numbers it.
+fn numbered(a: firecrest.sql.Action) -> (i64, str) { match a { .Nothing => (0, "NO_ACTION"), .Cascade => (1, "CASCADE"), .SetNull => (2, "SET_NULL") } }
 
 fn schema_number(all: Vec<(str, i64)>, name: str) -> i64 {
     for s in all { if s.0 == name { return s.1 } }

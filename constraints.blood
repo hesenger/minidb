@@ -27,7 +27,7 @@ fn rules_of(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Rules fails {
         if t.columns[i].preset is .Some(d) { if d.sequence()? is .Some(_) { out.drawing.push(i) } else { out.presets.push((i, kept_value(db, [], d.text)?)) } }
         if !t.columns[i].worked.is_empty() { out.worked.push((i, kept_value(db, scope_of(t), t.columns[i].worked)?)) }
     }
-    for r in t.rules { if r is .Check { name, text } { out.checks.push((name.clone(), refusal(db, t, text)?)) } }
+    for r in t.rules { if r is .Check { name, text, trust } { if trust != .Off { out.checks.push((name.clone(), refusal(db, t, text)?)) } } }
     out
 }
 
@@ -172,9 +172,9 @@ fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design, kno
     for i in 0..d.rules.len() {
         d.rules[i] = match d.rules[i] {
             .Key(given) => .Key(given.clone())
-            .Check { name: given, text } => {
+            .Check { name: given, text, trust } => {
                 let _ = refusal(db, t, text)?
-                .Check { name: if given.is_empty() { fresh_name(mut used, "ck_$called") } else { given.clone() }, text: text.clone() }
+                .Check { name: if given.is_empty() { fresh_name(mut used, "ck_$called") } else { given.clone() }, text: text.clone(), trust }
             }
             // After the indexes, which it can refer to.
             r => r.clone()
