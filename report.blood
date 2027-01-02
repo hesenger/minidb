@@ -1,4 +1,9 @@
-/// `GROUP BY` and totals. Groups are held in memory.
+/// `GROUP BY` and totals.
+///
+/// Groups are in memory while they fit. Then the rows of new ones go to parts on disk, to be added up
+/// later, one part at a time. The ones in memory go on, and if they have to keep values or texts, those
+/// wait in other parts: a value by its group and itself, which is enough to know if it was there
+/// already, and a text by its group.
 namespace firecrest.report
 
 /// What a group takes besides its values, what each total of it does, and then each different value of one
@@ -17,6 +22,8 @@ pub struct Groups {
     priv totals: Vec<firecrest.sql.Total>
     /// Which of the columns given to `add` are for each total. `COUNT(*)` has none.
     priv inputs: Vec<Vec<u64>>
+    /// What `add` is given.
+    priv columns: Vec<firecrest.sql.Column>
     priv groups: Vec<Vec<firecrest.row.Value>>
     priv by_key: Map<Vec<u8>, u64>
     priv key: std.bytes.Bytes
@@ -24,8 +31,22 @@ pub struct Groups {
     priv at: u64
     /// For each group, the same for each total that needs more than one value to go on.
     priv more: Vec<Vec<More>>
-    /// What was taken for them.
-    pub held: u64
+    /// What was taken for them, what they take, and how much of it is for values.
+    priv held: u64
+    priv size: u64
+    priv met: u64
+    /// Nothing new fits in this round.
+    priv full: bool
+    /// The rows of other groups, and the values and texts of these ones.
+    priv rows: firecrest.memory.Waiting
+    priv values: firecrest.memory.Waiting
+    priv texts: firecrest.memory.Waiting
+    /// Whether all that is known of these groups was added up.
+    priv whole: bool
+    /// The groups whose texts are in memory now, what was taken for those, and which ones were answered so.
+    priv ready: Vec<u64>
+    priv read: u64
+    priv done: Vec<bool>
 }
 
 /// The different values there were, or the texts to join with what goes before each.
@@ -34,16 +55,41 @@ struct More { met: Set<Vec<u8>>, texts: Vec<Piece> }
 struct Piece { order: Vec<u8>, at: u64, before: str, text: str }
 
 pub fn new(keys: Vec<firecrest.sql.Expr>, totals: Vec<firecrest.sql.Expr>, rolled: u64 = 0) -> Groups {
-    let g = Groups { keys: keys.len(), rolled, totals: [], inputs: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0, more: [], held: 0 }
-    for k in keys { let _ = g.row.compute(k.kind) }
+    let g = Groups {
+        keys: keys.len(), rolled, totals: [], inputs: [], columns: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0, more: [], held: 0, size: 0, met: 0, full: false,
+        rows: firecrest.memory.nothing_waits(), values: firecrest.memory.nothing_waits(), texts: firecrest.memory.nothing_waits(), whole: false, ready: [], read: 0, done: []
+    }
+    for k in keys { let _ = g.row.compute(k.kind); g.columns.push(column_of(k)) }
     let next = keys.len()
     for t in totals {
         let _ = g.row.compute(t.kind)
         if t.what is .Total(total) { g.totals.push(total) }
         g.inputs.push([next + i for i in 0..t.args.len()])
+        for a in t.args { g.columns.push(column_of(a)) }
         next += t.args.len()
     }
     g
+}
+
+fn column_of(e: firecrest.sql.Expr) -> firecrest.sql.Column { firecrest.sql.Column { name: "", kind: e.kind } }
+
+/// Gives back what it has.
+pub fn Groups.free(mut g: Groups, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    a.give(g.held + g.read)
+    g.held = 0
+    g.read = 0
+    g.rows.free(a)
+    g.values.free(a)
+    g.texts.free(a)
+}
+
+/// Notes `n` bytes more. When they are too many, what is new from then on waits.
+fn Groups.take(mut g: Groups, n: u64, memory: firecrest.memory.Account) {
+    g.size += n
+    if memory.fit(mut g.held, g.size, memory.room()) { return }
+    g.full = true
+    memory.take_anyway(g.size - g.held)
+    g.held = g.size
 }
 
 fn Groups.start(mut g: Groups, move keys: Vec<firecrest.row.Value>) {
@@ -54,21 +100,27 @@ fn Groups.start(mut g: Groups, move keys: Vec<firecrest.row.Value>) {
 }
 
 /// Adds a row that has in `columns` what it is grouped by, and then the arguments of the totals.
-pub fn Groups.add(mut g: Groups, row: firecrest.cells.Row, columns: [u64], memory: firecrest.memory.Account) fails { firecrest.store.Error } {
-    for without in 0..g.rolled + 1 { g.add_to(row, columns, without, memory)? }
+pub fn Groups.add(mut g: Groups, row: firecrest.cells.Row, columns: [u64], memory: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    for without in 0..g.rolled + 1 { g.add_to(row, columns, without, g.rolled > 0, memory)? }
 }
 
-/// Adds it to the group that leaves out this many of the keys in `ROLLUP`, the last ones first.
-fn Groups.add_to(mut g: Groups, row: firecrest.cells.Row, columns: [u64], without: u64, memory: firecrest.memory.Account) fails { firecrest.store.Error } {
+/// Adds it to the group that leaves out this many of the keys in `ROLLUP`, the last ones first. A row that
+/// waited has left them out already.
+fn Groups.add_to(mut g: Groups, row: firecrest.cells.Row, columns: [u64], without: u64, rolls: bool, memory: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     g.key.clear()
-    for i in 0..g.keys { firecrest.row.push_key(mut g.key, if g.rolled == 0 { row.value(columns[i])? } else { g.rolled_key(row, columns, without, i)? }) }
+    for i in 0..g.keys { firecrest.row.push_key(mut g.key, if !rolls { row.value(columns[i])? } else { g.rolled_key(row, columns, without, i)? }) }
     // Groups enter the map in order and never leave it, so the place there is the number.
     let n = g.groups.len()
     if g.by_key.index_of_slice_opt(g.key.view_of()) is .Some(found) { n = found } else {
-        g.by_key.insert(g.key.view_of().to_vec(), n)
         let keys = row.pick(columns[0..g.keys])?
-        if g.rolled > 0 { for i in 0..g.keys { keys[i] = g.rolled_key(row, columns, without, i)? } }
-        memory.add(mut g.held, GROUP + g.key.len() + firecrest.memory.of_values(keys) + g.totals.len() * TOTAL)?
+        if rolls { for i in 0..g.keys { keys[i] = g.rolled_key(row, columns, without, i)? } }
+        if g.full && n > 0 {
+            for c in columns[g.keys..] { keys.push(row.value(c)?) }
+            g.rows.leave(firecrest.locks.hash(g.key.view_of()), firecrest.row.encode(keys).view_of(), memory)?
+            return
+        }
+        g.by_key.insert(g.key.view_of().to_vec(), n)
+        g.take(GROUP + g.key.len() + firecrest.memory.of_values(keys) + g.totals.len() * TOTAL, memory)
         g.start(move keys)
     }
     for i in 0..g.totals.len() {
@@ -89,23 +141,142 @@ fn Groups.rolled_key(g: Groups, row: firecrest.cells.Row, columns: [u64], withou
 fn needs_more(total: firecrest.sql.Total) -> bool { total is .CountDistinct | .SumDistinct | .Join(_) }
 
 /// Keeps a value of a total, and answers whether the total changes with it.
-fn Groups.add_more(mut g: Groups, n: u64, i: u64, v: firecrest.row.Value, row: firecrest.cells.Row, columns: [u64], memory: firecrest.memory.Account) -> bool fails { firecrest.store.Error } {
+fn Groups.add_more(mut g: Groups, n: u64, i: u64, v: firecrest.row.Value, row: firecrest.cells.Row, columns: [u64], memory: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if v is .Null { return false }
     let k: u64 = 0
     for t in 0..i { if needs_more(g.totals[t]) { k += 1 } }
     let key = std.bytes.Bytes.new()
     let .Join { down } = g.totals[i] else {
         firecrest.row.push_key(mut key, v)
-        let size = key.len()
+        if g.full {
+            if !g.more[n][k].met.contains(key.view_of().to_vec()) {
+                let about = place_of(n, i)
+                about.push_bytes(key.view_of())
+                let hash = firecrest.locks.hash(about.view_of())
+                about.truncate(16)
+                about.push_bytes(firecrest.row.encode([v.clone()]).view_of())
+                g.values.leave(hash, about.view_of(), memory)?
+            }
+            return false
+        }
+        let size = MET + key.len()
         let is_new = g.more[n][k].met.insert(key.into_vec())
-        if is_new { memory.add(mut g.held, MET + size)? }
+        if is_new { g.met += size; g.take(size, memory) }
         return is_new
     }
     let before = row.value(columns[g.inputs[i][1]])?
     for o in 2..g.inputs[i].len() { row.push_order(columns[g.inputs[i][o]], (down >> (o - 2)) & 1 == 1, mut key) }
-    let at = g.more[n][k].texts.len()
-    if v is .Text(s) { memory.add(mut g.held, TOLD + key.len() + 2 * s.len())?; g.more[n][k].texts.push(Piece { order: key.into_vec(), at, before: if before is .Text(b) { b.clone() } else { "" }, text: s.clone() }) }
+    if g.full {
+        let about = place_of(n, k)
+        about.push_bytes(firecrest.row.encode([.Binary(key.into_vec()), move before, v.clone()]).view_of())
+        g.texts.leave(firecrest.locks.hash(about.view_range(0, 8)), about.view_of(), memory)?
+        return false
+    }
+    if v is .Text(s) { g.take(TOLD + key.len() + 2 * s.len(), memory) }
+    g.more[n][k].put(key.into_vec(), before, v)
     false
+}
+
+fn More.put(mut m: More, move order: Vec<u8>, before: firecrest.row.Value, v: firecrest.row.Value) {
+    if v is .Text(s) { m.texts.push(Piece { order: move order, at: m.texts.len(), before: if before is .Text(b) { b.clone() } else { "" }, text: s.clone() }) }
+}
+
+/// Before a value that waits: its group, and which of its totals or of its lists it is for.
+fn place_of(group: u64, which: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(group)
+    out.push_u64_le(which)
+    out
+}
+
+/// Adds up the values that waited, each of them once.
+fn Groups.add_values(mut g: Groups, memory: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let (held, begun): (u64, bool) = (0, false)
+    while g.values.begin(memory)? {
+        if !begun {
+            // None of these is one of the ones in memory, which are of no more use.
+            begun = true
+            for n in 0..g.more.len() { for k in 0..g.more[n].len() { g.more[n][k].met = Set.new() } }
+            g.size -= g.met
+            g.met = 0
+            memory.give(g.held - g.size)
+            g.held = g.size
+        }
+        let met: Set<Vec<u8>> = Set.new()
+        let (size, full): (u64, bool) = (0, false)
+        while g.values.move_on(memory)? {
+            let row = g.values.row().to_vec()
+            let n = std.bytes.load_u64_le(row.view_of(), 0)
+            let i = std.bytes.load_u64_le(row.view_of(), 8)
+            let v = read_values(row[16..], [g.columns[g.inputs[i][0]].clone()])?[0].clone()
+            let key = place_of(n, i)
+            firecrest.row.push_key(mut key, v)
+            if met.contains(key.view_of().to_vec()) { continue }
+            if full { g.values.leave(firecrest.locks.hash(key.view_of()), row.view_of(), memory)?; continue }
+            size += MET + key.len()
+            met.insert(key.into_vec())
+            full = !memory.fit(mut held, size, memory.room())
+            g.groups[n][g.keys + i] = totalled(g.totals[i], g.groups[n][g.keys + i], v)?
+        }
+    }
+    memory.give(held)
+}
+
+fn read_values(bytes: [u8], columns: Vec<firecrest.sql.Column>) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
+    firecrest.row.decode(bytes, columns, Vec.filled(columns.len(), true)) catch { _ => fail firecrest.store.Error.Corrupt("a temporary file of a GROUP BY") }
+}
+
+/// Brings the texts of some groups, which are then ready, or answers `false` when none wait.
+fn Groups.read_texts(mut g: Groups, memory: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    memory.give(g.read)
+    g.read = 0
+    while g.texts.begin(memory)? {
+        let (count, bytes) = g.texts.size()
+        // Twice: the pieces, and the text that they make.
+        let size = count * TOLD + 2 * bytes
+        if size <= memory.little() { memory.take_anyway(size) } else if size > memory.room() || !memory.try_take(size) {
+            if g.texts.divide(8, memory)? { continue }
+            memory.take(size)?
+        }
+        g.read = size
+        if g.done.is_empty() { g.done = Vec.filled(g.groups.len(), false) }
+        while g.texts.move_on(memory)? {
+            let n = std.bytes.load_u64_le(g.texts.row(), 0)
+            let k = std.bytes.load_u64_le(g.texts.row(), 8)
+            let values = read_values(g.texts.row()[16..], [firecrest.sql.Column { name: "", kind: .Binary }, firecrest.sql.Column { name: "", kind: .Text }, firecrest.sql.Column { name: "", kind: .Text }])?
+            if values[0] is .Binary(order) { g.more[n][k].put(order.clone(), values[1], values[2]) }
+            if !g.done[n] { g.done[n] = true; g.ready.push(n) }
+        }
+        return true
+    }
+    false
+}
+
+/// Forgets these groups, and adds up the rows of others that waited. Answers `false` when none did.
+fn Groups.begin_round(mut g: Groups, memory: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !g.rows.begin(memory)? { return false }
+    g.groups = []
+    g.more = []
+    g.by_key = Map.new()
+    g.done = []
+    g.at = 0
+    g.size = 0
+    g.met = 0
+    g.full = false
+    g.values.free(memory)
+    g.texts.free(memory)
+    memory.give(g.held)
+    g.held = 0
+    let row = firecrest.cells.new([], [])
+    for c in g.columns { let _ = row.compute(c.kind) }
+    let all: Vec<u64> = [i for i in 0..g.columns.len()]
+    while g.rows.move_on(memory)? {
+        let values = read_values(g.rows.row(), g.columns)?
+        for i in 0..values.len() { row.set(i, values[i].clone()) }
+        g.add_to(row, all.view_of(), 0, false, memory)?
+    }
+    g.whole = false
+    true
 }
 
 /// The texts of a total in their order, or `NULL` when there were none.
@@ -127,23 +298,39 @@ pub fn Groups.set(mut g: Groups, move totals: Vec<firecrest.row.Value>) { g.grou
 
 /// Moves `row` to the next group. Without `GROUP BY` there is always one, even over nothing, and with
 /// all of it in `ROLLUP` too.
-pub fn Groups.next(mut g: Groups) -> bool {
-    if g.groups.is_empty() && g.keys == 0 { g.start([]) }
-    if g.groups.is_empty() && g.rolled > 0 && g.keys == g.rolled + 1 {
+pub fn Groups.next(mut g: Groups, memory: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    while true {
+        if !g.whole {
+            g.whole = true
+            if g.groups.is_empty() { g.start_without_rows() }
+            g.add_values(memory)?
+        }
+        if g.ready.is_empty() && g.read_texts(memory)? { continue }
+        if (try g.ready.pop()).ok() is .Some(n) { g.stand_on(n); return true }
+        while g.at < g.done.len() && g.done[g.at] { g.at += 1 }
+        if g.at < g.groups.len() { g.at += 1; g.stand_on(g.at - 1); return true }
+        if !g.begin_round(memory)? { return false }
+    }
+    false
+}
+
+fn Groups.start_without_rows(mut g: Groups) {
+    if g.keys == 0 { g.start([]) }
+    if g.rolled > 0 && g.keys == g.rolled + 1 {
         let all: Vec<firecrest.row.Value> = Vec.filled(g.rolled, .Null)
         all.push(.Int(g.rolled.to_i64()))
         g.start(move all)
     }
-    if g.at == g.groups.len() { return false }
+}
+
+fn Groups.stand_on(mut g: Groups, n: u64) {
     let k: u64 = 0
     for i in 0..g.totals.len() {
-        if g.totals[i] is .Join(_) { g.groups[g.at][g.keys + i] = put_together(mut g.more[g.at][k].texts) }
+        if g.totals[i] is .Join(_) { g.groups[n][g.keys + i] = put_together(mut g.more[n][k].texts) }
         if needs_more(g.totals[i]) { k += 1 }
     }
-    if g.at < g.more.len() { g.more[g.at] = [] }
-    for i in 0..g.groups[g.at].len() { g.row.set(i, std.mem.replace(mut g.groups[g.at][i], .Null)) }
-    g.at += 1
-    true
+    if n < g.more.len() { g.more[n] = [] }
+    for i in 0..g.groups[n].len() { g.row.set(i, std.mem.replace(mut g.groups[n][i], .Null)) }
 }
 
 /// `NULL` counts for nothing in every total.

@@ -117,6 +117,13 @@ fn compare(a: Entry, b: Entry, records: std.bytes.Bytes) -> Ordering {
     if c is .Equal { a.at.cmp(b.at) } else { c }
 }
 
+/// Adds a row that has only what is answered, and then what it is sorted by, and not where the others have it.
+pub fn Sorter.add_again(mut s: Sorter, row: firecrest.cells.Row) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    for i in 0..s.picked.len() { s.picked[i] = i }
+    for i in 0..s.order.len() { s.order[i].0 = s.picked.len() + i }
+    s.add(row)?
+}
+
 /// Adds the row `row` stands on.
 pub fn Sorter.add(mut s: Sorter, row: firecrest.cells.Row) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     s.key.clear()
@@ -145,7 +152,7 @@ fn Sorter.make_room(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError,
 }
 
 /// Takes more memory for the rows, or answers `false` when there is none.
-fn Sorter.grow(mut s: Sorter) -> bool { s.memory.grow(mut s.held, std.u64.MAX) }
+fn Sorter.grow(mut s: Sorter) -> bool { s.memory.grow(mut s.held, s.memory.room()) }
 
 /// Adds only a key, to be read with `next_key`.
 pub fn Sorter.add_key(mut s: Sorter, key: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {

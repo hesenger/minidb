@@ -1,0 +1,72 @@
+/// The different rows of a `DISTINCT`. Each is answered when it is seen for the first time, while the ones
+/// seen fit in memory. Then the ones that may be new wait on disk, and are looked at later in parts.
+namespace firecrest
+
+struct Different {
+    seen: Set<Vec<u8>>
+    /// What they take, and what was taken for them.
+    size: u64
+    held: u64
+    full: bool
+    waits: firecrest.memory.Waiting
+    /// A row that waited: what is answered, and then what the rows are sorted by.
+    row: firecrest.cells.Row
+    columns: Vec<firecrest.sql.Column>
+    /// Whether the rows come from there now.
+    again: bool
+}
+
+fn different(kinds: Vec<firecrest.sql.Type>) -> Different {
+    let row = firecrest.cells.new([], [])
+    for k in kinds { let _ = row.compute(k) }
+    Different { seen: Set.new(), size: 0, held: 0, full: false, waits: firecrest.memory.nothing_waits(), row: move row, columns: [firecrest.sql.Column { name: "", kind: k } for k in kinds], again: false }
+}
+
+fn Different.free(mut d: Different, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    a.give(d.held)
+    d.held = 0
+    d.waits.free(a)
+}
+
+/// Whether a row is new, by the first `count` of its values. One that is not known yet waits.
+fn Different.is_new(mut d: Different, values: Vec<firecrest.row.Value>, count: u64, a: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let key = std.bytes.Bytes.new()
+    for i in 0..count { firecrest.row.push_key(mut key, values[i]) }
+    if d.full {
+        if !d.seen.contains(key.view_of().to_vec()) { d.waits.leave(firecrest.locks.hash(key.view_of()), firecrest.row.encode(values).view_of(), a)? }
+        return false
+    }
+    let n = SEEN + key.len()
+    if !d.seen.insert(key.into_vec()) { return false }
+    d.size += n
+    if !a.fit(mut d.held, d.size, a.room()) { d.full = true; a.take_anyway(d.size - d.held); d.held = d.size }
+    true
+}
+
+/// Moves to the next new row among the ones that waited.
+fn Different.next(mut d: Different, count: u64, a: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    while true {
+        while d.again && d.waits.move_on(a)? {
+            let values = firecrest.row.decode(d.waits.row(), d.columns, Vec.filled(d.columns.len(), true)) catch { _ => fail firecrest.store.Error.Corrupt("a temporary file of a DISTINCT") }
+            if !d.is_new(values, count, a)? { continue }
+            for i in 0..values.len() { d.row.set(i, values[i].clone()) }
+            return true
+        }
+        d.again = d.waits.begin(a)?
+        if !d.again { return false }
+        d.seen = Set.new()
+        a.give(d.held)
+        d.held = 0
+        d.size = 0
+        d.full = false
+    }
+    false
+}
+
+/// Adds the new rows among the ones that waited to `out`, and answers whether any waited. Then it does not know all
+/// of them any more.
+fn Different.finish(mut d: Different, mut out: firecrest.memory.Pile, a: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !d.full { return false }
+    while d.next(d.columns.len(), a)? { out.push(firecrest.row.encode(d.row.values()?).view_of(), a)? }
+    true
+}

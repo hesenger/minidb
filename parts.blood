@@ -62,11 +62,11 @@ pub fn Parts.level(p: Parts, i: u64) -> u64 { p.parts[i].level }
 pub fn Parts.is_solid(p: Parts, i: u64) -> bool { p.parts[i].solid }
 
 /// After part `i` was divided: the ones that still have most of its rows have one value too many times.
-pub fn Parts.weigh(mut p: Parts, i: u64) { for k in p.first..p.parts.len() { if p.parts[k].count > p.parts[i].count / 4 * 3 { p.parts[k].solid = true } } }
+pub fn Parts.weigh(mut p: Parts, i: u64) { for k in p.first..p.parts.len() { if p.parts[k].count * 4 > p.parts[i].count * 3 { p.parts[k].solid = true } } }
 
 /// Adds a row to the part that its hash says. The lowest bits are for who looks for the rows in memory.
 pub fn Parts.push(mut p: Parts, hash: u64, row: [u8], a: Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let i = p.first + (hash >> (58 - 6 * p.parts[p.first].level)) % p.many
+    let i = p.first + (hash >> (58 - 6 * std.num.min(p.parts[p.first].level, LEVELS))) % p.many
     p.parts[i].text.push_u32_le(row.len.to_u32())
     p.parts[i].text.push_bytes(row)
     p.parts[i].count += 1
@@ -91,6 +91,9 @@ pub fn Parts.seal(mut p: Parts, a: Account) needs { std.sys.Fs } fails { std.sys
     }
     p.hold(0, a)
 }
+
+/// The bytes of the rows of a part.
+pub fn Parts.size(p: Parts, i: u64) -> u64 { p.parts[i].size }
 
 /// Gives back what it has. It must not be used after that.
 pub fn Parts.free(mut p: Parts, a: Account) needs { std.sys.Fs } {
@@ -126,3 +129,50 @@ pub fn PartReader.move_on(mut r: PartReader, p: Parts, a: Account) -> bool needs
 
 /// The row where it stands.
 pub fn PartReader.row(r: PartReader) -> [u8] { r.buffer[r.row..r.row + r.size] }
+
+/// Rows left for later, for work that goes in rounds. When what it holds has no more room, each row
+/// that needs something new waits, and the ones with the same hash wait for the same round.
+pub struct Waiting { parts: Parts, next: u64, reader: PartReader
+    /// Whether some row was left in this round.
+    priv left: bool
+}
+
+pub fn nothing_waits() -> Waiting { Waiting { parts: no_parts(), next: 0, reader: read_part(0), left: false } }
+
+pub fn Waiting.leave(mut w: Waiting, hash: u64, row: [u8], a: Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !w.left {
+        w.left = true
+        if w.next == 0 { w.parts = a.parts() } else { w.parts.divide(w.parts.level(w.next - 1) + 1, a) }
+    }
+    w.parts.push(hash, row, a)?
+}
+
+/// Begins the next round, or answers `false` when nothing waits.
+pub fn Waiting.begin(mut w: Waiting, a: Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if w.left { w.parts.seal(a)?; w.left = false }
+    while w.next < w.parts.len() {
+        w.next += 1
+        if w.parts.count(w.next - 1) > 0 { w.reader = read_part(w.next - 1); return true }
+    }
+    false
+}
+
+/// Moves to the next row of this round.
+pub fn Waiting.move_on(mut w: Waiting, a: Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } { w.reader.move_on(w.parts, a)? }
+
+pub fn Waiting.row(w: Waiting) -> [u8] { w.reader.row() }
+
+/// How many rows this round has, and their bytes.
+pub fn Waiting.size(w: Waiting) -> (u64, u64) { (w.parts.count(w.next - 1), w.parts.size(w.next - 1)) }
+
+/// Leaves this round for others, each with less, by the hash of the first bytes of each row. Answers `false`
+/// when that would not help.
+pub fn Waiting.divide(mut w: Waiting, first: u64, a: Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let i = w.next - 1
+    if w.parts.is_solid(i) { return false }
+    while w.move_on(a)? { let row = w.row().to_vec(); w.leave(firecrest.locks.hash(row[0..first]), row.view_of(), a)? }
+    w.parts.weigh(i)
+    true
+}
+
+pub fn Waiting.free(mut w: Waiting, a: Account) needs { std.sys.Fs } { w.parts.free(a); w = nothing_waits() }

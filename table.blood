@@ -146,9 +146,7 @@ linear struct Reading {
     shape: firecrest.plan.Shape
     /// With `DISTINCT`, the rows that were answered already.
     distinct: bool
-    seen: Set<Vec<u8>>
-    /// What was taken for them.
-    held: u64
+    different: Different
     stage: Stage
     /// Unused when `Streaming`.
     sorter: firecrest.sort.Sorter
@@ -174,10 +172,13 @@ linear struct Reading {
 }
 
 fn Reading.close(move r: Reading) needs { std.sys.Fs } {
-    let Reading { sorter, windows, source, groups, wholes, held, .. } = move r
+    let Reading { sorter, windows, source, groups, wholes, different, .. } = move r
     source.scan.rows.free(sorter.memory)
     source.parted.free(sorter.memory)
-    sorter.memory.give(source.taken + source.applied() + groups.held + wholes.held + held)
+    sorter.memory.give(source.taken + source.applied())
+    different.free(sorter.memory)
+    groups.free(sorter.memory)
+    wholes.free(sorter.memory)
     sorter.close()
     windows.close()
 }
@@ -758,7 +759,7 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let sorter = firecrest.sort.new(db.path, columns, shape.columns.slice(0, keeps), order, reach, db.memory.share())
     let stage: Stage = if sorts || late { .Unsorted } else { .Streaming }
     Reading {
-        source: move source, grouped: p.grouped, groups: move groups, having: p.having.clone(), windowed, windows: move windows, inputs: move inputs, shape: shape.clone(), distinct: p.distinct, seen: Set.new(), held: 0, stage, sorter: move sorter, tie
+        source: move source, grouped: p.grouped, groups: move groups, having: p.having.clone(), windowed, windows: move windows, inputs: move inputs, shape: shape.clone(), distinct: p.distinct, different: different(if p.distinct { [e.kind for e in wanted] } else { [] }), stage, sorter: move sorter, tie
         wholes: firecrest.report.new([], p.wholes), added: shape.columns.slice(added, shape.columns.len()), late, last: move last, answers: move answers, number, count: 0, skips, left, columns: move columns, asks
     }
 }
@@ -803,17 +804,19 @@ fn read_ends(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Me
 
 /// Moves to the next row to answer, with its computed columns.
 fn Reading.advance(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    while r.move_on(db, subs, mut memo)? {
+    while !r.different.again && r.move_on(db, subs, mut memo)? {
         // What is left out without sorting is not worked out either.
         if r.stage == .Streaming && !r.distinct && r.skips > 0 { r.skips -= 1; r.count += 1; continue }
         r.fill(db, subs, mut memo)?
         if !r.distinct { return true }
-        let values = r.values()?
-        let key = std.bytes.Bytes.new()
-        for i in 0..r.columns.len() { firecrest.row.push_key(mut key, values[i]) }
-        let n = key.len()
-        if !r.seen.insert(key.into_vec()) { continue }
-        db.memory.add(mut r.held, SEEN + n)?
+        let values = r.pick(r.shape.columns)?
+        if !r.different.is_new(values, r.columns.len(), db.memory)? { continue }
+        if r.stage == .Streaming && r.skips > 0 { r.skips -= 1; continue }
+        return true
+    }
+    if !r.distinct { return false }
+    while r.different.next(r.columns.len(), db.memory)? {
+        firecrest.store.go_on(db)?
         if r.stage == .Streaming && r.skips > 0 { r.skips -= 1; continue }
         return true
     }
@@ -837,14 +840,19 @@ fn Reading.fill(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan
 }
 
 fn Reading.values(r: Reading) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
-    let columns = r.shape.columns.slice(0, r.columns.len())
+    if r.different.again { return r.different.row.pick([i for i in 0..r.columns.len()].view_of())? }
+    r.pick(r.shape.columns.slice(0, r.columns.len()))?
+}
+
+/// These columns of the row where it stands.
+fn Reading.pick(r: Reading, columns: Vec<u64>) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
     if r.windowed { r.windows.row.pick(columns.view_of())? } else if r.grouped { r.groups.row.pick(columns.view_of())? } else { r.source.scan.row.pick(columns.view_of())? }
 }
 
 /// Moves to the next joined row, or group that passes `HAVING`.
 fn Reading.find(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !r.grouped { return advance(db, subs, mut memo, mut r.source)? }
-    while r.groups.next() {
+    while r.groups.next(db.memory)? {
         if if r.asks { holds(db, subs, mut memo, r.having, mut r.groups.row)? } else { r.having.passes(r.groups.row)? } { return true }
     }
     false
@@ -872,6 +880,7 @@ fn Reading.move_on(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.p
 fn Reading.gather(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let count: u64 = 0
     while r.advance(db, subs, mut memo)? {
+        if r.different.again { r.sorter.add_again(r.different.row)?; continue }
         count += 1
         if !r.source.scan.path.is_empty() && r.source.scan.path[0].nearly && count > r.skips && count - r.skips > r.left { r.source.scan.path[0].enough = true }
         if r.tie is .Some(at) { let place = r.source.scan.row.place(0); r.source.scan.row.set(at, move place) }
@@ -884,7 +893,7 @@ fn Reading.gather(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.pl
     r.sorter.finish()?
     r.stage = .Sorted
     if !r.late { return }
-    let _ = r.wholes.next()
+    let _ = r.wholes.next(db.memory)?
     let first = r.columns.len() + 1
     for i in 0..r.wholes.totals_count() { let v = r.wholes.row.value(i)?; r.last.set(first + i, move v) }
 }
