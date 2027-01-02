@@ -253,7 +253,12 @@ fn Binder.like(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
     for a in e.args { args.push(converted(b.param(a, .Text)?, .Text)) }
     // Understood once, and not for each row. One that is wrong is left for when a row needs it.
     if args[1].what is .Value(.Text(text)) { if args[2].what is .Value(.Text(escape)) {
-        if (try firecrest.like.pattern(text, escape)).ok() is .Some(p) { return make(.Matches(p.clone()), [args[0].clone()]) }
+        if (try firecrest.like.pattern(text, escape)).ok() is .Some(p) {
+            let case: firecrest.like.Case = match args[0].what { .Call(.Upper) => .Upper, .Call(.Lower) => .Lower, _ => .Same }
+            let s = p.clone()
+            s.case = case
+            return make(.Matches(move s), [if case is .Same { args[0].clone() } else { args[0].args[0].clone() }])
+        }
     } }
     make(.Like, move args)
 }

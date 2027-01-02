@@ -86,6 +86,39 @@ test "any pattern answers as the slow way" (seed: u64) {
     }
 }
 
+/// What a condition says of the texts in the rows is what it says of the same texts once they were read.
+fn agree(db: firecrest.store.Db, cond: str) needs { std.sys.Fs } {
+    for (what, end) in [("COUNT(*)", ""), ("id", " ORDER BY id"), ("LEN(more)", " ORDER BY id")] {
+        let read = cond.replace("name", "(name + '')").replace("more ", "(more + '') ")
+        assert "$cond: ${all(db, "SELECT $what FROM item WHERE $cond$end")}" == "$cond: ${all(db, "SELECT $what FROM item WHERE $read$end")}"
+    }
+}
+
+fn some_text(mut seed: u64) -> str {
+    if roll(mut seed, 8) == 0 { return "NULL" }
+    let words = ["tea", "Chá", "maçã", "MAÇA", "cup ", "zebra", "x", "", " ", "a\u{303}o", "99"]
+    let most = [1u64, 4, 30, 800][roll(mut seed, 4)]
+    "'${std.text.join([words[roll(mut seed, words.len())].clone() for _ in 0..roll(mut seed, most + 1)], "")}'"
+}
+
+test "a condition over texts is the same on the stored rows" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let seed = seed
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        let _ = firecrest.exec(mut db, firecrest.sql.parse("CREATE TABLE item (id INT PRIMARY KEY, name TEXT, more TEXT, qty INT)")?)?
+        for i in 0..60u64 { let _ = firecrest.exec(mut db, firecrest.sql.parse("INSERT INTO item VALUES ($i, ${some_text(mut seed)}, ${some_text(mut seed)}, ${i % 7})")?)? }
+        let conds = [
+            "name LIKE '%zebra%'", "name NOT LIKE '%MACA%'", "name LIKE 'cha%'", "name LIKE '%99'", "name LIKE '%tea%cup%'", "name LIKE '%_zebra%' OR qty = 3", "UPPER(name) LIKE UPPER('%ão%')", "LOWER(name) NOT LIKE '%x%'"
+            "NOT (name LIKE '%a%' AND more LIKE '%c%')", "name LIKE '%a%' AND more LIKE '%c%' AND qty < 5", "name LIKE '%' OR more IS NULL", "name LIKE ''", "name = 'tea'", "name <> 'tea'", "name > 'm'", "name IN ('x', 'cup', '')", "name NOT IN ('x', 'tea')", "name NOT IN ('x', NULL)", "name LIKE NULL", "more LIKE '%zebra%' AND name IS NOT NULL",
+        ]
+        for c in conds { agree(db, c) }
+        firecrest.store.begin(mut db)
+        for i in 0..20u64 { let _ = firecrest.exec(mut db, firecrest.sql.parse(["UPDATE item SET name = ${some_text(mut seed)} WHERE id = ${i * 3}", "DELETE FROM item WHERE id = ${i * 3}", "INSERT INTO item VALUES (${100 + i}, ${some_text(mut seed)}, ${some_text(mut seed)}, 3)"][roll(mut seed, 3)])?)? }
+        for c in conds { agree(db, c) }
+    }
+}
+
 test "COLLATE in a statement changes nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = firecrest.store.open("/t.db")?
@@ -172,5 +205,44 @@ test "limits, MIN and MAX go in the order of ORDER BY" {
             ] { assert "${c.0}: ${firecrest.expr_tests.all(db, c.0)}" == "${c.0}: ${c.1}" }
             assert (try { firecrest.constraint_tests.run(mut db, "INSERT INTO item VALUES (200, 'Zulu')")? }).ok() is .None
         }
+    }
+}
+
+test "UPPER and LOWER change one letter each for LIKE" {
+    let odd: Vec<str> = []
+    for c in 0x80u32..0x2_0000 {
+        if c >= 0xD800 && c < 0xE000 { continue }
+        let b = std.text.Builder.new()
+        let _ = b.push_scalar(c)
+        let s = b.finish()
+        let same = folded(s)
+        if folded(std.text.upper(s)) != same { odd.push("upper $s") }
+        if folded(std.text.lower(s)) != same { odd.push("lower $s") }
+    }
+    assert std.text.join(odd, ", ") == "upper ı, lower \u{212B}"
+}
+
+test "any pattern answers as the matcher that tries every place" (seed: u64) {
+    let seed = seed
+    let letters = ["a", "b", "A", "Á", "a\u{301}", "e", "É", "e\u{301}\u{327}", "ç", "c", "C", " ", " ", "x", "z", "Z", "9", "0", "-", "日", "K", "ß", "𝒳", "\u{301}", "%", "_", "["]
+    let marks = ["%", "%", "%", "_", "[a-c]", "[^a-c]", "[0-9]", "!%", "!_", "[^É]", "[z]"]
+    for _ in 0..400u64 {
+        // With few different letters more patterns are in the text.
+        let kinds = 2 + roll(mut seed, letters.len() - 1)
+        let size = [0u64, 3, 9, 17, 18, 33, 60, 400][roll(mut seed, 8)]
+        let s: Vec<str> = []
+        for _ in 0..roll(mut seed, size + 1) { s.push(letters[roll(mut seed, kinds)].clone()) }
+        let p: Vec<str> = []
+        if roll(mut seed, 2) == 0 && s.len() > 2 {
+            // A piece of the text, which is found.
+            let from = roll(mut seed, s.len() - 1)
+            p.push("%")
+            for i in from..std.num.min(from + 1 + roll(mut seed, 6), s.len()) { p.push(if (s[i] == "%" || s[i] == "_" || s[i] == "[") { "_" } else { s[i].clone() }) }
+            if roll(mut seed, 3) > 0 { p.push("%") }
+        }
+        for _ in 0..roll(mut seed, 5) { p.push(if roll(mut seed, 2) == 0 { marks[roll(mut seed, marks.len())].clone() } else { letters[roll(mut seed, std.num.min(kinds, letters.len() - 3))].clone() }) }
+        let (text, pattern) = (std.text.join(s, ""), std.text.join(p, ""))
+        let now = firecrest.like.pattern(pattern, "!")?
+        assert "$text $pattern ${now.has(text)}" == "$text $pattern ${firecrest.like_reference.pattern(pattern, "!")?.has(text)}"
     }
 }

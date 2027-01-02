@@ -110,7 +110,7 @@ pub fn of_table(t: Table, x: firecrest.sql.IndexOf) -> Index fails { firecrest.s
     let scope: Vec<firecrest.filter.Source> = [firecrest.filter.Source { alias: firecrest.sql.split_key(t.name).1, columns: t.columns.clone(), offset: 0, key: t.name.clone() }]
     let filter = firecrest.filter.bind(scope, .Some(firecrest.sql.parse_kept(x.only, 0, [])?))?
     out.conds = filter.parts.clone()
-    out.gates = [filter.take_gates(t.columns, true)?]
+    out.gates = [filter.take_gates(t.columns, false)?]
     if !filter.parts.is_empty() { fail .Sql("the WHERE of an index only has comparisons of a column with a value, IN, IS NULL, AND, OR and NOT") }
     out
 }

@@ -1,5 +1,5 @@
-/// Conditions tested on a stored row, before anything is read from it: the ones that only need
-/// numbers, dates and which columns are null.
+/// Conditions tested on a stored row, before anything is read from it: the ones of a column with values.
+/// The ones over texts go last, because a long text is not in its row.
 namespace firecrest.gates
 
 /// Instead of a number of bytes, when each row has its own.
@@ -25,6 +25,8 @@ pub enum Check {
     In { spot: Spot, cells: Vec<i64>, wanted: bool }
     /// Whether a text that is one of `texts` passes, and one that is before or after all of them.
     Text { spot: Spot, texts: Vec<str>, below: bool, equal: bool, above: bool }
+    /// Whether a text is as the pattern says, or is not.
+    Like { spot: Spot, pattern: firecrest.like.Pattern, wanted: bool }
     /// Whether it is null, or is not.
     Null { spot: Spot, wanted: bool }
     Both { a: u64, b: u64 }
@@ -32,10 +34,13 @@ pub enum Check {
 }
 
 /// A row passes when it is in every one of `ranges`, which is what most conditions are, and every
-/// one of `roots` holds.
-pub struct Gates { priv ranges: Vec<Range>, priv checks: Vec<Check>, priv roots: Vec<u64> }
+/// one of `roots` and of `texts` holds. The last ones read a text, of the columns in `read`.
+pub struct Gates { priv ranges: Vec<Range>, priv checks: Vec<Check>, priv roots: Vec<u64>, priv texts: Vec<u64>, priv read: Vec<(u64, Spot)> }
 
-pub fn new() -> Gates { Gates { ranges: [], checks: [], roots: [] } }
+pub fn new() -> Gates { Gates { ranges: [], checks: [], roots: [], texts: [], read: [] } }
+
+/// Says that some check reads the text of this column.
+pub fn Gates.reads(mut g: Gates, column: u64, spot: Spot) { g.read.push((column, spot.clone())) }
 
 pub fn spot(columns: Vec<firecrest.sql.Column>, column: u64) -> Spot {
     let before: Vec<u64> = []
@@ -54,11 +59,43 @@ pub fn Gates.check(mut g: Gates, move c: Check) -> u64 {
 }
 
 pub fn Gates.require(mut g: Gates, check: u64) {
-    if g.checks[check] is .Range(r) { g.ranges.push(r.clone()) } else { g.roots.push(check) }
+    if g.checks[check] is .Range(r) { g.ranges.push(r.clone()) } else if g.reads_text(check) { g.texts.push(check) } else { g.roots.push(check) }
 }
 
+fn Gates.reads_text(g: Gates, check: u64) -> bool {
+    match g.checks[check] {
+        .Text { .. } | .Like { .. } => true
+        .Both { a, b } | .Either { a, b } => g.reads_text(a) || g.reads_text(b)
+        _ => false
+    }
+}
+
+/// For a row that has all of its texts.
 @inline
-pub fn Gates.pass(g: Gates, bytes: [u8]) -> bool {
+pub fn Gates.pass(g: Gates, bytes: [u8]) -> bool { g.pass_cells(bytes) && g.pass_texts(bytes) }
+
+@inline
+pub fn Gates.pass_texts(g: Gates, bytes: [u8]) -> bool {
+    for i in 0..g.texts.len() { if !g.holds(g.texts[i], bytes) { return false } }
+    true
+}
+
+/// The columns whose texts `pass_texts` needs, when this row has some of them in pages of its own.
+pub fn Gates.away(g: Gates, bytes: [u8]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let some = false
+    for (column, spot) in g.read {
+        let at = spot.find(bytes)
+        if at != 0 && firecrest.row.is_away(bytes, at) { some = true }
+        while out.len() <= column { out.push(false) }
+        out[column] = true
+    }
+    if some { out } else { [] }
+}
+
+/// Whether the conditions hold that do not read a text.
+@inline
+pub fn Gates.pass_cells(g: Gates, bytes: [u8]) -> bool {
     for i in 0..g.ranges.len() { if !g.ranges[i].has(bytes) { return false } }
     for i in 0..g.roots.len() { if !g.holds(g.roots[i], bytes) { return false } }
     true
@@ -79,6 +116,10 @@ fn Gates.holds(g: Gates, i: u64, bytes: [u8]) -> bool {
             for t in texts { if std.bytes.eq(s, firecrest.row.unpadded(t)) { return equal } }
             if below == above { below } else if firecrest.like.compare(s, texts[0]) is .Less { below } else { above }
         }
+        .Like { spot, pattern, wanted } => {
+            let at = spot.find(bytes)
+            at != 0 && pattern.has(bytes[at + 4..at + 4 + std.bytes.load_u32_le(bytes, at).to_u64()]) == wanted
+        }
         .Null { spot, wanted } => (spot.find(bytes) == 0) == wanted
         .Both { a, b } => g.holds(a, bytes) && g.holds(b, bytes)
         .Either { a, b } => g.holds(a, bytes) || g.holds(b, bytes)
@@ -94,7 +135,7 @@ fn Range.has(r: Range, bytes: [u8]) -> bool {
 }
 
 /// Whether there is nothing to test.
-pub fn Gates.is_empty(g: Gates) -> bool { g.ranges.is_empty() && g.roots.is_empty() }
+pub fn Gates.is_empty(g: Gates) -> bool { g.ranges.is_empty() && g.roots.is_empty() && g.texts.is_empty() }
 
 /// Whether `n` is among `cells`, which are in order.
 pub fn has(cells: Vec<i64>, n: i64) -> bool {

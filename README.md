@@ -358,7 +358,7 @@ A table of 500 thousand rows, with `bench indexes`:
 
 The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 
-`LIKE` reads all of the table, but tries the pattern on the bytes of each row. With 125 thousand rows, in `bench like`, counting takes 5.2 ms with `name = '..'`, 4.8 ms with `LIKE 'zebra%'` and 9 to 11 ms with `LIKE '%zebra%'`.
+`LIKE` reads all of the table, as `=` does on a column without an index, but both are tried on the bytes of each row, 16 at a time, before anything is taken out of it. In `bench like`, counting takes, with 125 thousand rows and with 1 million, 1.6 and 13 ms with `name = '..'`, 2 and 15 ms with `LIKE 'zebra%'`, and 3 and 24 ms with `LIKE '%zebra%'`, also as `UPPER(name) LIKE UPPER('%zebra%')`. A text made from columns, as in `name + code LIKE ..`, is slower: 14 and 119 ms.
 
 ## How it works
 

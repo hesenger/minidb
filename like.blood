@@ -11,18 +11,32 @@ enum One {
     Set { ranges: Vec<(u32, u32)>, wanted: bool }
 }
 
-/// What is between two `%`. `starts` has, for each byte, whether what this asks for can begin with it.
+/// What is between two `%`. `probe` is what of it is looked for in a text, before anything is compared.
 @derive(Eq)
-struct Part { ones: Vec<One>, starts: Vec<bool> }
+struct Part { ones: Vec<One>, probe: Probe }
+
+/// Two characters one after the other, or one, which is `at` in its part: the last byte of the first, and
+/// the byte after it. Each is a letter, or any byte from `first_from` and `second_from`
+/// on, because the accented forms of a letter have only bytes past 127: from 0x80 on one can end, and from
+/// 0xC0 on one begins. With 0 it is anything, and then the first is found by where it begins.
+@derive(Copy, Eq)
+struct Probe { at: u64, first: u8, first_from: u8, second: u8, second_from: u8 }
+
+/// The bit that capitals do not have. What else differs only in it is found in vain, and then compared.
+const SMALL: u8 = 0x20
+
+/// What is done to a text before comparing it.
+@derive(Copy, Eq)
+pub enum Case { Same, Upper, Lower }
 
 /// `from_start` and `to_end` are whether there is no `%` before the first part, or after the last.
 @derive(Eq)
-pub struct Pattern { priv parts: Vec<Part>, priv from_start: bool, priv to_end: bool }
+pub struct Pattern { priv parts: Vec<Part>, priv from_start: bool, priv to_end: bool, pub case: Case }
 
 /// After `escape`, if there is one, a character of the pattern is only itself.
 pub fn pattern(text: str, escape: str = "") -> Pattern fails { firecrest.store.Error } {
     if !escape.is_empty() && firecrest.texts.length(escape) != 1 { fail .Numbered { number: 506, code: "22019", msg: "ESCAPE takes one character, not '$escape'" } }
-    let out = Pattern { parts: [], from_start: true, to_end: true }
+    let out = Pattern { parts: [], from_start: true, to_end: true, case: .Same }
     let bytes: [u8] = text
     let ones: Vec<One> = []
     let at: u64 = 0
@@ -93,18 +107,60 @@ fn read_set(text: str, from: u64) -> (One, u64) fails { firecrest.store.Error } 
 }
 
 fn part(move ones: Vec<One>) -> Part {
-    let starts: Vec<bool> = Vec.filled(256, false)
-    if ones[0] is .Char(c) {
-        for b in 0..256u64 {
-            // The accented forms of a letter have another first byte, any of the ones past 127.
-            starts[b] = if b >= 128 { true } else { std.text.ascii_lower(b.to_u8()).to_u32() == c }
-        }
-    } else { for b in 0..256u64 { starts[b] = true } }
-    Part { ones: move ones, starts: move starts }
+    let at: u64 = 0
+    let best: u64 = 0
+    for i in 0..ones.len() {
+        let score = if i + 1 < ones.len() && !(ones[i + 1] is .Any) { rarity(ones[i]) * 2 + rarity(ones[i + 1]) } else { rarity(ones[i]) * 2 }
+        if score > best { best = score; at = i }
+    }
+    let (second, second_from): (u8, u8) = if at + 1 < ones.len() { bytes_of(ones[at + 1], 0xC0) } else { (0, 0) }
+    let (first, first_from) = bytes_of(ones[at], if second_from == 0 { 0xC0 } else { 0x80 })
+    Part { ones: move ones, probe: Probe { at, first, first_from, second, second_from } }
+}
+
+/// The more common ones first, in texts of many languages.
+const COMMON: [u8] = b" eaoirsntdlcmupghbfv1023456789.-,qjzxykw"
+
+/// How few times it is in a text, or 0 when it can be anything.
+fn rarity(o: One) -> u64 {
+    let .Char(c) = o else { return 0 }
+    if c >= 0x80 { return 20 }
+    for i in 0..COMMON.len { if COMMON[i].to_u32() == c { return i + 1 } }
+    COMMON.len + 1
+}
+
+fn bytes_of(o: One, others: u8) -> (u8, u8) {
+    let .Char(c) = o else { return (0, 0) }
+    (if c < 0x80 { c.to_u8() | SMALL } else { others }, others)
+}
+
+/// Whether the byte at `at` ends an accented letter that is plainly not the first of these, which is most
+/// of what is found besides what is looked for.
+@inline
+fn Probe.is_other(p: Probe, s: [u8], at: u64) -> bool {
+    if p.first_from != 0x80 || p.first >= 0x80 || s[at] < 0x80 || at == 0 || s[at - 1] != 0xC3 { return false }
+    let known = KNOWN[(s[at] & 0x3F).to_u64()]
+    known != '.' && known != p.first
 }
 
 /// Whether all of the text is as the pattern says. Spaces that it has at its end besides are ignored.
 pub fn Pattern.has(p: Pattern, s: [u8]) -> bool {
+    // Capitals do not count, so `UPPER` and `LOWER` change nothing, except for one letter each.
+    if p.case is .Upper { if holds(s, 0xC4, "ı") { return p.fits(std.text.upper(text_of(s))) } }
+    if p.case is .Lower { if holds(s, 0xE2, "\u{212B}") { return p.fits(std.text.lower(text_of(s))) } }
+    p.fits(s)
+}
+
+/// Whether this letter is in the text. Few have its first byte.
+@inline
+fn holds(s: [u8], first: u8, letter: str) -> bool {
+    let at = std.bytes.find_byte(s, 0, s.len, first)
+    at < s.len && std.bytes.find(s, at, s.len, letter) < s.len
+}
+
+fn text_of(s: [u8]) -> str { std.text.from_utf8_lossy(s) }
+
+fn Pattern.fits(p: Pattern, s: [u8]) -> bool {
     if p.parts.is_empty() { return !p.from_start || is_blank(s, 0) }
     let at: u64 = 0
     for i in 0..p.parts.len() {
@@ -132,17 +188,78 @@ pub fn Pattern.place(p: Pattern, s: str) -> u64 {
 /// Where the first place at or after `from` that is as the part says begins and ends. When `last`, only
 /// spaces can come after it.
 fn Part.find(p: Part, s: [u8], from: u64, last: bool) -> Option<(u64, u64)> {
+    if last { if p.ones[p.ones.len() - 1] is .Char(c) { if c != 0x20 { return p.find_last(s, from) } } }
     let at = from
     while true {
-        while at < s.len && !p.starts[s[at].to_u64()] { at += 1 }
-        if at >= s.len { return .None }
-        // In the middle of a character, or at a mark of the one before.
-        if s[at] & 0xC0 != 0x80 && !is_mark(s, at) {
-            if p.matched(s, at) is .Some(end) { if !last || is_blank(s, end) { return .Some((at, end)) } }
+        at = p.probe.next(s, at) ?? return .None
+        if p.probe.is_other(s, at) { at += 1; continue }
+        if back(s, from, at + 1, p.probe.at + 1) is .Some(start) {
+            if p.matched(s, start) is .Some(end) { if !last || is_blank(s, end) { return .Some((start, end)) } }
         }
         at += 1
     }
     .None
+}
+
+/// The same for a part that is at the end and does not end in something that can be a space, so that
+/// there is only one place where it can be.
+fn Part.find_last(p: Part, s: [u8], from: u64) -> Option<(u64, u64)> {
+    let end = s.len
+    while end > from && s[end - 1] == ' ' { end -= 1 }
+    let start = back(s, from, end, p.ones.len()) ?? return .None
+    if p.matched(s, start) == .Some(end) { .Some((start, end)) } else { .None }
+}
+
+/// Where the character begins that is `count` of them before `end`, none of them before `from`.
+@inline
+fn back(s: [u8], from: u64, end: u64, count: u64) -> Option<u64> {
+    let at = end
+    for _ in 0..count {
+        if at == from { return .None }
+        at -= 1
+        // In the middle of a character, or at a mark of the one before.
+        while s[at] & 0xC0 == 0x80 || is_mark(s, at) { if at == from { return .None }; at -= 1 }
+    }
+    .Some(at)
+}
+
+/// The first byte at or after `from` that could be of the first character, with the second after it.
+@inline
+fn Probe.next(p: Probe, s: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + BLOCK < s.len {
+        let found = p.block(s, at)
+        if found != 0 { return .Some(at + found.trailing_zeros().to_u64()) }
+        at += BLOCK
+    }
+    // The last block again, without what was seen of it.
+    if s.len > BLOCK && at + 1 < s.len {
+        let start = s.len - BLOCK - 1
+        let found = p.block(s, start) >> (at - start).to_u32()
+        if found != 0 { return .Some(at + found.trailing_zeros().to_u64()) }
+        at = s.len - 1
+    }
+    while at < s.len {
+        if (s[at] | SMALL) == p.first || s[at] >= p.first_from {
+            if at + 1 == s.len { return if p.second_from == 0 { .Some(at) } else { .None } }
+            if (s[at + 1] | SMALL) == p.second || s[at + 1] >= p.second_from { return .Some(at) }
+        }
+        at += 1
+    }
+    .None
+}
+
+const BLOCK: u64 = 16
+
+/// A bit for each of 16 bytes from `at` on that could be the first character, with the second after it.
+@inline
+fn Probe.block(p: Probe, s: [u8], at: u64) -> u32 {
+    let a = std.simd.u8x16.load(s, at)
+    let b = std.simd.u8x16.load(s, at + 1)
+    let small = std.simd.u8x16.splat(SMALL)
+    let first = ((a | small) == std.simd.u8x16.splat(p.first)) | (a >= std.simd.u8x16.splat(p.first_from))
+    let second = ((b | small) == std.simd.u8x16.splat(p.second)) | (b >= std.simd.u8x16.splat(p.second_from))
+    std.simd.boolx16.bitmask(first & second)
 }
 
 /// Where this part ends when it begins at `from`, if it does.

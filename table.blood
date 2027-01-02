@@ -482,11 +482,23 @@ fn Scan.read_rows(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fail
 
 @inline
 fn Scan.read_row(mut s: Scan, db: firecrest.store.Db, bytes: [u8], slot: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if !s.gates.pass(bytes) { return }
+    if !s.lets(db, bytes)? { return }
     if firecrest.row.has_list(bytes) { s.long = true; s.row.read(firecrest.store.whole(db, bytes, s.needed)?.view_of()) } else { s.row.read(bytes) }
     if !s.filter.passes(s.row)? { s.row.unread(); return }
     s.found.push(slot)
     if s.marks { s.row.mark(firecrest.locks.row(s.page_no, slot)) }
+}
+
+/// Whether a stored row passes the gates.
+@inline
+fn Scan.lets(s: Scan, db: firecrest.store.Db, bytes: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !s.gates.pass_cells(bytes) { return false }
+    if firecrest.row.has_list(bytes) {
+        let away = s.gates.away(bytes)
+        // Only the texts that were asked for and are not in the row, and the others empty.
+        if !away.is_empty() { return s.gates.pass_texts(firecrest.store.whole(db, bytes, away)?.view_of()) }
+    }
+    s.gates.pass_texts(bytes)
 }
 
 /// How many rows pass the gates, without reading any. The transaction must not have changed the table.
@@ -495,17 +507,27 @@ fn count_rows(db: firecrest.store.Db, mut s: Scan) -> i64 needs { std.sys.Fs } f
     while s.next != 0 {
         firecrest.store.go_on(db)?
         s.page_no = s.next
-        count += firecrest.store.view(db, s.page_no) { p => s.count_page(p.view_of()) }?
+        go_on_with(firecrest.store.view(db, s.page_no) { p => s.stops_counting(p.view_of(), db, mut count) }?)?
     }
     count
 }
 
-fn Scan.count_page(mut s: Scan, page: [u8]) -> i64 {
+fn Scan.stops_counting(mut s: Scan, page: [u8], db: firecrest.store.Db, mut count: i64) -> Option<Stop> needs { std.sys.Fs } {
+    try {
+        count += s.count_page(page, db)?
+        .None
+    } catch {
+        std.sys.IoError { path, kind } => .Some(.Io(std.sys.IoError { path, kind }))
+        e => .Some(.Other(e))
+    }
+}
+
+fn Scan.count_page(mut s: Scan, page: [u8], db: firecrest.store.Db) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !s.gates.is_empty() { firecrest.page.warm(page) }
     s.next = firecrest.page.next(page)
     let count: i64 = 0
     for slot in 0..firecrest.page.nslots(page) {
-        if firecrest.page.row(page, slot) is .Some(bytes) { if s.gates.pass(bytes) { count += 1 } }
+        if firecrest.page.row(page, slot) is .Some(bytes) { if s.lets(db, bytes)? { count += 1 } }
     }
     count
 }

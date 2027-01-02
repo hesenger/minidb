@@ -49,27 +49,27 @@ pub fn bind(scope: Vec<Source>, conds: Option<firecrest.sql.Expr>) -> Filter fai
     Filter { parts: firecrest.expr.parts(b.condition(e)?) }
 }
 
-/// Whether a condition can be a gate: nothing in it reads a text or compares two columns.
-/// With `texts`, also the comparisons of a text with others, for rows that have all of it.
-pub fn is_gate(e: firecrest.sql.Expr, texts: bool = false) -> bool {
+/// Whether a condition can be a gate: it compares columns only with values. Without `like`, no `LIKE` can.
+pub fn is_gate(e: firecrest.sql.Expr, like: bool = true) -> bool {
     match e.what {
         .And | .Or | .Not => {
-            for a in e.args { if !is_gate(a, texts) { return false } }
+            for a in e.args { if !is_gate(a, like) { return false } }
             true
         }
         .IsNull => e.args[0].what is .Column(_)
         .Cell { .. } | .Among { .. } => true
-        .Compare(_) | .In => texts && e.args[0].what is .Column(_) && (e.args.slice(1, e.args.len()).find_index { a => !(a.what is .Value(.Text(_)) || a.what is .Value(.Null)) }) is .None
+        .Matches(_) => like && e.args[0].what is .Column(_)
+        .Compare(_) | .In => e.args[0].kind is .Text && e.args[0].what is .Column(_) && (e.args.slice(1, e.args.len()).find_index { a => !(a.what is .Value(.Text(_)) || a.what is .Value(.Null)) }) is .None
         _ => false
     }
 }
 
 /// Takes out the conditions that can be gates of a table with these columns.
-pub fn Filter.take_gates(mut f: Filter, columns: Vec<firecrest.sql.Column>, texts: bool = false) -> firecrest.gates.Gates fails { firecrest.store.Error } {
+pub fn Filter.take_gates(mut f: Filter, columns: Vec<firecrest.sql.Column>, like: bool = true) -> firecrest.gates.Gates fails { firecrest.store.Error } {
     let gates = firecrest.gates.new()
     let others: Vec<firecrest.sql.Expr> = []
     for e in f.parts {
-        if is_gate(e, texts) {
+        if is_gate(e, like) {
             let c = check(mut gates, e, columns, true)?
             gates.require(c)
         } else { others.push(e.clone()) }
@@ -80,7 +80,9 @@ pub fn Filter.take_gates(mut f: Filter, columns: Vec<firecrest.sql.Column>, text
 
 /// Adds to `gates` a check of whether `e` is true, or, without `wanted`, false.
 fn check(mut gates: firecrest.gates.Gates, e: firecrest.sql.Expr, columns: Vec<firecrest.sql.Column>, wanted: bool) -> u64 fails { firecrest.store.Error } {
-    let spot = firecrest.gates.spot(columns, if e.args[0].what is .Column(at) { at } else { 0 })
+    let column = if e.args[0].what is .Column(at) { at } else { 0 }
+    let spot = firecrest.gates.spot(columns, column)
+    if e.what is .Compare(_) | .In | .Matches(_) { gates.reads(column, spot) }
     let c: firecrest.gates.Check = match e.what {
         .Cell { op, cell } => .Range(firecrest.gates.Range {
             spot: move spot, cell,
@@ -96,6 +98,7 @@ fn check(mut gates: firecrest.gates.Gates, e: firecrest.sql.Expr, columns: Vec<f
             let out = !wanted && texts_of(e).len() == e.args.len() - 1
             .Text { spot: move spot, texts: texts_of(e), below: out, equal: wanted, above: out }
         }
+        .Matches(p) => .Like { spot: move spot, pattern: p.clone(), wanted }
         .IsNull => .Null { spot: move spot, wanted }
         .Not => return check(mut gates, e.args[0], columns, !wanted)?
         .And | .Or => {

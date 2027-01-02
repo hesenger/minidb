@@ -126,6 +126,10 @@ pub fn width(row: [u8], at: u64) -> u64 {
     if n & APART != 0 { AWAY } else { 4 + n }
 }
 
+/// Whether the text or the binary at `at` is in pages of its own.
+@inline
+pub fn is_away(row: [u8], at: u64) -> bool { std.bytes.load_u32_le(row, at).to_u64() & APART != 0 }
+
 /// A value of the list: its column, where it is in the row, its size, and its first page, or 0 while its
 /// bytes are in the row.
 @derive(Copy)
