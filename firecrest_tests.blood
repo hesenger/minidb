@@ -139,8 +139,10 @@ test "dates with time are whole seconds, also before 1970" {
         for text in ["2026-02-30", "2026-01-01 24:00", "2026-01-01 10:00:60", "2026-01-01 10", "2026-01-01 10:00:00.", "31/12/2026", "2026-1-1", "", "0000-01-01"] {
             assert exec_error(mut db, "INSERT INTO sale (at) VALUES ('$text')") == "$text does not fit column at"
         }
-        // The time is never lost in silence.
-        assert exec_error(mut db, "INSERT INTO sale (day) VALUES ('2026-01-01 10:00')") == "2026-01-01 10:00 does not fit column day"
+        // A date keeps only the day.
+        let _ = run(mut db, "INSERT INTO sale (id, day) VALUES (90, '2026-01-01 23:59')")?
+        let _ = run(mut db, "INSERT INTO sale (id, day) VALUES (91, ?)", [.DateTime(-1)])?
+        assert all(db, "SELECT day FROM sale WHERE id >= 90 ORDER BY id")? == "2026-01-01;1969-12-31"
     }
 }
 

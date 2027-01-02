@@ -48,7 +48,7 @@ Inside there are six, and the other names are one of them with a limit. The name
 | a decimal, exact, up to 18 digits | `DECIMAL(p,s)` or `NUMERIC(p,s)`, and `MONEY`, with 4 digits after the point. `p` can be up to 38, and a value that needs more than 18 is an error when it comes |
 | a text | `TEXT`, `VARCHAR(n)`, `NVARCHAR(n)`, `CHAR(n)`, `NCHAR(n)`, and `UNIQUEIDENTIFIER` or `UUID` |
 | a date with time | `DATETIME`, `DATETIME2`, `TIMESTAMP`, and `SMALLDATETIME`, to the nearest minute |
-| a date | `DATE` |
+| a date | `DATE`, which leaves out the time of what it is given |
 | bytes | `VARBINARY(n)`, `BINARY(n)` and `BYTEA` |
 
 - **The limits hold when a row is written**: an `INT` refuses what needs more than 32 bits, and a `VARCHAR(50)` a text with 51 characters, also when the last ones are spaces. Nothing is cut. `CAST` to a shorter text cuts it, as in SQL Server
