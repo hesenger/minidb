@@ -331,7 +331,7 @@ test "avg, having, distinct and top" {
         assert all(db, "SELECT DISTINCT customer FROM sale") == "1;2;4;9"
         // For DISTINCT one NULL is equal to another, and 'n' to 'n '.
         assert all(db, "SELECT DISTINCT city FROM customer ORDER BY city DESC") == "2;1;NULL"
-        assert all(db, "SELECT DISTINCT name + CASE WHEN id = 1 THEN ' ' ELSE '' END FROM city WHERE id < 3") == "Lisbon ;Porto"
+        assert all(db, "SELECT DISTINCT name + CASE WHEN id = 1 THEN ' ' ELSE '' END FROM city WHERE id < 3 ORDER BY 1") == "Lisbon ;Porto"
         assert all(db, "SELECT DISTINCT COUNT(*) FROM sale GROUP BY customer ORDER BY COUNT(*)") == "1;2"
         assert all(db, "SELECT DISTINCT TOP 2 customer FROM sale ORDER BY customer DESC") == "9;4"
         assert all(db, "SELECT DISTINCT customer FROM sale ORDER BY id") == "error: with DISTINCT, what ORDER BY sorts by must be answered"

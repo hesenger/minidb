@@ -246,3 +246,21 @@ test "any pattern answers as the matcher that tries every place" (seed: u64) {
         assert "$text $pattern ${now.has(text)}" == "$text $pattern ${firecrest.like_reference.pattern(pattern, "!")?.has(text)}"
     }
 }
+
+test "of equal texts the one with the fewest spaces at the end is answered" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        firecrest.constraint_tests.run(mut db, "CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(9), kind VARCHAR(9))")?
+        firecrest.constraint_tests.run(mut db, "INSERT INTO item VALUES (1, 'b   ', 'x  '), (2, 'b ', 'x '), (3, 'b  ', 'x   '), (4, 'a  ', 'y'), (5, 'a', 'y '), (6, 'c  ', 'z ')")?
+        for indexed in [false, true] {
+            if indexed { firecrest.constraint_tests.run(mut db, "CREATE INDEX by_name ON item (name)")? }
+            for c in [
+                ("SELECT '[' + MIN(name) + ']', '[' + MAX(name) + ']' FROM item", "[a]|[c  ]"), ("SELECT '[' + MIN(name) + ']', '[' + MAX(name) + ']' FROM item WHERE name = 'b'", "[b ]|[b ]")
+                ("SELECT '[' + name + ']', COUNT(*) FROM item GROUP BY name ORDER BY name", "[a]|2;[b ]|3;[c  ]|1"), ("SELECT '[' + q.name + ']' FROM (SELECT DISTINCT name FROM item) q ORDER BY q.name", "[a];[b ];[c  ]")
+                ("SELECT '[' + q.name + ']' FROM (SELECT DISTINCT TOP 2 name FROM item ORDER BY name DESC) q", "[c  ];[b ]"), ("SELECT '[' + q.name + q.kind + ']' FROM (SELECT DISTINCT name, kind FROM item ORDER BY name OFFSET 1 ROWS) q", "[b x ];[c  z ]")
+                ("SELECT id, '[' + MAX(name) OVER (ORDER BY id) + ']' FROM item WHERE id < 4", "1|[b   ];2|[b ];3|[b ]")
+            ] { assert "${c.0}: ${firecrest.expr_tests.all(db, c.0)}" == "${c.0}: ${c.1}" }
+        }
+    }
+}

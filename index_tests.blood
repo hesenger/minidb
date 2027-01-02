@@ -112,7 +112,11 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
             assert all(db, "SELECT q.a, q.b, x.a, x.b, x.c FROM x $few", true)? == all(db, "SELECT q.a, q.b, x.a, x.b, x.c FROM y ${few.replace(" x ON", " y x ON")}", true)?
             let order = "$c${[", a", " DESC", " DESC, a DESC", ", e DESC"][roll(mut s, 4)]}"
             let only = ["", "WHERE a = ${literal(mut s, "a")}", "WHERE ${condition(mut s)}"][roll(mut s, 3)]
-            // Equal texts can still have other spaces at the end.
+            // Of the equal texts that have other spaces at the end, the same one is always the answer.
+            for what in ["MIN(b), MAX(b) FROM x $only", "b, COUNT(*) FROM x $only GROUP BY b", "DISTINCT b FROM x $only", "DISTINCT b, a FROM x $only", "DISTINCT b FROM x $only ORDER BY b DESC OFFSET 2 ROWS FETCH NEXT 9 ROWS ONLY", "a, MIN(b), MAX(b) FROM x WHERE b LIKE 'x%' GROUP BY a", "DISTINCT MAX(b) OVER (PARTITION BY a) FROM x $only"] {
+                assert all(db, "SELECT $what", true)? == all(db, "SELECT ${what.replace("FROM x", "FROM y")}", true)?
+            }
+            // Which of the equal rows come first in an order is not said.
             let c = if c == "b" { "RTRIM(b)" } else { c.clone() }
             let shown = if order.contains("a") && !order.contains("e") { "$c, a" } else if order.contains("e DESC") { "$c, e" } else { c }
             assert all(db, "SELECT $shown FROM x $only ORDER BY $order LIMIT 5")? == all(db, "SELECT $shown FROM y $only ORDER BY $order LIMIT 5")?
@@ -121,7 +125,7 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
             for from in ["x $only", "x WHERE $more", "x WHERE a = ${literal(mut s, "a")} AND $more"] {
                 let other = "y${from[1..from.len()]}"
                 assert all(db, "SELECT $shown FROM $from $page")? == all(db, "SELECT $shown FROM $other $page")?
-                let ends = if c == "RTRIM(b)" { "RTRIM(MIN(b)), RTRIM(MAX(b))" } else { "MIN($c), MAX($c)" }
+                let ends = if c == "RTRIM(b)" { "MIN(b), MAX(b)" } else { "MIN($c), MAX($c)" }
                 assert all(db, "SELECT $ends FROM $from")? == all(db, "SELECT $ends FROM $other")?
             }
             if roll(mut s, 8) == 0 {

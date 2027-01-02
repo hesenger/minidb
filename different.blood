@@ -8,18 +8,27 @@ struct Different {
     size: u64
     held: u64
     full: bool
+    /// Of the rows that are equal because their texts only differ in the spaces at the end, one with the fewest
+    /// is answered. So the ones with such spaces are kept, by their place in `late`, until all were seen. Not for
+    /// a `TOP` without an order, which would read more than it needs.
+    settles: bool
+    spaced: Map<Vec<u8>, u64>
+    late: Vec<Vec<firecrest.row.Value>>
+    given: u64
     waits: firecrest.memory.Waiting
     /// A row that waited: what is answered, and then what the rows are sorted by.
     row: firecrest.cells.Row
     columns: Vec<firecrest.sql.Column>
-    /// Whether the rows come from there now.
+    /// Whether the rows come from `row` now.
     again: bool
+    /// Whether the ones that waited in `waits` are being looked at.
+    reads: bool
 }
 
-fn different(kinds: Vec<firecrest.sql.Type>) -> Different {
+fn different(kinds: Vec<firecrest.sql.Type>, settles: bool = false) -> Different {
     let row = firecrest.cells.new([], [])
     for k in kinds { let _ = row.compute(k) }
-    Different { seen: Set.new(), size: 0, held: 0, full: false, waits: firecrest.memory.nothing_waits(), row: move row, columns: [firecrest.sql.Column { name: "", kind: k } for k in kinds], again: false }
+    Different { seen: Set.new(), size: 0, held: 0, full: false, settles, spaced: Map.new(), late: [], given: 0, waits: firecrest.memory.nothing_waits(), row: move row, columns: [firecrest.sql.Column { name: "", kind: k } for k in kinds], again: false, reads: false }
 }
 
 fn Different.free(mut d: Different, a: firecrest.memory.Account) needs { std.sys.Fs } {
@@ -32,29 +41,53 @@ fn Different.free(mut d: Different, a: firecrest.memory.Account) needs { std.sys
 fn Different.is_new(mut d: Different, values: Vec<firecrest.row.Value>, count: u64, a: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let key = std.bytes.Bytes.new()
     for i in 0..count { firecrest.row.push_key(mut key, values[i]) }
+    let has_spaces = d.settles && (values.slice(0, count).find_index { v => firecrest.report.has_spaces(v) }) is .Some(_)
+    if has_spaces || !d.spaced.is_empty() {
+        if d.seen.contains(key.view_of().to_vec()) { return false }
+        if d.spaced.index_of_slice_opt(key.view_of()) is .Some(at) {
+            if !has_spaces { d.late[at] = []; d.seen.insert(key.into_vec()); return true }
+            for i in 0..d.late[at].len() { if firecrest.report.is_shorter(values[i], d.late[at][i]) { d.late[at][i] = values[i].clone() } }
+            return false
+        }
+    }
     if d.full {
         if !d.seen.contains(key.view_of().to_vec()) { d.waits.leave(firecrest.locks.hash(key.view_of()), firecrest.row.encode(values).view_of(), a)? }
         return false
     }
     let n = SEEN + key.len()
-    if !d.seen.insert(key.into_vec()) { return false }
+    if has_spaces {
+        d.spaced.insert(key.into_vec(), d.late.len())
+        d.late.push(values.clone())
+        n += firecrest.memory.of_values(values)
+    } else if !d.seen.insert(key.into_vec()) { return false }
     d.size += n
     if !a.fit(mut d.held, d.size, a.room()) { d.full = true; a.take_anyway(d.size - d.held); d.held = d.size }
-    true
+    !has_spaces
 }
 
 /// Moves to the next new row among the ones that waited.
 fn Different.next(mut d: Different, count: u64, a: firecrest.memory.Account) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     while true {
-        while d.again && d.waits.move_on(a)? {
+        while d.reads && d.waits.move_on(a)? {
             let values = firecrest.row.decode(d.waits.row(), d.columns, Vec.filled(d.columns.len(), true)) catch { _ => fail firecrest.store.Error.Corrupt("a temporary file of a DISTINCT") }
             if !d.is_new(values, count, a)? { continue }
             for i in 0..values.len() { d.row.set(i, values[i].clone()) }
             return true
         }
-        d.again = d.waits.begin(a)?
-        if !d.again { return false }
+        while d.given < d.late.len() {
+            d.given += 1
+            if d.late[d.given - 1].is_empty() { continue }
+            for i in 0..d.columns.len() { d.row.set(i, d.late[d.given - 1][i].clone()) }
+            d.again = true
+            return true
+        }
+        d.reads = d.waits.begin(a)?
+        if !d.reads { return false }
+        d.again = true
         d.seen = Set.new()
+        d.spaced = Map.new()
+        d.late = []
+        d.given = 0
         a.give(d.held)
         d.held = 0
         d.size = 0

@@ -14,7 +14,7 @@ test "groups that do not fit in memory" {
         let db = firecrest.store.open("/t.db")?
         defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE sale (id INT PRIMARY KEY, item INT, qty INT, price DECIMAL(9,2), note VARCHAR(20), day DATE)")?
-        fill_with(mut db, "sale", 3000) { i => "$i, ${if i % 170 == 0 { "NULL" } else { "${i * 7 % 900}" }}, ${i % 13}, ${i % 50}.${10 + i % 90}, ${if i % 5 == 0 { "NULL" } else { "'note ${i % 1100}${if i % 2 == 0 { " " } else { "" }}'" }}, '2026-01-${10 + i % 20}'" }?
+        fill_with(mut db, "sale", 3000) { i => "$i, ${if i % 170 == 0 { "NULL" } else { "${i * 7 % 900}" }}, ${i % 13}, ${i % 50}.${10 + i % 90}, ${if i % 5 == 0 { "NULL" } else { "'note ${i % 1100}${["  ", " ", ""][i % 3]}'" }}, '2026-01-${10 + i % 20}'" }?
         for q in [
             "SELECT item, COUNT(*), SUM(price), MIN(note), MAX(day) FROM sale GROUP BY item",
             "SELECT note, item, COUNT(note), SUM(qty) FROM sale GROUP BY note, item HAVING COUNT(*) > 0",
@@ -37,7 +37,7 @@ test "different rows that do not fit in memory" {
         let db = firecrest.store.open("/t.db")?
         defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE sale (id INT PRIMARY KEY, item INT, qty INT, note VARCHAR(20))")?
-        fill_with(mut db, "sale", 3000) { i => "$i, ${if i % 17 == 0 { "NULL" } else { "${i * 7 % 1500}" }}, ${i % 13}, 'note ${i * 11 % 1700}${if i % 2 == 0 { " " } else { "" }}'" }?
+        fill_with(mut db, "sale", 3000) { i => "$i, ${if i % 17 == 0 { "NULL" } else { "${i * 7 % 1500}" }}, ${i % 13}, 'note ${i * 11 % 1700}${["  ", " ", ""][i % 3]}'" }?
         for q in ["SELECT DISTINCT item FROM sale", "SELECT DISTINCT note, qty FROM sale", "SELECT DISTINCT qty FROM sale", "SELECT DISTINCT item % 1000, COUNT(*) FROM sale GROUP BY item", "SELECT DISTINCT item, MAX(id) OVER (PARTITION BY item) FROM sale"] { assert same_with_little(db, q, 13) == "" }
         for q in ["SELECT DISTINCT item, qty FROM sale ORDER BY qty DESC, item", "SELECT DISTINCT note FROM sale ORDER BY note DESC OFFSET 100 ROWS FETCH NEXT 1200 ROWS ONLY", "SELECT DISTINCT TOP 5 item * 2 FROM sale ORDER BY item * 2 DESC"] {
             assert all(db, q, [], SCANT)? == all(db, q)?

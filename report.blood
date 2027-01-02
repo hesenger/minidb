@@ -29,6 +29,8 @@ pub struct Groups {
     priv key: std.bytes.Bytes
     pub row: firecrest.cells.Row
     priv at: u64
+    /// Whether some group has a text with spaces at its end, so that another row can have it with fewer.
+    priv spaced: bool
     /// For each group, the same for each total that needs more than one value to go on.
     priv more: Vec<Vec<More>>
     /// What was taken for them, what they take, and how much of it is for values.
@@ -56,7 +58,7 @@ struct Piece { order: Vec<u8>, at: u64, before: str, text: str }
 
 pub fn new(keys: Vec<firecrest.sql.Expr>, totals: Vec<firecrest.sql.Expr>, rolled: u64 = 0) -> Groups {
     let g = Groups {
-        keys: keys.len(), rolled, totals: [], inputs: [], columns: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0, more: [], held: 0, size: 0, met: 0, full: false,
+        keys: keys.len(), rolled, totals: [], inputs: [], columns: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0, spaced: false, more: [], held: 0, size: 0, met: 0, full: false,
         rows: firecrest.memory.nothing_waits(), values: firecrest.memory.nothing_waits(), texts: firecrest.memory.nothing_waits(), whole: false, ready: [], read: 0, done: []
     }
     for k in keys { let _ = g.row.compute(k.kind); g.columns.push(column_of(k)) }
@@ -120,8 +122,15 @@ fn Groups.add_to(mut g: Groups, row: firecrest.cells.Row, columns: [u64], withou
             return
         }
         g.by_key.insert(g.key.view_of().to_vec(), n)
+        if (keys.find_index { k => has_spaces(k) }) is .Some(_) { g.spaced = true }
         g.take(GROUP + g.key.len() + firecrest.memory.of_values(keys) + g.totals.len() * TOTAL, memory)
         g.start(move keys)
+    }
+    if g.spaced {
+        for i in 0..g.keys {
+            let .Text(s) = g.groups[n][i] else { continue }
+            if row.text(columns[i]).len < s.len() { g.groups[n][i] = row.value(columns[i])? }
+        }
     }
     for i in 0..g.totals.len() {
         let at = g.keys + i
@@ -340,8 +349,17 @@ pub fn totalled(total: firecrest.sql.Total, so_far: firecrest.row.Value, v: fire
     if so_far is .Null { return v.clone() }
     if total is .Sum | .SumDistinct { return plus(so_far, v)? }
     let wanted: Ordering = if total is .Min { .Less } else { .Greater }
-    if firecrest.row.compare(v, so_far) == .Some(wanted) { v.clone() } else { so_far.clone() }
+    let order = firecrest.row.compare(v, so_far)
+    if order == .Some(wanted) || (order == .Some(.Equal) && is_shorter(v, so_far)) { v.clone() } else { so_far.clone() }
 }
+
+/// Of texts that are equal because they only differ in the spaces at the end, the one with the fewest is
+/// answered, so that it does not depend on which one is read first.
+pub fn is_shorter(a: firecrest.row.Value, b: firecrest.row.Value) -> bool {
+    match (a, b) { (.Text(x), .Text(y)) => x.len() < y.len(), _ => false }
+}
+
+pub fn has_spaces(v: firecrest.row.Value) -> bool { if v is .Text(s) { s.ends_with(" ") } else { false } }
 
 /// Both come from one column, so decimals have the same scale.
 fn plus(a: firecrest.row.Value, b: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
