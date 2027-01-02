@@ -1,7 +1,7 @@
-/// A small SQL parser. One statement per call; `?` takes the next parameter and `$2` the second.
+/// A small SQL parser. One statement per call; `?` takes the next parameter and `@P1` the second.
 namespace firecrest.sql
 
-/// What the Postgres protocol can count.
+/// As many as SQL Server counts in a message, and more.
 const MAX_PARAMS: u64 = 65_535
 
 @derive(Copy, Eq)
@@ -49,7 +49,7 @@ pub struct Source {
     pub lock: Lock = .None
     /// Or the function whose rows it is.
     pub listed: Option<Expr> = .None
-    /// Whether it is a subquery that reads the tables before it, with `APPLY` or `LATERAL`.
+    /// Whether it is a subquery that reads the tables before it, with `APPLY`.
     pub lateral: bool = false
     /// The name of a `WITH` that reads itself. Its first part does not, and the others do; where they
     /// do there are no parts.
@@ -93,7 +93,7 @@ pub struct Query {
     pub group: Vec<Expr>
     pub having: Option<Expr>
     pub order: Vec<Order>
-    /// `TOP`, `LIMIT` or `FETCH`, and how many rows are left out before.
+    /// `TOP` or `FETCH`, and how many rows are left out before.
     pub limit: Option<Expr>
     pub offset: Option<Expr> = .None
     /// Only in the query of a statement: the tables that it names anywhere, and what `GETDATE()` gives.
@@ -131,10 +131,6 @@ pub enum Stmt {
     DropIndex { name: str, table: str, lenient: bool }
     Sequence { of: SequenceOf }
     Merge { of: Merge }
-    /// `CALL` of a procedure, with its parameters in order.
-    Call { name: str, args: Vec<firecrest.row.Value> }
-    /// `CREATE PROCEDURE`, as a client of Postgres sends it.
-    Keep { name: str, act: ModuleAct, kind: str, text: str }
     DropModule { name: str, kind: str, lenient: bool }
     /// Makes the indexes of a table again.
     Reindex { table: str }
@@ -150,11 +146,6 @@ pub enum Stmt {
     /// `from` is a file to copy.
     CreateDatabase { name: str, from: Option<str> }
     DropDatabase { name: str }
-    Begin
-    Commit
-    Rollback
-    /// In milliseconds; 0 waits for as long as it takes.
-    SetLockTimeout(u64)
     SetIdentityInsert { table: str, on: bool }
     Truncate { table: str }
     /// The rest of `ALTER TABLE`.
@@ -175,25 +166,12 @@ enum Token {
     /// `0x0102`, without the `0x`.
     Binary { s: str }
     Symbol { s: str }
-    /// `$1` is 1.
+    /// The first is 1.
     Param { n: u64 }
     /// `@name`, until `Parser.new` gives it a number.
     Variable { s: str }
     End
 }
-
-/// Where a parameter of an `INSERT` or a `SET` goes, which gives its type.
-pub enum Place {
-    Column { c: ColumnRef }
-    /// In an `INSERT` without a column list.
-    Position { i: u64 }
-}
-
-pub struct Slot { pub param: u64, pub place: Place }
-
-/// A statement read before its parameters are known; they are `NULL` in `stmt`. The ones in
-/// expressions are not in `slots`: `firecrest.expr` finds their types.
-pub struct Prepared { pub stmt: Stmt, pub params: u64, pub slots: Vec<Slot> }
 
 struct Parser {
     tokens: Vec<Token>
@@ -203,13 +181,8 @@ struct Parser {
     used: u64
     /// Highest parameter named.
     highest: u64
-    /// Accept parameters without values.
-    preparing: bool
     /// The text is the one of a table in the catalog.
     stored: bool
-    /// Where the value being read goes.
-    place: Place
-    slots: Vec<Slot>
     /// What `GETDATE()` gives, the same in all of the statement.
     now: i64
     level: u64
@@ -270,8 +243,8 @@ struct Parser {
     draws: Vec<str> = []
 }
 
-fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None, seed: Vec<u8> = [], last: Option<i64> = .None) -> Parser fails { firecrest.store.Error } {
-    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, stored: false, place: .Position(0), slots: [], now, level: 0, seed: seed.clone(), last, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, labels: [], gotos: [], locks: 0, written: "" }
+fn Parser.new(text: str, params: Vec<firecrest.row.Value>, now: i64 = 0, batch: Option<Batch> = .None, seed: Vec<u8> = [], last: Option<i64> = .None) -> Parser fails { firecrest.store.Error } {
+    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, stored: false, now, level: 0, seed: seed.clone(), last, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, labels: [], gotos: [], locks: 0, written: "" }
     let places: Vec<u64> = []
     p.tokens = scan(text, batch is .Some(_), mut places)?
     if batch is .Some(b) { p.hold(b, text, places) }
@@ -294,8 +267,6 @@ fn is_unseen(s: str, i: u64) -> bool {
     let (a, b, c) = (s.byte(i), s.byte(i + 1), s.byte(i + 2))
     a == 0xE2 && b == 0x80 && c == 0x8B || a == 0xEF && b == 0xBB && c == 0xBF
 }
-
-fn tokenize(s: str) -> Vec<Token> fails { firecrest.store.Error } { scan(s, false, mut [])? }
 
 /// The tokens, and where each one begins. In a batch `@name` is a variable.
 fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecrest.store.Error } {
@@ -349,14 +320,9 @@ fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecre
             out.push(.Param(n + 1))
         } else if c == '$' {
             i += 1
-            // What a row of MERGE went through.
+            // `$action` is what a row of MERGE went through.
             if batch && i + 6 <= s.len() && s.is_char_boundary(i + 6) && std.text.eq_ignore_ascii_case(s[i..i + 6], "action") { i += 6; out.push(.Name("$$action")); continue }
-            // The parameters of a batch have names.
-            if batch { fail bad("unexpected character at byte $start") }
-            while i < s.len() && is_digit(s.byte(i)) { i += 1 }
-            let n = std.num.parse_u64(s[start + 1..i]) catch { _ => fail bad("bad parameter at byte $start") }
-            if n == 0 || n > MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }
-            out.push(.Param(n))
+            fail bad("unexpected character at byte $start")
         } else if (is_letter(c) || c == '#' && batch) && !((c | 32) == 'n' && i + 1 < s.len() && s.byte(i + 1) == '\'') {
             // `#name` is a temporary table.
             while i < s.len() && s.byte(i) == '#' { i += 1 }
@@ -435,7 +401,28 @@ fn Parser.peek(p: Parser) -> Token { p.tokens[p.at].clone() }
 
 fn Parser.fail_at(p: Parser, wanted: str) -> firecrest.store.Error {
     let found = p.peek().show()
-    .Sql("expected $wanted, found $found")
+    .Sql("expected $wanted, found $found${p.other_way()}")
+}
+
+/// What to write instead of a word of other databases that is here, or that was taken for a name just before.
+fn Parser.other_way(p: Parser) -> str {
+    for back in 0..4u64 {
+        if p.at < back { break }
+        let i = p.at - back
+        let .Word(s) = p.tokens[i] else { continue }
+        let said = match std.text.ascii_lower_str(s) {
+            "limit" if i + 1 < p.tokens.len() && p.tokens[i + 1] is .Number(_) | .Param(_) | .Variable(_) => "instead of LIMIT use TOP (n), or ORDER BY .. OFFSET 0 ROWS FETCH NEXT n ROWS ONLY"
+            "returning" => "instead of RETURNING use OUTPUT, before WHERE or VALUES"
+            "lateral" => "instead of LATERAL use CROSS APPLY or OUTER APPLY"
+            "recursive" => "WITH reads itself without the word RECURSIVE"
+            "generated" => "instead of GENERATED use IDENTITY(1, 1), or name AS (..) PERSISTED"
+            "using" if p.tokens[0] == .Word("DELETE") || p.tokens[0] == .Word("delete") => "instead of DELETE .. USING use DELETE .. FROM"
+            "replace" if i > 0 && p.tokens[i - 1] is .Word(_) => "instead of CREATE OR REPLACE use CREATE OR ALTER"
+            _ => continue
+        }
+        return "; $said"
+    }
+    ""
 }
 
 /// Consumes `word` (a keyword or a symbol) when it comes next.
@@ -511,9 +498,7 @@ fn Parser.literal(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.
 fn Parser.value(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.Error } {
     let .Some(n) = p.parameter()? else { return p.literal()? }
     if p.batch is .Some(b) { return b.stored(n)? }
-    if !p.preparing { return p.given(n)? }
-    p.slots.push(Slot { param: n - 1, place: p.place.clone() })
-    .Null
+    p.given(n)?
 }
 
 /// With `of_table`, each can have its table before it, which says nothing and SQL Server does not read.
@@ -599,7 +584,7 @@ pub fn show_key(columns: Vec<(str, bool)>) -> str { std.text.join([if c.1 { "${s
 
 /// The columns of an index from the list of them, and the condition of its rows, or empty.
 pub fn parse_key(text: str) -> (Vec<(str, bool)>, str) fails { firecrest.store.Error } {
-    let p = Parser.new(text, [], false)?
+    let p = Parser.new(text, [])?
     let columns = p.key_columns()?
     (move columns, if p.take("where") { p.kept_condition()? } else { "" })
 }
@@ -718,7 +703,7 @@ fn Parser.query(mut p: Parser, value: bool = false) -> Query fails { firecrest.s
     }
     p.page(mut q)?
     p.options()?
-    for word in ["union", "except", "intersect"] { if p.take(word) { fail bad("ORDER BY and LIMIT go after the last ${std.text.ascii_upper_str(word)}") } }
+    for word in ["union", "except", "intersect"] { if p.take(word) { fail bad("ORDER BY goes after the last ${std.text.ascii_upper_str(word)}") } }
     if p.take("for") {
         if p.take("json") {
             p.inside -= 1
@@ -730,10 +715,7 @@ fn Parser.query(mut p: Parser, value: bool = false) -> Query fails { firecrest.s
             p.inside -= 1
             return q
         }
-        if !p.take("update") { fail bad("FOR is not supported") }
-        for word in ["of", "nowait", "skip"] { if p.take(word) { fail bad("FOR UPDATE ${std.text.ascii_upper_str(word)} is not supported") } }
-        q.from.lock = .Rows
-        p.locks += 1
+        fail bad("FOR goes with JSON or XML; WITH (UPDLOCK) after a table keeps its rows locked")
     }
     p.inside -= 1
     q
@@ -757,26 +739,20 @@ fn Parser.keeps_all(mut p: Parser, meets: Meets) -> bool fails { firecrest.store
     true
 }
 
-/// `LIMIT 20 OFFSET 40`, in any order, or `OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`.
+/// `OFFSET 40 ROWS [FETCH NEXT 20 ROWS ONLY]`, which goes after an `ORDER BY`.
 fn Parser.page(mut p: Parser, mut q: Query) fails { firecrest.store.Error } {
     let topped = q.limit is .Some(_)
-    while true {
-        if p.take("limit") {
-            if q.limit is .Some(_) { fail bad("there are two limits: TOP, LIMIT or FETCH") }
-            q.limit = .Some(p.expr()?)
-        } else if p.take("offset") {
-            if topped || q.offset is .Some(_) { fail bad("OFFSET goes once, and not with TOP") }
-            q.offset = .Some(p.expr()?)
-            if !p.take("rows") { let _ = p.take("row") }
-        } else if p.take("fetch") {
-            if !p.take("next") { p.expect("first")? }
-            if q.limit is .Some(_) { fail bad("there are two limits: TOP, LIMIT or FETCH") }
-            q.limit = .Some(if p.at_rows() { expr(.Value(.Int(1)), []) } else { p.expr()? })
-            if !p.take("rows") { p.expect("row")? }
-            if p.take("with") { fail bad("FETCH with TIES is not supported") }
-            p.expect("only")?
-        } else { return }
-    }
+    if !p.take("offset") { if p.at_word("fetch") { fail bad("FETCH goes after OFFSET 0 ROWS") }; return }
+    if topped { fail bad("OFFSET does not go with TOP") }
+    if q.order.is_empty() { fail bad("OFFSET goes after an ORDER BY") }
+    q.offset = .Some(p.expr()?)
+    if !p.take("rows") { p.expect("row")? }
+    if !p.take("fetch") { return }
+    if !p.take("next") { p.expect("first")? }
+    q.limit = .Some(if p.at_rows() { expr(.Value(.Int(1)), []) } else { p.expr()? })
+    if !p.take("rows") { p.expect("row")? }
+    if p.take("with") { fail bad("FETCH with TIES is not supported") }
+    p.expect("only")?
 }
 
 fn Parser.at_rows(p: Parser) -> bool { if p.peek() is .Word(s) { std.text.eq_ignore_ascii_case(s, "row") || std.text.eq_ignore_ascii_case(s, "rows") } else { false } }
@@ -807,8 +783,6 @@ fn Parser.titles(mut p: Parser) -> Vec<str> fails { firecrest.store.Error } {
 /// `WITH a AS (SELECT ..), ..`, when it comes. The names are for what is left of the statement.
 fn Parser.commons(mut p: Parser) fails { firecrest.store.Error } {
     if !p.take("with") { return }
-    // Postgres wants the word, and SQL Server does not have it.
-    if p.at_word("recursive") { if p.tokens[p.at + 1] is .Word(s) { if !std.text.eq_ignore_ascii_case(s, "as") { p.at += 1 } } else if !(p.tokens[p.at + 1] is .Symbol(_)) { p.at += 1 } }
     while true {
         let name = p.name()?
         let titles = p.titles()?
@@ -892,15 +866,13 @@ fn Parser.at_name(p: Parser) -> bool { match p.peek() { .Word(s) => !is_reserved
 
 /// `table [[AS] alias] [WITH (hint, ..)]`, or `(SELECT ..) [AS] alias [(names)]`.
 fn Parser.source(mut p: Parser, applied: bool = false) -> Source fails { firecrest.store.Error } {
-    let lateral = p.take("lateral") || applied
     if p.subquery()? is .Some(q) {
         let _ = p.take("as")
         if !p.at_name() { fail p.fail_at("a name for the subquery") }
         let alias = p.name()?
-        return Source { table: "", alias: move alias, parts: [Part { q: q.clone(), all: true }], titles: p.titles()?, lateral }
+        return Source { table: "", alias: move alias, parts: [Part { q: q.clone(), all: true }], titles: p.titles()?, lateral: applied }
     }
-    if p.peek() == .Symbol("(") { if p.tokens[p.at + 1] is .Word(s) { if std.text.eq_ignore_ascii_case(s, "values") { return p.listed_rows(lateral)? } } }
-    if lateral && !applied { fail p.fail_at("(SELECT") }
+    if p.peek() == .Symbol("(") { if p.tokens[p.at + 1] is .Word(s) { if std.text.eq_ignore_ascii_case(s, "values") { return p.listed_rows(applied)? } } }
     if p.peek() is .Param(_) && p.calls_xml(p.at + 1, "nodes") || applied && p.at_nodes() {
         let of = p.nodes()?
         let _ = p.take("as")
@@ -980,7 +952,7 @@ fn Parser.listed(mut p: Parser, name: str) -> Expr fails { firecrest.store.Error
         while true {
             let column = p.name()?
             let title = p.written.clone()
-            let (kind, named) = p.named_type(false, false)?
+            let (kind, named) = p.named_type(false)?
             let path: Vec<firecrest.json.Step> = [.Name(move title)]
             if p.peek() is .Text(s) { path = firecrest.json.path(s)?; p.at += 1 }
             let whole = p.take("as")
@@ -1009,28 +981,10 @@ fn Parser.joins(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {
         else if p.take("inner") { p.how_to_join(); p.expect("join")? }
         else if !p.take("join") { break }
         let source = p.source()?
-        if right && source.lateral { fail bad("LATERAL does not go with RIGHT or FULL JOIN") }
         p.expect("on")?
-        // `LATERAL (..) ON true` is how a subquery that has its conditions inside is joined.
-        let on = if p.take("true") { expr(.Compare(.Eq), [expr(.Value(.Int(1)), []), expr(.Value(.Int(1)), [])]) } else { p.expr()? }
-        out.push(Join { source: move source, left, on: move on, right })
+        out.push(Join { source: move source, left, on: p.expr()?, right })
     }
     out
-}
-
-/// A day.
-const MAX_TIMEOUT: u64 = 86_400_000
-
-/// `BEGIN`, `COMMIT` or `ROLLBACK`, with the other names Postgres has for them.
-fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { firecrest.store.Error } {
-    let starting = p.take("start")
-    let stmt: Stmt = if starting || p.take("begin") { .Begin } else if p.take("commit") || p.take("end") { .Commit } else if p.take("rollback") || p.take("abort") { .Rollback } else { return .None }
-    if starting { p.expect("transaction")? } else if !p.take("transaction") { let _ = p.take("work") }
-    if stmt is .Begin && p.take("isolation") {
-        p.expect("level")?
-        if !p.take("read") || !p.take("committed") { fail bad("the only isolation level is READ COMMITTED") }
-    }
-    .Some(move stmt)
 }
 
 /// `IF EXISTS`, when it comes.
@@ -1055,15 +1009,7 @@ fn Parser.view(mut p: Parser) -> Option<Stmt> fails { firecrest.store.Error } {
 }
 
 fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
-    if p.transaction()? is .Some(stmt) { return stmt.clone() }
-    if p.take("set") {
-        if p.take("identity_insert") { return p.identity_insert()? }
-        p.expect("lock_timeout")?
-        if !p.take("to") { p.expect("=")? }
-        let ms = p.size()?
-        if ms > MAX_TIMEOUT { fail bad("lock_timeout goes up to $MAX_TIMEOUT milliseconds") }
-        return .SetLockTimeout(ms)
-    }
+    if p.take("set") { p.expect("identity_insert")?; return p.identity_insert()? }
     if p.view()? is .Some(stmt) { return stmt.clone() }
     if p.take("create") {
         if p.take("database") {
@@ -1107,13 +1053,6 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         if !p.take("sequence") { fail p.fail_at("TABLE or SEQUENCE") }
         return p.sequence(.Change)?
     }
-    if p.take("call") {
-        let name = p.table()?
-        p.expect("(")?
-        if p.take(")") { return .Call { name: move name, args: [] } }
-        p.at -= 1
-        return .Call { name: move name, args: p.plain_values([])? ?? fail p.fail_at("a plain value") }
-    }
     if p.take("truncate") {
         p.expect("table")?
         return .Truncate(p.table()?)
@@ -1136,28 +1075,11 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
 
 /// `now` is in seconds since 1970, for `GETDATE()`, `seed` is for `NEWID()`, and `last` for `SCOPE_IDENTITY()`.
 pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0, seed: Vec<u8> = [], last: Option<i64> = .None) -> Stmt fails { firecrest.store.Error } {
-    if makes_module(text) { let m = module(text, now, seed)?; return .Keep { name: m.name.clone(), act: m.act, kind: m.gives.code(), text: text.clone() } }
-    let p = Parser.new(text, params, false, now, .None, seed, last)?
+    let p = Parser.new(text, params, now, .None, seed, last)?
     let stmt = p.whole()?
     if p.highest < p.params.len() { fail bad("too many parameters") }
     if stmt is .CreateView { name, view, act, .. } { return .CreateView { name: name.clone(), view: view.clone(), text: text.clone(), act } }
     stmt
-}
-
-/// Reads a statement whose parameters come later. `samples` has one of the type of each that is
-/// known already, and `NULL` for the others.
-pub fn prepare(text: str, samples: Vec<firecrest.row.Value> = []) -> Prepared fails { firecrest.store.Error } {
-    if makes_module(text) { return Prepared { stmt: parse(text, [], 0, [0])?, params: 0, slots: [] } }
-    let p = Parser.new(text, samples, true)?
-    let stmt = p.whole()?
-    Prepared { stmt: move stmt, params: p.highest, slots: p.slots.clone() }
-}
-
-/// Whether the text holds no statement: only spaces, comments or `;`.
-pub fn is_blank(text: str) -> bool fails { firecrest.store.Error } {
-    if makes_module(text) { return false }
-    for t in tokenize(text)? { if !(t is .End) && t != .Symbol(";") { return false } }
-    true
 }
 
 fn Parser.whole(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
@@ -1173,7 +1095,7 @@ pub fn show_type(kind: Type) -> str {
     match kind {
         .Int => "INT"
         .Text => "TEXT"
-        .Binary => "BYTEA"
+        .Binary => "VARBINARY(MAX)"
         .Date => "DATE"
         .DateTime => "DATETIME"
         .Decimal { precision, scale } => "DECIMAL($precision,$scale)"

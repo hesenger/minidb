@@ -1,5 +1,5 @@
 /// Any text, also one that ends or is cut inside a character, gets an answer or an error, and never stops
-/// the process. What clients send is also tried by `TestAnyText`, through both protocols.
+/// the process. What clients send is also tried by `TestAnyText`.
 namespace firecrest.text_tests
 
 const PIECES: [str; 62] = [
@@ -52,7 +52,6 @@ test "any text in a name, a path, a date, a pattern or a list" {
             let _ = firecrest.dates.parse(like(mut r, "01/31/2026 10:20"))
             let _ = firecrest.dates.format(0, if r.below(2) == 0 { s } else { like(mut r, "dd/MM/yyyy HH:mm:ss") }, true)
             let _ = firecrest.convert.uuid(like(mut r, "{0f8fad5b-d9cb-469f-a165-70867728950e}"))
-            let _ = firecrest.row.parse_binary("\\x$s")
             let _ = firecrest.backup.maker_of(s)
             let _ = firecrest.backup.piece_of(like(mut r, "00000000000000000001-00000000000000000002-0123456789abcdef0123456789abcdef-0123456789abcdef0123456789abcdef")) is .Some(_)
             let _ = firecrest.backup.read_full(s, like(mut r, "firecrest full backup 1\nfrom 1\nto 2 0123456789abcdef0123456789abcdef\nat 1\nmade 1\ndatabase main 1 1\npart a\nend\n")) is .Some(_)

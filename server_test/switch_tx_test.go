@@ -166,7 +166,7 @@ func TestSwitchInATransaction(t *testing.T) {
 		s.kill()
 		all.Wait()
 		t.Logf("round %d: %d transactions, %d that gave way, %d reads", round, switched.Load(), refused.Load(), reads.Load())
-		s = start(t, s.folder, "--tds", "0")
+		s = start(t, s.folder)
 		db = s.tdsDB(t, "")
 		for _, q := range ofOneTime {
 			if got := ask(t, db, q); got != "1" {
@@ -301,7 +301,7 @@ func wholeSides(t *testing.T, who string, s *server) {
 // Each node has all of a transaction or nothing, whenever they stop.
 func TestSwitchInATransactionIsFollowed(t *testing.T) {
 	a, db := freshTDS(t)
-	b := start(t, filepath.Join(t.TempDir(), "b"), "--join", tokenOf(t, a.folder), "--tds", "0")
+	b := start(t, filepath.Join(t.TempDir(), "b"), "--join", tokenOf(t, a.folder))
 	inSync(t, a)
 	fillSides(t, func(q string) { tdsDo(t, db, q) })
 	for round := range 4 {
@@ -316,9 +316,9 @@ func TestSwitchInATransactionIsFollowed(t *testing.T) {
 		}
 		wait()
 		if strings.Count(planOf(t, a.folder), "in-sync") == 2 {
-			wholeSides(t, "the follower", alone(t, b.folder, "--tds", "0"))
+			wholeSides(t, "the follower", alone(t, b.folder))
 		}
-		a, b = start(t, a.folder, "--tds", "0"), start(t, b.folder, "--tds", "0")
+		a, b = start(t, a.folder), start(t, b.folder)
 		inSync(t, a)
 		wholeSides(t, "the leader", a)
 		db = a.tdsDB(t, "")
@@ -340,7 +340,7 @@ func TestSwitchInATransactionIsBackedUp(t *testing.T) {
 	backedUp(t, a)
 	want := ask(t, db, "SELECT n FROM done")
 	a.kill()
-	s := start(t, restore(t, k, place), "--tds", "0")
+	s := start(t, restore(t, k, place))
 	wholeSides(t, "the restored one", s)
 	if got := ask(t, s.tdsDB(t, ""), "SELECT n FROM done"); got != want || want == "0" {
 		t.Errorf("%s and not %s", got, want)

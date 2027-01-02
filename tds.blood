@@ -723,7 +723,7 @@ fn push_kind(mut out: std.bytes.Bytes, kind: firecrest.sql.Type, named: firecres
         .Date => out.push_byte(0x28)
         .DateTime => match named {
             // Without digits of a second.
-            .DateTime2 | .Timestamp => out.push_bytes([0x2A, 0])
+            .DateTime2 => out.push_bytes([0x2A, 0])
             .SmallDateTime => out.push_bytes([0x6F, 4])
             _ => out.push_bytes([0x6F, 8])
         }
@@ -815,7 +815,7 @@ fn push_value(mut out: std.bytes.Bytes, v: firecrest.row.Value, kind: firecrest.
             out.push_u32_le(0)
         }
         (.Date(days), .Date) => { out.push_byte(3); out.push_u24_le((days + YEAR_1).to_u32()) }
-        (.DateTime(t), .DateTime) if named is .DateTime2 | .Timestamp => {
+        (.DateTime(t), .DateTime) if named is .DateTime2 => {
             let days = firecrest.dates.day_of(t)
             out.push_byte(6)
             out.push_u24_le((t - days * firecrest.dates.DAY).to_u32())
@@ -829,7 +829,7 @@ fn push_value(mut out: std.bytes.Bytes, v: firecrest.row.Value, kind: firecrest.
         }
         (.DateTime(t), .DateTime) => {
             let days = firecrest.dates.day_of(t)
-            if days < firecrest.dates.FIRST_DATETIME { fail .Numbered { number: 242, code: "22008", msg: "${firecrest.row.show(v)} is before 1753, where DATETIME begins; a CAST to DATETIME2 can be answered" } }
+            if days < firecrest.dates.FIRST_DATETIME { fail .Numbered { number: 242, msg: "${firecrest.row.show(v)} is before 1753, where DATETIME begins; a CAST to DATETIME2 can be answered" } }
             out.push_byte(8)
             out.push_u32_le((days + YEAR_1900).to_u32())
             out.push_u32_le(((t - days * firecrest.dates.DAY) * 300).to_u32())

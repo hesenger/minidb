@@ -1,12 +1,12 @@
 /// The names of the types. Inside there are only the six of `Type`, and every other name is one of
-/// them, with the limit that it puts on what is stored. The name is kept, for the clients: each protocol says of a
+/// them, with the limit that it puts on what is stored. The name is kept, for the clients: they are told of a
 /// column what was declared.
 namespace firecrest.sql
 
 /// What a type was called. The number is how many characters fit, 0 for `MAX`.
 @derive(Copy, Eq)
 pub enum Alias {
-    /// The one of its `Type`. An `INT` without a name is from before there were names, and has 64 bits.
+    /// The one of its `Type`. An integer without a name has 64 bits.
     Plain
     BigInt, Int, SmallInt, TinyInt, Bit
     Money
@@ -18,7 +18,7 @@ pub enum Alias {
     Uuid
     /// What something in the catalog is called, as `NVARCHAR(128)`. Capitals do not count when it is compared.
     Name
-    DateTime2, SmallDateTime, Timestamp
+    DateTime2, SmallDateTime
 }
 
 /// The digits of `MONEY` after the point.
@@ -26,27 +26,39 @@ pub const CENTS: u64 = 4
 /// Without a size in `CAST`, as in SQL Server.
 const TEXT_SIZE: u64 = 30
 
-/// Names that are not here because something would be lost without a word, and what to do instead.
-fn why_not(name: str) -> str {
-    match name {
+/// Types and functions of other databases, and the types of SQL Server that would lose something without notice, with
+/// what to write instead.
+fn instead(word: str) -> Option<str> {
+    let said = match std.text.ascii_lower_str(word) {
         "float" | "real" | "float4" | "float8" | "double" => "it rounds without saying so; use DECIMAL(p,s)"
         "datetimeoffset" | "timestamptz" | "timetz" => "there are no time zones; use DATETIME, in UTC"
-        "rowversion" => "there are no versions of rows"
-        _ => ""
+        "rowversion" | "timestamp" => "there are no versions of rows; for a date with time use DATETIME2"
+        "boolean" | "bool" => "use BIT"
+        "bytea" => "use VARBINARY(MAX)"
+        "uuid" => "use UNIQUEIDENTIFIER"
+        "int2" => "use SMALLINT"
+        "int4" => "use INT"
+        "int8" => "use BIGINT"
+        "serial" => "use INT IDENTITY"
+        "bigserial" => "use BIGINT IDENTITY"
+        "now" => "use GETDATE()"
+        "gen_random_uuid" => "use NEWID()"
+        _ => return .None
     }
+    .Some(said)
 }
 
-/// A type by any of its names. `stored` is for the columns in the catalog, where `INT` is from before
-/// there were names. `cast` lets the size of a text be left out.
-fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) fails { firecrest.store.Error } {
+pub fn no_function(name: str) -> str { "no function $name${if instead(split_key(name).1) is .Some(said) { "; $said" } else { "" }}" }
+
+/// A type by any of its names. `cast` lets the size of a text be left out.
+fn Parser.named_type(mut p: Parser, cast: bool) -> (Type, Alias) fails { firecrest.store.Error } {
     let name = p.name()?
     let (kind, named): (Type, Alias) = match name {
-        "int" => (Type.Int, if stored { Alias.Plain } else { .Int })
-        "integer" | "int4" => (.Int, .Int)
-        "bigint" | "int8" => (.Int, .BigInt)
-        "smallint" | "int2" => (.Int, .SmallInt)
+        "int" | "integer" => (Type.Int, Alias.Int)
+        "bigint" => (.Int, .BigInt)
+        "smallint" => (.Int, .SmallInt)
         "tinyint" => (.Int, .TinyInt)
-        "bit" | "boolean" | "bool" => (.Int, .Bit)
+        "bit" => (.Int, .Bit)
         "decimal" | "numeric" | "dec" => p.digits()?
         "money" => (.Decimal { precision: firecrest.row.MAX_DIGITS, scale: CENTS }, .Money)
         "text" | "ntext" => (.Text, .Plain)
@@ -61,24 +73,18 @@ fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) f
         "nchar" => (.Text, .NChar(p.fixed_length(cast)?))
         "binary" => (.Binary, .Binary(p.fixed_length(cast)?))
         "varbinary" => (.Binary, .VarBinary(p.length(cast)?))
-        "bytea" => (.Binary, .Plain)
-        "uniqueidentifier" | "uuid" => (.Text, .Uuid)
+        "uniqueidentifier" => (.Text, .Uuid)
         // Only of a variable or in a CAST, where it is a text that `.nodes()` and `.value()` read.
         "xml" if cast => (.Text, .NVarChar(0))
         "date" => (.Date, .Plain)
         "datetime" => (.DateTime, .Plain)
         "datetime2" => (.DateTime, .DateTime2)
         "smalldatetime" => (.DateTime, .SmallDateTime)
-        "timestamp" => (.DateTime, .Timestamp)
-        _ => fail bad("type ${std.text.ascii_upper_str(name)} is not supported${if why_not(name).is_empty() { "" } else { ": ${why_not(name)}" }}")
+        _ => fail bad("type ${std.text.ascii_upper_str(name)} is not supported${if instead(name) is .Some(said) { ": $said" } else { "" }}")
     }
     if kind is .DateTime {
         // Digits of a second, which are cut anyway.
         if p.take("(") { let _ = p.size()?; p.expect(")")? }
-        if named is .Timestamp {
-            if p.take("with") { fail bad("type TIMESTAMP WITH TIME ZONE is not supported: ${why_not("timestamptz")}") }
-            if p.take("without") { p.expect("time")?; p.expect("zone")? }
-        }
     }
     (kind, named)
 }
@@ -116,10 +122,9 @@ pub fn say_named(kind: Type, named: Alias) -> str { if named is .Int { "INT" } e
 
 pub fn show_named(kind: Type, named: Alias) -> str {
     match named {
-        .Plain => show_type(kind)
+        .Plain => if kind is .Int { "BIGINT" } else { show_type(kind) }
         .BigInt => "BIGINT"
-        // Not INT, which in the catalog has 64 bits.
-        .Int => "INTEGER"
+        .Int => "INT"
         .SmallInt => "SMALLINT"
         .TinyInt => "TINYINT"
         .Bit => "BIT"
@@ -135,7 +140,6 @@ pub fn show_named(kind: Type, named: Alias) -> str {
         .Uuid => "UNIQUEIDENTIFIER"
         .DateTime2 => "DATETIME2"
         .SmallDateTime => "SMALLDATETIME"
-        .Timestamp => "TIMESTAMP"
     }
 }
 
@@ -165,7 +169,7 @@ pub fn together(names: Vec<Alias>, kind: Type) -> Alias {
         if is_wide(n, kind) { wide = true }
     }
     // As in SQL Server, the one where more moments fit.
-    if !same && kind is .DateTime && (names.contains(.DateTime2) || names.contains(.Timestamp)) { return .DateTime2 }
+    if !same && kind is .DateTime && names.contains(.DateTime2) { return .DateTime2 }
     if same { names[0] } else if !(kind is .Int) { .Plain } else if wide { .BigInt } else { .Int }
 }
 

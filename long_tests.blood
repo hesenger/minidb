@@ -158,8 +158,8 @@ test "long values are as a list through any changes, and after opening again" {
                     match roll(mut s, 5) {
                         0 => { run(mut db, "DELETE FROM doc WHERE id = $id")?; let _ = want.remove(id) ?? ("", "") }
                         1 if has => { run(mut db, "UPDATE doc SET a = '$a' WHERE id = $id")?; want.insert(id, (a.clone(), (want.lookup(id) ?? ("", "")).1)) }
-                        2 if has => { run(mut db, "UPDATE doc SET b = '$b' WHERE a = '${(want.lookup(id) ?? ("", "")).0}' AND id = $id")?; want.insert(id, ((want.lookup(id) ?? ("", "")).0, b.clone())) }
-                        _ => if !has { run(mut db, "INSERT INTO doc VALUES ($id, '$a', '$b')")?; want.insert(id, (a.clone(), b.clone())) }
+                        2 if has => { run(mut db, "UPDATE doc SET b = $b WHERE a = '${(want.lookup(id) ?? ("", "")).0}' AND id = $id")?; want.insert(id, ((want.lookup(id) ?? ("", "")).0, b.clone())) }
+                        _ => if !has { run(mut db, "INSERT INTO doc VALUES ($id, '$a', $b)")?; want.insert(id, (a.clone(), b.clone())) }
                     }
                 }
                 let rows: Vec<str> = []
@@ -185,24 +185,24 @@ test "binaries are kept, compared and converted by their bytes" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = firecrest.store.open("/t.db")?
         defer firecrest.store.close(move db)
-        run(mut db, "CREATE TABLE secret (id BIGINT PRIMARY KEY, hash VARBINARY(4), fixed BINARY(3), code UNIQUEIDENTIFIER, rest BYTEA)")?
-        run(mut db, "INSERT INTO secret VALUES (1, 0x0102, 0x01, 'AABBCCDD-0000-1111-2222-333344445555', 0x), (2, 0x010203, 0xffffff, NULL, 0xabc), (3, NULL, NULL, NULL, '\\x00ff')")?
-        assert all(db, "SELECT hash, fixed, code, rest FROM secret ORDER BY id") == "\\x0102|\\x010000|aabbccdd-0000-1111-2222-333344445555|\\x;\\x010203|\\xffffff|NULL|\\x0abc;NULL|NULL|NULL|\\x00ff"
-        assert all(db, "SELECT columns FROM sys_tables WHERE name = 'secret'") == "id BIGINT PRIMARY KEY, hash VARBINARY(4), fixed BINARY(3), code UNIQUEIDENTIFIER, rest BYTEA"
+        run(mut db, "CREATE TABLE secret (id BIGINT PRIMARY KEY, hash VARBINARY(4), fixed BINARY(3), code UNIQUEIDENTIFIER, rest VARBINARY(MAX))")?
+        run(mut db, "INSERT INTO secret VALUES (1, 0x0102, 0x01, 'AABBCCDD-0000-1111-2222-333344445555', 0x), (2, 0x010203, 0xffffff, NULL, 0xabc), (3, NULL, NULL, NULL, 0x00ff)")?
+        assert all(db, "SELECT hash, fixed, code, rest FROM secret ORDER BY id") == "0x0102|0x010000|aabbccdd-0000-1111-2222-333344445555|0x;0x010203|0xffffff|NULL|0x0abc;NULL|NULL|NULL|0x00ff"
+        assert all(db, "SELECT columns FROM sys_tables WHERE name = 'secret'") == "id BIGINT PRIMARY KEY, hash VARBINARY(4), fixed BINARY(3), code UNIQUEIDENTIFIER, rest VARBINARY(MAX)"
         for c in [
-            ("SELECT 0x0102", "\\x0102"), ("SELECT id FROM secret WHERE hash = 0x0102", "1"), ("SELECT id FROM secret WHERE hash > 0x0102", "2"), ("SELECT id FROM secret WHERE hash IN (0x0102, 0x010203) ORDER BY id", "1;2")
-            ("SELECT id FROM secret WHERE hash = '\\x0102'", "1"), ("SELECT id FROM secret ORDER BY hash DESC", "2;1;3"), ("SELECT hash, COUNT(*) FROM secret GROUP BY hash ORDER BY hash", "NULL|1;\\x0102|1;\\x010203|1")
-            ("SELECT a.id FROM secret a JOIN secret b ON a.hash = b.hash ORDER BY a.id", "1;2"), ("SELECT MAX(hash), MIN(hash) FROM secret", "\\x010203|\\x0102")
-            ("SELECT CONVERT(VARCHAR(10), 0xabcd, 2)", "ABCD"), ("SELECT CONVERT(VARCHAR(10), 0xabcd, 1)", "0xABCD"), ("SELECT CONVERT(VARCHAR(3), 0xabcd, 2)", "ABC"), ("SELECT CONVERT(VARBINARY(10), 'abCD', 2)", "\\xabcd"), ("SELECT CONVERT(VARBINARY(10), '0xabCD', 1)", "\\xabcd")
+            ("SELECT 0x0102", "0x0102"), ("SELECT id FROM secret WHERE hash = 0x0102", "1"), ("SELECT id FROM secret WHERE hash > 0x0102", "2"), ("SELECT id FROM secret WHERE hash IN (0x0102, 0x010203) ORDER BY id", "1;2")
+            ("SELECT id FROM secret WHERE hash = 0x0102", "1"), ("SELECT id FROM secret ORDER BY hash DESC", "2;1;3"), ("SELECT hash, COUNT(*) FROM secret GROUP BY hash ORDER BY hash", "NULL|1;0x0102|1;0x010203|1")
+            ("SELECT a.id FROM secret a JOIN secret b ON a.hash = b.hash ORDER BY a.id", "1;2"), ("SELECT MAX(hash), MIN(hash) FROM secret", "0x010203|0x0102")
+            ("SELECT CONVERT(VARCHAR(10), 0xabcd, 2)", "ABCD"), ("SELECT CONVERT(VARCHAR(10), 0xabcd, 1)", "0xABCD"), ("SELECT CONVERT(VARCHAR(3), 0xabcd, 2)", "ABC"), ("SELECT CONVERT(VARBINARY(10), 'abCD', 2)", "0xabcd"), ("SELECT CONVERT(VARBINARY(10), '0xabCD', 1)", "0xabcd")
             ("SELECT CONVERT(VARBINARY(10), 'abCD', 1)", "error: abCD does not begin with 0x, as the style 1 wants"), ("SELECT CONVERT(VARBINARY(10), 'xy', 2)", "error: xy is not hexadecimal"), ("SELECT CONVERT(VARCHAR(10), 7, 2)", "error: CONVERT does not support the style 2 for INT")
-            ("SELECT CAST('abc' AS VARBINARY(2))", "\\x6162"), ("SELECT CAST('a' AS BINARY(3))", "\\x610000"), ("SELECT CAST(0x616263 AS VARCHAR(10))", "abc"), ("SELECT CAST('\\x6162' AS BYTEA)", "\\x6162")
-            ("SELECT LEN(0x6162)", "error: cannot convert \\x6162 to TEXT without a CAST or a CONVERT"), ("SELECT id FROM secret WHERE hash = 'ab'", "error: cannot convert ab to BYTEA without a CAST or a CONVERT"), ("SELECT id FROM secret WHERE hash = 5", "error: cannot compare BYTEA with INT")
-            ("SELECT HASHBYTES('MD5', 'abc')", "\\x900150983cd24fb0d6963f7d28e17f72"), ("SELECT HASHBYTES('sha1', 'abc')", "\\xa9993e364706816aba3e25717850c26c9cd0d89d")
-            ("SELECT CONVERT(CHAR(64), HASHBYTES('SHA2_256', 'abc'), 2)", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"), ("SELECT HASHBYTES('SHA2_256', 0x616263)", "\\xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            ("SELECT CAST('abc' AS VARBINARY(2))", "0x6162"), ("SELECT CAST('a' AS BINARY(3))", "0x610000"), ("SELECT CAST(0x616263 AS VARCHAR(10))", "abc"), ("SELECT CAST(0x6162 AS VARBINARY(MAX))", "0x6162")
+            ("SELECT LEN(0x6162)", "error: cannot convert 0x6162 to TEXT without a CAST or a CONVERT"), ("SELECT id FROM secret WHERE hash = 'ab'", "error: cannot convert ab to VARBINARY(MAX) without a CAST or a CONVERT"), ("SELECT id FROM secret WHERE hash = 5", "error: cannot compare VARBINARY(MAX) with INT")
+            ("SELECT HASHBYTES('MD5', 'abc')", "0x900150983cd24fb0d6963f7d28e17f72"), ("SELECT HASHBYTES('sha1', 'abc')", "0xa9993e364706816aba3e25717850c26c9cd0d89d")
+            ("SELECT CONVERT(CHAR(64), HASHBYTES('SHA2_256', 'abc'), 2)", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"), ("SELECT HASHBYTES('SHA2_256', 0x616263)", "0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
             // The types with an N have two bytes in each character.
-            ("SELECT HASHBYTES('MD5', CAST('abc' AS NVARCHAR(10)))", "\\xce1473cf80c6b3fda8e3dfc006adc315"), ("SELECT HASHBYTES('CRC', 'abc')", "error: HASHBYTES does not support CRC"), ("SELECT HASHBYTES('MD5', 5)", "error: HASHBYTES needs a text or a binary, not INT; use CAST")
+            ("SELECT HASHBYTES('MD5', CAST('abc' AS NVARCHAR(10)))", "0xce1473cf80c6b3fda8e3dfc006adc315"), ("SELECT HASHBYTES('CRC', 'abc')", "error: HASHBYTES does not support CRC"), ("SELECT HASHBYTES('MD5', 5)", "error: HASHBYTES needs a text or a binary, not INT; use CAST")
         ] { assert "${c.0} = ${all(db, c.0)}" == "${c.0} = ${c.1}" }
-        assert said(mut db, "INSERT INTO secret (id, hash) VALUES (4, 0x0102030405)") == "error: \\x0102030405 does not fit column hash, which is VARBINARY(4)"
+        assert said(mut db, "INSERT INTO secret (id, hash) VALUES (4, 0x0102030405)") == "error: 0x0102030405 does not fit column hash, which is VARBINARY(4)"
         assert said(mut db, "INSERT INTO secret (id, hash) VALUES (4, 'abc')") == "error: abc does not fit column hash"
         assert said(mut db, "INSERT INTO secret (id, hash) VALUES (4, 0xzz)") == "error: 0xzz is not hexadecimal"
         run(mut db, "CREATE UNIQUE INDEX by_hash ON secret (hash DESC, id)")?
@@ -221,7 +221,7 @@ test "every identifier is new" {
         run(mut db, "INSERT INTO item VALUES (1), (2), (3)")?
         let seen: Set<str> = Set.new()
         for _ in 0u64..3 { for u in all(db, "SELECT NEWID() FROM item").split(";") { assert seen.insert(u.clone()); assert u.len() == 36 && u.byte(14) == '4' && firecrest.convert.uuid(u) == .Some(u.clone()) } }
-        assert all(db, "SELECT gen_random_uuid()").len() == 36
+        assert all(db, "SELECT NEWID()").len() == 36
         assert seen.len() == 9
     }
 }

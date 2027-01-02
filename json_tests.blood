@@ -17,7 +17,7 @@ test "the rows of a list in a text" {
             ("SELECT * FROM OPENJSON('[1,]')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('[01]')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('{\"a\" 1}')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('[1] 2')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('')", "error: the text is not JSON")
             ("SELECT * FROM OPENJSON('[1]', 'a')", "error: a is not a path of JSON, as $$.name[0]"), ("SELECT * FROM nothing('a')", "error: no function nothing")
         ]) == ""
-        assert firecrest.expr_tests.all(db, "SELECT value FROM STRING_SPLIT($1, $2)", [.Text("a;b"), .Text(";")]) == "a;b"
+        assert firecrest.expr_tests.all(db, "SELECT value FROM STRING_SPLIT(@P0, @P1)", [.Text("a;b"), .Text(";")]) == "a;b"
     }
 }
 

@@ -113,7 +113,7 @@ func TestCascadesAtOnce(t *testing.T) {
 		}
 		s.kill()
 		all.Wait()
-		s = start(t, s.folder, "--tds", "0")
+		s = start(t, s.folder)
 		db = s.tdsDB(t, "")
 		n := 0
 		changed.Range(func(any, any) bool { n++; return true })

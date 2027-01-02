@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,8 +10,9 @@ import (
 	"sync"
 )
 
-// The program that an update starts from: an earlier commit.
-const olderCommit = "dc08299"
+// The program that an update starts from: an earlier commit. None of before the change of format can be
+// updated, so there is none until the commit that is the base of the new one.
+const olderCommit = ""
 
 var (
 	building sync.Mutex
@@ -19,6 +21,9 @@ var (
 
 // buildOlder makes the program of an earlier commit, once for this machine, and says where it is.
 func buildOlder(repository, commit string) (string, error) {
+	if commit == "" {
+		return "", errors.New("there is no earlier version to update from: the format changed with no way from the one before")
+	}
 	if !isCommit.MatchString(commit) {
 		return "", fmt.Errorf("%q is not a commit", commit)
 	}

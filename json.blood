@@ -17,7 +17,7 @@ const MAX_DEPTH: u64 = 128
 
 pub fn number_of(k: Kind) -> i64 { match k { .Null => 0, .Text => 1, .Number => 2, .Truth => 3, .List => 4, .Object => 5 } }
 
-fn bad() -> firecrest.store.Error { .Numbered { number: 13609, code: "22032", msg: "the text is not JSON" } }
+fn bad() -> firecrest.store.Error { .Numbered { number: 13609, msg: "the text is not JSON" } }
 
 fn blank(s: str, mut at: u64) { while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\n' || s.byte(at) == '\r' || s.byte(at) == '\t') { at += 1 } }
 
@@ -187,7 +187,7 @@ pub fn path(written: str) -> Vec<Step> fails { firecrest.store.Error } {
     let s = written.trim()
     if s.starts_with("lax ") { s = s[4..s.len()].trim() }
     if s.starts_with("strict ") { fail .Sql("paths of JSON with strict are not supported") }
-    let wrong = firecrest.store.Error.Numbered { number: 13607, code: "22032", msg: "$written is not a path of JSON, as $$.name[0]" }
+    let wrong = firecrest.store.Error.Numbered { number: 13607, msg: "$written is not a path of JSON, as $$.name[0]" }
     if !s.starts_with("$$") { fail wrong }
     let out: Vec<Step> = []
     let at: u64 = 1

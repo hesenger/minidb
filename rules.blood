@@ -8,7 +8,7 @@ pub struct Preset { pub name: str, pub text: str }
 
 /// `IDENTITY(from, by)`. With `open`, an `INSERT` may also give the number itself.
 @derive(Copy, Eq)
-pub struct Counter { pub from: i64, pub by: i64, pub open: bool }
+pub struct Counter { pub from: i64, pub by: i64 }
 
 /// What happens to the rows that refer to a key when it is removed or becomes another. With `Nothing`
 /// there can be none.
@@ -103,7 +103,7 @@ fn Parser.drop_parts(mut p: Parser) -> Reshape fails { firecrest.store.Error } {
 
 fn Parser.change_column(mut p: Parser) -> Reshape fails { firecrest.store.Error } {
     let c = Column { name: p.name()?, kind: .Int }
-    let (kind, named) = p.named_type(false, false)?
+    let (kind, named) = p.named_type(false)?
     c.kind = kind
     c.named = named
     let _ = p.collation()?
@@ -231,10 +231,7 @@ fn Parser.column(mut p: Parser, mut out: Design) fails { firecrest.store.Error }
     if !p.take("as") {
         // The type of a name in SQL Server, which is never null.
         if p.peek() is .Word(s) { c.required = std.text.eq_ignore_ascii_case(s, "sysname") }
-        // As Postgres calls an integer that counts by itself.
-        let counts: Option<Alias> = if p.take("serial") { .Some(.Int) } else if p.take("bigserial") { .Some(.BigInt) } else { .None }
-        let (kind, named): (Type, Alias) = if counts is .Some(n) { (.Int, n) } else { p.named_type(p.stored, false)? }
-        if counts is .Some(_) { c.counter = .Some(Counter { from: 1, by: 1, open: true }) }
+        let (kind, named) = p.named_type(false)?
         c.kind = kind
         c.named = named
         if p.take("as") { c.worked = p.kept_expression()? }
@@ -277,29 +274,13 @@ fn Parser.column_rule(mut p: Parser, mut c: Column, mut out: Design) -> bool fai
     if !name.is_empty() || foreign { fail p.fail_at("DEFAULT, PRIMARY KEY, UNIQUE, CHECK or REFERENCES") }
     if p.take("null") { c.required = false; return true }
     if p.take("identity") {
-        c.counter = .Some(Counter { from: 1, by: 1, open: false })
+        c.counter = .Some(Counter { from: 1, by: 1 })
         if p.take("(") {
             let from = p.number()?
             p.expect(",")?
-            c.counter = .Some(Counter { from, by: p.number()?, open: false })
+            c.counter = .Some(Counter { from, by: p.number()? })
             p.expect(")")?
         }
-        return true
-    }
-    // As Postgres says them: GENERATED ALWAYS AS IDENTITY, and GENERATED ALWAYS AS (..) STORED.
-    if p.take("generated") {
-        let open = !p.take("always")
-        if open { p.expect("by")?; p.expect("default")? }
-        p.expect("as")?
-        if p.take("identity") {
-            let n = Counter { from: 1, by: 1, open }
-            if p.take("(") {
-                while !p.take(")") {
-                    if p.take("start") { let _ = p.take("with"); n.from = p.number()? } else if p.take("increment") { let _ = p.take("by"); n.by = p.number()? } else { fail p.fail_at("START WITH or INCREMENT BY") }
-                }
-            }
-            c.counter = .Some(n)
-        } else { c.worked = p.kept_expression()?; p.expect("stored")? }
         return true
     }
     // What is worked out is always kept in the row.
@@ -340,7 +321,7 @@ fn Parser.drawing(mut p: Parser) -> Option<str> fails { firecrest.store.Error } 
 pub fn Preset.sequence(d: Preset) -> Option<str> fails { firecrest.store.Error } {
     // Almost none is, and this is asked for each statement.
     if !d.text.contains("FOR ") && !d.text.contains("for ") { return .None }
-    let p = Parser.new(d.text, [], false)?
+    let p = Parser.new(d.text, [])?
     p.drawing()?
 }
 
@@ -378,14 +359,14 @@ fn Parser.closes(p: Parser, start: u64) -> u64 {
 
 /// The expression of a default or of a constraint, for a statement that began at `now`.
 pub fn parse_kept(text: str, now: i64, seed: Vec<u8>) -> Expr fails { firecrest.store.Error } {
-    let p = Parser.new(text, [], false, now, .None, seed)?
+    let p = Parser.new(text, [], now, .None, seed)?
     for t in p.tokens { if t is .Word(s) { if std.text.eq_ignore_ascii_case(s, "select") { fail bad("a subquery cannot be in a default or a constraint") } } }
     let e = p.expr()?
     if p.peek() != .End { fail p.fail_at("the end of the expression") }
     e
 }
 
-/// A table as the catalog stores it: `id INTEGER PRIMARY KEY, name TEXT NOT NULL`.
+/// A table as the catalog stores it: `id INT PRIMARY KEY, name TEXT NOT NULL`.
 pub fn show_table(columns: Vec<Column>, rules: Vec<Rule>) -> str {
     let parts: Vec<str> = []
     let key = key_of(columns)
@@ -394,7 +375,7 @@ pub fn show_table(columns: Vec<Column>, rules: Vec<Rule>) -> str {
         let text = "${show_name(c.shown())} ${show_named(c.kind, c.named)}"
         if !c.worked.is_empty() { text.push(" AS ${c.worked}") }
         if c.key == 1 && key.len() == 1 && !named { text.push(" PRIMARY KEY") }
-        if c.counter is .Some(n) { text.push(if n.open { " GENERATED BY DEFAULT AS IDENTITY (START WITH ${n.from} INCREMENT BY ${n.by})" } else { " IDENTITY(${n.from}, ${n.by})" }) }
+        if c.counter is .Some(n) { text.push(" IDENTITY(${n.from}, ${n.by})") }
         if c.required { text.push(" NOT NULL") }
         if c.gone { text.push(" DROPPED") }
         if c.preset is .Some(d) { text.push(" CONSTRAINT ${show_name(d.name)} DEFAULT ${d.text}") }
@@ -422,7 +403,7 @@ fn show_design(d: Design) -> str {
 }
 
 pub fn parse_table(text: str) -> Design fails { firecrest.store.Error } {
-    let p = Parser.new(text, [], false)?
+    let p = Parser.new(text, [])?
     p.stored = true
     p.design()?
 }

@@ -10,7 +10,7 @@ const MAX_CALLS: u64 = 32
 
 /// Runs a function for these arguments, over what the statement sees.
 fn run_function(db: firecrest.store.Db, of: firecrest.sql.Module, args: Vec<firecrest.row.Value>, level: u64) -> firecrest.row.Value needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if level >= MAX_CALLS { fail .Numbered { number: 217, code: "54001", msg: "more than $MAX_CALLS calls one inside another" } }
+    if level >= MAX_CALLS { fail .Numbered { number: 217, msg: "more than $MAX_CALLS calls one inside another" } }
     let firecrest.sql.ModuleKind.Scalar { kind, named } = of.gives else { fail .Sql("${of.name} does not give a value") }
     let m = of.clone()
     m.fill(args, level + 1)?
@@ -36,7 +36,7 @@ fn run_function(db: firecrest.store.Db, of: firecrest.sql.Module, args: Vec<fire
         m.program.keep(at, move step)
         at = next
     }
-    fail .Numbered { number: 455, code: "2F005", msg: "the function ${of.name} ended without RETURN" }
+    fail .Numbered { number: 455, msg: "the function ${of.name} ended without RETURN" }
 }
 
 /// The values of a query that gives one row, inside a statement that is running.

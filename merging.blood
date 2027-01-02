@@ -162,12 +162,3 @@ fn hold_merged(mut db: firecrest.store.Db, m: firecrest.sql.Merge) needs { std.s
     locks.sort()
     for l in locks { let _ = lock_in(mut db, m.table, l)? }
 }
-
-/// The types of its parameters.
-fn merge_params(db: firecrest.store.Db, m: firecrest.sql.Merge) -> Vec<Option<firecrest.sql.Column>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let out: Vec<Option<firecrest.sql.Column>> = []
-    for of in [firecrest.sql.Whose.Both, .Alone] {
-        if chosen(db, m, of)? is .Some(c) { for i in 0..c.f.params.len() { if i >= out.len() { out.push(c.f.params[i].clone()) } else if out[i] is .None { out[i] = c.f.params[i].clone() } } }
-    }
-    out
-}

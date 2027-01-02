@@ -24,7 +24,7 @@ pub enum Whose { Both, Missing, Alone }
 pub struct When { pub of: Whose, pub cond: Option<Expr>, pub act: WhenAct }
 
 /// `columns` is empty when it does not say them. Without values it adds nothing.
-pub enum WhenAct { Update { sets: Vec<Assign> }, Delete, Insert { columns: Vec<str>, values: Vec<Expr> }, Nothing }
+pub enum WhenAct { Update { sets: Vec<Assign> }, Delete, Insert { columns: Vec<str>, values: Vec<Expr> } }
 
 /// What follows `MERGE`.
 fn Parser.merge(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
@@ -46,12 +46,12 @@ fn Parser.merge(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         let of: Whose = if !not { .Both } else if p.take("by") { if p.take("source") { .Alone } else { p.expect("target")?; .Missing } } else { .Missing }
         let cond: Option<Expr> = if p.take("and") { .Some(p.expr()?) } else { .None }
         p.expect("then")?
-        let act: WhenAct = if p.take("do") { p.expect("nothing")?; .Nothing } else if of == .Missing { p.expect("insert")?; p.added()? } else if p.take("delete") { .Delete } else { p.expect("update")?; p.expect("set")?; let (sets, gives) = p.sets(alias)?; if !gives.is_empty() { fail bad("MERGE cannot give values to variables") }; .Update(move sets) }
+        let act: WhenAct = if of == .Missing { p.expect("insert")?; p.added()? } else if p.take("delete") { .Delete } else { p.expect("update")?; p.expect("set")?; let (sets, gives) = p.sets(alias)?; if !gives.is_empty() { fail bad("MERGE cannot give values to variables") }; .Update(move sets) }
         clauses.push(When { of, cond: move cond, act: move act })
     }
     if clauses.is_empty() { fail p.fail_at("WHEN") }
     let answer = no_answer()
-    p.answer(mut answer, "output")?
+    p.answer(mut answer)?
     p.options()?
     let target = Source { table: table.clone(), alias: alias.clone() }
     let both = everything_of(target.clone())

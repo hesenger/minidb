@@ -22,7 +22,7 @@ pub fn answered(db: firecrest.store.Db, mut c: Changed) -> Rows needs { std.sys.
     out
 }
 
-/// What `OUTPUT` or `RETURNING` asks for, over a row with the columns of the table. An `UPDATE` with
+/// What `OUTPUT` asks for, over a row with the columns of the table. An `UPDATE` with
 /// `OUTPUT` has them twice: as they are, and then as they were.
 struct Told { columns: Vec<firecrest.sql.Column>, titles: Vec<str>, row: firecrest.cells.Row, shape: firecrest.plan.Shape, width: u64, twice: bool }
 
@@ -31,13 +31,11 @@ struct Told { columns: Vec<firecrest.sql.Column>, titles: Vec<str>, row: firecre
 fn told(t: firecrest.indexes.Table, alias: str, a: firecrest.sql.Answer, old: bool, new: bool, goes: Vec<Option<firecrest.sql.Column>>, merges: bool = false) -> Told fails { firecrest.store.Error } {
     let scope: Vec<firecrest.filter.Source> = []
     let width = t.columns.len()
-    let twice = old && new && !a.returning
-    if a.returning { scope.push(firecrest.filter.Source { alias: alias.clone(), columns: t.columns.clone(), offset: 0 }) } else {
-        if new { scope.push(firecrest.filter.Source { alias: "inserted", columns: t.columns.clone(), offset: 0 }) }
-        if old { scope.push(firecrest.filter.Source { alias: "deleted", columns: t.columns.clone(), offset: if new { width } else { 0 } }) }
-    }
+    let twice = old && new
+    if new { scope.push(firecrest.filter.Source { alias: "inserted", columns: t.columns.clone(), offset: 0 }) }
+    if old { scope.push(firecrest.filter.Source { alias: "deleted", columns: t.columns.clone(), offset: if new { width } else { 0 } }) }
     if merges { scope.push(firecrest.filter.Source { alias: "", columns: [firecrest.sql.Column { name: ACTION.clone(), kind: .Text, named: .NVarChar(10) }], offset: 2 * width }) }
-    let b = firecrest.expr.binder(scope, if a.returning { "RETURNING" } else { "OUTPUT" })
+    let b = firecrest.expr.binder(scope, "OUTPUT")
     let (names, titles, outputs) = firecrest.plan.answers(mut b, a.outputs, scope, [[] for s in scope], goes)?
     let row = firecrest.cells.new([], [])
     for s in scope { for c in s.columns { let _ = row.compute(c.kind) } }
@@ -90,7 +88,7 @@ fn answer_of(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Vec<firecrest.
 
 /// The query that finds the rows of an `UPDATE` or a `DELETE`. It answers where the row is, its
 /// columns, and the new values.
-struct Finding { t: firecrest.indexes.Table, plan: firecrest.plan.Plan, subs: Vec<firecrest.plan.Sub>, params: Vec<Option<firecrest.sql.Column>>, targets: Vec<u64>, at: u64 }
+struct Finding { t: firecrest.indexes.Table, plan: firecrest.plan.Plan, subs: Vec<firecrest.plan.Sub>, targets: Vec<u64>, at: u64 }
 
 fn check_set(e: firecrest.sql.Expr) fails { firecrest.store.Error } {
     if firecrest.expr.has(e, { w => w is .Total(_) | .Average | .Window { .. } }) { fail .Sql("SET cannot have a total or OVER, except in a subquery") }
@@ -124,7 +122,7 @@ fn finding_of(db: firecrest.store.Db, move t: firecrest.indexes.Table, q: firecr
     for e in p.outputs { outputs.push(e.clone()) }
     p.names = Vec.filled(outputs.len(), "")
     p.outputs = move outputs
-    Finding { t: move t, plan: move p, subs: b.subs.clone(), params: b.params.clone(), targets: move targets, at }
+    Finding { t: move t, plan: move p, subs: b.subs.clone(), targets: move targets, at }
 }
 
 /// Locks the key that the conditions of a statement with `HOLDLOCK` say.
@@ -165,7 +163,7 @@ fn Finding.all(f: Finding, db: firecrest.store.Db, alone: bool = false) -> firec
         // In an outer join, a row that has none of the table.
         let .Int(place) = values[0] else { continue }
         if p.from.len() > 1 && !met.insert(place.to_u64()) {
-            if alone { fail .Numbered { number: 8672, code: "21000", msg: "MERGE found more than one row for the same row of ${f.t.name}; group them first" } }
+            if alone { fail .Numbered { number: 8672, msg: "MERGE found more than one row for the same row of ${f.t.name}; group them first" } }
             continue
         }
         if p.from.len() > 1 { db.memory.reach_changes(mut held, 32 * (out.count + 1))? }
@@ -376,7 +374,7 @@ fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecr
     // The number of a row is not for its column yet.
     for i in 0..std.num.min(goes.len(), q.outputs.len()) { if !q.outputs[i].draws.is_empty() { goes[i] = .None } }
     let (p, b) = prepared(db, q, goes)?
-    if p.outputs.len() != columns.len() { fail .Numbered { number: 213, code: "42601", msg: "${columns.len()} columns but ${p.outputs.len()} values" } }
+    if p.outputs.len() != columns.len() { fail .Numbered { number: 213, msg: "${columns.len()} columns but ${p.outputs.len()} values" } }
     let memo = memo_for(b.subs)
     let r = begin_query(db, b.subs, mut memo, p, [])?
     defer r.close()
@@ -390,7 +388,7 @@ fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecr
 /// https://learn.microsoft.com/sql/t-sql/statements/truncate-table-transact-sql
 fn truncate(mut db: firecrest.store.Db, name: str) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, name)?
-    for r in referring_to(db, t)? { if r.table.name != t.name { fail .Numbered { number: 4712, code: "0A000", msg: "the table $name cannot be truncated: ${r.rule} of ${r.table.name} refers to it" } } }
+    for r in referring_to(db, t)? { if r.table.name != t.name { fail .Numbered { number: 4712, msg: "the table $name cannot be truncated: ${r.rule} of ${r.table.name} refers to it" } } }
     if is_temp(name) { db.tx.empty_temp(t.first) } else { db.tx.empty(t.first) }
     for c in t.columns { if c.counter is .Some(counter) { firecrest.store.start_again(mut db, t.first, counter)? } }
     touched(0)

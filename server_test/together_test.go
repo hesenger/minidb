@@ -30,7 +30,7 @@ func together(many int, do func(i int)) {
 // are cut. All get a number, and no number comes twice.
 func TestSequenceMadeTogether(t *testing.T) {
 	dir := t.TempDir()
-	s := start(t, dir, "--tds", "0")
+	s := start(t, dir)
 	c := s.on(t, "main")
 	if _, err := c.ExecContext(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func TestSequenceMadeTogether(t *testing.T) {
 		made++
 	}
 	s.kill()
-	s = start(t, dir, "--tds", "0")
+	s = start(t, dir)
 	db = s.tdsDB(t, "")
 	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sys.sequences WHERE CAST(current_value AS BIGINT) = 9"), fmt.Sprint(made))
 
@@ -108,7 +108,7 @@ func TestMadeTogether(t *testing.T) {
 		if _, err := main.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
 			t.Fatal(err)
 		}
-		db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.tds+"?encrypt=disable&database="+name)
+		db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.addr+"?encrypt=disable&database="+name)
 		if err != nil {
 			t.Fatal(err)
 		}

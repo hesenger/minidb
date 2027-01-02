@@ -50,7 +50,7 @@ test "intersect and except" {
             // INTERSECT goes first, and the others in the order they are written.
             ("SELECT 1 AS n UNION SELECT 2 INTERSECT SELECT 3", "1"), ("SELECT 1 AS n UNION ALL SELECT 1 EXCEPT SELECT 2", "1"), ("SELECT 1 AS n EXCEPT SELECT 1 UNION ALL SELECT 1 UNION ALL SELECT 1", "1;1"), ("SELECT k FROM a EXCEPT SELECT k FROM b INTERSECT SELECT k FROM c ORDER BY 1 DESC", "20;10;NULL")
             ("SELECT x.k FROM (SELECT k FROM a EXCEPT SELECT k FROM b) x WHERE x.k > 5", "10"), ("SELECT COUNT(*) FROM (SELECT k, id FROM a EXCEPT SELECT k, 2 FROM b) x", "3"), ("SELECT id FROM c WHERE k IN (SELECT k FROM a INTERSECT SELECT k FROM c)", "1"), ("SELECT TOP 1 id FROM (SELECT id FROM a INTERSECT SELECT id FROM b) x ORDER BY id DESC", "4")
-            ("SELECT k FROM a EXCEPT ALL SELECT k FROM b", "error: EXCEPT ALL and INTERSECT ALL are not supported"), ("SELECT k FROM a EXCEPT SELECT id, k FROM b", "error: EXCEPT of 1 columns with 2"), ("SELECT k FROM a ORDER BY k EXCEPT SELECT k FROM b", "error: ORDER BY and LIMIT go after the last EXCEPT")
+            ("SELECT k FROM a EXCEPT ALL SELECT k FROM b", "error: EXCEPT ALL and INTERSECT ALL are not supported"), ("SELECT k FROM a EXCEPT SELECT id, k FROM b", "error: EXCEPT of 1 columns with 2"), ("SELECT k FROM a ORDER BY k EXCEPT SELECT k FROM b", "error: ORDER BY goes after the last EXCEPT")
         ]) == ""
     }
 }

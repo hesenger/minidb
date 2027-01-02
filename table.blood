@@ -167,7 +167,7 @@ linear struct Reading {
     /// Where the number goes when nothing has to wait, and how many rows were left out or answered.
     number: Option<u64>
     count: u64
-    /// Rows still left out by `OFFSET`, and the ones still allowed by `LIMIT`.
+    /// Rows still left out by `OFFSET`, and the ones still allowed by `TOP` or `FETCH`.
     skips: u64
     left: u64
     columns: Vec<firecrest.sql.Column>
@@ -269,7 +269,7 @@ fn check_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source,
     if act == .Change && !was { fail .Missing { msg: "no view $name", column: false } }
     if !was && is_taken(db, name)? { fail firecrest.store.exists("table $name already exists") }
     check_schema(db, name)?
-    if was && reaches(db, view.parts[0].q, name)? { fail .Numbered { number: 4429, code: "42P19", msg: "the view $name cannot read itself" } }
+    if was && reaches(db, view.parts[0].q, name)? { fail .Numbered { number: 4429, msg: "the view $name cannot read itself" } }
     let (p, _) = prepared(db, view.parts[0].q)?
     let titles = if view.titles.is_empty() { p.names.clone() } else { view.titles.clone() }
     if titles.len() != p.names.len() { fail .Sql("${titles.len()} names for the ${p.names.len()} columns of $name") }
@@ -306,7 +306,7 @@ fn create_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source
 fn drop_view(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     errdefer firecrest.store.rollback(mut db)
     let _ = db.locks.take(table_lock(name))?
-    if !has_table(db, VIEWS)? || exec(mut db, firecrest.sql.parse("DELETE FROM $VIEWS WHERE name = ?", [.Text(name.clone())])?, true)? == 0 { if !lenient { fail .Numbered { number: 3701, code: "42P01", msg: "no view $name" } } }
+    if !has_table(db, VIEWS)? || exec(mut db, firecrest.sql.parse("DELETE FROM $VIEWS WHERE name = ?", [.Text(name.clone())])?, true)? == 0 { if !lenient { fail .Numbered { number: 3701, msg: "no view $name" } } }
     firecrest.store.rollback(mut db)
     0
 }
@@ -319,7 +319,7 @@ fn column_index(t: firecrest.indexes.Table, name: str) -> u64 fails { firecrest.
 /// A value that a column cannot have. Two numbers have an error of their own.
 fn no_room(c: firecrest.sql.Column, v: firecrest.row.Value, numbers: bool) -> firecrest.store.Error {
     let msg = "${firecrest.row.show(v)} does not fit column ${c.name}"
-    if numbers { .Numbered { number: 8115, code: "22003", msg: move msg } } else { .Sql(move msg) }
+    if numbers { .Numbered { number: 8115, msg: move msg } } else { .Sql(move msg) }
 }
 
 /// `v` as this column stores it.
@@ -329,11 +329,11 @@ pub fn stored(c: firecrest.sql.Column, v: firecrest.row.Value) -> firecrest.row.
     if c.kind is .Text && plain is .Int(_) | .Decimal { .. } { plain = .Text(firecrest.row.show(plain)) }
     let kept = firecrest.convert.for_column(plain, c.kind) ?? fail no_room(c, v, plain is .Int(_) | .Decimal { .. } && firecrest.numbers.is_number(c.kind))
     // The clients of SQL Server could never read it.
-    if kept is .DateTime(t) { if c.named is .Plain && t < firecrest.dates.FIRST_DATETIME * firecrest.dates.DAY { fail .Numbered { number: 242, code: "22008", msg: "${firecrest.row.show(v)} does not fit column ${c.name}: a DATETIME begins in 1753, and a DATETIME2 in the year 1" } } }
+    if kept is .DateTime(t) { if c.named is .Plain && t < firecrest.dates.FIRST_DATETIME * firecrest.dates.DAY { fail .Numbered { number: 242, msg: "${firecrest.row.show(v)} does not fit column ${c.name}: a DATETIME begins in 1753, and a DATETIME2 in the year 1" } } }
     let is_moment = kept is .DateTime(_)
     if firecrest.convert.limited(move kept, c.named) is .Some(fits) { return fits }
     let msg = "${firecrest.row.show(v)} does not fit column ${c.name}, which is ${firecrest.sql.say_named(c.kind, c.named)}"
-    fail if is_moment { .Numbered { number: 242, code: "22008", msg: move msg } } else { .Sql(move msg) }
+    fail if is_moment { .Numbered { number: 242, msg: move msg } } else { .Sql(move msg) }
 }
 
 fn scope_of(t: firecrest.indexes.Table) -> Vec<firecrest.filter.Source> {
@@ -575,7 +575,6 @@ fn prepared(db: firecrest.store.Db, q: firecrest.sql.Query, targets: Vec<Option<
 pub fn answer_columns(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if stmt is .CheckIndexes { return checked_columns() }
     if stmt is .Explain(_) { return explained_columns() }
-    if stmt is .Call { name, .. } { return called_columns(db, name)? }
     let .Select(q) = stmt else { return answer_of(db, stmt)? }
     columns_of(prepared(db, q)?.0)
 }
@@ -585,45 +584,6 @@ fn kinds_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Type> { [p.outputs[i].k
 fn names_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Alias> { [firecrest.expr.name_of(p.outputs[i]) for i in 0..p.names.len()] }
 
 fn columns_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Column> { [firecrest.sql.Column { name: p.names[i].clone(), kind: p.outputs[i].kind, named: firecrest.expr.name_of(p.outputs[i]) } for i in 0..p.names.len()] }
-
-/// The type of each parameter: the one of the column it is stored in or of what it is used with.
-pub fn param_kinds(db: firecrest.store.Db, p: firecrest.sql.Prepared) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let out: Vec<firecrest.sql.Column> = [firecrest.sql.Column { name: "", kind: .Text } for _ in 0..p.params]
-    if p.params == 0 { return out }
-    if p.stmt is .Call { name, .. } {
-        let params = module_params(db, name)?
-        for s in p.slots { if s.place is .Position(i) { if i < params.len() { out[s.param] = firecrest.sql.Column { name: "", kind: params[i].kind ?? .Text, named: params[i].named } } } }
-        return out
-    }
-    let (scope, found) = match p.stmt {
-        .Select(q) | .Explain(q) => {
-            let none: Vec<firecrest.filter.Source> = []
-            (move none, prepared(db, q)?.1.params.clone())
-        }
-        .Insert { table, columns, source, .. } => {
-            let t = open_table(db, table)?
-            let goes: Vec<Option<firecrest.sql.Column>> = [.Some(t.columns[i].clone()) for i in targets_of(t, columns)?]
-            (scope_of(t), if source is .Some(q) { prepared(db, q, goes)?.1.params.clone() } else { [] })
-        }
-        .Update(w) | .Delete(w) => {
-            let f = finding(db, w)?
-            (scope_of(f.t), f.params.clone())
-        }
-        .Merge(m) => (scope_of(open_table(db, m.table)?), merge_params(db, m)?)
-        _ => return out
-    }
-    for i in 0..found.len() { if found[i] is .Some(c) { out[i] = c.clone() } }
-    for s in p.slots {
-        out[s.param] = match s.place {
-            .Column(c) => firecrest.filter.column_at(scope, firecrest.filter.resolve(scope, c)?).clone()
-            .Position(i) => {
-                let given = given_columns(firecrest.indexes.Table { name: "", columns: scope[0].columns.clone(), first: 0, since: 0, indexes: [] })
-                if i < given.len() { scope[0].columns[given[i]].clone() } else { fail .Sql("more values than columns") }
-            }
-        }
-    }
-    out
-}
 
 /// Starts a `SELECT`. Finish reading before the next `exec`, which would change the rows underneath.
 pub fn select(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -1476,7 +1436,7 @@ fn change_it(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool,
         .DropIndex { name, table, lenient } => {
             let t = open_table(db, table)?
             let at = t.indexes.find_index { x => x.name == name }
-            if at is .None { if lenient { return touched(0) }; fail .Numbered { number: 3701, code: "42704", msg: "no index $name on $table" } }
+            if at is .None { if lenient { return touched(0) }; fail .Numbered { number: 3701, msg: "no index $name on $table" } }
             fail_if_referred(db, t, name, "index $name")?
             db.tx.index = .Some(.Gone { table: table.clone(), name: name.clone() })
             touched(0)
@@ -1515,7 +1475,7 @@ fn create(mut db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -
 fn create_index(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, x.table)?
     let same = t.indexes.find_index { i => i.name == x.name }
-    if same is .Some(_) { fail .Numbered { number: 1913, code: "42P07", msg: "index ${x.name} already exists on ${x.table}" } }
+    if same is .Some(_) { fail .Numbered { number: 1913, msg: "index ${x.name} already exists on ${x.table}" } }
     let _ = firecrest.indexes.of_table(t, x)?
     for c in x.included { let _ = column_index(t, c)? }
     db.tx.index = .Some(.New { row: firecrest.indexes.list_row(x), list: firecrest.indexes.list_table() })
@@ -1560,7 +1520,7 @@ fn insert_from(mut db: firecrest.store.Db, t: firecrest.indexes.Table, alias: st
         if rows.is_empty() { break }
         let complete: Vec<Vec<firecrest.row.Value>> = []
         for values in rows {
-            if values.len() != targets.len() { fail .Numbered { number: 213, code: "42601", msg: "${targets.len()} columns but ${values.len()} values" } }
+            if values.len() != targets.len() { fail .Numbered { number: 213, msg: "${targets.len()} columns but ${values.len()} values" } }
             let full: Vec<firecrest.row.Value> = Vec.filled(t.columns.len(), .Null)
             for i in 0..values.len() {
                 full[targets[i]] = stored(t.columns[targets[i]], values[i])?

@@ -119,7 +119,7 @@ test "an indexed table answers as one that is scanned" (seed: u64) {
             // Which of the equal rows come first in an order is not said.
             let c = if c == "b" { "RTRIM(b)" } else { c.clone() }
             let shown = if order.contains("a") && !order.contains("e") { "$c, a" } else if order.contains("e DESC") { "$c, e" } else { c }
-            assert all(db, "SELECT $shown FROM x $only ORDER BY $order LIMIT 5")? == all(db, "SELECT $shown FROM y $only ORDER BY $order LIMIT 5")?
+            assert all(db, "SELECT $shown FROM x $only ORDER BY $order OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY")? == all(db, "SELECT $shown FROM y $only ORDER BY $order OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY")?
             let page = "ORDER BY $order OFFSET ${roll(mut s, 30)} ROWS FETCH NEXT ${1 + roll(mut s, 20)} ROWS ONLY"
             let more = ["b IS NOT NULL", "b LIKE 'x%'", "b > 'xy' AND b <= 'XYÉ'", "b BETWEEN 'e' AND 'Q'"][roll(mut s, 4)]
             for from in ["x $only", "x WHERE $more", "x WHERE a = ${literal(mut s, "a")} AND $more"] {
@@ -163,7 +163,7 @@ test "a primary key of several columns" {
         let db = firecrest.store.open("/t.db")?
         defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE p (day DATE, shop INT, v INT, CONSTRAINT pk_p PRIMARY KEY (shop, day))")?
-        assert all(db, "SELECT columns FROM sys_tables")? == "day DATE, shop INTEGER, v INTEGER, CONSTRAINT pk_p PRIMARY KEY (shop, day)"
+        assert all(db, "SELECT columns FROM sys_tables")? == "day DATE, shop INT, v INT, CONSTRAINT pk_p PRIMARY KEY (shop, day)"
         run(mut db, "INSERT INTO p VALUES ('2026-01-01', 1, 1), ('2026-01-01', 2, 2), ('2026-01-02', 1, 3)")?
         assert outcome(mut db, "INSERT INTO p VALUES ('2026-01-02', 1, 9)") == "shop, day (1, 2026-01-02) already exists in p"
         assert outcome(mut db, "INSERT INTO p VALUES (NULL, 1, 9)") == "the primary key day cannot be null"
@@ -226,15 +226,15 @@ test "explain says which index, and a scan when it is no use" {
             ("a WHERE k = 7 OR id = 7", "a: scan"),
             ("a WHERE t = 't9'", "a: index by_t by t, about 1 rows"),
             ("a x WHERE k = 7 AND d = 57", "x: index by_k by k, d, about 1 rows"),
-            ("a ORDER BY k DESC, d LIMIT 3", "a: index by_k, about 3 rows, in order"),
-            ("a WHERE k = 7 ORDER BY d LIMIT 3", "a: index by_k by k, about 3 rows, in order"),
-            ("a WHERE k = 7 AND t LIKE '%9' ORDER BY d LIMIT 3", "a: index by_k by k, about 100 rows"),
-            ("a ORDER BY d LIMIT 3", "a: scan"),
-            ("a ORDER BY t LIMIT 3", "a: index by_t, about 3 rows, in order"),
-            ("a WHERE t LIKE 'T12%' ORDER BY t DESC LIMIT 3", "a: index by_t by t, about 3 rows, in order"),
-            ("a WHERE t LIKE 'T12%4' ORDER BY t DESC LIMIT 3", "a: index by_t by t, about 111 rows"),
+            ("a ORDER BY k DESC, d OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "a: index by_k, about 3 rows, in order"),
+            ("a WHERE k = 7 ORDER BY d OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "a: index by_k by k, about 3 rows, in order"),
+            ("a WHERE k = 7 AND t LIKE '%9' ORDER BY d OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "a: index by_k by k, about 100 rows"),
+            ("a ORDER BY d OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "a: scan"),
+            ("a ORDER BY t OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "a: index by_t, about 3 rows, in order"),
+            ("a WHERE t LIKE 'T12%' ORDER BY t DESC OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "a: index by_t by t, about 3 rows, in order"),
+            ("a WHERE t LIKE 'T12%4' ORDER BY t DESC OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "a: index by_t by t, about 111 rows"),
             ("a WHERE t LIKE '%12'", "a: scan"),
-            ("a WHERE t >= 'T12' AND t < 't13' ORDER BY t LIMIT 3", "a: index by_t by t, about 3 rows, in order"),
+            ("a WHERE t >= 'T12' AND t < 't13' ORDER BY t OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "a: index by_t by t, about 3 rows, in order"),
             ("a WHERE t BETWEEN 't12' AND 'T121'", "a: index by_t by t, about 12 rows"),
             ("b JOIN a ON b.a = a.id", "b: scan;a: the primary key by id, about 2 rows for 2 keys of b"),
             ("a JOIN b ON b.a = a.id", "a: scan;b: scan"),
@@ -250,8 +250,8 @@ test "explain says which index, and a scan when it is no use" {
             assert "${c.0}: ${all(db, "EXPLAIN SELECT ${c.0}")?}" == "${c.0}: ${c.1}"
             assert all(db, "SELECT ${c.0}")? == c.2
         }
-        assert all(db, "SELECT id FROM a WHERE k = 7 ORDER BY d LIMIT 3")? == "7;57;107"
-        assert all(db, "SELECT id FROM a WHERE k = 7 ORDER BY d DESC LIMIT 2")? == "4957;4907"
+        assert all(db, "SELECT id FROM a WHERE k = 7 ORDER BY d OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY")? == "7;57;107"
+        assert all(db, "SELECT id FROM a WHERE k = 7 ORDER BY d DESC OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY")? == "4957;4907"
         assert all(db, "SELECT b.id, a.d FROM b LEFT JOIN a ON b.a = a.id ORDER BY b.id")? == "1|10;2|20;3|NULL;4|20"
     }
 }

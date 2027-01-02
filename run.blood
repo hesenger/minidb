@@ -120,7 +120,7 @@ fn run_program(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.
             Fault.Broken(msg) => fail Fault.Broken(move msg)
             Raised { told } => (.At(at), .Some(move told))
             Fault.Refused { number, msg } => (.At(at), .Some(s.settle(mut db, told_of_fault(.Refused { number, msg: move msg })?)))
-            firecrest.databases.Refused { code, msg } => (.At(at), .Some(s.settle(mut db, told_of_refused(code, msg))))
+            firecrest.databases.Refused { number, msg } => (.At(at), .Some(s.settle(mut db, told_of_refused(number, msg))))
             std.sys.IoError { path, kind } => (.At(at), .Some(s.settle(mut db, told_plain(OTHER, 16, "$path: $kind"))))
             firecrest.store.Error.Sql(msg) => (.At(at), .Some(s.settle(mut db, told_plain(OTHER, 16, msg))))
             e => (.At(at), .Some(s.settle(mut db, told_of(e))))
@@ -274,7 +274,7 @@ fn run_at(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
             .Raise(what) => {
                 let t = raised(values_of(mut db, dbs, what)?)?
                 let is_error = t.severity > 10
-                if is_error && (s.trying > 0 || s.quiet) { fail Raised { told: s.settle(mut db, move t) } }
+                if is_error && s.trying > 0 { fail Raised { told: s.settle(mut db, move t) } }
                 // Out of a TRY what follows runs, as in SQL Server.
                 push_error(mut s.output, t.number, t.severity, t.msg, t.state, g.code[at].line, s.procedure)
                 if is_error { s.error = t.number; s.done(token, more | ERROR, 0, 0) }
@@ -571,7 +571,7 @@ fn fill(mut m: firecrest.sql.Module, sent: Vec<Sent>) -> Vec<u64> fails { firecr
 
 /// Tells an error that does not stop a program, unless there is a `TRY` for it.
 fn Session.complain(mut s: Session, mut db: firecrest.store.Db, move t: Told) needs { std.sys.Fs } fails { Raised } {
-    if s.trying > 0 || s.quiet { fail Raised { told: s.settle(mut db, move t) } }
+    if s.trying > 0 { fail Raised { told: s.settle(mut db, move t) } }
     push_error(mut s.output, t.number, t.severity, t.msg, t.state, t.line, t.procedure)
     s.error = t.number
     push_done(mut s.output, 0xFF, s.status(MORE | ERROR), 0, 0)

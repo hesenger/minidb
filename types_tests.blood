@@ -26,14 +26,14 @@ fn called(db: firecrest.store.Db, s: str) -> str needs { std.sys.Fs } fails { st
     std.text.join([firecrest.sql.show_named(c.kind, c.named) for c in columns], " ")
 }
 
-const MAKE: str = "CREATE TABLE t (i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(3), x NVARCHAR(MAX), c CHAR(4), u UNIQUEIDENTIFIER, d DATETIME2(7), q SMALLDATETIME, z TIMESTAMP, p NUMERIC(6,1), w TEXT)"
-const KEPT: str = "i INTEGER, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(3), x NVARCHAR(MAX), c CHAR(4), u UNIQUEIDENTIFIER, d DATETIME2, q SMALLDATETIME, z TIMESTAMP, p DECIMAL(6,1), w TEXT"
+const MAKE: str = "CREATE TABLE t (i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(3), x NVARCHAR(MAX), c CHAR(4), u UNIQUEIDENTIFIER, d DATETIME2(7), q SMALLDATETIME, p NUMERIC(6,1), w TEXT)"
+const KEPT: str = "i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(3), x NVARCHAR(MAX), c CHAR(4), u UNIQUEIDENTIFIER, d DATETIME2, q SMALLDATETIME, p DECIMAL(6,1), w TEXT"
 
 fn make_two() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let db = firecrest.store.open("/t.db")?
     defer firecrest.store.close(move db)
     run(mut db, MAKE)?
-    run(mut db, "CREATE TABLE o (a integer, b int8, c boolean, d character varying(7), e timestamp(3) without time zone, f uuid, g nchar, h dec(3), i datetime2)")?
+    run(mut db, "CREATE TABLE o (a integer, b bigint, c bit, d character varying(7), e datetime2(3), f uniqueidentifier, g nchar, h dec(3), i datetime2)")?
 }
 
 test "the catalog keeps the names and the limits of the types" {
@@ -41,16 +41,13 @@ test "the catalog keeps the names and the limits of the types" {
         make_two()?
         let again = firecrest.store.open("/t.db")?
         defer firecrest.store.close(move again)
-        assert all(again, "SELECT columns FROM sys_tables ORDER BY name DESC")? == "$KEPT;a INTEGER, b BIGINT, c BIT, d VARCHAR(7), e TIMESTAMP, f UNIQUEIDENTIFIER, g NCHAR(1), h DECIMAL(3,0), i DATETIME2"
+        assert all(again, "SELECT columns FROM sys_tables ORDER BY name DESC")? == "$KEPT;a INT, b BIGINT, c BIT, d VARCHAR(7), e DATETIME2, f UNIQUEIDENTIFIER, g NCHAR(1), h DECIMAL(3,0), i DATETIME2"
         // What was kept is read as the same.
         assert firecrest.sql.show_table(firecrest.sql.parse_table(KEPT)?.columns, []) == KEPT
-        // And an INT that was there before has 64 bits and no name.
-        let old = firecrest.sql.parse_table("id INT, t TEXT")?.columns
-        assert old[0].named == .Plain && old[0].kind == .Int && firecrest.sql.show_table(old, []) == "id INT, t TEXT"
         for c in [
             ("a FLOAT", "type FLOAT is not supported: it rounds without saying so; use DECIMAL(p,s)"), ("a real", "type REAL is not supported: it rounds without saying so; use DECIMAL(p,s)")
-            ("a datetimeoffset(3)", "type DATETIMEOFFSET is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamp with time zone", "type TIMESTAMP WITH TIME ZONE is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamptz", "type TIMESTAMPTZ is not supported: there are no time zones; use DATETIME, in UTC")
-            ("a rowversion", "type ROWVERSION is not supported: there are no versions of rows"), ("a varbinary", "say how many fit, as in VARCHAR(50) or VARCHAR(MAX)"), ("a xml", "type XML is not supported"), ("a VARCHAR", "say how many fit, as in VARCHAR(50) or VARCHAR(MAX)"), ("a VARCHAR(0)", "a size goes from 1 to 8000, or is MAX"), ("a VARCHAR(8001)", "a size goes from 1 to 8000, or is MAX")
+            ("a datetimeoffset(3)", "type DATETIMEOFFSET is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamp", "type TIMESTAMP is not supported: there are no versions of rows; for a date with time use DATETIME2"), ("a boolean", "type BOOLEAN is not supported: use BIT"), ("a INT8", "type INT8 is not supported: use BIGINT")
+            ("a rowversion", "type ROWVERSION is not supported: there are no versions of rows; for a date with time use DATETIME2"), ("a varbinary", "say how many fit, as in VARCHAR(50) or VARCHAR(MAX)"), ("a xml", "type XML is not supported"), ("a VARCHAR", "say how many fit, as in VARCHAR(50) or VARCHAR(MAX)"), ("a VARCHAR(0)", "a size goes from 1 to 8000, or is MAX"), ("a VARCHAR(8001)", "a size goes from 1 to 8000, or is MAX")
         ] { assert said(mut again, "CREATE TABLE bad (${c.0})")? == "error: ${c.1}" }
     }
 }
@@ -68,7 +65,7 @@ test "what does not fit the name of a type is refused" {
             // A character past the first 65536 counts for two.
             ("n", "'a😀'", "a😀"), ("n", "'ab😀'", ""), ("c", "'ab'", "ab  "), ("c", "'abcde'", ""), ("c", "''", "    ")
             ("u", "'$id'", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"), ("u", "'{$id}'", "3f2504e0-4f89-11d3-9a0c-0305e82c3301"), ("u", "'3F2504E0'", ""), ("u", "'3F2504E0-4F89-11D3-9A0C-0305E82C330G'", "")
-            ("d", "'2026-12-31 10:20:30.99'", "2026-12-31 10:20:30"), ("z", "'0001-01-01'", "0001-01-01 00:00:00")
+            ("d", "'2026-12-31 10:20:30.99'", "2026-12-31 10:20:30")
             ("q", "'2026-12-31 23:59:29'", "2026-12-31 23:59:00"), ("q", "'2026-12-31 23:59:30'", "2027-01-01 00:00:00"), ("q", "'1899-12-31 23:59:30'", "1900-01-01 00:00:00"), ("q", "'1899-12-31 23:59:29'", ""), ("q", "'2079-06-06 23:59:29'", "2079-06-06 23:59:00"), ("q", "'2079-06-06 23:59:30'", "")
             ("p", "12345.6", "12345.6"), ("p", "123456.7", ""), ("i", "NULL", "NULL"), ("u", "NULL", "NULL")
         ]
@@ -101,27 +98,27 @@ test "an answer has the types that follow from the ones declared" {
         run(mut db, MAKE)?
         run(mut db, "CREATE TABLE g (i INT, b BIGINT, v VARCHAR(5))")?
         let cases: Vec<(str, str)> = [
-            ("SELECT * FROM t", "INTEGER BIGINT SMALLINT TINYINT BIT MONEY VARCHAR(5) NVARCHAR(3) NVARCHAR(MAX) CHAR(4) UNIQUEIDENTIFIER DATETIME2 SMALLDATETIME TIMESTAMP DECIMAL(6,1) TEXT")
-            ("SELECT i + 1, s * y, i + b, -s, ABS(b), i + 3000000000, m + 1 FROM t", "INTEGER INTEGER BIGINT INTEGER BIGINT BIGINT DECIMAL(18,4)")
-            ("SELECT COUNT(*), SUM(s), SUM(b), MIN(y), MAX(v), LEN(v), YEAR(d) FROM t GROUP BY v, d", "INTEGER INTEGER BIGINT TINYINT VARCHAR(5) INTEGER INTEGER")
-            ("SELECT CASE WHEN i = 1 THEN s ELSE y END, CASE WHEN i = 1 THEN f END, COALESCE(i, b), ISNULL(v, 'x'), COALESCE(v, v), NULL, 'a', v + 'a' FROM t", "INTEGER BIT BIGINT TEXT VARCHAR(5) INTEGER TEXT TEXT")
-            ("SELECT CAST(b AS INT), CAST(i AS VARCHAR(9)), CAST(1 AS BIT), CAST('a' AS NVARCHAR), 1, 3000000000 FROM t", "INTEGER VARCHAR(9) BIT NVARCHAR(30) INTEGER BIGINT")
-            ("SELECT a.i, a.v, (SELECT MAX(u) FROM t) FROM (SELECT i, v FROM t) a", "INTEGER VARCHAR(5) UNIQUEIDENTIFIER")
-            ("SELECT i, v FROM t UNION ALL SELECT i, v FROM g", "INTEGER VARCHAR(5)"), ("SELECT i, v FROM t UNION SELECT b, n FROM t", "BIGINT TEXT"), ("SELECT NULL AS a UNION ALL SELECT i FROM t", "INTEGER")
-            ("SELECT DISTINCT y FROM t ORDER BY y", "TINYINT"), ("WITH a AS (SELECT u, SUM(i) AS s FROM t GROUP BY u) SELECT * FROM a", "UNIQUEIDENTIFIER INTEGER"), ("SELECT g.v, t.q FROM g LEFT JOIN t ON t.i = g.i", "VARCHAR(5) SMALLDATETIME")
+            ("SELECT * FROM t", "INT BIGINT SMALLINT TINYINT BIT MONEY VARCHAR(5) NVARCHAR(3) NVARCHAR(MAX) CHAR(4) UNIQUEIDENTIFIER DATETIME2 SMALLDATETIME DECIMAL(6,1) TEXT")
+            ("SELECT i + 1, s * y, i + b, -s, ABS(b), i + 3000000000, m + 1 FROM t", "INT INT BIGINT INT BIGINT BIGINT DECIMAL(18,4)")
+            ("SELECT COUNT(*), SUM(s), SUM(b), MIN(y), MAX(v), LEN(v), YEAR(d) FROM t GROUP BY v, d", "INT INT BIGINT TINYINT VARCHAR(5) INT INT")
+            ("SELECT CASE WHEN i = 1 THEN s ELSE y END, CASE WHEN i = 1 THEN f END, COALESCE(i, b), ISNULL(v, 'x'), COALESCE(v, v), NULL, 'a', v + 'a' FROM t", "INT BIT BIGINT TEXT VARCHAR(5) INT TEXT TEXT")
+            ("SELECT CAST(b AS INT), CAST(i AS VARCHAR(9)), CAST(1 AS BIT), CAST('a' AS NVARCHAR), 1, 3000000000 FROM t", "INT VARCHAR(9) BIT NVARCHAR(30) INT BIGINT")
+            ("SELECT a.i, a.v, (SELECT MAX(u) FROM t) FROM (SELECT i, v FROM t) a", "INT VARCHAR(5) UNIQUEIDENTIFIER")
+            ("SELECT i, v FROM t UNION ALL SELECT i, v FROM g", "INT VARCHAR(5)"), ("SELECT i, v FROM t UNION SELECT b, n FROM t", "BIGINT TEXT"), ("SELECT NULL AS a UNION ALL SELECT i FROM t", "INT")
+            ("SELECT DISTINCT y FROM t ORDER BY y", "TINYINT"), ("WITH a AS (SELECT u, SUM(i) AS s FROM t GROUP BY u) SELECT * FROM a", "UNIQUEIDENTIFIER INT"), ("SELECT g.v, t.q FROM g LEFT JOIN t ON t.i = g.i", "VARCHAR(5) SMALLDATETIME")
         ]
         for c in cases { assert "${c.0}: ${called(db, c.0)?}" == "${c.0}: ${c.1}" }
-        // A parameter says the same with a value as without one, as when a client asks before it gives it.
+        // A parameter says the same with a value as without one.
         for v in [firecrest.row.Value.Null, .Int(1), .Int(3000000000)] {
-            let p = firecrest.sql.prepare("SELECT i + $$1, $$2 + 1, COALESCE($$3, i) FROM t", [v.clone(), v.clone(), v.clone()])?
-            assert std.text.join([firecrest.sql.show_named(c.kind, c.named) for c in firecrest.answer_columns(db, p.stmt)?], " ") == "BIGINT BIGINT BIGINT"
+            let asked = firecrest.sql.parse("SELECT i + ?, ? + 1, COALESCE(?, i) FROM t", [v.clone(), v.clone(), v.clone()])?
+            assert std.text.join([firecrest.sql.show_named(c.kind, c.named) for c in firecrest.answer_columns(db, asked)?], " ") == "BIGINT BIGINT BIGINT"
         }
         // More than the type of the answer is an error, and never another number.
         run(mut db, "INSERT INTO g VALUES (2147483647, 1, 'a'), (1, 1, 'b')")?
         assert said(mut db, "SELECT SUM(i) FROM g")? == "error: 2147483648 does not fit INT; CAST what it comes from to BIGINT"
         assert said(mut db, "SELECT SUM(CAST(i AS BIGINT)) FROM g")? == "2147483648"
         assert said(mut db, "SELECT i + b FROM g")? == "2147483648;2"
-        for c in [("CAST(7 AS BIT)", "1"), ("CAST(0.5 AS BIT)", "0"), ("CAST('true' AS BIT)", "1"), ("CAST(300 AS TINYINT)", "error: 300 does not fit TINYINT"), ("CAST('abc' AS CHAR(2))", "ab"), ("CAST('a😀' AS NVARCHAR(2))", "a"), ("CAST('x' AS UUID)", "error: x does not fit UNIQUEIDENTIFIER"), ("CAST(1.23456 AS MONEY)", "1.2346")] {
+        for c in [("CAST(7 AS BIT)", "1"), ("CAST(0.5 AS BIT)", "0"), ("CAST('true' AS BIT)", "1"), ("CAST(300 AS TINYINT)", "error: 300 does not fit TINYINT"), ("CAST('abc' AS CHAR(2))", "ab"), ("CAST('a😀' AS NVARCHAR(2))", "a"), ("CAST('x' AS UNIQUEIDENTIFIER)", "error: x does not fit UNIQUEIDENTIFIER"), ("CAST(1.23456 AS MONEY)", "1.2346")] {
             assert "${c.0} = ${said(mut db, "SELECT ${c.0}")?}" == "${c.0} = ${c.1}"
         }
     }

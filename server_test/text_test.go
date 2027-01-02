@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math/rand/v2"
 	"net"
 	"slices"
@@ -147,22 +146,6 @@ func calling(r *rand.Rand, q, value string) []byte {
 	return packet(3, 1, append(b, value...))
 }
 
-// asking is a statement with a parameter that came as text, of some type.
-func asking(r *rand.Rand, q, value string) []byte {
-	types := []uint32{0, 16, 17, 20, 21, 23, 25, 1043, 1082, 1114, 1184, 1700, 2950}
-	parse := append(append([]byte{0}, q...), 0, 0, 1)
-	parse = binary.BigEndian.AppendUint32(parse, types[r.IntN(len(types))])
-	bind := append(binary.BigEndian.AppendUint32([]byte{0, 0, 0, 0, 0, 1}, uint32(len(value))), value...)
-	var out []byte
-	for _, m := range []struct {
-		kind byte
-		body []byte
-	}{{'P', parse}, {'B', append(bind, 0, 0)}, {'E', make([]byte, 5)}, {'S', nil}} {
-		out = append(binary.BigEndian.AppendUint32(append(out, m.kind), uint32(len(m.body)+4)), m.body...)
-	}
-	return out
-}
-
 // Any text that a client can send, whole or broken, ends at most its own connection, and not the server.
 func TestAnyText(t *testing.T) {
 	s, db := freshTDS(t)
@@ -180,26 +163,20 @@ func TestAnyText(t *testing.T) {
 					c.Close()
 				}
 			}()
-			tds := g%4 != 3
 			for range 1500 {
 				if c == nil {
 					var err error
-					if c, err = net.Dial("tcp", map[bool]string{true: s.tds, false: s.addr}[tds]); err != nil {
+					if c, err = net.Dial("tcp", s.addr); err != nil {
 						return
 					}
-					if tds {
-						database := "x"
-						if r.IntN(5) == 0 {
-							database = someText(r)
-						}
-						for _, m := range [][]byte{tdsPrelogin(), tdsLogin(database)} {
-							c.SetDeadline(time.Now().Add(3 * time.Second))
-							c.Write(m)
-							tdsAnswer(c)
-						}
-					} else {
-						hello := "\x00\x03\x00\x00user\x00any\x00database\x00" + map[bool]string{true: "x", false: harm(r, "x")}[r.IntN(5) > 0] + "\x00\x00"
-						c.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(hello)+4)), hello...))
+					database := "x"
+					if r.IntN(5) == 0 {
+						database = someText(r)
+					}
+					for _, m := range [][]byte{tdsPrelogin(), tdsLogin(database)} {
+						c.SetDeadline(time.Now().Add(3 * time.Second))
+						c.Write(m)
+						tdsAnswer(c)
 					}
 				}
 				q := statement(r)
@@ -207,18 +184,6 @@ func TestAnyText(t *testing.T) {
 				c.SetDeadline(time.Now().Add(3 * time.Second))
 				var err error
 				switch {
-				case !tds && r.IntN(4) == 0:
-					v := harm(r, pickOf(r, someText(r), "2026-01-31", "2026-01-31 10:20:30+00", "-12.50", "\\x0aff")+pickOf(r, "", someText(r)))
-					now[g] = fmt.Sprintf("a parameter %q", v)
-					c.Write(asking(r, "SELECT $1, name FROM item WHERE name = $1", v))
-					err = pgAnswer(c)
-				case !tds:
-					if r.IntN(4) == 0 {
-						q = harm(r, q)
-					}
-					now[g] = fmt.Sprintf("%q", q)
-					c.Write(append(append(binary.BigEndian.AppendUint32([]byte{'Q'}, uint32(len(q)+5)), q...), 0))
-					err = pgAnswer(c)
 				case r.IntN(4) == 0:
 					q = pickOf(r, "SELECT LEFT(@a, 3), REVERSE(@a), UPPER(@a), LEN(@a)", "SELECT 1 WHERE 'a' LIKE @a OR @a LIKE '%é%'", "SELECT ISJSON(@a), TRY_CONVERT(DATETIME, @a)", "INSERT INTO item (name) VALUES (@a)", "EXEC(@a)")
 					v := harm(r, someText(r)+someText(r))
@@ -249,22 +214,6 @@ func TestAnyText(t *testing.T) {
 		return
 	}
 	sound(t, s, "x")
-}
-
-// pgAnswer reads until the server waits for the next statement.
-func pgAnswer(c net.Conn) error {
-	for {
-		head := make([]byte, 5)
-		if _, err := io.ReadFull(c, head); err != nil {
-			return err
-		}
-		if _, err := io.CopyN(io.Discard, c, int64(binary.BigEndian.Uint32(head[1:]))-4); err != nil {
-			return err
-		}
-		if head[0] == 'Z' {
-			return nil
-		}
-	}
 }
 
 // Each of these once stopped the server.

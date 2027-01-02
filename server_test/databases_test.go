@@ -90,7 +90,7 @@ func TestCreateAndDrop(t *testing.T) {
 	run(t, m, "CREATE DATABASE main", "already exists")
 	run(t, m, "CREATE DATABASE "+strings.Repeat("a", 64), "a database name has up to 63")
 	run(t, m, "DROP DATABASE main", "cannot be dropped")
-	run(t, m, "DROP DATABASE nothing", "4060")
+	run(t, m, "DROP DATABASE nothing", "3701")
 	run(t, m, "INSERT INTO sys_databases VALUES ('fake', NULL)", "read-only")
 	run(t, m, "DELETE FROM sys_databases", "read-only")
 	run(t, m, "CREATE TABLE sys_mine (id INT)", "read-only")

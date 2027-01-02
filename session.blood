@@ -5,9 +5,9 @@
 /// which is how a client cancels it, ends that request.
 namespace firecrest.tds
 
-/// Apart from the clients of Postgres. It is how many a pool of SqlClient has.
+/// As many as a pool of SqlClient has.
 pub const MAX_CLIENTS: u64 = 100
-/// The ones over `MAX_CLIENTS` turn clients away.
+/// Each client has one while it is connected. The ones over `MAX_CLIENTS` turn clients away.
 pub const THREADS: u64 = 104
 const MAX_MESSAGE: u64 = 67_108_864
 const MAX_LOGIN: u64 = 131_071
@@ -37,12 +37,9 @@ const NOTHING_TO_COMMIT: u32 = 3902
 const NOTHING_TO_ROLL_BACK: u32 = 3903
 const UNDONE: u32 = 3930
 const TRANSACTION_ENDED: u32 = 3971
-const NO_DATABASE: u32 = 4060
 const NO_PARAMETER: u32 = 8145
 const MISSING_PARAMETER: u32 = 8178
 const NO_HANDLE: u32 = 8179
-/// The clients that try again by themselves do it after this one.
-const NOT_AVAILABLE: u32 = 40_613
 
 // What ends, as the clients know it.
 const SELECT: u64 = 0xC1
@@ -101,8 +98,6 @@ pub struct Session {
     fetched: i64
     /// The procedures that it ran, as they were read.
     modules: Map<str, Ready>
-    /// For a client of Postgres, which hears nothing of what the procedure says.
-    quiet: bool
     /// The rows of an `INSERT .. EXEC`, which do not go to the client while it runs.
     kept: Option<Vec<Vec<firecrest.row.Value>>> = .None
     /// What they take.
@@ -230,9 +225,7 @@ fn greet(sock: firecrest.socket.Socket, mut s: Session, door: firecrest.socket.D
     (move login, secure)
 }
 
-fn told_of_refused(code: str, msg: str) -> Told {
-    Told { number: match code { "3D000" => NO_DATABASE, "57P03" => NOT_AVAILABLE, _ => OTHER }, severity: 16, msg: msg.clone() }
-}
+fn told_of_refused(number: u32, msg: str) -> Told { Told { number, severity: 16, msg: msg.clone() } }
 
 fn told_of(e: firecrest.store.Error) -> Told {
     let (number, severity, msg): (u32, u8, str) = match e {
@@ -243,8 +236,8 @@ fn told_of(e: firecrest.store.Error) -> Told {
         .Deadlock => (DEADLOCK, 13, "two transactions wait for each other, and this one was undone; run it again")
         .LockTimeout => (LOCK_TIMEOUT, 16, "another transaction kept the row or key locked for longer than LOCK_TIMEOUT")
         .Cancelled => (CANCELLED, 16, "the statement was cancelled")
-        .Corrupt(msg) => (OTHER, 16, "the database is damaged: $msg")
-        .Poisoned => (OTHER, 16, "a write failed; to recover, restart the server")
+        .Corrupt(msg) => (824, 16, "the database is damaged: $msg")
+        .Poisoned => (9001, 16, "a write failed; to recover, restart the server")
         .Unanswered { .. } => (OTHER, 16, "a subquery was not worked out")
     }
     Told { number, severity, msg: move msg }
@@ -313,7 +306,7 @@ fn Session.undo(mut s: Session, mut db: firecrest.store.Db) needs { std.sys.Fs }
 
 fn undone() -> Fault { .Refused { number: UNDONE, msg: "after the error before this the transaction can only read and be ended with ROLLBACK" } }
 
-fn outside() -> Fault { .Refused { number: OTHER, msg: "tables, views, indexes, procedures and databases are created and dropped outside a transaction, and sequences are changed and dropped there" } }
+fn outside() -> Fault { .Refused { number: 226, msg: "tables, views, indexes, procedures and databases are created and dropped outside a transaction, and sequences are changed and dropped there" } }
 
 /// Runs a statement that is not about the program itself. Answers the values that it gives to variables.
 fn run_step(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64) -> Vec<(u64, firecrest.row.Value)>
@@ -351,11 +344,10 @@ fn run_step(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.sto
     let count: Option<u64> = .None
     match stmt {
         .Select { .. } | .CheckIndexes | .Explain { .. } => {
-            if s.quiet { fail Fault.Refused { number: OTHER, msg: "the procedure answers rows, which CALL cannot" } }
             firecrest.begin_reading(mut db, stmt, s.open > 0)?
             defer firecrest.store.end(mut db)
             // What was true when it began stays a good answer, however long it takes.
-            if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
+            if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { number: firecrest.databases.NOT_AVAILABLE, msg: "this node does not know whether it still leads" } }
             count = .Some(send_rows(sock, mut s, db, firecrest.select(db, stmt)?)?)
             command = SELECT
         }
@@ -594,7 +586,7 @@ fn answer(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
     let calls: Vec<Call> = []
     let told: Option<Told> = try { calls = read(sock, mut s, mut db, dbs, place, kind, mut f, ended)?; .None } catch {
         Left {} => fail Left {}
-        firecrest.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+        firecrest.databases.Refused { number, msg } => .Some(told_of_refused(number, msg))
         std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
         Fault.Refused { number, msg } => .Some(told_of_fault(.Refused { number, msg: move msg })?)
         Fault.Broken(msg) => fail Fault.Broken { msg: move msg }
@@ -618,7 +610,7 @@ fn answer(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
             .None
         } catch {
             Left {} => fail Left {}
-            firecrest.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+            firecrest.databases.Refused { number, msg } => .Some(told_of_refused(number, msg))
             std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
             Fault.Refused { number, msg } => .Some(told_of_fault(.Refused { number, msg: move msg })?)
             Fault.Broken(msg) => fail Fault.Broken { msg: move msg }
@@ -665,14 +657,14 @@ fn talk(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.D
 pub fn new_session() -> Session {
     Session {
         input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), packet: 4096, count: 0, database: "", number: 0, open: 0, transaction: 0, transactions: 0,
-        failed: false, ends: false, nocount: false, xact_abort: false, rows: 0, error: 0, called: "", saves: [], caught: [], trying: 0, depth: 0, procedure: "", cursors: [], tables: [], fetched: 0, modules: Map.new(), quiet: false, goes_on: false, prepared: Map.new(), handles: 0,
+        failed: false, ends: false, nocount: false, xact_abort: false, rows: 0, error: 0, called: "", saves: [], caught: [], trying: 0, depth: 0, procedure: "", cursors: [], tables: [], fetched: 0, modules: Map.new(), goes_on: false, prepared: Map.new(), handles: 0,
     }
 }
 
 /// Attends a client of SQL Server, from its first byte.
 pub fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>, door: firecrest.socket.Door)
     needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    let passed = firecrest.server.pass(sock, cluster, dbs, true)
+    let passed = firecrest.server.pass(sock, cluster, dbs)
     if passed is .Done { return }
     let s = new_session()
     let last: Option<Told> = try {
@@ -680,13 +672,13 @@ pub fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster,
         let n = clients.fetch_add(1, .AcqRel)
         defer { let _ = clients.fetch_sub(1, .AcqRel) }
         if n >= MAX_CLIENTS { fail Fault.Refused { number: 17_809, msg: "too many clients; the limit is $MAX_CLIENTS" } }
-        if passed is .Refused(why) { fail Fault.Refused { number: NOT_AVAILABLE, msg: why.clone() } }
+        if passed is .Refused(why) { fail Fault.Refused { number: firecrest.databases.NOT_AVAILABLE, msg: why.clone() } }
         s.database = if login.database.is_empty() { firecrest.databases.MAIN.clone() } else { std.text.ascii_lower_str(login.database) }
         let place = dbs.enter(s.database)?
         defer dbs.leave(place)
         let db = dbs.handle(place)?
         defer firecrest.store.close(move db)
-        s.number = dbs.stops.enter(db.locks.gate.number(), 0, sock.raw_fd())
+        s.number = dbs.stops.enter(db.locks.gate.number(), sock.raw_fd())
         defer dbs.stops.leave(s.number)
         if secure { db.memory.keep(.Tls, firecrest.socket.TLS_BYTES)?; door.enter(s.number, sock) }
         defer door.leave(s.number)
@@ -704,7 +696,7 @@ pub fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster,
         // It may not even speak this protocol, so there is nothing to tell it.
         Fault.Broken(_) => .None
         Fault.Refused { number, msg } => .Some(Told { number, severity: 16, msg: move msg })
-        firecrest.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+        firecrest.databases.Refused { number, msg } => .Some(told_of_refused(number, msg))
         std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
         firecrest.store.Error.Sql(msg) | firecrest.store.Error.Corrupt(msg) => .Some(Told { number: OTHER, severity: 16, msg: move msg })
         firecrest.store.Error.Duplicate { .. } | firecrest.store.Error.Numbered { .. } | firecrest.store.Error.Missing { .. } | firecrest.store.Error.Deadlock | firecrest.store.Error.LockTimeout | firecrest.store.Error.Cancelled | firecrest.store.Error.Poisoned | firecrest.store.Error.Unanswered { .. } => .Some(Told { number: OTHER, severity: 16, msg: "a write failed" })

@@ -257,7 +257,7 @@ fn Parser.collation(mut p: Parser) -> bool fails { firecrest.store.Error } {
 fn Parser.literal_text(mut p: Parser) -> Option<str> fails { firecrest.store.Error } {
     if p.peek() is .Text(s) { p.at += 1; return .Some(s.clone()) }
     let n = p.parameter()? ?? return .None
-    let e = if p.batch is .Some(b) { b.typed(n)? } else { expr(.Param { n, v: if p.preparing { p.params.get_cloned(n - 1) ?? .Null } else { p.given(n)? } }, []) }
+    let e = if p.batch is .Some(b) { b.typed(n)? } else { expr(.Param { n, v: p.given(n)? }, []) }
     if e.what is .Param { v, .. } { if v is .Text(s) { return .Some(s.clone()) }; if !(v is .Null) { return .None } }
     .Some("")
 }
@@ -301,7 +301,7 @@ fn Parser.signed(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     if p.parameter()? is .Some(n) {
         if (p.called.find_index { c => c == n }) is .Some(i) { return expr(.Name(ColumnRef { table: CALL.clone(), name: "p$i" }), []) }
         if p.batch is .Some(b) { return b.typed(n)? }
-        return expr(.Param { n, v: if p.preparing { p.params.get_cloned(n - 1) ?? .Null } else { p.given(n)? } }, [])
+        return expr(.Param { n, v: p.given(n)? }, [])
     }
     let wide = p.weighs && p.wide.contains(p.at)
     let out = expr(.Value(p.literal()?), [])
@@ -313,7 +313,7 @@ fn Parser.signed(mut p: Parser) -> Expr fails { firecrest.store.Error } {
 fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error } {
     if p.take("case") { return p.cases()? }
     // LEFT and RIGHT are functions too.
-    if p.take("select") { fail bad("a subquery goes between parentheses") }
+    if p.take("select") { fail bad("a subquery goes between parentheses${p.other_way()}") }
     if p.take("exists") { return expr(.Subquery { how: .Exists, of: [p.subquery()? ?? fail p.fail_at("(SELECT")] }, []) }
     if is_reserved(word) && !(p.tokens[p.at + 1] == .Symbol("(") && firecrest.calls.named(std.text.ascii_lower_str(word)) is .Some(_)) { fail p.fail_at("an expression") }
     if std.text.eq_ignore_ascii_case(word, "current_timestamp") { p.at += 1; return p.time() }
@@ -381,9 +381,9 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         return if name == "sysdatetimeoffset" { p.zoned_in(move now, "UTC") } else { now }
     }
     if name == "scope_identity" { p.expect(")")?; return p.last_number() }
-    if name == "newid" || name == "gen_random_uuid" {
+    if name == "newid" {
         p.expect(")")?
-        if p.seed.is_empty() && !p.preparing { fail bad("${std.text.ascii_upper_str(name)}() is not supported here") }
+        if p.seed.is_empty() { fail bad("${std.text.ascii_upper_str(name)}() is not supported here") }
         // Equal expressions are worked out once, and two of these must not be equal.
         let own = p.seed.clone()
         own.push((p.at & 0xFF).to_u8())
@@ -537,17 +537,17 @@ fn Parser.total(mut p: Parser, total: Total, move args: Vec<Expr>) -> Expr fails
     expr(.Total(total), move args)
 }
 
-/// What follows `STRING_AGG(`. The order goes after it, as SQL Server says, or inside, as Postgres.
+/// What follows `STRING_AGG(`.
 fn Parser.join_texts(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     if p.take("distinct") { fail bad("STRING_AGG with DISTINCT is not supported") }
     let args: Vec<Expr> = [p.expr()?]
     p.expect(",")?
     args.push(p.expr()?)
     let down: u64 = 0
-    let inside = p.at_word("order")
-    if !inside { p.expect(")")? }
-    if inside || p.take("within") {
-        if !inside { p.expect("group")?; p.expect("(")? }
+    if !p.take(")") { fail p.fail_at("), and WITHIN GROUP (ORDER BY ..) after it") }
+    if p.take("within") {
+        p.expect("group")?
+        p.expect("(")?
         p.expect("order")?
         p.expect("by")?
         for o in p.order()? {
@@ -624,8 +624,8 @@ fn Parser.as_type(mut p: Parser, move of: Expr) -> Expr fails { firecrest.store.
     let .Text(kind) = p.peek() else { fail p.fail_at("a type between quotes") }
     p.at += 1
     p.expect(")")?
-    let other = Parser.new(kind, [], false)?
-    let (to, named) = other.named_type(false, true)?
+    let other = Parser.new(kind, [])?
+    let (to, named) = other.named_type(true)?
     if other.peek() != .End { fail bad("'$kind' is not a type") }
     Expr { what: .Convert { to: named }, args: [move of], kind: to }
 }
@@ -777,7 +777,7 @@ fn Parser.over(mut p: Parser, of: Ranked, move args: Vec<Expr>) -> Expr fails { 
 fn Parser.time(mut p: Parser) -> Expr { p.clocked = true; expr(.Value(.DateTime(p.now)), []) }
 
 /// The functions that give the time of the statement, all of them in UTC.
-fn is_clock(name: str) -> bool { match name { "getdate" | "getutcdate" | "sysdatetime" | "sysutcdatetime" | "sysdatetimeoffset" | "now" => true, _ => false } }
+fn is_clock(name: str) -> bool { match name { "getdate" | "getutcdate" | "sysdatetime" | "sysutcdatetime" | "sysdatetimeoffset" => true, _ => false } }
 
 /// What follows `CASE`.
 fn Parser.cases(mut p: Parser) -> Expr fails { firecrest.store.Error } {
@@ -800,7 +800,7 @@ fn Parser.cases(mut p: Parser) -> Expr fails { firecrest.store.Error } {
 
 /// Reads a type and converts `of` to it.
 fn Parser.conversion(mut p: Parser, move of: Expr) -> Expr fails { firecrest.store.Error } {
-    let (kind, named) = p.named_type(false, true)?
+    let (kind, named) = p.named_type(true)?
     Expr { what: .Convert { to: named }, args: [move of], kind }
 }
 
@@ -817,10 +817,10 @@ fn total_named(s: str) -> Option<Total> {
 /// Words that are not names, so that what is missing or not supported is noticed where it is.
 fn is_reserved(word: str) -> bool {
     match std.text.ascii_lower_str(word) {
-        "select" | "from" | "where" | "group" | "having" | "order" | "by" | "limit" | "offset" | "fetch" | "option" | "union" | "except" | "intersect" => true
+        "select" | "from" | "where" | "group" | "having" | "order" | "by" | "offset" | "fetch" | "option" | "union" | "except" | "intersect" => true
         "join" | "inner" | "left" | "right" | "full" | "outer" | "cross" | "on" | "as" | "with" | "for" | "over" | "into" => true
         "and" | "or" | "not" | "in" | "is" | "null" | "like" | "between" | "exists" | "case" | "when" | "then" | "else" | "end" => true
-        "asc" | "desc" | "distinct" | "top" | "values" | "set" | "returning" => true
+        "asc" | "desc" | "distinct" | "top" | "values" | "set" => true
         _ => false
     }
 }

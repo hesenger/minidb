@@ -57,7 +57,7 @@ test "a table gets columns, and its rows stay" {
             defer firecrest.store.close(move db)
             db.status.set_seed([1])
             assert all(db, "SELECT id, LEN(note), extra, qty, total, at, n FROM item ORDER BY id") == want
-            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'item'") == "id INTEGER PRIMARY KEY, name VARCHAR(20), note TEXT, extra DECIMAL(9,2), made DATE CONSTRAINT df_item_made DEFAULT ( '2026-01-02' ), qty INTEGER NOT NULL CONSTRAINT df_qty DEFAULT ( ( 7 ) ), total DECIMAL(18,2) AS ( qty * extra ), at DATE CONSTRAINT df_item_at DEFAULT ( '2026-01-03' ), n INTEGER IDENTITY(10, 5) NOT NULL"
+            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'item'") == "id INT PRIMARY KEY, name VARCHAR(20), note TEXT, extra DECIMAL(9,2), made DATE CONSTRAINT df_item_made DEFAULT ( '2026-01-02' ), qty INT NOT NULL CONSTRAINT df_qty DEFAULT ( ( 7 ) ), total DECIMAL(18,2) AS ( qty * extra ), at DATE CONSTRAINT df_item_at DEFAULT ( '2026-01-03' ), n INT IDENTITY(10, 5) NOT NULL"
             firecrest.store.checkpoint(mut db)?
             if n == 0 { continue }
             run(mut db, "INSERT INTO item (id) VALUES (5)")?
@@ -286,7 +286,7 @@ test "a table, a column and an index get another name" {
                 ] { let got = renamed(mut db, c.0, c.1, c.2); assert "${c.0} ${c.1}: $got" == "${c.0} ${c.1}: ${c.3}" }
             }
             assert problems(db)? == ""
-            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'store' OR name = 'sale' ORDER BY name") == "id INTEGER PRIMARY KEY, shop INTEGER, CONSTRAINT fk_shop FOREIGN KEY (shop) REFERENCES store (number);id INTEGER PRIMARY KEY, up INTEGER, number INTEGER, ok BIT, final TEXT, CONSTRAINT fk_shop_up FOREIGN KEY (up) REFERENCES store (id), CONSTRAINT ck_shop CHECK ( ok = 1 )"
+            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'store' OR name = 'sale' ORDER BY name") == "id INT PRIMARY KEY, shop INT, CONSTRAINT fk_shop FOREIGN KEY (shop) REFERENCES store (number);id INT PRIMARY KEY, up INT, number INT, ok BIT, final TEXT, CONSTRAINT fk_shop_up FOREIGN KEY (up) REFERENCES store (id), CONSTRAINT ck_shop CHECK ( ok = 1 )"
             assert all(db, "SELECT name, table_name, columns, included FROM sys_indexes ORDER BY name") == "a few,store,final DESC, number WHERE ( up > 0 ),up, final;one_code,store,number,NULL"
             assert all(db, "SELECT number, final FROM store WHERE up > 0 AND final = 'b'") == "6,b"
             assert all(db, "SELECT * FROM shop") == "missing: no table shop"

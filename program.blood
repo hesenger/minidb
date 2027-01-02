@@ -103,7 +103,7 @@ pub fn named_lock(name: str) -> Option<(str, bool)> {
 
 /// Reads all of a batch.
 pub fn program(text: str, move given: Vec<Given>, now: i64, seed: Vec<u8> = []) -> Program fails { firecrest.store.Error } {
-    let p = Parser.new(text, [], false, now, .Some(batch_of(move given)), seed)?
+    let p = Parser.new(text, [], now, .Some(batch_of(move given)), seed)?
     let code: Vec<Instr> = []
     if p.more()? && p.is_module() {
         code.push(p.instr(.Do, p.at, .Some(.Module(module(text, now, seed)?))))
@@ -117,14 +117,14 @@ pub fn program(text: str, move given: Vec<Given>, now: i64, seed: Vec<u8> = []) 
 fn Parser.read_steps(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.store.Error } {
     try { while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? } } catch { e => fail p.located(e) }
     for g in p.gotos {
-        let at = p.labels.find_index { l => l.0 == g.1 } ?? fail .Numbered { number: 133, code: "42601", msg: "GOTO goes to ${g.1}, and there is no such label" }
+        let at = p.labels.find_index { l => l.0 == g.1 } ?? fail .Numbered { number: 133, msg: "GOTO goes to ${g.1}, and there is no such label" }
         let to = p.labels[at].1
         code[g.0].act = .Jump(to)
         if to == code.len() { continue }
         // Out of a TRY or a CATCH, but not into one.
         let around = code[g.0].guard
         while around != code[to].guard && around is .Some(t) { around = code[t].guard }
-        if around != code[to].guard || code[to].catches > code[g.0].catches { fail .Numbered { number: 1026, code: "42601", msg: "GOTO cannot go into a TRY or a CATCH" } }
+        if around != code[to].guard || code[to].catches > code[g.0].catches { fail .Numbered { number: 1026, msg: "GOTO cannot go into a TRY or a CATCH" } }
     }
 }
 
@@ -322,7 +322,7 @@ fn Parser.declaration(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.sto
     p.at += 1
     let _ = p.take("as")
     let name = p.variable_name(n)
-    if p.declared(n) { fail .Numbered { number: 134, code: "42723", msg: "the variable @$name is declared twice" } }
+    if p.declared(n) { fail .Numbered { number: 134, msg: "the variable @$name is declared twice" } }
     if p.take("cursor") { fail bad("variables for cursors are not supported; write DECLARE name CURSOR") }
     if p.take("table") {
         p.expect("(")?
@@ -340,7 +340,7 @@ fn Parser.declaration(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.sto
 }
 
 /// The type of a variable or a parameter.
-fn Parser.variable_type(mut p: Parser) -> (Type, Alias) fails { firecrest.store.Error } { let is_xml = p.at_word("xml"); p.named_type(false, is_xml)? }
+fn Parser.variable_type(mut p: Parser) -> (Type, Alias) fails { firecrest.store.Error } { let is_xml = p.at_word("xml"); p.named_type(is_xml)? }
 
 fn Parser.declare_table(mut p: Parser, n: u64) {
     p.declare(n, .None, .Plain)
@@ -360,7 +360,7 @@ fn Parser.table_type(mut p: Parser) -> Option<str> fails { firecrest.store.Error
     let qualified = p.tokens[p.at + 1] == .Symbol(".")
     let (key, name) = p.table_and_name()?
     // A type that exists, but not here, says why.
-    if !qualified && (after != p.at || !why_not(name).is_empty()) { p.at = start; return .None }
+    if !qualified && (after != p.at || instead(name) is .Some(_)) { p.at = start; return .None }
     .Some(move key)
 }
 
@@ -434,7 +434,7 @@ fn Parser.variable_named(p: Parser, n: u64) -> u64 fails { firecrest.store.Error
     n
 }
 
-fn undeclared(name: str) -> firecrest.store.Error { .Numbered { number: 137, code: "42P02", msg: "the variable @$name was not declared" } }
+fn undeclared(name: str) -> firecrest.store.Error { .Numbered { number: 137, msg: "the variable @$name was not declared" } }
 
 fn Parser.variable_name(p: Parser, n: u64) -> str { if p.batch is .Some(b) { b.given[n - 1].name.clone() } else { "" } }
 

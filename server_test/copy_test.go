@@ -389,10 +389,10 @@ func TestCopyThatIsCut(t *testing.T) {
 // restartAt starts a server at the same port, for the clients that it had.
 func restartAt(t *testing.T, s *server) *server {
 	t.Helper()
-	_, port, _ := strings.Cut(s.tds, ":")
-	again := start(t, s.folder, "--tds", port)
-	if again.tds != s.tds {
-		t.Fatalf("it is at %s and not %s", again.tds, s.tds)
+	_, port, _ := strings.Cut(s.addr, ":")
+	again := startCommand(t, s.folder, exec.Command("../firecrest", s.folder, port))
+	if again.addr != s.addr {
+		t.Fatalf("it is at %s and not %s", again.addr, s.addr)
 	}
 	return again
 }

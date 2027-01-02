@@ -1,5 +1,4 @@
-/// The statements that are running, and how someone else stops one: with the number and the secret
-/// that its client got when it connected, or because the client itself sent something meanwhile.
+/// The statements that are running, and how one is stopped when its client sent something meanwhile.
 ///
 /// Who reads looks for it between pages and rows, and who waits for a lock while it waits. A commit
 /// that began always ends.
@@ -11,7 +10,7 @@ pub const TICK: u64 = 50
 
 /// A client, by its place among the requests, and since when its statement runs, or 0 when none does.
 @derive(Copy)
-struct Seat { place: u64, secret: u64, fd: i32, since: u64 }
+struct Seat { place: u64, fd: i32, since: u64 }
 
 /// By the number of the client, which is not given again.
 struct Table { seats: Map<u64, Seat>, last: u64 }
@@ -27,11 +26,11 @@ pub fn Stops.close(move s: Stops) {
 }
 
 /// A new client, whose requests are in this `place`. Anything that comes
-/// from `fd` while a statement runs ends it, unless that is -1.
-pub fn Stops.enter(s: Stops, place: u64, secret: u64, fd: i32) -> u64 {
+/// from `fd` while a statement runs ends it.
+pub fn Stops.enter(s: Stops, place: u64, fd: i32) -> u64 {
     s.table.with { mut t =>
         t.last += 1
-        t.seats.insert(t.last, Seat { place, secret, fd, since: 0 })
+        t.seats.insert(t.last, Seat { place, fd, since: 0 })
         t.last
     }
 }
@@ -51,11 +50,6 @@ pub fn Stops.runs(s: Stops, n: u64, on: bool, limit: Option<u64> = .None) {
             if limit is .Some(ms) { s.gate.begin_in(seat.place, n, now, ms) } else if !on { s.gate.end_in(seat.place) }
         }
     }
-}
-
-/// Stops what the client `n` runs, for who knows its secret.
-pub fn Stops.stop(s: Stops, n: u64, secret: u64) {
-    s.table.with { mut t => if (try t.seats.get(n)).ok() is .Some(seat) { if seat.secret == secret && seat.since > 0 { s.gate.stop(seat.place) } } }
 }
 
 /// Stops the statements whose clients said something or left, and the requests that took too long, until the process ends.
@@ -81,7 +75,7 @@ fn Stops.look(s: Stops, mut p: std.sys.Poller, door: firecrest.socket.Door) need
         let slow: Vec<Seat> = []
         let who: Vec<u64> = []
         t.seats.for_each { _, seat => s.gate.look_at(seat.place, now) }
-        t.seats.for_each { n, seat => if seat.fd >= 0 && seat.since > 0 && now >= seat.since + TICK { slow.push(seat); who.push(n) } }
+        t.seats.for_each { n, seat => if seat.since > 0 && now >= seat.since + TICK { slow.push(seat); who.push(n) } }
         if slow.is_empty() { return }
         for i in 0..slow.len() { std.sys.Poll.register(mut p, slow[i].fd, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))? }
         let events: Vec<std.sys.PollEvent> = []

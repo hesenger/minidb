@@ -170,8 +170,8 @@ pub fn Gate.why(g: Gate) -> firecrest.store.Error {
     Shared.with(g.all) { a => a.seat(g.me) { s =>
         let time = "${s.limit.load(.Relaxed) / 1000} seconds"
         match s.stop.load(.Relaxed) {
-            TOO_LONG => .Numbered { number: 8649, code: "57014", msg: "the request was stopped because it took more than $time; --request-seconds of the server sets it, and SET QUERY_GOVERNOR_COST_LIMIT for one connection" }
-            WAITED_TOO_LONG => .Numbered { number: 8645, code: "57014", msg: "the request waited $time for memory and was stopped: ${a.slots} others were using what there is; --requests of the server sets how many" }
+            TOO_LONG => .Numbered { number: 8649, msg: "the request was stopped because it took more than $time; --request-seconds of the server sets it, and SET QUERY_GOVERNOR_COST_LIMIT for one connection" }
+            WAITED_TOO_LONG => .Numbered { number: 8645, msg: "the request waited $time for memory and was stopped: ${a.slots} others were using what there is; --requests of the server sets how many" }
             _ => .Cancelled
         }
     } }

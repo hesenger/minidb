@@ -2,6 +2,9 @@
 /// that have names and what a connection can set. Only `firecrest.tds` uses them.
 namespace firecrest.sql
 
+/// A day.
+const MAX_TIMEOUT: u64 = 86_400_000
+
 /// A parameter of a batch.
 pub struct Given {
     /// Without the first `@` and in lower case. `@@TRANCOUNT` is the one named `@trancount`.
@@ -340,7 +343,7 @@ pub fn declared(text: str) -> Vec<Declared> fails { firecrest.store.Error } {
         let cut: u64 = 1
         while cut < one.len() && (is_letter(one.byte(cut)) || is_digit(one.byte(cut)) || one.byte(cut) == '$' || one.byte(cut) == '#' || one.byte(cut) == '@') { cut += 1 }
         let name = std.text.ascii_lower_str(one[1..cut].clone())
-        let p = Parser.new(one[cut..one.len()].clone(), [], false)?
+        let p = Parser.new(one[cut..one.len()].clone(), [])?
         let _ = p.take("as")
         if p.peek() is .End { fail p.fail_at("a type for @$name") }
         let start = p.at

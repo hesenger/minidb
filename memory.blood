@@ -438,7 +438,7 @@ fn Account.refusal(a: Account, kept: Option<Kept>) -> firecrest.store.Error {
             if own { "$what needs more than the ${size(alone)} of memory that a connection can have for it; --memory of the server sets it" } else { "there is no memory for $what now: the ${size(t.limits.stays)} for all of them are in use; --memory of the server sets it" }
         } else if own { "the request needs more than ${size(std.num.max(part, alone))} of memory for something that cannot go to a file, like a long value; --memory of the server sets it" } else { "there is no memory for the request now, because others are using it; --memory of the server sets it" }
     }
-    .Numbered { number: 701, code: "53200", msg: move msg }
+    .Numbered { number: 701, msg: move msg }
 }
 
 fn size(bytes: u64) -> str { if bytes >= 1_048_576 { "${bytes / 1_048_576} MB" } else { "${bytes / 1024} KB" } }
@@ -452,7 +452,7 @@ pub fn Account.write_more(a: Account, n: u64) fails { firecrest.store.Error } {
         0u64
     }
     if limit == 0 { a.gate.has_files(n, 0) }
-    if limit > 0 { fail .Numbered { number: 1105, code: "53400", msg: "the temporary files of the statements would pass ${size(limit)}, which is $FILES times --memory" } }
+    if limit > 0 { fail .Numbered { number: 1105, msg: "the temporary files of the statements would pass ${size(limit)}, which is $FILES times --memory" } }
 }
 
 /// Notes that `n` bytes of temporary files are gone.

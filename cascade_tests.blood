@@ -19,7 +19,7 @@ test "what refers to a row goes or changes with it, over several tables" {
             let db = firecrest.store.open("/t.db")?
             defer firecrest.store.close(move db)
             for text in LEVELS { run(mut db, text)? }
-            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'line'") == "id INTEGER PRIMARY KEY, sale INTEGER, text VARCHAR(20), CONSTRAINT fk_line_sale FOREIGN KEY (sale) REFERENCES sale (id) ON DELETE SET NULL ON UPDATE CASCADE"
+            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'line'") == "id INT PRIMARY KEY, sale INT, text VARCHAR(20), CONSTRAINT fk_line_sale FOREIGN KEY (sale) REFERENCES sale (id) ON DELETE SET NULL ON UPDATE CASCADE"
             if indexed { for text in ["CREATE INDEX a ON shop (area)", "CREATE INDEX b ON sale (shop, area, qty)", "CREATE INDEX c ON line (sale)", "CREATE INDEX d ON mark (line)"] { run(mut db, text)? } }
             let long = "x".repeat(3000)
             run(mut db, "INSERT INTO area (id, code) VALUES (1, 'a'), (2, 'b'), (3, 'c')")?

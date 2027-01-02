@@ -104,7 +104,7 @@ func (p *paper) args(more ...string) []string {
 // strictDB connects with Encrypt=Strict and a certificate that it checks.
 func (s *server) strictDB(t *testing.T, trusted, more string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlserver", "sqlserver://any:one@"+strings.Replace(s.tds, "127.0.0.1", "localhost", 1)+"?database=x&encrypt=strict&certificate="+trusted+more)
+	db, err := sql.Open("sqlserver", "sqlserver://any:one@"+strings.Replace(s.addr, "127.0.0.1", "localhost", 1)+"?database=x&encrypt=strict&certificate="+trusted+more)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func (s *server) hello(p *paper, change func(*tls.Config)) (*tls.Conn, error) {
 	if change != nil {
 		change(c)
 	}
-	sock, err := net.Dial("tcp", s.tds)
+	sock, err := net.Dial("tcp", s.addr)
 	if err != nil {
 		return nil, err
 	}
@@ -245,10 +245,10 @@ func TestStrictRefuses(t *testing.T) {
 // The one that came before its login in clear does not say its password.
 func TestOnlyTLS(t *testing.T) {
 	p := makePaper(t, t.TempDir(), "item", nil, nil)
-	s := start(t, t.TempDir(), append([]string{"--tds", "0"}, p.args("--tls-only")...)...)
+	s := start(t, t.TempDir(), p.args("--tls-only")...)
 	exec1(t, s, "main", "CREATE DATABASE x")
 	for _, how := range []string{"disable", "false", "true"} {
-		db, _ := sql.Open("sqlserver", "sqlserver://any:one@"+s.tds+"?database=x&TrustServerCertificate=true&encrypt="+how)
+		db, _ := sql.Open("sqlserver", "sqlserver://any:one@"+s.addr+"?database=x&TrustServerCertificate=true&encrypt="+how)
 		err := db.Ping()
 		if err == nil {
 			t.Errorf("encrypt=%s was let in", how)
@@ -290,13 +290,10 @@ func TestCertificateThatDoesNotServe(t *testing.T) {
 		{[]string{"--tls-cert", client.cert, "--tls-key", client.key}, "is not for a server"},
 		{[]string{"--tls-cert", mixed, "--tls-key", good.key}, "signed by the next one"},
 	} {
-		out, err := command(append([]string{t.TempDir(), "0", "--tds", "0"}, c.args...)...)
+		out, err := command(append([]string{t.TempDir(), "0"}, c.args...)...)
 		if err == nil || !strings.Contains(out, c.want) {
 			t.Errorf("%v: %v %s", c.args, err, out)
 		}
-	}
-	if out, err := command(append([]string{t.TempDir(), "0"}, good.args()...)...); err == nil || !strings.Contains(out, "--tds") {
-		t.Errorf("without --tds: %v %s", err, out)
 	}
 }
 
@@ -450,7 +447,7 @@ func TestBrokenHandshakes(t *testing.T) {
 					c.NetConn().Close()
 					continue
 				}
-				c, err := net.Dial("tcp", s.tds)
+				c, err := net.Dial("tcp", s.addr)
 				if err != nil {
 					t.Error(err, "seed", seed)
 					return
@@ -492,7 +489,7 @@ func TestSilentHandshakes(t *testing.T) {
 	began := time.Now()
 	silent := []net.Conn{}
 	for i := range 60 {
-		c, err := net.Dial("tcp", s.tds)
+		c, err := net.Dial("tcp", s.addr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -533,9 +530,9 @@ func TestSilentHandshakes(t *testing.T) {
 func TestStrictThroughFollower(t *testing.T) {
 	folder := t.TempDir()
 	first, second := makePaper(t, folder, "first", nil, nil), makePaper(t, folder, "second", nil, nil)
-	a := start(t, t.TempDir(), append([]string{"--tds", "0"}, first.args()...)...)
+	a := start(t, t.TempDir(), first.args()...)
 	exec1(t, a, "main", "CREATE DATABASE x")
-	b := start(t, filepath.Join(t.TempDir(), "b"), append([]string{"--join", tokenOf(t, a.folder), "--tds", "0"}, second.args()...)...)
+	b := start(t, filepath.Join(t.TempDir(), "b"), append([]string{"--join", tokenOf(t, a.folder)}, second.args()...)...)
 	inSync(t, a)
 	db := b.strictDB(t, first.cert, "")
 	db.SetMaxOpenConns(1)
@@ -600,7 +597,7 @@ func TestLastWords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clear, err := net.Dial("tcp", s.tds)
+	clear, err := net.Dial("tcp", s.addr)
 	if err != nil {
 		t.Fatal(err)
 	}

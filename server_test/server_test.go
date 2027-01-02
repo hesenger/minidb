@@ -28,13 +28,11 @@ var ctx = context.Background()
 
 type server struct {
 	addr, folder string
-	// tds is the address for clients of SQL Server, when it was started with --tds.
-	tds  string
-	cmd  *exec.Cmd
-	said *said
+	cmd          *exec.Cmd
+	said         *said
 }
 
-// start answers clients of SQL Server at any port that is free, or where args say.
+// start answers at any port that is free.
 func start(t *testing.T, folder string, args ...string) *server {
 	t.Helper()
 	return startWith(t, "../firecrest", folder, args...)
@@ -42,9 +40,6 @@ func start(t *testing.T, folder string, args ...string) *server {
 
 func startWith(t *testing.T, program, folder string, args ...string) *server {
 	t.Helper()
-	if !slices.Contains(args, "--tds") {
-		args = append(args, "--tds", "0")
-	}
 	return startCommand(t, folder, exec.Command(program, append([]string{folder, "0"}, args...)...))
 }
 
@@ -68,12 +63,6 @@ func startCommand(t *testing.T, folder string, cmd *exec.Cmd) *server {
 		t.Fatalf("server did not start: %q %v", line, err)
 	}
 	s := &server{addr: addr, folder: folder, cmd: cmd, said: &said{}}
-	if slices.Contains(cmd.Args, "--tds") {
-		line, err := r.ReadString('\n')
-		if s.tds, ok = strings.CutPrefix(strings.TrimSpace(line), "listening for clients of SQL Server on "); err != nil || !ok {
-			t.Fatalf("no port for SQL Server: %q %v", line, err)
-		}
-	}
 	go io.Copy(io.MultiWriter(os.Stderr, s.said), r)
 	return s
 }
@@ -129,9 +118,9 @@ func fresh(t *testing.T) *server {
 func (s *server) dsn(database string) string {
 	if slices.Contains(s.cmd.Args, "--tls-only") {
 		cert := s.cmd.Args[slices.Index(s.cmd.Args, "--tls-cert")+1]
-		return "sqlserver://any:one@" + strings.Replace(s.tds, "127.0.0.1", "localhost", 1) + "?database=" + database + "&encrypt=strict&certificate=" + cert
+		return "sqlserver://any:one@" + strings.Replace(s.addr, "127.0.0.1", "localhost", 1) + "?database=" + database + "&encrypt=strict&certificate=" + cert
 	}
-	return "sqlserver://any:one@" + s.tds + "?database=" + database + "&encrypt=disable"
+	return "sqlserver://any:one@" + s.addr + "?database=" + database + "&encrypt=disable"
 }
 
 // connect opens one connection, which ends when it is closed.

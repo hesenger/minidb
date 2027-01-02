@@ -35,7 +35,7 @@ pub struct Pattern { priv parts: Vec<Part>, priv from_start: bool, priv to_end: 
 
 /// After `escape`, if there is one, a character of the pattern is only itself.
 pub fn pattern(text: str, escape: str = "") -> Pattern fails { firecrest.store.Error } {
-    if !escape.is_empty() && firecrest.texts.length(escape) != 1 { fail .Numbered { number: 506, code: "22019", msg: "ESCAPE takes one character, not '$escape'" } }
+    if !escape.is_empty() && firecrest.texts.length(escape) != 1 { fail .Numbered { number: 506, msg: "ESCAPE takes one character, not '$escape'" } }
     let out = Pattern { parts: [], from_start: true, to_end: true, case: .Same }
     let bytes: [u8] = text
     let ones: Vec<One> = []
@@ -43,7 +43,7 @@ pub fn pattern(text: str, escape: str = "") -> Pattern fails { firecrest.store.E
     while at < bytes.len {
         if !escape.is_empty() && text[at..text.len()].starts_with(escape) {
             at += escape.len()
-            if at == bytes.len { fail .Numbered { number: 506, code: "22025", msg: "the pattern $text ends in its ESCAPE" } }
+            if at == bytes.len { fail .Numbered { number: 506, msg: "the pattern $text ends in its ESCAPE" } }
             let (c, next) = read(bytes, at)
             ones.push(.Char(c))
             at = next

@@ -63,7 +63,7 @@ func TestSwitch(t *testing.T) {
 		s.kill()
 		all.Wait()
 		t.Logf("round %d: %d times", round, <-done)
-		s = start(t, s.folder, "--tds", "0")
+		s = start(t, s.folder)
 		db = s.tdsDB(t, "")
 		if got := ask(t, db, "SELECT COUNT(*) FROM sale"); got != "1000" && got != "0" {
 			t.Errorf("%s rows", got)

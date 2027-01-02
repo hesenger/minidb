@@ -66,7 +66,7 @@ fn parts(v: firecrest.row.Value) -> (i64, u64) fails { firecrest.store.Error } {
 pub fn calculate(what: firecrest.sql.What, a: firecrest.row.Value, b: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.row.Value fails { firecrest.store.Error } {
     let (x, s) = parts(a)?
     let (y, t) = parts(b)?
-    if y == 0 && what is .Divide | .Modulo { fail .Numbered { number: 8134, code: "22012", msg: "division by zero" } }
+    if y == 0 && what is .Divide | .Modulo { fail .Numbered { number: 8134, msg: "division by zero" } }
     let .Decimal { scale, .. } = kind else { return .Int(whole(what, x, y)?) }
     let units: i64 = match what {
         .Multiply => product(x, y, s + t - scale)?

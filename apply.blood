@@ -1,4 +1,4 @@
-/// Subqueries in `FROM` that read the tables before them: `CROSS APPLY`, `OUTER APPLY` and `LATERAL`.
+/// Subqueries in `FROM` that read the tables before them: `CROSS APPLY` and `OUTER APPLY`.
 /// What they give for some values is kept for the other rows that have the same ones.
 namespace firecrest
 

@@ -31,7 +31,7 @@ pub fn fill_temp(mut db: firecrest.store.Db, name: str, move rows: Vec<Vec<firec
     let t = temp_named(db, name, false) ?? return
     let goes = given_columns(t)
     for r in 0..rows.len() {
-        if rows[r].len() != goes.len() { fail .Numbered { number: 500, code: "42804", msg: "$name has ${goes.len()} columns, and ${rows[r].len()} came" } }
+        if rows[r].len() != goes.len() { fail .Numbered { number: 500, msg: "$name has ${goes.len()} columns, and ${rows[r].len()} came" } }
         for i in 0..goes.len() { let c = t.columns[goes[i]]; rows[r][i] = firecrest.convert.cast(rows[r][i], c.kind, c.named)? }
     }
     let _ = change(mut db, .Insert { table: name.clone(), alias: name.clone(), columns: [], rows: move rows, source: .None, answer: firecrest.sql.no_answer() })?
@@ -50,7 +50,7 @@ fn index_temp(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 needs
     let i = db.tx.temp(x.table) ?? fail .Missing { msg: "no table ${x.table}", column: false }
     let t = db.tx.temps[i].table.clone()
     let same = t.indexes.find_index { o => o.name == x.name }
-    if same is .Some(_) { fail .Numbered { number: 1913, code: "42P07", msg: "index ${x.name} already exists on ${x.table}" } }
+    if same is .Some(_) { fail .Numbered { number: 1913, msg: "index ${x.name} already exists on ${x.table}" } }
     let new = firecrest.indexes.of_table(t, x)?
     if x.unique {
         // The rows that are there have to have different keys.
@@ -67,7 +67,7 @@ fn index_temp(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 needs
 pub fn drop_temps(mut db: firecrest.store.Db, names: Vec<str>, lenient: bool) needs { std.sys.Fs } fails { firecrest.store.Error } {
     for name in names {
         if !is_temp(name) { fail .Sql("DROP TABLE is only supported for temporary tables") }
-        let i = db.tx.temp(name) ?? { if lenient { continue }; fail .Numbered { number: 3701, code: "42P01", msg: "there is no table $name to drop" } }
+        let i = db.tx.temp(name) ?? { if lenient { continue }; fail .Numbered { number: 3701, msg: "there is no table $name to drop" } }
         db.tx.drop_temp(i)
     }
     db.tx.tidy(db.memory)
@@ -90,8 +90,8 @@ pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str
         for i in 0..columns.len() {
             // A key is not copied, as in SQL Server.
             columns[i].key = 0
-            if columns[i].name.is_empty() { fail .Numbered { number: 1038, code: "42601", msg: "column ${i + 1} of SELECT INTO needs a name" } }
-            for k in 0..i { if columns[k].name == columns[i].name { fail .Numbered { number: 2705, code: "42701", msg: "column ${columns[i].name} appears twice in $name" } } }
+            if columns[i].name.is_empty() { fail .Numbered { number: 1038, msg: "column ${i + 1} of SELECT INTO needs a name" } }
+            for k in 0..i { if columns[k].name == columns[i].name { fail .Numbered { number: 2705, msg: "column ${columns[i].name} appears twice in $name" } } }
         }
         made = firecrest.sql.Design { columns: move columns, rules: [], uniques: [] }
         if is_temp(name) { create_temp(mut db, name, made, depth)? }

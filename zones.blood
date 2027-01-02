@@ -33,7 +33,7 @@ pub struct Zone {
 
 pub fn utc() -> Zone { Zone { name: "UTC", first: 0, changes: [], standard: 0, summer: .None } }
 
-fn unknown(name: str, why: str) -> firecrest.store.Error { .Numbered { number: 9820, code: "22023", msg: "there is no time zone '$name': $why" } }
+fn unknown(name: str, why: str) -> firecrest.store.Error { .Numbered { number: 9820, msg: "there is no time zone '$name': $why" } }
 
 /// Reads the zone with this name, one of `called`.
 pub fn read(name: str) -> Zone needs { std.sys.Fs } fails { firecrest.store.Error } {

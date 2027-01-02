@@ -27,7 +27,7 @@ fn check_schema(db: firecrest.store.Db, key: str) needs { std.sys.Fs } fails { s
     if firecrest.sql.is_default(schema) { return }
     if firecrest.system.is_schema(schema) { fail .Sql("$key is read-only") }
     for s in schemas(db)? { if s.0 == schema { return } }
-    fail .Numbered { number: 2760, code: "3F000", msg: "there is no schema $schema; CREATE SCHEMA ${firecrest.sql.show_name(schema)} makes it" }
+    fail .Numbered { number: 2760, msg: "there is no schema $schema; CREATE SCHEMA ${firecrest.sql.show_name(schema)} makes it" }
 }
 
 /// Makes a table of the system the first time that something goes in it. Commits, so it goes before
@@ -56,7 +56,7 @@ fn create_schema(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 ne
         if s.0 == name || firecrest.sql.is_default(name) {
             firecrest.store.rollback(mut db)
             if lenient { return 0 }
-            fail .Numbered { number: 2714, code: "42P06", msg: "schema $name already exists" }
+            fail .Numbered { number: 2714, msg: "schema $name already exists" }
         }
         last = std.num.max(last, s.1)
     }
@@ -65,7 +65,7 @@ fn create_schema(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 ne
 
 fn drop_schema(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if firecrest.sql.is_default(name) || firecrest.system.is_schema(name) { fail .Sql("the schema $name cannot be dropped") }
-    for t in things(db, .None)? { if firecrest.sql.split_key(t.key).0 == name { fail .Numbered { number: 3729, code: "2BP01", msg: "the schema $name still has ${t.key}" } } }
+    for t in things(db, .None)? { if firecrest.sql.split_key(t.key).0 == name { fail .Numbered { number: 3729, msg: "the schema $name still has ${t.key}" } } }
     let gone = has_table(db, SCHEMAS)? && exec(mut db, firecrest.sql.parse("DELETE FROM $SCHEMAS WHERE name = ?", [.Text(name.clone())])?, true)? == 1
     if !gone && !lenient { fail .Sql("there is no schema $name") }
     0
@@ -150,8 +150,6 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
         "sys.known_database" => rows.push([database.clone()])
         "sys.schemas" | "sys.known_schemas" => {
             for s in schemas(db)? { rows.push([.Text(s.0.clone()), .Int(s.1)]) }
-            // The other name of the default one.
-            if asked is .Some(name) { if name == "public" { rows.push([.Text("public"), .Int(1)]) } }
         }
         "information_schema.schemata" => { for s in schemas(db)? { rows.push([database.clone(), .Text(s.0.clone())]) } }
         "sys.objects" | "sys.all_objects" | "sys.tables" | "sys.views" | "sys.known_objects" | "information_schema.tables" => {

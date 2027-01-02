@@ -70,9 +70,9 @@ test "a condition takes any expression on both sides" {
             assert "${c.0}: ${all(db, "SELECT id FROM sale WHERE ${c.0}")}" == "${c.0}: ${c.1}"
         }
         // The usual optional parameter: 0 asks for everything.
-        assert all(db, "SELECT id FROM sale WHERE ($1 = 0 OR customer = $1)", [.Int(0)]) == "1;2;3;4;5"
-        assert all(db, "SELECT id FROM sale WHERE ($1 = 0 OR customer = $1)", [.Text("1")]) == "1;2"
-        assert all(db, "SELECT id FROM sale WHERE ($1 IS NULL OR customer = $1)", [.Null]) == "1;2;3;4;5"
+        assert all(db, "SELECT id FROM sale WHERE (@P0 = 0 OR customer = @P0)", [.Int(0)]) == "1;2;3;4;5"
+        assert all(db, "SELECT id FROM sale WHERE (@P0 = 0 OR customer = @P0)", [.Text("1")]) == "1;2"
+        assert all(db, "SELECT id FROM sale WHERE (@P0 IS NULL OR customer = @P0)", [.Null]) == "1;2;3;4;5"
         // A text becomes what it is compared with.
         assert all(db, "SELECT id FROM city WHERE id = '2' AND '2' = id") == "2"
         assert all(db, "SELECT id FROM city WHERE name = 2") == "error: cannot convert Lisbon to INT"
@@ -113,22 +113,19 @@ test "groups and totals of expressions" {
         // Sorted by what is not answered.
         assert all(db, "SELECT customer FROM sale GROUP BY customer ORDER BY SUM(amount) DESC") == "9;1;4;2"
         assert all(db, "SELECT id FROM sale ORDER BY amount * -1, id") == "5;2;1;4;3"
-        assert all(db, "SELECT amount AS id FROM sale ORDER BY id LIMIT 2") == "-5.00;0.01"
+        assert all(db, "SELECT amount AS id FROM sale ORDER BY id OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY") == "-5.00;0.01"
         assert all(db, "SELECT region, COUNT(*) FROM city GROUP BY region ORDER BY region") == "NULL|1;N|1;S|1"
         assert all(db, "SELECT customer + 1 FROM sale GROUP BY customer + 2") == "error: column customer must be in GROUP BY"
         assert all(db, "SELECT SUM(MAX(units)) FROM sale") == "error: MAX cannot be in another total"
     }
 }
 
-test "the types of the answer and of the parameters" {
+test "the types of the answer, and parameters with decimals" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = shop()?
         defer firecrest.store.close(move db)
-        let p = firecrest.sql.prepare("SELECT amount * $2, units + 1, at, $3 FROM sale WHERE ($1 = 0 OR customer = $1) AND at >= $4 AND $5 > at AND rate IN ($6, 1)")?
-        let kinds = [firecrest.sql.show_type(k.kind) for k in firecrest.param_kinds(db, p)?]
-        assert std.text.join(kinds, " ") == "INT DECIMAL(10,2) TEXT DATETIME DATETIME DECIMAL(18,6)"
-        let columns = [firecrest.sql.show_type(c.kind) for c in firecrest.answer_columns(db, p.stmt)?]
-        assert std.text.join(columns, " ") == "DECIMAL(18,4) INT DATETIME TEXT"
+        let asked = firecrest.sql.parse("SELECT amount * ?, units + 1, at, ? FROM sale", [.Int(1), .Text("a")])?
+        assert std.text.join([firecrest.sql.show_type(c.kind) for c in firecrest.answer_columns(db, asked)?], " ") == "DECIMAL(18,4) INT DATETIME TEXT"
         // A parameter compared keeps its decimals, and one in arithmetic cannot lose them.
         assert all(db, "SELECT id FROM sale WHERE amount < ?", [.Text("0.011")]) == "3;4"
         assert all(db, "SELECT amount * ? FROM sale WHERE id = 1", [.Text("0.075")]) == "error: parameter 1 does not fit DECIMAL(10,2); use CAST"
@@ -162,7 +159,7 @@ test "spaces at the end count for nothing in a comparison" {
         assert all(db, "SELECT id FROM city WHERE name IN ('Porto   ', 'Braga')") == "2;3;4"
         assert all(db, "SELECT id FROM city WHERE name <= 'Porto' AND name >= 'Porto '") == "2;4"
         assert all(db, "SELECT a.id, b.id FROM city a JOIN city b ON a.name = b.name AND a.id < b.id") == "2|4"
-        assert all(db, "SELECT COUNT(*) FROM city GROUP BY name ORDER BY COUNT(*) DESC LIMIT 1") == "2"
+        assert all(db, "SELECT COUNT(*) FROM city GROUP BY name ORDER BY COUNT(*) DESC OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY") == "2"
         assert all(db, "SELECT id FROM city ORDER BY name, id DESC") == "5;3;1;4;2;6"
         assert all(db, "SELECT id FROM city WHERE region = ''") == "5;6"
         // But every character of a pattern does.
@@ -340,7 +337,7 @@ test "avg, having, distinct and top" {
         assert all(db, "SELECT TOP (?) id FROM sale ORDER BY 1", [.Int(3)]) == "1;2;3"
         assert all(db, "SELECT TOP 0 id FROM sale") == ""
         assert all(db, "SELECT TOP 1 customer, COUNT(*) FROM sale GROUP BY customer ORDER BY COUNT(*) DESC, 1") == "1|2"
-        assert all(db, "SELECT TOP (-1) id FROM sale") == "error: LIMIT and TOP need a whole number, not negative"
+        assert all(db, "SELECT TOP (-1) id FROM sale") == "error: TOP and FETCH need a whole number, not negative"
         assert all(db, "SELECT TOP 10 PERCENT id FROM sale") == "error: TOP with PERCENT is not supported"
         assert all(db, "SELECT TOP 1 WITH TIES id FROM sale") == "error: TOP with WITH is not supported"
         assert all(db, "SELECT id FROM sale ORDER BY 2") == "error: ORDER BY 2, but 1 columns are answered"
@@ -353,14 +350,14 @@ test "names, comments, hints and parameters as SQL Server writes them" {
         defer firecrest.store.close(move db)
         let cases: Vec<(str, str)> = [
             ("SELECT s.id Number, s.units AS 'How many' FROM sale s WHERE s.id = 1;;", "1|3"), ("SELECT [s].[ID] AS [The Order] FROM [dbo].[Sale] AS [s] WHERE [s].[id] = 1", "1")
-            ("SELECT id FROM public.city c WHERE c.id = 1", "1"), ("SELECT id FROM any.city c WHERE c.id = 1", "error: no table any.city"), ("SELECT dbo.city.id FROM city WHERE \"city\".name = 'Porto'", "2"), ("SELECT id AS [from] FROM city ORDER BY [from] DESC", "3;2;1"), ("SELECT city.id FROM dbo.city WHERE city.name = N'Porto'", "2")
+            ("SELECT id FROM public.city c WHERE c.id = 1", "error: no table public.city"), ("SELECT id FROM any.city c WHERE c.id = 1", "error: no table any.city"), ("SELECT dbo.city.id FROM city WHERE \"city\".name = 'Porto'", "2"), ("SELECT id AS [from] FROM city ORDER BY [from] DESC", "3;2;1"), ("SELECT city.id FROM dbo.city WHERE city.name = N'Porto'", "2")
             ("SELECT /* a /* b */ 'c' */ id -- d ' \n FROM city WHERE id = 1 /**/", "1"), ("SELECT id FROM city WHERE name = '/* no */'", ""), ("SELECT 4/2 x FROM city WHERE id = 1", "2"), ("SELECT id FROM city /* open", "error: unclosed comment")
             ("SELECT c.id FROM city c WITH (NOLOCK) JOIN customer u WITH (INDEX(ix_a), FORCESEEK (ix_b (city, name))) ON u.city = c.id WHERE c.id = 2 OPTION (RECOMPILE, MAXDOP 1)", "2")
             ("SELECT id AS ção FROM city WHERE id = 1", "1")
             // What would change the answer is never ignored.
             ("SELECT id FROM city WITH (READPAST)", "error: the hint readpast is not supported"), ("SELECT id FROM city OPTION (QUERYTRACEON 9)", "error: expected RECOMPILE or another hint that changes no answer, found QUERYTRACEON")
             ("SELECT id FROM city WHERE id IN (SELECT city FROM customer)", "1;2"), ("SELECT id FROM (SELECT id FROM city)", "error: expected a name for the subquery, found end of statement")
-            ("SELECT id FROM city EXCEPT SELECT id FROM sale", ""), ("SELECT id FROM city FOR BROWSE", "error: FOR is not supported"), ("SELECT SUM(id) OVER (ORDER BY id) FROM city", "1;3;6"), ("SELECT id FROM city, sale", "error: column id is ambiguous"), ("SELECT city.id, sale.id FROM city, sale WHERE city.id = sale.id AND sale.id > 1", "2|2;3|3"), ("SELECT COUNT(*) FROM city CROSS JOIN sale, customer c", "60"), ("SELECT id FROM city ORDER BY id OFFSET 1 ROWS", "2;3"), ("SELECT id INTO t FROM city", "error: SELECT INTO is not supported")
+            ("SELECT id FROM city EXCEPT SELECT id FROM sale", ""), ("SELECT id FROM city FOR BROWSE", "error: FOR goes with JSON or XML; WITH (UPDLOCK) after a table keeps its rows locked"), ("SELECT SUM(id) OVER (ORDER BY id) FROM city", "1;3;6"), ("SELECT id FROM city, sale", "error: column id is ambiguous"), ("SELECT city.id, sale.id FROM city, sale WHERE city.id = sale.id AND sale.id > 1", "2|2;3|3"), ("SELECT COUNT(*) FROM city CROSS JOIN sale, customer c", "60"), ("SELECT id FROM city ORDER BY id OFFSET 1 ROWS", "2;3"), ("SELECT id INTO t FROM city", "error: SELECT INTO is not supported")
             ("SELECT 1 AS one,  2 AS b ", "1|2"), ("SELECT 1 + 1 AS two, 'a'", "2|a"), ("SELECT 1 WHERE 1 = 2", ""), ("SELECT COUNT(*)", "1"), ("SELECT *", "error: expected from, found end of statement"), ("SELECT id", "error: no column id"), ("SELECT 1 JOIN city ON 1 = 1", "error: expected from, found JOIN"), ("SELECT 1 FROM OPENROWSET('a')", "error: no function openrowset"), ("EXEC p 1", "error: EXEC is not supported")
             ("SELECT id 'x' FROM city", "error: expected a name after AS, found 'x'"), ("SELECT 1e5 FROM city", "error: unexpected character at byte 8"), ("SELECT id FROM city WHERE id = @city", "error: no parameter @city; they are @P0, @P1.."), ("SELECT id FROM city; SELECT 1", "error: expected end of statement, found SELECT"), ("SELECT [] FROM city", "error: a name is empty at byte 7")
         ]
@@ -434,10 +431,30 @@ test "a text compared with a date or a number becomes one" {
 
 test "a table has one name in the catalog, however it was written" {
     for c in [
-        ("item", "item"), ("dbo.Item", "item"), ("[public].[item]", "item"), ("a.item", "a.item"), ("[log.shop].[item]", "[log.shop].item"), (" [a]]b] . \"c\" ", "[a]]b].c"), ("[a.b]", "[a.b]"), ("..item", "error"), ("[a", "error"), ("a b", "a b"), ("x.y.z", "error"),
+        ("item", "item"), ("dbo.Item", "item"), ("[dbo].[item]", "item"), ("public.item", "public.item"), ("a.item", "a.item"), ("[log.shop].[item]", "[log.shop].item"), (" [a]]b] . \"c\" ", "[a]]b].c"), ("[a.b]", "[a.b]"), ("..item", "error"), ("[a", "error"), ("a b", "a b"), ("x.y.z", "error"),
     ] {
         let key = (try firecrest.sql.key_of_text(c.0)).ok() ?? "error"
         assert "${c.0}: $key" == "${c.0}: ${c.1}"
         if key != "error" { let (schema, name) = firecrest.sql.split_key(key); assert firecrest.sql.key_named(schema, name) == key }
+    }
+}
+
+test "words of other databases say what to write instead" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = shop()?
+        defer firecrest.store.close(move db)
+        for c in [
+            ("SELECT id FROM city LIMIT 2", "TOP (n)"), ("SELECT id FROM city ORDER BY id LIMIT 2", "TOP (n)"), ("SELECT id FROM city WHERE id > 1 LIMIT 2", "TOP (n)")
+            ("INSERT INTO city (id) VALUES (9) RETURNING id", "use OUTPUT"), ("UPDATE city SET name = 'x' WHERE id = 1 RETURNING id", "use OUTPUT"), ("DELETE FROM city RETURNING id", "use OUTPUT")
+            ("SELECT c.id FROM city c, LATERAL (SELECT 1 AS n) t", "CROSS APPLY"), ("SELECT c.id FROM city c LEFT JOIN LATERAL (SELECT 1 AS n) t ON 1 = 1", "CROSS APPLY"), ("WITH RECURSIVE n AS (SELECT 1 AS i) SELECT i FROM n", "without the word RECURSIVE")
+            ("DELETE FROM sale USING city WHERE city.id = 1", "DELETE .. FROM"), ("SELECT id FROM city FOR UPDATE", "WITH (UPDLOCK)"), ("SELECT STRING_AGG(name, ',' ORDER BY id) FROM city", "WITHIN GROUP (ORDER BY ..)")
+            ("CREATE TABLE a (id SERIAL)", "INT IDENTITY"), ("CREATE TABLE a (id INT GENERATED ALWAYS AS IDENTITY)", "IDENTITY(1, 1)"), ("CREATE TABLE a (id UUID)", "UNIQUEIDENTIFIER"), ("CREATE TABLE a (b BYTEA)", "VARBINARY(MAX)"), ("SELECT CAST(1 AS BOOL)", "BIT")
+            ("SELECT NOW()", "GETDATE()"), ("SELECT gen_random_uuid()", "NEWID()"), ("CREATE OR REPLACE VIEW v AS SELECT 1 AS a", "CREATE OR ALTER"), ("SELECT id FROM city WHERE id = $$1", "unexpected character")
+        ] {
+            let said = all(db, c.0)
+            assert if said.starts_with("error: ") && said.contains(c.1) { "" } else { "${c.0}: $said" } == ""
+        }
+        // They are names as any other.
+        assert all(db, "SELECT id AS limit, name AS returning FROM city AS public WHERE public.id = 1") == "1|Lisbon"
     }
 }

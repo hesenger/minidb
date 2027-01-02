@@ -51,7 +51,7 @@ func start(program, folder string) server {
 		folder, err = os.MkdirTemp("", "firecrest")
 		check(err)
 	}
-	cmd := exec.Command(program, folder, "0", "--tds", "0")
+	cmd := exec.Command(program, folder, "0")
 	errs, err := cmd.StderrPipe()
 	check(err)
 	check(cmd.Start())
@@ -68,17 +68,14 @@ func start(program, folder string) server {
 	return s
 }
 
-// listens reads where a server takes its clients, which is the last thing that it says when it starts.
+// listens reads where a server takes its clients, which is the first thing that it says.
 func listens(said *bufio.Reader) (string, error) {
-	for {
-		line, err := said.ReadString('\n')
-		if address, ok := strings.CutPrefix(strings.TrimSpace(line), "listening for clients of SQL Server on "); ok {
-			return address, nil
-		}
-		if err != nil || !strings.HasPrefix(line, "listening on ") {
-			return "", fmt.Errorf("the server did not start: %q %v", line, err)
-		}
+	line, err := said.ReadString('\n')
+	address, ok := strings.CutPrefix(strings.TrimSpace(line), "listening on ")
+	if err != nil || !ok {
+		return "", fmt.Errorf("the server did not start: %q %v", line, err)
 	}
+	return address, nil
 }
 
 // database is Firecrest or SQLite. A value is nil for NULL. Firecrest gives all others as texts,

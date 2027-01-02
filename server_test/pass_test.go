@@ -14,7 +14,7 @@ func TestThroughTheFollower(t *testing.T) {
 	defer func() { throughFollower = false }()
 	for name, test := range map[string]func(*testing.T){
 		"types": TestTypes, "errors": TestErrors, "reads": TestReadsNeverSeeHalf, "limit": TestClientLimit,
-		"broken bytes": TestPostgresBrokenBytes, "cancel": TestCancelWaiting, "stalled client": TestStalledClient, "transaction": TestTransaction, "row locks": TestRowLocks,
+		"cancel": TestCancelWaiting, "stalled client": TestStalledClient, "transaction": TestTransaction, "row locks": TestRowLocks,
 		"deadlock": TestDeadlock, "transfers": TestTransfers, "lock timeout": TestLockTimeout, "expressions": TestExpressions,
 	} {
 		t.Run(name, test)

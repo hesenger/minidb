@@ -19,21 +19,10 @@ pub fn module_text(db: firecrest.store.Db, name: str) -> str needs { std.sys.Fs 
     if v[0] is .Text(s) { s.clone() } else { "" }
 }
 
-/// The parameters of a procedure.
-pub fn module_params(db: firecrest.store.Db, name: str) -> Vec<firecrest.sql.Formal> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if module_stamp(db, name)? is .None { fail no_module(name, "P") }
-    firecrest.sql.module(module_text(db, name)?, 0, [0])?.params.clone()
-}
-
-/// What `CALL` answers: the parameters that are `OUTPUT`. `args` has how many it gives.
-fn called_columns(db: firecrest.store.Db, name: str) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    [firecrest.sql.Column { name: p.name.clone(), kind: p.kind ?? .Text, named: p.named } for p in module_params(db, name)? if p.output]
-}
-
 /// A function, or the error of a statement that names one that is not there.
 fn function_named(db: firecrest.store.Db, name: str, now: i64) -> firecrest.sql.Module needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     for m in modules(db, .Some(name.clone()))? { if m.1 != "P" && m.1 != "TT" { return firecrest.sql.module(module_text(db, name)?, now, [])? } }
-    fail .Numbered { number: 4121, code: "42883", msg: "no function $name" }
+    fail .Numbered { number: 4121, msg: firecrest.sql.no_function(name) }
 }
 
 /// Keeps one that was read already.
@@ -56,14 +45,14 @@ pub fn keep_module(mut db: firecrest.store.Db, name: str, act: firecrest.sql.Mod
     let _ = exec(mut db, if there { firecrest.sql.parse("UPDATE $MODULES SET stamp = ?, text = ? WHERE name = ?", [stamp, .Text(text.clone()), .Text(name.clone())])? } else { firecrest.sql.parse("INSERT INTO $MODULES VALUES (?, ?, ?, ?)", [.Text(name.clone()), .Text(kind.clone()), stamp, .Text(text.clone())])? }, true)?
 }
 
-fn no_module(name: str, kind: str) -> firecrest.store.Error { if kind == "P" { .Numbered { number: 2812, code: "42883", msg: "there is no procedure $name" } } else { .Numbered { number: 208, code: "42883", msg: "there is no function $name like this one" } } }
+fn no_module(name: str, kind: str) -> firecrest.store.Error { if kind == "P" { .Numbered { number: 2812, msg: "there is no procedure $name" } } else { .Numbered { number: 208, msg: "there is no function $name like this one" } } }
 
 fn drop_modules(mut db: firecrest.store.Db, names: Vec<str>, kind: str, lenient: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     errdefer firecrest.store.rollback(mut db)
     for name in names {
         let _ = db.locks.take(table_lock(name))?
         let gone = has_table(db, MODULES)? && exec(mut db, firecrest.sql.parse("DELETE FROM $MODULES WHERE name = ? AND kind IN (${if kind == "FN" { "'FN', 'IF'" } else { "'$kind'" }})", [.Text(name.clone())])?, true)? == 1
-        if !gone && !lenient { fail .Numbered { number: 3701, code: "42883", msg: "there is no ${match kind { "FN" => "function", "TT" => "type", _ => "procedure" }} $name to drop" } }
+        if !gone && !lenient { fail .Numbered { number: 3701, msg: "there is no ${match kind { "FN" => "function", "TT" => "type", _ => "procedure" }} $name to drop" } }
     }
     firecrest.store.rollback(mut db)
 }
@@ -81,6 +70,6 @@ fn modules(db: firecrest.store.Db, asked: Option<str>) -> Vec<(str, str)> needs 
 
 /// What a type says that its tables have.
 pub fn type_named(db: firecrest.store.Db, name: str) -> firecrest.sql.Design needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if module_stamp(db, name, "TT")? is .None { fail .Numbered { number: 2715, code: "42704", msg: "there is no type $name" } }
+    if module_stamp(db, name, "TT")? is .None { fail .Numbered { number: 2715, msg: "there is no type $name" } }
     firecrest.sql.parse_table(module_text(db, name)?)?
 }

@@ -50,8 +50,8 @@ fn given_columns(t: firecrest.indexes.Table) -> Vec<u64> { [i for i in 0..t.colu
 fn check_targets(t: firecrest.indexes.Table, targets: Vec<u64>, inserting: bool) fails { firecrest.store.Error } {
     for i in targets {
         let c = t.columns[i].clone()
-        if !c.worked.is_empty() { fail .Numbered { number: 271, code: "428C9", msg: "column ${c.name} of ${t.name} is worked out from others and cannot be changed" } }
-        if c.counter is .Some(_) && !inserting { fail .Numbered { number: 8102, code: "428C9", msg: "column ${c.name} of ${t.name} is an IDENTITY and cannot be updated" } }
+        if !c.worked.is_empty() { fail .Numbered { number: 271, msg: "column ${c.name} of ${t.name} is worked out from others and cannot be changed" } }
+        if c.counter is .Some(_) && !inserting { fail .Numbered { number: 8102, msg: "column ${c.name} of ${t.name} is an IDENTITY and cannot be updated" } }
     }
 }
 
@@ -82,7 +82,7 @@ fn Rules.check(mut r: Rules, t: firecrest.indexes.Table, values: Vec<firecrest.r
     if r.checks.is_empty() { return }
     r.look_at(values)
     for c in r.checks {
-        if firecrest.expr.truth(c.1, r.row)? == .Some(true) { fail firecrest.store.conflict("the CHECK constraint ${c.0} of ${t.name} does not allow this row", "23514") }
+        if firecrest.expr.truth(c.1, r.row)? == .Some(true) { fail firecrest.store.conflict("the CHECK constraint ${c.0} of ${t.name} does not allow this row") }
     }
 }
 
@@ -91,8 +91,8 @@ fn number(mut db: firecrest.store.Db, t: firecrest.indexes.Table, column: u64, n
     if rows.is_empty() { return }
     let c = t.columns[column].clone()
     let asked = db.numbers.given == firecrest.store.given_as(t)
-    if !given && asked { fail .Numbered { number: 545, code: "428C9", msg: "with IDENTITY_INSERT ON an INSERT gives the value of ${c.name}" } }
-    if given && !asked && !n.open { fail .Numbered { number: 544, code: "428C9", msg: "${c.name} of ${t.name} is an IDENTITY: it gets its value by itself unless IDENTITY_INSERT is ON" } }
+    if !given && asked { fail .Numbered { number: 545, msg: "with IDENTITY_INSERT ON an INSERT gives the value of ${c.name}" } }
+    if given && !asked { fail .Numbered { number: 544, msg: "${c.name} of ${t.name} is an IDENTITY: it gets its value by itself unless IDENTITY_INSERT is ON" } }
     if rows.is_empty() { return }
     if given {
         let furthest = firecrest.row.Value.Null
@@ -117,9 +117,9 @@ fn whole(v: firecrest.row.Value) -> i64 { match v { .Int(n) => n, .Decimal { uni
 /// `SET IDENTITY_INSERT table ON`, until it is `OFF`: this connection gives the numbers of that table itself.
 pub fn give_numbers(mut db: firecrest.store.Db, table: str, on: bool) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, table)?
-    if (t.columns.find_index { c => c.counter is .Some(_) }) is .None { fail .Numbered { number: 8106, code: "42809", msg: "$table has no IDENTITY" } }
+    if (t.columns.find_index { c => c.counter is .Some(_) }) is .None { fail .Numbered { number: 8106, msg: "$table has no IDENTITY" } }
     let this = firecrest.store.given_as(t)
-    if on && !db.numbers.given.is_empty() && db.numbers.given != this { fail .Numbered { number: 8107, code: "55000", msg: "IDENTITY_INSERT is ON for another table" } }
+    if on && !db.numbers.given.is_empty() && db.numbers.given != this { fail .Numbered { number: 8107, msg: "IDENTITY_INSERT is ON for another table" } }
     if on { db.numbers.given = move this } else if db.numbers.given == this { db.numbers.given = "" }
 }
 

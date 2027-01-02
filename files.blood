@@ -71,7 +71,7 @@ pub fn Account.append(a: Account, file: u64, bytes: [u8]) -> u64 needs { std.sys
 /// Writes to a temporary file. A disk without room ends only the statement.
 pub fn write(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let _ = std.sys.Fs.write_at(fd, at, bytes) catch {
-        e => { if e.kind == .Other(std.os.ENOSPC) { fail firecrest.store.Error.Numbered { number: 1105, code: "53100", msg: "the disk has no room for the temporary files of the statement" } }; fail e }
+        e => { if e.kind == .Other(std.os.ENOSPC) { fail firecrest.store.Error.Numbered { number: 1105, msg: "the disk has no room for the temporary files of the statement" } }; fail e }
     }
 }
 

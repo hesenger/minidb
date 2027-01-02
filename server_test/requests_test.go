@@ -116,7 +116,7 @@ func TestRequestOfAClientThatLeft(t *testing.T) {
 	s, db := oneAtATime(t)
 	_, stop := background(t, db, endless)
 	holding(t, db)
-	c, err := net.Dial("tcp", s.tds)
+	c, err := net.Dial("tcp", s.addr)
 	if err != nil {
 		t.Fatal(err)
 	}

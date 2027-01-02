@@ -54,7 +54,7 @@ fn columns_of_both(pages: firecrest.indexes.Table, t: firecrest.indexes.Table) -
     out
 }
 
-fn refused(number: u32, why: str) -> firecrest.store.Error { .Numbered { number, code: "42809", msg: "ALTER TABLE SWITCH: $why" } }
+fn refused(number: u32, why: str) -> firecrest.store.Error { .Numbered { number, msg: "ALTER TABLE SWITCH: $why" } }
 
 /// The table and its indexes with the names of nothing.
 fn leaving_names(t: firecrest.indexes.Table, indexes: Vec<firecrest.indexes.Index>, name: str) -> firecrest.tx.Altered {

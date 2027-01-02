@@ -42,8 +42,8 @@ pub enum Error {
     /// A primary key that already exists.
     /// `primary` is whether it is the one of the primary key.
     Duplicate { msg: str, primary: bool }
-    /// One that clients look for by its number: the one of SQL Server, and the code of Postgres.
-    Numbered { number: u32, code: str, msg: str }
+    /// One that clients look for by its number: the one of SQL Server.
+    Numbered { number: u32, msg: str }
     /// There is no such table, or `column`.
     Missing { msg: str, column: bool }
     /// Two transactions wait for each other, and this one gives up.
@@ -60,13 +60,13 @@ pub enum Error {
 }
 
 /// A table or a view with this name already exists.
-pub fn exists(msg: str) -> Error { .Numbered { number: 2714, code: "42P07", msg: msg.clone() } }
+pub fn exists(msg: str) -> Error { .Numbered { number: 2714, msg: msg.clone() } }
 
 /// `NULL` where there has to be a value.
-pub fn needs_value(msg: str) -> Error { .Numbered { number: 515, code: "23502", msg: msg.clone() } }
+pub fn needs_value(msg: str) -> Error { .Numbered { number: 515, msg: msg.clone() } }
 
 /// A rule of a table that a statement would break.
-pub fn conflict(msg: str, code: str) -> Error { .Numbered { number: 547, code: code.clone(), msg: msg.clone() } }
+pub fn conflict(msg: str) -> Error { .Numbered { number: 547, msg: msg.clone() } }
 
 /// A page changed by the commit in progress. A `fresh` one has no version before.
 struct Changed { n: u64, fresh: bool, bytes: std.bytes.Bytes }

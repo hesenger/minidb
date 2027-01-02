@@ -6,8 +6,6 @@ namespace firecrest.expr
 pub struct Binder {
     /// The query being read, and before it the ones it is inside of.
     pub levels: Vec<Level>
-    /// The type that the statement gives to each parameter.
-    pub params: Vec<Option<firecrest.sql.Column>>
     /// Where totals cannot be, for the error, or empty.
     pub place: str
     /// The tables that the statement reads, and its subqueries so far. Without the first, it is not
@@ -32,7 +30,7 @@ pub struct Level {
 }
 
 pub fn binder(scope: Vec<firecrest.filter.Source>, place: str) -> Binder {
-    Binder { levels: [Level { scope: scope.clone(), outer: [] }], params: [], place: place.clone(), tables: .None, subs: [], targets: [], loops: [], again: 0 }
+    Binder { levels: [Level { scope: scope.clone(), outer: [] }], place: place.clone(), tables: .None, subs: [], targets: [], loops: [], again: 0 }
 }
 
 /// The column `c` as the query of this level sees it. The names of the query come before the ones outside.
@@ -215,8 +213,7 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
             make(.Isnull, [move a, converted(move c, kind)], kind)
         }
         .Convert { .. } | .TryConvert { .. } => {
-            let a = if e.args[0].what is .Param { n, v } {
-                b.seen(n, e.kind)
+            let a = if e.args[0].what is .Param { v, .. } {
                 constant(v.clone(), type_of(v))
             } else if e.kind is .Date | .DateTime { clocks(b.loose(e.args[0])?) } else { b.value(e.args[0])? }
             make(e.what.clone(), [move a], e.kind)
@@ -279,14 +276,13 @@ pub fn as_names(es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> {
 /// What a parameter is worth where a value of type `kind` goes.
 pub fn Binder.param(mut b: Binder, e: firecrest.sql.Expr, kind: firecrest.sql.Type) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let .Param { n, v } = e.what else { return b.value(e)? }
-    let out = b.given(n, v, kind)?
+    let out = given(n, v, kind)?
     // The same with any value and with NULL, because a client is told of it before it gives one.
     out.named = if e.named is .Plain && out.kind is .Int { .BigInt } else { e.named }
     out
 }
 
-fn Binder.given(mut b: Binder, n: u64, v: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    b.seen(n, kind)
+fn given(n: u64, v: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     // A date is not a text, nor one with time only a day, so the others change and not this one.
     if !(v is .Null | .Text(_)) && rank(type_of(v)) > rank(kind) && !firecrest.numbers.is_number(kind) { return constant(v.clone(), type_of(v)) }
     // Rounding it here would go unnoticed.
@@ -296,10 +292,9 @@ fn Binder.given(mut b: Binder, n: u64, v: firecrest.row.Value, kind: firecrest.s
 
 /// A value for a column. What is written in the statement or sent by the client has to fit in it as
 /// it is. What is worked out changes its type, and is rounded to the decimals of the column, as in
-/// SQL Server and in Postgres.
+/// SQL Server.
 pub fn Binder.assigned(mut b: Binder, e: firecrest.sql.Expr, c: firecrest.sql.Column) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    if e.what is .Param { n, v } {
-        b.seen(n, c.kind, c.named)
+    if e.what is .Param { v, .. } {
         return constant(firecrest.stored(c, v)?, c.kind)
     }
     let out = if c.kind is .Date | .DateTime { clocks(b.loose(e)?) } else { b.value(e)? }
@@ -311,16 +306,6 @@ pub fn Binder.assigned(mut b: Binder, e: firecrest.sql.Expr, c: firecrest.sql.Co
 pub fn for_column(move e: firecrest.sql.Expr, kind: firecrest.sql.Type) -> firecrest.sql.Expr {
     let changes = match (e.kind, kind) { (.Decimal { .. }, .Decimal { .. }) | (.Int, .Text) | (.Decimal { .. }, .Text) | (.DateTime, .Date) => true, _ => false }
     if changes { converted(move e, kind) } else { e }
-}
-
-fn Binder.seen(mut b: Binder, n: u64, kind: firecrest.sql.Type, named: firecrest.sql.Alias = .Plain) {
-    while b.params.len() < n { b.params.push(.None) }
-    let c = firecrest.sql.Column { name: "", kind, named }
-    if b.params[n - 1] is .Some(other) {
-        c.kind = stronger(other.kind, kind)
-        if named is .Plain { c.named = other.named }
-    }
-    b.params[n - 1] = .Some(c)
 }
 
 /// Values that must have one type between them, still each with its own. `NULL` and the parameters
@@ -408,7 +393,7 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
             if a.args[0].what is .Value(.Text(name)) { names.push(name.clone()) }
             pairs.push(b.value(a)?)
         }
-        for i in 0..names.len() { if names.slice(0, i).contains(names[i]) { fail .Numbered { number: 13601, code: "42601", msg: "the property ${names[i]} is twice in the JSON" } } }
+        for i in 0..names.len() { if names.slice(0, i).contains(names[i]) { fail .Numbered { number: 13601, msg: "the property ${names[i]} is twice in the JSON" } } }
         return make(.Call(f), move pairs, .Text)
     }
     if f is .Checksum {
@@ -492,21 +477,21 @@ fn Binder.own(mut b: Binder, name: str, args: Vec<firecrest.sql.Expr>) -> firecr
 
 /// A function that the statement names.
 pub fn Binder.function(b: Binder, name: str) -> firecrest.sql.Module fails { firecrest.store.Error } {
-    let .Some(tables) = b.tables else { fail .Sql("functions of the program are not supported in OUTPUT and RETURNING") }
+    let .Some(tables) = b.tables else { fail .Sql("functions of the program are not supported in OUTPUT") }
     let key = firecrest.sql.function_key(name)
     for t in tables { if t.name == key { for m in t.module { return m.clone() } } }
-    fail .Numbered { number: 4121, code: "42883", msg: "no function $name" }
+    fail .Numbered { number: 4121, msg: firecrest.sql.no_function(name) }
 }
 
 /// The arguments for its parameters.
 pub fn Binder.arguments(mut b: Binder, m: firecrest.sql.Module, args: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
-    if args.len() != m.params.len() { fail .Numbered { number: if args.len() < m.params.len() { 313 } else { 8144 }, code: "42883", msg: "the function ${m.name} has ${m.params.len()} parameters, and ${args.len()} came" } }
+    if args.len() != m.params.len() { fail .Numbered { number: if args.len() < m.params.len() { 313 } else { 8144 }, msg: "the function ${m.name} has ${m.params.len()} parameters, and ${args.len()} came" } }
     let out: Vec<firecrest.sql.Expr> = []
     for i in 0..args.len() {
         let p = m.params[i]
         let kind = p.kind ?? .Text
         if args[i].what is .Missing {
-            let .Some(v) = p.default else { fail .Numbered { number: 201, code: "42883", msg: "the parameter @${p.name} of ${m.name} has no value of its own" } }
+            let .Some(v) = p.default else { fail .Numbered { number: 201, msg: "the parameter @${p.name} of ${m.name} has no value of its own" } }
             out.push(constant(v.clone(), kind))
             continue
         }
@@ -689,7 +674,6 @@ fn Binder.matched(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.s
     // A client only has to know of the ones that it sends in a way of their own.
     let named: firecrest.sql.Alias = .Plain
     for a in out { if name_of(a) is .Bit | .Uuid { named = name_of(a) } }
-    for e in es { if e.what is .Param { n, .. } { b.seen(n, kind ?? .Text, named) } }
     // An identifier is kept in one way, and can be written in others.
     if named is .Uuid { for i in 0..out.len() { if out[i].what is .Value(.Text(s)) { if firecrest.convert.uuid(s) is .Some(u) { out[i] = constant(.Text(u), .Text) } } } }
     for a in out { if !is_null(a) { kind = .Some(if kind is .Some(k) { stronger(k, a.kind) } else { a.kind }) } }

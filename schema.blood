@@ -2,11 +2,10 @@
 /// parts in it, and the tables of the default schema have only their own.
 namespace firecrest.sql
 
-/// Where a table is when nothing is said. It is the same one for both kinds of clients, each with its
-/// own name for it.
+/// Where a table is when nothing is said.
 pub const DEFAULT: str = "dbo"
 
-pub fn is_default(schema: str) -> bool { schema.is_empty() || schema == DEFAULT || schema == "public" }
+pub fn is_default(schema: str) -> bool { schema.is_empty() || schema == DEFAULT }
 
 /// What is between the quote at `i` and `close`, which is twice when it is part of the name, and
 /// where it ends.
@@ -88,7 +87,7 @@ pub fn renaming(text: str, to: str, kind: str) -> Stmt fails { firecrest.store.E
 /// The name of a table: as the catalog has it, and without its schema.
 fn Parser.table_and_name(mut p: Parser) -> (str, str) fails { firecrest.store.Error } {
     if p.peek() is .Param(n) { if p.batch is .Some(b) {
-        if !b.given[n - 1].is_table { fail .Numbered { number: 1087, code: "42P01", msg: "@${b.given[n - 1].name} is not a variable that is a table" } }
+        if !b.given[n - 1].is_table { fail .Numbered { number: 1087, msg: "@${b.given[n - 1].name} is not a variable that is a table" } }
         p.at += 1
         return ("@${b.given[n - 1].name}", "@${b.given[n - 1].name}")
     } }

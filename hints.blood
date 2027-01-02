@@ -71,5 +71,5 @@ fn Parser.options(mut p: Parser) fails { firecrest.store.Error } {
 fn Parser.check_locks(p: Parser, stmt: Stmt) fails { firecrest.store.Error } {
     if p.locks == 0 { return }
     if stmt is .Select(q) { if q.from.lock != .None && !q.from.table.is_empty() && q.joins.is_empty() && p.locks == 1 { return } }
-    fail bad("rows stay locked (UPDLOCK, HOLDLOCK or FOR UPDATE) only in a SELECT of one table")
+    fail bad("rows stay locked (UPDLOCK or HOLDLOCK) only in a SELECT of one table")
 }

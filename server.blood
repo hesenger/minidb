@@ -1,5 +1,5 @@
-/// Serves the databases of one folder to many clients over the Postgres protocol, on this machine
-/// only. A client works with the database it named when it connected.
+/// Serves the databases of one folder to many clients, on this machine only. `session.blood` has what a client
+/// says and hears. A client works with the database it named when it connected.
 ///
 /// Each client has a thread. A statement sees what was committed when it began, and what its own
 /// transaction changed. Reads wait for no one. Who changes a row locks it until the transaction
@@ -8,167 +8,8 @@
 /// There is no password: any program on this machine can connect.
 namespace firecrest.server
 
-pub const MAX_CLIENTS: u64 = 60
-/// Threads. The ones over `MAX_CLIENTS` turn clients away. Each client has one while it is connected, and so has
-/// each part of the server that goes on by itself. `carrier_limit` of the runtime says how many a program may
-/// have, 254 in a machine with up to 16 processors, and `serve` does not begin when all of them do not fit.
-pub const THREADS: u64 = 64
-const MAX_MESSAGE: u64 = 67_108_864
-/// Answered bytes gathered before sending.
-const BATCH: u64 = 65_536
 /// How long a client waits for a node that leads, in milliseconds.
 const PATIENCE: u64 = 5000
-
-const SSL_REQUEST: u32 = 80_877_103
-const GSS_REQUEST: u32 = 80_877_104
-const CANCEL_REQUEST: u32 = 80_877_102
-const PROTOCOL_3: u32 = 196_608
-
-/// The client left or its socket failed.
-@derive(Copy)
-struct Gone {}
-
-/// `Parse`: a statement and the types its parameters were announced with.
-/// The ones of `typed` were announced by the client.
-struct Statement { text: str, oids: Vec<u32>, typed: Vec<bool>, columns: Vec<firecrest.sql.Column> }
-
-/// `Bind`: a statement with its parameters.
-struct Portal { text: str, params: Vec<firecrest.row.Value>, columns: Vec<firecrest.sql.Column>, formats: Vec<u64> }
-
-struct Client {
-    input: std.bytes.Bytes
-    output: std.bytes.Bytes
-    statements: Map<str, Statement>
-    portals: Map<str, Portal>
-    /// As `ReadyForQuery` says it: `I` outside a transaction, `T` in one, and `E` in one that
-    /// failed, which only ends.
-    state: u8
-    /// Its number among the clients, for who wants to stop what it runs.
-    number: u64
-    /// For the procedures that it calls.
-    calls: firecrest.tds.Session
-    /// What the statements and the portals take.
-    texts: u64 = 0
-    bound: u64 = 0
-}
-
-fn receive(sock: firecrest.socket.Socket, mut c: Client) needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
-    if sock.receive(mut c.input) == 0 { fail Gone {} }
-}
-
-fn flush(sock: firecrest.socket.Socket, mut c: Client) needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
-    if c.output.is_empty() { return }
-    sock.send(c.output.view_of()) catch { _ => fail Gone {} }
-    c.output.clear()
-}
-
-/// The same with what the statements of the client did, once the disk has all that they saw.
-fn reply(sock: firecrest.socket.Socket, mut c: Client, db: firecrest.store.Db) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
-    if c.output.is_empty() { return }
-    firecrest.store.confirm_shown(db) catch { _ => fail Gone {} }
-    flush(sock, mut c)?
-}
-
-/// Waits for `n` bytes and takes them out of the input.
-fn take(sock: firecrest.socket.Socket, mut c: Client, n: u64) -> firecrest.wire.Fields needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
-    while c.input.len() < n { receive(sock, mut c)? }
-    let f = firecrest.wire.Fields.of(c.input.view_range(0, n))
-    c.input.consume(n)
-    f
-}
-
-/// Throws away the next `n` bytes that come.
-fn skip(sock: firecrest.socket.Socket, mut c: Client, n: u64) needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone } {
-    let left = n
-    while left > 0 {
-        if c.input.is_empty() { receive(sock, mut c)? }
-        let some = std.num.min(left, c.input.len())
-        c.input.consume(some)
-        left -= some
-    }
-}
-
-/// Reads up to the end of the startup message and answers the database asked for, `main` unless
-/// given, or `.None` when the client only came to cancel.
-fn greet(sock: firecrest.socket.Socket, mut c: Client, dbs: firecrest.databases.Databases) -> Option<str> needs { std.sys.Net, tls.Tls, std.tasks.Tasks } fails { Gone, firecrest.wire.Fault } {
-    while true {
-        let head = take(sock, mut c, 4)?
-        let size = head.int32()?.to_u64()
-        if size < 8 || size > 10_000 { fail .Protocol("not a Postgres client") }
-        let f = take(sock, mut c, size - 4)?
-        let code = f.int32()?
-        if code == SSL_REQUEST || code == GSS_REQUEST {
-            // No encryption: the client goes on in the clear, or leaves.
-            c.output.push_byte('N')
-            flush(sock, mut c)?
-        } else if code == CANCEL_REQUEST {
-            let number = f.int32()?
-            dbs.stops.stop(number.to_u64(), f.int32()?.to_u64())
-            return .None
-        } else if code == PROTOCOL_3 {
-            let database = firecrest.databases.MAIN.clone()
-            while true {
-                let name = f.text()?
-                if name.is_empty() { break }
-                let value = f.text()?
-                if name == "database" { database = std.text.ascii_lower_str(value) }
-            }
-            return .Some(move database)
-        } else { fail .Unsupported("only version 3.0 of the protocol") }
-    }
-    .None
-}
-
-fn welcome(mut out: std.bytes.Bytes, number: u64, secret: u64) {
-    let auth = firecrest.wire.begin(mut out, 'R')
-    out.push_u32_be(0)
-    firecrest.wire.end(mut out, auth)
-    let settings: Vec<(str, str)> = [
-        ("server_version", "16.0"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"),
-        ("DateStyle", "ISO, YMD"), ("integer_datetimes", "on"), ("standard_conforming_strings", "on"), ("TimeZone", "UTC"),
-    ]
-    for s in settings {
-        let at = firecrest.wire.begin(mut out, 'S')
-        firecrest.wire.push_text(mut out, s.0)
-        firecrest.wire.push_text(mut out, s.1)
-        firecrest.wire.end(mut out, at)
-    }
-    let key = firecrest.wire.begin(mut out, 'K')
-    out.push_u32_be(number.to_u32())
-    out.push_u32_be(secret.to_u32())
-    firecrest.wire.end(mut out, key)
-}
-
-fn push_ready(mut c: Client) {
-    let at = firecrest.wire.begin(mut c.output, 'Z')
-    c.output.push_byte(c.state)
-    firecrest.wire.end(mut c.output, at)
-}
-
-/// Runs a statement that changes rows, and commits it when it is not in a transaction.
-fn save(c: Client, dbs: firecrest.databases.Databases, mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> firecrest.Changed needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
-    // It takes effect at once, and a number that was given does not come back.
-    if stmt is .Sequence(s) { firecrest.sequence(mut db, s)?; return firecrest.touched(0) }
-    let full = firecrest.drawn(mut db, stmt)?
-    let stmt = if full is .Some(f) { f.clone() } else { stmt.clone() }
-    if c.state != 'I' { return firecrest.changed(mut db, stmt)? }
-    let out = firecrest.save(mut db, stmt)?
-    dbs.tidy()?
-    out
-}
-
-/// Ends the transaction of the client and answers how: a failed one is undone whatever was asked.
-fn finish(mut c: Client, dbs: firecrest.databases.Databases, mut db: firecrest.store.Db, keep: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
-    let state = std.mem.replace(mut c.state, 'I')
-    if keep && state != 'E' {
-        firecrest.store.commit(mut db)?
-        dbs.tidy()?
-        "COMMIT"
-    } else {
-        firecrest.store.rollback(mut db)
-        "ROLLBACK"
-    }
-}
 
 /// What takes effect at once.
 pub fn is_lasting(stmt: firecrest.sql.Stmt) -> bool {
@@ -178,7 +19,7 @@ pub fn is_lasting(stmt: firecrest.sql.Stmt) -> bool {
     if stmt is .CreateIndex(x) { return !firecrest.is_temp(x.table) }
     // A number of a sequence that came back would be given again.
     if stmt is .Sequence(s) { return s.act != .New }
-    stmt is .Create { .. } | .CreateView { .. } | .DropView { .. } | .CreateSchema { .. } | .DropSchema { .. } | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) | .Keep { .. } | .DropModule { .. }
+    stmt is .Create { .. } | .CreateView { .. } | .DropView { .. } | .CreateSchema { .. } | .DropSchema { .. } | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) | .DropModule { .. }
 }
 
 /// Whether it only asks how this node is.
@@ -188,321 +29,17 @@ pub fn is_status(stmt: firecrest.sql.Stmt) -> bool {
     !q.reads.is_empty()
 }
 
-/// Sends the rows, and answers how many there were.
-fn send_rows(sock: firecrest.socket.Socket, mut c: Client, db: firecrest.store.Db, move rows: firecrest.Rows, p: Portal, described: bool) -> u64
-    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, Gone } {
-    defer rows.close()
-    let count: u64 = 0
-    let named = if described { rows.named.clone() } else { firecrest.wire.as_described(p.columns, rows.kinds, rows.named)? }
-    while rows.next(db)? is .Some(values) {
-        if named != rows.named { firecrest.wire.check_sizes(values, named)? }
-        firecrest.wire.push_row(mut c.output, values, named, p.formats)
-        count += 1
-        if c.output.len() >= BATCH { reply(sock, mut c, db)? }
-    }
-    count
-}
-
-/// Runs one statement and answers its rows and how it ended. `described` sends the columns first.
-fn run(sock: firecrest.socket.Socket, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, p: Portal, described: bool)
-    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Gone } {
-    if firecrest.sql.is_blank(p.text)? { firecrest.wire.push_empty(mut c.output, 'I'); return }
-    db.locks.gate.go()
-    dbs.stops.runs(c.number, true)
-    defer dbs.stops.runs(c.number, false)
-    if p.text.len() >= firecrest.tds.LARGE { db.memory.keep(.Texts, firecrest.sql.weight(p.text))? }
-    defer db.memory.keep(.Texts, 0) catch { _ => {} }
-    let now = firecrest.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
-    let stmt = firecrest.sql.parse(p.text, p.params, now, dbs.status.seed(), db.numbers.scope)?
-    db.now = now
-    if c.state == 'E' && !(stmt is .Commit | .Rollback) {
-        fail firecrest.databases.Refused { code: "25P02", msg: "the transaction failed; it only accepts ROLLBACK" }
-    }
-    // These take effect at once, so they cannot be undone with the rest.
-    if c.state == 'T' && is_lasting(stmt) {
-        fail firecrest.databases.Refused { code: "25001", msg: "tables, views, indexes and databases are created and dropped outside a transaction, and sequences are changed and dropped there" }
-    }
-    // What is of this node alone is needed most when something is wrong.
-    let needs_lease = dbs.is_shared() && !is_status(stmt)
-    if needs_lease { dbs.wait_to_answer()? }
-    let tag = match stmt {
-        .Select { .. } | .CheckIndexes | .Explain { .. } => {
-            firecrest.begin_reading(mut db, stmt, c.state == 'T')?
-            defer firecrest.store.end(mut db)
-            // What was true when it began stays a good answer, however long it takes.
-            if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
-            if described { firecrest.wire.push_columns(mut c.output, firecrest.answer_columns(db, stmt)?, p.formats) }
-            "SELECT ${send_rows(sock, mut c, db, firecrest.select(db, stmt)?, p, described)?}"
-        }
-        .Create { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE TABLE" }
-        .AddToTable { .. } | .Reshape { .. } | .Rename { .. } => { let _ = save(c, dbs, mut db, stmt)?; "ALTER TABLE" }
-        .DropTable { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP TABLE" }
-        .CreateView { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE VIEW" }
-        .DropView { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP VIEW" }
-        .CreateSchema { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE SCHEMA" }
-        .DropSchema { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP SCHEMA" }
-        .CreateIndex(_) => { let _ = save(c, dbs, mut db, stmt)?; "CREATE INDEX" }
-        .DropIndex { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP INDEX" }
-        .Truncate(_) => { let _ = save(c, dbs, mut db, stmt)?; "TRUNCATE TABLE" }
-        .Reindex(_) => { let _ = save(c, dbs, mut db, stmt)?; "REINDEX" }
-        .Sequence(s) => { let _ = save(c, dbs, mut db, stmt)?; match s.act { .New => "CREATE SEQUENCE", .Change => "ALTER SEQUENCE", .Drop => "DROP SEQUENCE" } }
-        .Insert { .. } | .Update(_) | .Delete(_) | .Merge(_) => {
-            let done = save(c, dbs, mut db, stmt)?
-            if !done.columns.is_empty() {
-                if described { firecrest.wire.push_columns(mut c.output, done.columns, p.formats) }
-                let _ = send_rows(sock, mut c, db, firecrest.answered(db, mut done)?, p, described)?
-            }
-            "${match stmt { .Insert { .. } => "INSERT 0", .Update(_) => "UPDATE", .Merge(_) => "MERGE", _ => "DELETE" }} ${done.count}"
-        }
-        .Call { name, args } => {
-            let columns = firecrest.called_columns(db, name)?
-            if described && !columns.is_empty() { firecrest.wire.push_columns(mut c.output, columns, p.formats) }
-            let out = firecrest.tds.call(sock, mut c.calls, mut db, dbs, place, name, args, c.state == 'T')?
-            if !out.is_empty() { firecrest.wire.push_row(mut c.output, out, [o.named for o in columns], p.formats) }
-            "CALL"
-        }
-        .Keep { name, act, kind, text } => { firecrest.keep_module(mut db, name, act, kind, text)?; dbs.tidy()?; if kind == "P" { "CREATE PROCEDURE" } else { "CREATE FUNCTION" } }
-        .DropModule { name, kind, lenient } => { firecrest.drop_modules(mut db, [name.clone()], kind, lenient)?; if kind == "FN" { "DROP FUNCTION" } else { "DROP PROCEDURE" } }
-        .SetLockTimeout(ms) => { db.locks.timeout = ms; "SET" }
-        .SetIdentityInsert { table, on } => { firecrest.give_numbers(mut db, table, on)?; "SET" }
-        .Begin => { c.state = 'T'; "BEGIN" }
-        .Commit => finish(mut c, dbs, mut db, true)?
-        .Rollback => finish(mut c, dbs, mut db, false)?
-        .CreateDatabase { name, from } => { dbs.create(place, mut db, name, from)?; "CREATE DATABASE" }
-        .DropDatabase(name) => { dbs.drop(place, mut db, name)?; "DROP DATABASE" }
-    }
-    let at = firecrest.wire.begin(mut c.output, 'C')
-    firecrest.wire.push_text(mut c.output, tag)
-    firecrest.wire.end(mut c.output, at)
-}
-
-fn parse(mut c: Client, mut db: firecrest.store.Db, mut f: firecrest.wire.Fields) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error, firecrest.wire.Fault } {
-    let name = f.text()?
-    let text = f.text()?
-    let oids: Vec<u32> = []
-    for _ in 0..f.int16()? { oids.push(f.int32()?) }
-    let typed = [o != 0 for o in oids]
-    let columns: Vec<firecrest.sql.Column> = []
-    if !firecrest.sql.is_blank(text)? {
-        let prepared = firecrest.sql.prepare(text, [firecrest.wire.sample(o) for o in oids])?
-        firecrest.store.begin(mut db)
-        defer firecrest.store.end(mut db)
-        let kinds = firecrest.param_kinds(db, prepared)?
-        for i in 0..kinds.len() {
-            if i >= oids.len() { oids.push(0); typed.push(false) }
-            if oids[i] == 0 { oids[i] = firecrest.wire.oid(kinds[i].kind, if kinds[i].named is .Bit | .Uuid { kinds[i].named } else { .Plain }) }
-        }
-        columns = firecrest.answer_columns(db, prepared.stmt)?
-    }
-    if !name.is_empty() && c.statements.contains(name) { fail firecrest.store.Error.Sql("statement $name already exists") }
-    forget_statement(mut c, name)
-    db.memory.keep(.Bound, c.texts + text.len() + c.bound)?
-    c.texts += text.len()
-    c.statements.insert(move name, Statement { text: move text, oids: move oids, typed: move typed, columns: move columns })
-    firecrest.wire.push_empty(mut c.output, '1')
-}
-
-fn forget_statement(mut c: Client, name: str) { if c.statements.remove(name) is .Some(s) { c.texts -= s.text.len() } }
-
-fn forget_portal(mut c: Client, name: str) { if c.portals.remove(name) is .Some(p) { c.bound -= p.text.len() + firecrest.memory.of_values(p.params) } }
-
-fn formats(mut f: firecrest.wire.Fields) -> Vec<u64> fails { firecrest.wire.Fault } {
-    let out: Vec<u64> = []
-    for _ in 0..f.int16()? { out.push(f.int16()?) }
-    out
-}
-
-fn check_formats(given: Vec<u64>, wanted: u64) fails { firecrest.wire.Fault } {
-    if given.len() > 1 && given.len() != wanted { fail .Protocol("$wanted columns or parameters but ${given.len()} formats") }
-}
-
-fn bind(mut c: Client, db: firecrest.store.Db, mut f: firecrest.wire.Fields) fails { firecrest.store.Error, firecrest.wire.Fault } {
-    let name = f.text()?
-    let of = f.text()?
-    let s = c.statements.get(of) ?? fail firecrest.store.Error.Sql("no statement $of")
-    let sent = formats(mut f)?
-    let count = f.int16()?
-    if count != s.oids.len() { fail .Protocol("${s.oids.len()} parameters but $count values") }
-    check_formats(sent, count)?
-    let params: Vec<firecrest.row.Value> = []
-    for i in 0..count {
-        let size = f.int32()?
-        if size == std.u32.MAX { params.push(.Null); continue }
-        let binary = if sent.is_empty() { false } else if sent.len() == 1 { sent[0] == 1 } else { sent[i] == 1 }
-        params.push(firecrest.wire.read_param(f.take(size.to_u64())?, binary, s.oids[i], s.typed[i])?)
-    }
-    let wanted = formats(mut f)?
-    check_formats(wanted, s.columns.len())?
-    forget_portal(mut c, name)
-    let size = s.text.len() + firecrest.memory.of_values(params)
-    db.memory.keep(.Bound, c.texts + c.bound + size)?
-    c.bound += size
-    c.portals.insert(move name, Portal { text: s.text.clone(), params: move params, columns: s.columns.clone(), formats: move wanted })
-    firecrest.wire.push_empty(mut c.output, '2')
-}
-
-fn describe(mut c: Client, mut f: firecrest.wire.Fields) fails { firecrest.store.Error, firecrest.wire.Fault } {
-    let kind = f.byte()?
-    let name = f.text()?
-    if kind == 'P' {
-        let p = c.portals.get(name) ?? fail firecrest.store.Error.Sql("no portal $name")
-        firecrest.wire.push_columns(mut c.output, p.columns, p.formats)
-        return
-    }
-    let s = c.statements.get(name) ?? fail firecrest.store.Error.Sql("no statement $name")
-    let at = firecrest.wire.begin(mut c.output, 't')
-    c.output.push_u16_be(s.oids.len().to_u16())
-    for o in s.oids { c.output.push_u32_be(o) }
-    firecrest.wire.end(mut c.output, at)
-    firecrest.wire.push_columns(mut c.output, s.columns, [])
-}
-
-/// Answers one message. True when what follows an error must be skipped until `Sync`.
-fn answer(sock: firecrest.socket.Socket, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, kind: u8, mut f: firecrest.wire.Fields)
-    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, firecrest.wire.Fault, Gone } {
-    match kind {
-        'Q' => {
-            let p = Portal { text: f.text()?, params: [], columns: [], formats: [] }
-            run(sock, mut c, mut db, dbs, place, p, true)?
-        }
-        'P' => parse(mut c, mut db, mut f)?
-        'B' => bind(mut c, db, mut f)?
-        'D' => describe(mut c, mut f)?
-        'E' => {
-            let name = f.text()?
-            if f.int32()? != 0 { fail .Unsupported("reading a portal in parts") }
-            let p = c.portals.get(name) ?? fail firecrest.store.Error.Sql("no portal $name")
-            run(sock, mut c, mut db, dbs, place, p, false)?
-        }
-        'C' => {
-            let what = f.byte()?
-            let name = f.text()?
-            if what == 'P' { forget_portal(mut c, name) } else { forget_statement(mut c, name) }
-            db.memory.keep(.Bound, c.texts + c.bound) catch { _ => {} }
-            firecrest.wire.push_empty(mut c.output, '3')
-        }
-        _ => fail .Protocol("unknown message $kind")
-    }
-}
-
-/// Talks to one client until it leaves.
-fn talk(sock: firecrest.socket.Socket, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place)
-    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { Gone, firecrest.wire.Fault } {
-    let skipping = false
-    while true {
-        let head = take(sock, mut c, 5)?
-        let kind = head.byte()?
-        let size = head.int32()?.to_u64()
-        if size < 4 || size > MAX_MESSAGE { fail .Protocol("message of $size bytes") }
-        let fits = size < firecrest.tds.LARGE || (try db.memory.keep(.Message, size * firecrest.tds.READ)).ok() is .Some(_)
-        defer { db.memory.keep(.Message, 0) catch { _ => {} }; firecrest.store.count_less(db) }
-        if !fits { skip(sock, mut c, size - 4)? }
-        let body = if fits { take(sock, mut c, size - 4)? } else { firecrest.wire.Fields.of(c.input.view_range(0, 0)) }
-        if kind == 'X' { return }
-        if kind == 'S' {
-            skipping = false
-            push_ready(mut c)
-            reply(sock, mut c, db)?
-            continue
-        }
-        if kind == 'H' { reply(sock, mut c, db)?; continue }
-        if skipping { continue }
-        let failed: Option<(str, str)> = try {
-            if !fits { fail firecrest.store.Error.Numbered { number: 701, code: "53200", msg: "there is no memory for a message of $size bytes; --memory of the server sets it" } }
-            answer(sock, mut c, mut db, dbs, place, kind, mut body)?
-            .None
-        } catch {
-            firecrest.store.Error.Sql(msg) => .Some(("42000", move msg))
-            firecrest.store.Error.Duplicate { msg, .. } => .Some(("23505", move msg))
-            firecrest.store.Error.Numbered { code, msg, .. } => .Some((move code, move msg))
-            firecrest.store.Error.Missing { msg, .. } => .Some(("42000", move msg))
-            firecrest.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
-            firecrest.store.Error.Deadlock => .Some(("40P01", "two transactions wait for each other, and this one was undone"))
-            firecrest.store.Error.LockTimeout => .Some(("55P03", "another transaction kept the row or key locked for longer than lock_timeout"))
-            firecrest.store.Error.Cancelled => .Some(("57014", "the statement was cancelled"))
-            firecrest.store.Error.Unanswered { .. } => .Some(("XX000", "a subquery was not worked out"))
-            firecrest.store.Error.Poisoned => .Some(("58030", "a write failed; to recover, restart the server"))
-            firecrest.databases.Refused { code, msg } => .Some((move code, move msg))
-            std.sys.IoError { path, kind } => .Some(("58030", "$path: $kind"))
-            firecrest.wire.Fault.Unsupported(msg) => .Some(("0A000", "not supported: $msg"))
-            firecrest.wire.Fault.Protocol(msg) => fail firecrest.wire.Fault.Protocol(move msg)
-            Gone {} => fail Gone {}
-        }
-        if failed is .Some(e) {
-            firecrest.wire.push_error(mut c.output, "ERROR", e.0, e.1)
-            // The locks go at once, without waiting for the client to end the transaction.
-            firecrest.store.rollback(mut db)
-            if c.state == 'T' { c.state = 'E' }
-        }
-        if kind == 'Q' {
-            push_ready(mut c)
-            reply(sock, mut c, db)?
-        } else if failed is .Some(_) { skipping = true }
-        if c.output.len() >= BATCH { reply(sock, mut c, db)? }
-    }
-}
-
 pub enum Passed { Done, Here, Refused(str) }
 
 /// Passes a client to the node that leads, when this one does not. Nobody may lead for a moment.
-/// `tds` is for a client of SQL Server.
-pub fn pass(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, tds: bool) -> Passed needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+pub fn pass(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases) -> Passed needs { std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     let until = firecrest.databases.clock() + PATIENCE
     while !dbs.are_ready() {
-        let .Some(why) = sock.with_fd { fd => cluster.pass(fd, tds) } else { return .Done }
+        let .Some(why) = sock.with_fd { fd => cluster.pass(fd) } else { return .Done }
         if firecrest.databases.clock() > until { return .Refused(why) }
         std.tasks.sleep(std.time.millis(50)) catch { _ => return .Refused(why) }
     }
     .Here
-}
-
-fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>)
-    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    let c = Client { input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), statements: Map.new(), portals: Map.new(), state: 'I', number: 0, calls: firecrest.tds.new_session() }
-    let passed = pass(sock, cluster, dbs, false)
-    if passed is .Done { return }
-    let last: Option<(str, str)> = try {
-        if greet(sock, mut c, dbs)? is .Some(name) {
-            // Only now: many clients first ask for encryption and then connect again without it.
-            let n = clients.fetch_add(1, .AcqRel)
-            defer { let _ = clients.fetch_sub(1, .AcqRel) }
-            if n >= MAX_CLIENTS { .Some(("53300", "too many clients; the limit is $MAX_CLIENTS")) } else if passed is .Refused(why) { .Some(("57P03", why.clone())) } else {
-                let place = dbs.enter(name)?
-                defer dbs.leave(place)
-                let db = dbs.handle(place)?
-                defer firecrest.store.close(move db)
-                let secret = secret()?
-                c.number = dbs.stops.enter(db.locks.gate.number(), secret, -1)
-                defer dbs.stops.leave(c.number)
-                welcome(mut c.output, c.number, secret)
-                push_ready(mut c)
-                flush(sock, mut c)?
-                talk(sock, mut c, mut db, dbs, place)?
-                .None
-            }
-        } else { .None }
-    } catch {
-        Gone {} => .None
-        std.sys.IoError { path, kind } => .Some(("58030", "$path: $kind"))
-        firecrest.databases.Refused { code, msg } => .Some((move code, move msg))
-        firecrest.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
-        firecrest.store.Error.Sql(msg) => .Some(("58030", move msg))
-        firecrest.store.Error.Duplicate { msg, .. } | firecrest.store.Error.Numbered { msg, .. } => .Some(("58030", move msg))
-        firecrest.store.Error.Missing { msg, .. } => .Some(("58030", move msg))
-        firecrest.store.Error.Deadlock | firecrest.store.Error.LockTimeout | firecrest.store.Error.Cancelled | firecrest.store.Error.Poisoned | firecrest.store.Error.Unanswered { .. } => .Some(("58030", "a write failed"))
-        firecrest.wire.Fault.Protocol(msg) => .Some(("08P01", move msg))
-        firecrest.wire.Fault.Unsupported(msg) => .Some(("0A000", move msg))
-    }
-    if last is .Some(e) {
-        firecrest.wire.push_error(mut c.output, "FATAL", e.0, e.1)
-        try { flush(sock, mut c)? } catch { Gone {} => {} }
-    }
-}
-
-/// What a client needs to stop a statement from another connection.
-pub fn secret() -> u64 needs { std.sys.Random } fails { firecrest.store.Error } {
-    let b = std.sys.Random.bytes(4) catch { _ => fail .Sql("this machine gives no random numbers") }
-    std.bytes.load_u32_be(b.view_of(), 0).to_u64()
 }
 
 /// Says what is wrong, until the process ends.
@@ -515,18 +52,21 @@ fn look_after(dbs: firecrest.databases.Databases, door: firecrest.socket.Door) n
     }
 }
 
-/// The work between nodes and for the backups, each part in its own thread until the process ends.
-const PARTS: u64 = 5 + firecrest.vault.MOST
+/// What the server does by itself: it looks after itself, ends what should not go on, and works with the other
+/// nodes and for the backups. Each part is in its own thread until the process ends.
+const PARTS: u64 = 7 + firecrest.vault.MOST
 
-fn work(part: u64, folder: str, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } {
+fn work(part: u64, folder: str, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, door: firecrest.socket.Door)
+    needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } {
     match part {
         0 => cluster.watch(dbs)
         1 => cluster.serve(dbs)
         2 => cluster.follow(dbs)
         3 => cluster.consult(dbs)
         4 => cluster.repeat(dbs)
-        n => firecrest.backup.work(folder, n - 5, dbs, cluster)
+        5 => look_after(dbs, door)
+        6 => dbs.stops.watch(door)
+        n => firecrest.backup.work(folder, n - 7, dbs, cluster)
     }
 }
 
@@ -565,26 +105,15 @@ fn listen(port: u16) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } fails {
     }
 }
 
-/// The listener for clients of SQL Server, if there is one.
-fn listen_too(port: Option<u16>) -> Vec<std.os.Fd> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
-    let .Some(p) = port else { return [] }
-    let l = listen(p)?
-    let out: Vec<std.os.Fd> = []
-    out.push_linear(move l)
-    out
-}
-
-fn close_all(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } { for l in move listeners { std.sys.Net.close_quiet(move l) } }
-
 /// Serves the databases in `folder` on `127.0.0.1:port` until the process ends. Killing it is
 /// safe: opening a database replays its log. `memory` is for all of it, in bytes.
-/// Clients of SQL Server are served on the port `tds`, if it is given. `environment` is to start again
-/// with.
-pub fn serve(folder: str, port: u16, tds: Option<u16>, limits: firecrest.memory.Limits, door: firecrest.socket.Door, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, firecrest.store.Error } {
+/// `environment` is to start again with.
+pub fn serve(folder: str, port: u16, limits: firecrest.memory.Limits, door: firecrest.socket.Door, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, firecrest.store.Error } {
     let why = firecrest.restore.in_the_way(folder)?
     if !why.is_empty() { fail .Sql(why) }
-    // Each of these is there until the end, and one that does not fit would never begin.
-    if tds is .Some(_) && std.tasks.Tasks.carrier_limit() < PARTS + firecrest.cluster.THREADS + THREADS + firecrest.tds.THREADS { fail .Sql("this machine does not let a program have the threads that --tds needs") }
+    // Each of these is there until the end, and one that does not fit would never begin. `carrier_limit` is how
+    // many the runtime lets a program have: 254 in a machine with up to 16 processors.
+    if std.tasks.Tasks.carrier_limit() < PARTS + firecrest.cluster.THREADS + firecrest.tds.THREADS { fail .Sql("this machine does not let a program have as many threads as the server needs") }
     if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) { fail .Sql("$folder is a file, and firecrest serves a folder") }
     firecrest.folder.take(folder)?
     use_copy(folder)?
@@ -596,36 +125,27 @@ pub fn serve(folder: str, port: u16, tds: Option<u16>, limits: firecrest.memory.
     dbs.status.set_seed(std.sys.Random.bytes(32) catch { _ => fail .Sql("this machine gives no random numbers") })
     firecrest.backup.prepare(folder, dbs)
     if role == .Alone { dbs.ready()? } else { cluster.start(dbs)? }
-    let others = listen_too(tds)?
-    let listener = listen(port) catch { e => { close_all(move others); fail e } }
+    let listener = listen(port)?
     let clients = std.sync.Atomic.new(0u64)
-    let others_clients = std.sync.Atomic.new(0u64)
     // When it loses the lead it starts again, in the same place.
     let args: Vec<str> = [folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "--memory", "${limits.total / 1_048_576}", "--request-seconds", "${limits.time / 1000}"]
     if limits.asked.0 > 0 { args.push("--requests"); args.push("${limits.asked.0}") }
     if limits.asked.1 > 0 { args.push("--request-memory"); args.push("${limits.asked.1 / 1_048_576}") }
-    let tds_port = if others.is_empty() { 0 } else { std.sys.Net.local_port(others[0]) ?? 0 }
-    if tds_port > 0 { args.push("--tds"); args.push("$tds_port") }
     for a in door.args() { args.push(a.clone()) }
     cluster.starts_again_with(args, environment)
     // On a terminal only errors are shown, and how the memory is divided.
     if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
-    if tds_port > 0 && !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening for clients of SQL Server on 127.0.0.1:$tds_port") }
     std.sys.Stdio.eprintln(limits.show())
     // In groups, because one cannot have this many threads.
-    let groups: u64 = if tds_port > 0 { 4 } else { 2 }
-    std.tasks.for_n_unordered(groups, groups) { group =>
-        if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, folder, cluster, dbs) } } else if group > 1 {
-            std.tasks.for_n_unordered(firecrest.tds.THREADS / 2, firecrest.tds.THREADS / 2) { _ => receive_clients(others[0], cluster, dbs, others_clients, true, door) }
-        } else {
-            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs, door) } else if i == 1 { dbs.stops.watch(door) } else { receive_clients(listener, cluster, dbs, clients, false, door) } }
+    std.tasks.for_n_unordered(3, 3) { group =>
+        if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, folder, cluster, dbs, door) } } else {
+            std.tasks.for_n_unordered(firecrest.tds.THREADS / 2, firecrest.tds.THREADS / 2) { _ => receive_clients(listener, cluster, dbs, clients, door) }
         }
     }
     std.sys.Net.close_quiet(move listener)
-    close_all(move others)
 }
 
-fn receive_clients(listener: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>, tds: bool, door: firecrest.socket.Door) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+fn receive_clients(listener: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>, door: firecrest.socket.Door) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while true {
         let fd = std.sys.Net.accept(listener) catch {
             // Out of descriptors, for example: wait for a client to leave.
@@ -636,7 +156,7 @@ fn receive_clients(listener: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs:
             }
         }
         let sock = firecrest.socket.of(move fd)
-        if tds { firecrest.tds.attend(sock, cluster, dbs, clients, door) } else { attend(sock, cluster, dbs, clients) }
+        firecrest.tds.attend(sock, cluster, dbs, clients, door)
         sock.close()
     }
 }

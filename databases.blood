@@ -10,13 +10,16 @@ const LONG: u64 = 16 * firecrest.wal.SEGMENT
 /// How long a statement waits until this node can answer, in milliseconds.
 const PATIENCE: u64 = 5000
 /// Room for every client, for a copy and for the backups.
-const SLOTS: u64 = firecrest.server.THREADS + firecrest.tds.THREADS + 2 + firecrest.vault.MOST
+const SLOTS: u64 = firecrest.tds.THREADS + 2 + firecrest.vault.MOST
 /// Before the pages in an entry of the log that has some, and how many go in each.
 const LOADING: u64 = 17
 const SOME: u64 = 1_048_576 / firecrest.page.SIZE
 
-/// What the server cannot do now, with its Postgres code.
-pub struct Refused { pub code: str, pub msg: str }
+/// A node that does not lead, or that cannot know it now. The clients that try again by themselves do it after this one.
+pub const NOT_AVAILABLE: u32 = 40_613
+
+/// What the server cannot do now, with the number that SQL Server gives to it.
+pub struct Refused { pub number: u32, pub msg: str }
 
 /// What is in each slot. `users` counts the clients in it.
 @derive(Copy)
@@ -151,7 +154,7 @@ pub fn Databases.is_following(d: Databases) -> bool { d.follows.load(.Acquire) }
 pub fn Databases.wait_to_answer(d: Databases) needs { std.sys.Clock, std.tasks.Tasks } fails { Refused } {
     let began = clock()
     while !d.answers() {
-        if clock() >= began + PATIENCE { fail Refused { code: "57P03", msg: "this node does not know whether it still leads, because the others do not answer" } }
+        if clock() >= began + PATIENCE { fail Refused { number: NOT_AVAILABLE, msg: "this node does not know whether it still leads, because the others do not answer" } }
         std.tasks.sleep(std.time.millis(10)) catch { _ => return }
     }
 }
@@ -512,9 +515,9 @@ fn Databases.stop(d: Databases, mut r: Registry, slot: u64) needs { std.sys.Fs }
 /// Finds or opens the database for one more client, who must `leave` it.
 pub fn Databases.enter(d: Databases, name: str) -> Place needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, Refused } {
     let why = d.closed.with { mut c => c.clone() }
-    if !why.is_empty() { fail Refused { code: "57P03", msg: move why } }
+    if !why.is_empty() { fail Refused { number: NOT_AVAILABLE, msg: move why } }
     d.registry.with { mut r =>
-        if name != MAIN && !r.known.contains(name) { fail Refused { code: "3D000", msg: "database $name does not exist" } }
+        if name != MAIN && !r.known.contains(name) { fail Refused { number: 4060, msg: "database $name does not exist" } }
         d.take(mut r, name)?
     }
 }
@@ -608,7 +611,7 @@ pub fn is_name(name: str) -> bool {
 }
 
 fn only_from_main(p: Place) fails { Refused } {
-    if p.slot != 0 { fail Refused { code: "0A000", msg: "connect to the database main to create or drop databases" } }
+    if p.slot != 0 { fail Refused { number: 262, msg: "connect to the database main to create or drop databases" } }
 }
 
 /// Creates a database, empty or as a copy of the file `from`.
@@ -617,14 +620,14 @@ fn only_from_main(p: Place) fails { Refused } {
 /// the commit in `main`. If the server stops in between, `start` finishes it.
 pub fn Databases.create(d: Databases, p: Place, mut client: firecrest.store.Db, name: str, from: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, Refused } {
     only_from_main(p)?
-    if !is_name(name) { fail Refused { code: "42602", msg: "a database name has up to 63 letters, digits or _, and does not begin with a digit" } }
+    if !is_name(name) { fail Refused { number: 103, msg: "a database name has up to 63 letters, digits or _, and does not begin with a digit" } }
     // The file is only on this machine, so its pages go through the log.
     let goes = from is .Some(_) && (d.shared.load(.Acquire) || d.backed.load(.Acquire))
-    if goes && d.shared.load(.Acquire) && !d.all_load.load(.Acquire) { fail Refused { code: "0A000", msg: "a database can only begin as a copy of a file while every node is connected and up to date" } }
+    if goes && d.shared.load(.Acquire) && !d.all_load.load(.Acquire) { fail Refused { number: NOT_AVAILABLE, msg: "a database can only begin as a copy of a file while every node is connected and up to date" } }
     let ticket = d.admin.enter()
     defer d.admin.leave(ticket)
     let taken = name == MAIN || d.registry.with { mut r => r.known.contains(name) }
-    if taken { fail Refused { code: "42P04", msg: "database $name already exists" } }
+    if taken { fail Refused { number: 1801, msg: "database $name already exists" } }
     let path = d.path(name)
     // Of a database that was dropped while the leadership changed, when this node never heard of it.
     if std.sys.Fs.exists(path)? && d.shared.load(.Acquire) {
@@ -634,11 +637,11 @@ pub fn Databases.create(d: Databases, p: Place, mut client: firecrest.store.Db, 
         d.status.note("file set aside", "$path was not in sys_databases, and is now $aside")
     }
     if std.sys.Fs.exists(path)? {
-        fail Refused { code: "58P02", msg: "$path exists and is not in sys_databases; move it away first" }
+        fail Refused { number: 5170, msg: "$path exists and is not in sys_databases; move it away first" }
     }
     let fresh = "${path}.new"
     remove_files(fresh)?
-    if from is .Some(source) { if !firecrest.store.is_database(source)? { fail Refused { code: "58P01", msg: "$source is not a firecrest file" } } }
+    if from is .Some(source) { if !firecrest.store.is_database(source)? { fail Refused { number: 5171, msg: "$source is not a firecrest file" } } }
     // The file is whole on the disk before `main` can have it.
     let begins = d.log.add(firecrest.wal.CREATE, name, [if goes { 2 } else if from is .Some(_) { 1 } else { 0 }])
     if from is .Some(source) { firecrest.store.copy(source, fresh, begins, d.log, d.status, d.pages)? } else { firecrest.store.write_empty(fresh, begins)? }
@@ -679,7 +682,7 @@ fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 /// Removes a database no client is in, for good.
 pub fn Databases.drop(d: Databases, p: Place, mut client: firecrest.store.Db, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, Refused } {
     only_from_main(p)?
-    if name == MAIN { fail Refused { code: "0A000", msg: "main cannot be dropped" } }
+    if name == MAIN { fail Refused { number: 3708, msg: "main cannot be dropped" } }
     let ticket = d.admin.enter()
     defer d.admin.leave(ticket)
     // Whoever is saving it is not a client.
@@ -687,10 +690,10 @@ pub fn Databases.drop(d: Databases, p: Place, mut client: firecrest.store.Db, na
     defer d.saving.leave(saving)
     // From here on no one can enter it.
     d.registry.with { mut r =>
-        if !r.known.contains(name) { fail Refused { code: "3D000", msg: "database $name does not exist" } }
+        if !r.known.contains(name) { fail Refused { number: 3701, msg: "database $name does not exist" } }
         let at = r.names.find_index { n => n == name }
         if at is .Some(i) {
-            if r.uses[i].users > 0 { fail Refused { code: "55006", msg: "database $name has ${r.uses[i].users} clients connected" } }
+            if r.uses[i].users > 0 { fail Refused { number: 3702, msg: "database $name has ${r.uses[i].users} clients connected" } }
             d.stop(mut r, i)
         }
         r.known.retain { n => n != name }

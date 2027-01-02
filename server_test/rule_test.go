@@ -58,7 +58,7 @@ func TestIdentity(t *testing.T) {
 	tdsDo(t, tx, "INSERT INTO sale (who) VALUES ('undone')")
 	tx.Rollback()
 	s.kill()
-	s = start(t, s.folder, "--tds", "0")
+	s = start(t, s.folder)
 	db = s.tdsDB(t, "")
 	one, err := db.Conn(ctx)
 	if err != nil {
@@ -227,7 +227,7 @@ func TestAlterWhileClientsWrite(t *testing.T) {
 	tdsDo(t, db, "EXEC sys.sp_rename N'part', N'item', 'OBJECT'; EXEC sp_rename 'item.last', 'b11', 'COLUMN'")
 	want := ask(t, db, "SELECT COUNT(*), SUM(id), SUM(b11), MAX(name) FROM item")
 	s.kill()
-	s = start(t, s.folder, "--tds", "0")
+	s = start(t, s.folder)
 	db = s.tdsDB(t, "")
 	tdsIs(t, ask(t, db, "SELECT COUNT(*), SUM(id), SUM(b11), MAX(name) FROM item"), want)
 	sound(t, s, "x")
@@ -273,7 +273,7 @@ func TestDropWhileClientsWork(t *testing.T) {
 	want := ask(t, db, "SELECT COUNT(*), SUM(LEN(name)) FROM kept")
 	sound(t, s, "x")
 	s.kill()
-	s = start(t, s.folder, "--tds", "0")
+	s = start(t, s.folder)
 	tdsIs(t, ask(t, s.tdsDB(t, ""), "SELECT COUNT(*), SUM(LEN(name)) FROM kept"), want)
 	sound(t, s, "x")
 }
@@ -357,7 +357,7 @@ func TestTablesThatWereSeenStay(t *testing.T) {
 		s.kill()
 		readers.Wait()
 		maker.Wait()
-		s = start(t, s.folder, "--tds", "0")
+		s = start(t, s.folder)
 		db = s.tdsDB(t, "")
 		var n int
 		if err := db.QueryRow("SELECT COUNT(*) FROM sys.tables").Scan(&n); err != nil {

@@ -59,10 +59,10 @@ fn drop_table(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 needs
     if is_temp(name) { drop_temps(mut db, [name.clone()], lenient)?; return 0 }
     if !has_table(db, name)? && view_named(db, name, 0)? is .None {
         if lenient { return 0 }
-        fail .Numbered { number: 3701, code: "42P01", msg: "there is no table $name to drop" }
+        fail .Numbered { number: 3701, msg: "there is no table $name to drop" }
     }
     let t = open_writable(db, name)?
-    for r in referring_to(db, t)? { if r.table.name != name { fail .Numbered { number: 3726, code: "2BP01", msg: "the table $name cannot be dropped: ${r.rule} of ${r.table.name} refers to it" } } }
+    for r in referring_to(db, t)? { if r.table.name != name { fail .Numbered { number: 3726, msg: "the table $name cannot be dropped: ${r.rule} of ${r.table.name} refers to it" } } }
     if db.numbers.given == firecrest.store.given_as(t) { db.numbers.given = "" }
     db.tx.dropped = .Some((t.first, name.clone()))
     0
@@ -73,14 +73,14 @@ fn add_to_table(mut db: firecrest.store.Db, name: str, add: firecrest.sql.Design
     let old = t.columns.len()
     let all = firecrest.sql.Design { columns: t.columns.clone(), rules: t.rules.clone(), uniques: add.uniques.clone() }
     for c in add.columns {
-        if (t.columns.find_index { o => o.name == c.name }) is .Some(_) { fail .Numbered { number: 2705, code: "42701", msg: "$name already has the column ${c.name}" } }
+        if (t.columns.find_index { o => o.name == c.name }) is .Some(_) { fail .Numbered { number: 2705, msg: "$name already has the column ${c.name}" } }
         if c.key > 0 && !firecrest.sql.key_of(t.columns).is_empty() { fail two_keys(name) }
         all.columns.push(c.clone())
     }
     for r in add.rules { all.rules.push(if trust { r.trusted(.Later) } else { r.clone() }) }
     for d in add.presets {
         let i = column_index(t, d.0)?
-        if t.columns[i].preset is .Some(_) { fail .Numbered { number: 1781, code: "42P16", msg: "column ${d.0} of $name already has a default" } }
+        if t.columns[i].preset is .Some(_) { fail .Numbered { number: 1781, msg: "column ${d.0} of $name already has a default" } }
         all.columns[i].preset = .Some(d.1.clone())
     }
     if !add.key.is_empty() && !firecrest.sql.key_of(all.columns).is_empty() { fail two_keys(name) }
@@ -107,7 +107,7 @@ fn new_indexes(t: firecrest.indexes.Table, d: firecrest.sql.Design) -> Vec<firec
     out
 }
 
-fn two_keys(name: str) -> firecrest.store.Error { .Numbered { number: 1779, code: "42P16", msg: "$name already has a primary key" } }
+fn two_keys(name: str) -> firecrest.store.Error { .Numbered { number: 1779, msg: "$name already has a primary key" } }
 
 /// Whether the rows that are there get a value in this new column, and not `NULL`.
 fn gets_value(c: firecrest.sql.Column, add: firecrest.sql.Design) -> bool { c.counter is .Some(_) || !c.worked.is_empty() || (c.preset is .Some(_) && (c.required || add.filled.contains(c.name))) }
@@ -128,12 +128,12 @@ fn fill_rows(mut db: firecrest.store.Db, t: firecrest.indexes.Table, next: firec
     let (last, scope) = (db.numbers.last, db.numbers.scope)
     let scan = start_scan(db, t, everything(), all_columns(t))?
     while next_match(db, mut scan)? is .Some(f) {
-        if !empty.is_empty() { fail .Numbered { number: 4901, code: "23502", msg: "${t.name} has rows, which would have no value in ${next.columns[empty[0]].name}: it needs a DEFAULT, or to allow NULL" } }
+        if !empty.is_empty() { fail .Numbered { number: 4901, msg: "${t.name} has rows, which would have no value in ${next.columns[empty[0]].name}: it needs a DEFAULT, or to allow NULL" } }
         let rows: Vec<Vec<firecrest.row.Value>> = [scan.row.values()?]
         while rows[0].len() < next.columns.len() { rows[0].push(.Null) }
         if !filled.is_empty() { rules.complete(mut db, next, [i for i in 0..t.columns.len()], mut rows)? }
         rules.check(next, rows[0])?
-        for c in key { if rows[0][c] is .Null { fail .Numbered { number: 8111, code: "23502", msg: "the primary key ${next.columns[c].name} cannot be null" } } }
+        for c in key { if rows[0][c] is .Null { fail .Numbered { number: 8111, msg: "the primary key ${next.columns[c].name} cannot be null" } } }
         for k in 0..asked.len() { asked[k].add(next, rows[0]) }
         if !filled.is_empty() { db.tx.set(t.first, f.page_no, f.slot, .Some(encode(rows[0], if scan.long { [k.clone() for k in apart_at(db, t.first, f.page_no, f.slot)? if !(rows[0][k.column] is .Null)] } else { [] })?), db.memory)? }
     }
@@ -177,8 +177,8 @@ fn turn(mut db: firecrest.store.Db, t: firecrest.indexes.Table, rules: Vec<str>,
     for name in rules {
         let at = t.rules.find_index { r => r.name() == name }
         let is_key = if at is .Some(i) { t.rules[i] is .Key(_) } else { (t.indexes.find_index { x => x.name == name && x.unique }) is .Some(_) }
-        if is_key { fail .Numbered { number: 11415, code: "42809", msg: "$name of ${t.name} cannot be turned on or off: only CHECK and FOREIGN KEY can" } }
-        if at is .None { fail .Numbered { number: 4917, code: "42704", msg: "$name is not a constraint of ${t.name}" } }
+        if is_key { fail .Numbered { number: 11415, msg: "$name of ${t.name} cannot be turned on or off: only CHECK and FOREIGN KEY can" } }
+        if at is .None { fail .Numbered { number: 4917, msg: "$name is not a constraint of ${t.name}" } }
     }
     let next = t.clone()
     let looked = t.clone()
@@ -192,7 +192,7 @@ fn turn(mut db: firecrest.store.Db, t: firecrest.indexes.Table, rules: Vec<str>,
     if next.rules != t.rules { become(mut db, t, next, [])? }
 }
 
-fn no_rule(t: firecrest.indexes.Table, rule: str) -> firecrest.store.Error { .Numbered { number: 3728, code: "42704", msg: "$rule is not a constraint of ${t.name}" } }
+fn no_rule(t: firecrest.indexes.Table, rule: str) -> firecrest.store.Error { .Numbered { number: 3728, msg: "$rule is not a constraint of ${t.name}" } }
 
 fn drop_parts(mut db: firecrest.store.Db, t: firecrest.indexes.Table, columns: Vec<str>, rules: Vec<str>, lenient: bool) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let next = t.clone()
@@ -218,20 +218,20 @@ fn drop_parts(mut db: firecrest.store.Db, t: firecrest.indexes.Table, columns: V
         if user_of(next, i, true)? is .Some(user) { fail in_use(t, column, user) }
         next.columns[i] = firecrest.sql.Column { name: "dropped ${i + 1}", kind: next.columns[i].kind, named: next.columns[i].named, gone: true }
     }
-    if (next.columns.find_index { c => !c.gone }) is .None { fail .Numbered { number: 4923, code: "42P16", msg: "a table has one column at least" } }
+    if (next.columns.find_index { c => !c.gone }) is .None { fail .Numbered { number: 4923, msg: "a table has one column at least" } }
     become(mut db, t, next, move gone)?
 }
 
 /// Fails when a foreign key needs this index of the table.
 fn fail_if_referred(db: firecrest.store.Db, t: firecrest.indexes.Table, index: str, shown: str) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    for r in referring_to(db, t)? { if r.index.name == index { fail .Numbered { number: 3725, code: "2BP01", msg: "$shown of ${t.name} is needed by ${r.rule} of ${r.table.name}" } } }
+    for r in referring_to(db, t)? { if r.index.name == index { fail .Numbered { number: 3725, msg: "$shown of ${t.name} is needed by ${r.rule} of ${r.table.name}" } } }
 }
 
 fn preset_name(c: firecrest.sql.Column) -> str { if c.preset is .Some(p) { p.name.clone() } else { "" } }
 
-fn no_such_column(t: firecrest.indexes.Table, column: str) -> firecrest.store.Error { .Numbered { number: 4924, code: "42703", msg: "no column $column in ${t.name}" } }
+fn no_such_column(t: firecrest.indexes.Table, column: str) -> firecrest.store.Error { .Numbered { number: 4924, msg: "no column $column in ${t.name}" } }
 
-fn in_use(t: firecrest.indexes.Table, column: str, user: str) -> firecrest.store.Error { .Numbered { number: 5074, code: "2BP01", msg: "$user depends on column $column of ${t.name}" } }
+fn in_use(t: firecrest.indexes.Table, column: str, user: str) -> firecrest.store.Error { .Numbered { number: 5074, msg: "$user depends on column $column of ${t.name}" } }
 
 /// What needs the column `at` of the table to be as it is, and with `all` also what only needs it to be there.
 fn user_of(t: firecrest.indexes.Table, at: u64, all: bool) -> Option<str> fails { firecrest.store.Error } {
@@ -253,7 +253,7 @@ fn mentions(e: firecrest.sql.Expr, column: str) -> bool {
 fn change_column(mut db: firecrest.store.Db, t: firecrest.indexes.Table, to: firecrest.sql.Column) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let i = t.columns.find_index { c => c.name == to.name } ?? fail no_such_column(t, to.name)
     let old = t.columns[i].clone()
-    if !old.worked.is_empty() { fail .Numbered { number: 4928, code: "0A000", msg: "column ${old.name} is worked out from others and cannot change" } }
+    if !old.worked.is_empty() { fail .Numbered { number: 4928, msg: "column ${old.name} is worked out from others and cannot change" } }
     if old.kind != to.kind { if user_of(t, i, false)? is .Some(user) { fail in_use(t, old.name, user) } }
     let next = t.clone()
     next.columns[i].kind = to.kind
@@ -311,7 +311,7 @@ fn rename(mut db: firecrest.store.Db, name: str, of: Option<(bool, str)>, to: st
         } else {
             let at = t.columns.find_index { c => c.name == part.1 && !c.gone } ?? fail unknown(part.1)
             if (t.columns.find_index { c => c.name == to }) is .Some(_) { fail taken(to) }
-            if text_with(t, part.1)? is .Some(user) { fail .Numbered { number: 15336, code: "2BP01", msg: "column ${part.1} cannot get another name: $user has it in its text" } }
+            if text_with(t, part.1)? is .Some(user) { fail .Numbered { number: 15336, msg: "column ${part.1} cannot get another name: $user has it in its text" } }
             next.columns[at].name = to.clone()
             column = part.1.clone()
             for x in t.indexes { if !x.name.is_empty() && x.reads(at) { changed.push((x.name.clone(), x.said(next))) } }
@@ -347,9 +347,9 @@ fn refers_anew(r: firecrest.sql.Rule, name: str, now: str, column: str, to: str)
     .Reference { name: rule.clone(), columns: columns.clone(), table: now.clone(), to: [if c == column { to.clone() } else { c.clone() } for c in theirs], on_delete, on_update, trust }
 }
 
-fn unknown(name: str) -> firecrest.store.Error { .Numbered { number: 15248, code: "42704", msg: "there is no $name to give another name" } }
+fn unknown(name: str) -> firecrest.store.Error { .Numbered { number: 15248, msg: "there is no $name to give another name" } }
 
-fn taken(to: str) -> firecrest.store.Error { .Numbered { number: 15335, code: "42710", msg: "the name $to is already in use" } }
+fn taken(to: str) -> firecrest.store.Error { .Numbered { number: 15335, msg: "the name $to is already in use" } }
 
 /// What has the name of a column in an expression of the catalog.
 fn text_with(t: firecrest.indexes.Table, column: str) -> Option<str> fails { firecrest.store.Error } {

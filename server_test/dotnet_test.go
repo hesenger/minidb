@@ -49,7 +49,7 @@ func TestDotnet(t *testing.T) {
 		tdsDo(t, db, "CREATE TABLE big (id INT PRIMARY KEY, n INT)")
 		tdsDo(t, db, "CREATE TABLE Person (Id BIGINT PRIMARY KEY, Name NVARCHAR(100), Born DATETIME, Balance DECIMAL(18,2), Active BIT, Code UNIQUEIDENTIFIER, Visits INT, BossId BIGINT)")
 		db.Close()
-		args := []string{strings.Replace(s.tds, "127.0.0.1:", "localhost,", 1)}
+		args := []string{strings.Replace(s.addr, "127.0.0.1:", "localhost,", 1)}
 		if encryption == strict {
 			args = append(args, encryption)
 		}
@@ -60,13 +60,13 @@ func TestDotnet(t *testing.T) {
 		}
 	}
 
-	s := start(t, t.TempDir(), append([]string{"--tds", "0"}, p.args("--tls-only")...)...)
+	s := start(t, t.TempDir(), p.args("--tls-only")...)
 	exec1(t, s, "main", "CREATE DATABASE x")
 	for encryption, want := range map[string]string{
 		strict: "open", "Encrypt=Strict;ServerCertificate=" + other.cert: "certificate", "Encrypt=Strict": "certificate",
 		"Encrypt=Strict;TrustServerCertificate=true": "certificate", "Encrypt=false": "handshake", "Encrypt=true": "does not support encryption", "Encrypt=true;TrustServerCertificate=true": "does not support encryption",
 	} {
-		b, err := run(strings.Replace(s.tds, "127.0.0.1:", "localhost,", 1), encryption, "open")
+		b, err := run(strings.Replace(s.addr, "127.0.0.1:", "localhost,", 1), encryption, "open")
 		t.Logf("%s: %s", encryption, b)
 		if err != nil || !strings.Contains(b, want) {
 			t.Errorf("%s: %v %s", encryption, err, b)

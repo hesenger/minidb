@@ -36,7 +36,7 @@ func freeAddress() string {
 
 func (n *node) start(args ...string) {
 	_, port, _ := net.SplitHostPort(n.address)
-	n.cmd = exec.Command(n.program, append([]string{n.folder, "0", "--tds", port}, args...)...)
+	n.cmd = exec.Command(n.program, append([]string{n.folder, port}, args...)...)
 	errs, err := n.cmd.StderrPipe()
 	check(err)
 	check(n.cmd.Start())

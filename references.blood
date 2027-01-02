@@ -2,7 +2,6 @@
 /// ends, and who removes a key has it alone. So each one sees what the other did, and never its middle.
 namespace firecrest
 
-const NO_ROW: str = "23503"
 
 /// A rule of a table seen from its rows: the unique index of the other table that has to have them.
 struct Asked {
@@ -86,7 +85,7 @@ fn check_asked(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<
 }
 
 fn missing_row(t: firecrest.indexes.Table, a: Asked, key: Vec<u8>) -> firecrest.store.Error {
-    firecrest.store.conflict("${a.rule}: ${(try a.keys.get(key)).ok() ?? ""} of ${t.name} is not in ${a.table.name}", NO_ROW)
+    firecrest.store.conflict("${a.rule}: ${(try a.keys.get(key)).ok() ?? ""} of ${t.name} is not in ${a.table.name}")
 }
 
 /// A key that left, with the values that took its place in the row, or without any when the row was deleted.
@@ -206,7 +205,7 @@ fn leads_with(x: firecrest.indexes.Index, columns: Vec<u64>) -> bool {
 }
 
 fn still_used(t: firecrest.indexes.Table, r: Referring, key: Vec<firecrest.row.Value>) -> firecrest.store.Error {
-    firecrest.store.conflict("${r.rule}: ${r.table.name} has rows of ${std.text.join([t.columns[c.0].name.clone() for c in r.index.columns], ", ")} ${std.text.join([firecrest.row.show(v) for v in key], ", ")} of ${t.name}", NO_ROW)
+    firecrest.store.conflict("${r.rule}: ${r.table.name} has rows of ${std.text.join([t.columns[c.0].name.clone() for c in r.index.columns], ", ")} ${std.text.join([firecrest.row.show(v) for v in key], ", ")} of ${t.name}")
 }
 
 /// Fails unless the rule of a new table can hold, and answers it with all that it did not say. `uniques` are
@@ -214,22 +213,22 @@ fn still_used(t: firecrest.indexes.Table, r: Referring, key: Vec<firecrest.row.V
 fn referenced(db: firecrest.store.Db, t: firecrest.indexes.Table, rule: firecrest.sql.Rule, named: str) -> firecrest.sql.Rule needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let .Reference { columns, table, to, on_delete, on_update, trust, .. } = rule else { return rule.clone() }
     if is_temp(t.name) || is_temp(table) { fail .Sql("a temporary table has no FOREIGN KEY") }
-    let other = if table == t.name { t.clone() } else if firecrest.store.table_named(db, table) is .Some(o) { o.clone() } else { fail .Numbered { number: 1767, code: "42P01", msg: "$named refers to $table, which is not there" } }
+    let other = if table == t.name { t.clone() } else if firecrest.store.table_named(db, table) is .Some(o) { o.clone() } else { fail .Numbered { number: 1767, msg: "$named refers to $table, which is not there" } }
     let wanted = to.clone()
     if wanted.is_empty() { for x in other.indexes { if x.name.is_empty() { wanted = [other.columns[c.0].name.clone() for c in x.columns] } } }
-    if wanted.is_empty() || wanted.len() != columns.len() { fail .Numbered { number: 1776, code: "42830", msg: "$named needs as many columns as the ones of $table that it refers to" } }
+    if wanted.is_empty() || wanted.len() != columns.len() { fail .Numbered { number: 1776, msg: "$named needs as many columns as the ones of $table that it refers to" } }
     let mine: Vec<u64> = []
     for i in 0..columns.len() {
         let c = column_index(t, columns[i])?
         let o = column_index(other, wanted[i])?
-        if !same_keys(t.columns[c].kind, other.columns[o].kind) { fail .Numbered { number: 1778, code: "42804", msg: "$named: ${columns[i]} is not of the type of ${wanted[i]} of $table" } }
+        if !same_keys(t.columns[c].kind, other.columns[o].kind) { fail .Numbered { number: 1778, msg: "$named: ${columns[i]} is not of the type of ${wanted[i]} of $table" } }
         if on_delete == .SetNull || on_update == .SetNull {
-            if t.columns[c].required || t.columns[c].key > 0 { fail .Numbered { number: 1761, code: "42830", msg: "$named cannot SET NULL: ${columns[i]} does not allow it" } }
+            if t.columns[c].required || t.columns[c].key > 0 { fail .Numbered { number: 1761, msg: "$named cannot SET NULL: ${columns[i]} does not allow it" } }
         }
         if !t.columns[c].worked.is_empty() && (on_delete == .SetNull || on_update != .Nothing) { fail .Sql("$named cannot change ${columns[i]}, which is worked out from others") }
         mine.push(c)
     }
-    if reached(other, mine, wanted)? is .None { fail .Numbered { number: 1776, code: "42830", msg: "$named needs a primary key or a unique index of (${std.text.join(wanted, ", ")}) in $table" } }
+    if reached(other, mine, wanted)? is .None { fail .Numbered { number: 1776, msg: "$named needs a primary key or a unique index of (${std.text.join(wanted, ", ")}) in $table" } }
     .Reference { name: named.clone(), columns: columns.clone(), table: table.clone(), to: move wanted, on_delete, on_update, trust }
 }
 

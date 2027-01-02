@@ -129,7 +129,7 @@ func TestSchemas(t *testing.T) {
 	tdsDo(t, db, "CREATE SCHEMA [log.shop]")
 	tdsRefused(t, db, 2714, "CREATE SCHEMA A")
 	c := s.on(t, "x")
-	for _, q := range []string{"CREATE SCHEMA IF NOT EXISTS a", "CREATE SCHEMA b AUTHORIZATION me", "DROP SCHEMA b", "DROP SCHEMA IF EXISTS b", "CREATE TABLE public.item (id INT PRIMARY KEY, name VARCHAR(20), price DECIMAL(9,2))"} {
+	for _, q := range []string{"CREATE SCHEMA IF NOT EXISTS a", "CREATE SCHEMA b AUTHORIZATION me", "DROP SCHEMA b", "DROP SCHEMA IF EXISTS b", "CREATE TABLE dbo.item (id INT PRIMARY KEY, name VARCHAR(20), price DECIMAL(9,2))"} {
 		if _, err := c.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
@@ -209,7 +209,7 @@ func TestNamesInTheCatalog(t *testing.T) {
 // A column whose default is the next number of a sequence.
 func TestDefaultOfSequence(t *testing.T) {
 	dir := t.TempDir()
-	s := start(t, dir, "--tds", "0")
+	s := start(t, dir)
 	c := s.on(t, "main")
 	if _, err := c.ExecContext(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)
@@ -228,7 +228,7 @@ func TestDefaultOfSequence(t *testing.T) {
 	tdsRefused(t, db, 50000, "ALTER TABLE doc ADD third BIGINT NOT NULL DEFAULT (NEXT VALUE FOR code_seq)")
 	// Two columns of one row take the same number, also after a restart.
 	s.kill()
-	s = start(t, dir, "--tds", "0")
+	s = start(t, dir)
 	db = s.tdsDB(t, "")
 	tdsIs(t, ask(t, db, "INSERT INTO doc (name) VALUES ('same'); SELECT code, other FROM doc WHERE name = 'same'"), "15|15")
 	tdsIs(t, ask(t, db, "INSERT INTO doc (name) OUTPUT inserted.code VALUES ('next')"), "16")

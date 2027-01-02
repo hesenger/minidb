@@ -51,7 +51,7 @@ func (l *Lab) Random(ctx context.Context, seed uint64, during time.Duration) err
 		return err
 	}
 	begin := []string{"start A", "load 8", "join B", "expect B in-sync within 20s", "arbiter works", "expect arbiter ready within 20s"}
-	if r.IntN(3) == 0 {
+	if r.IntN(3) == 0 && l.olderCommit != "" {
 		begin = append([]string{"version older"}, begin...)
 	} else if r.IntN(2) == 0 {
 		// The log does not go back to the beginning, so who joins gets a copy.

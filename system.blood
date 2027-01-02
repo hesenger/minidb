@@ -91,7 +91,7 @@ pub fn described(kind: firecrest.sql.Type, named: firecrest.sql.Alias) -> (str, 
     if kind is .Decimal { precision, scale } && !(named is .Money) { return ("decimal", if precision < 10 { 5 } else { 9 }, precision.to_i64(), scale.to_i64()) }
     let name = match named {
         .Int => "int", .SmallInt => "smallint", .TinyInt => "tinyint", .Bit => "bit", .Money => "money", .Uuid => "uniqueidentifier"
-        .DateTime2 | .Timestamp => "datetime2", .SmallDateTime => "smalldatetime"
+        .DateTime2 => "datetime2", .SmallDateTime => "smalldatetime"
         _ => match kind { .Int => "bigint", .Date => "date", .DateTime => "datetime", _ => return ("nvarchar", -1, 0, 0) }
     }
     for t in TYPES { if t.0 == name { return (name, t.2, t.3, t.4) } }

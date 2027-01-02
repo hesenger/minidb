@@ -37,7 +37,7 @@ fn Parser.making(mut p: Parser) -> Option<ModuleAct> {
     if p.take("alter") { return .Some(.Change) }
     if !p.take("create") { return .None }
     if !p.take("or") { return .Some(.New) }
-    if p.take("alter") || p.take("replace") { .Some(.Put) } else { .None }
+    if p.take("alter") { .Some(.Put) } else { .None }
 }
 
 /// Takes the words that begin a procedure, or nothing when it is another statement.
@@ -73,16 +73,6 @@ fn Parser.is_module(mut p: Parser) -> bool {
     is_one
 }
 
-/// The same for a text that no one read yet.
-fn makes_module(text: str) -> bool {
-    let start = text.trim_start()
-    if start.len() < 6 || !start.is_char_boundary(6) { return false }
-    let first = std.text.ascii_lower_str(start[0..std.num.min(start.len(), 6)].clone())
-    if !first.starts_with("create") && !first.starts_with("alter") { return false }
-    let p = Parser.new(text, [], false, 0, .Some(batch_of([]))) catch { _ => return false }
-    p.is_module()
-}
-
 /// What a parameter is when a call leaves it out. A word is a text, as in a call.
 fn Parser.default_value(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.Error } {
     match p.peek() {
@@ -94,7 +84,7 @@ fn Parser.default_value(mut p: Parser) -> firecrest.row.Value fails { firecrest.
 
 /// Reads all of `CREATE PROCEDURE`.
 pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.store.Error } {
-    let p = Parser.new(text, [], false, now, .Some(batch_of([])), seed)?
+    let p = Parser.new(text, [], now, .Some(batch_of([])), seed)?
     while p.take(";") {}
     let act = p.module_act() ?? fail p.fail_at("CREATE PROCEDURE")
     let function = p.tokens[p.at - 1] is .Word(s) && std.text.eq_ignore_ascii_case(s, "function")
@@ -106,7 +96,7 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
     while p.peek() is .Param(n) {
         p.at += 1
         let _ = p.take("as")
-        if p.declared(n) { fail .Numbered { number: 134, code: "42723", msg: "the parameter @${p.variable_name(n)} is there twice" } }
+        if p.declared(n) { fail .Numbered { number: 134, msg: "the parameter @${p.variable_name(n)} is there twice" } }
         if !function && p.table_type()? is .Some(of) {
             p.expect("readonly")?
             p.declare_table(n)
@@ -132,7 +122,7 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
         p.expect("returns")?
         gives = .Listed
         if p.peek() is .Param(_) { fail bad("a function that fills a table is not supported; write RETURNS TABLE AS RETURN (SELECT ..)") }
-        if !p.take("table") { let (kind, named) = p.named_type(false, false)?; gives = .Scalar { kind, named } }
+        if !p.take("table") { let (kind, named) = p.named_type(false)?; gives = .Scalar { kind, named } }
     }
     if p.take("with") {
         // There are no users to run it as, and it is read again when it changes.
@@ -172,7 +162,7 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
                 _ => {}
             }
         }
-        if !(code[code.len() - 1].act is .Return) { fail .Numbered { number: 455, code: "2F005", msg: "the last statement of a function is RETURN" } }
+        if !(code[code.len() - 1].act is .Return) { fail .Numbered { number: 455, msg: "the last statement of a function is RETURN" } }
         if !p.tables.is_empty() { fail bad("a function cannot have variables that are tables") }
     }
     let m = Module { name: move name, gives, act, params: move params, program: Program { p: move p, code: move code, changes: 0 }, text: text.clone(), now }

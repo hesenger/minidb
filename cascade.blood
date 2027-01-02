@@ -133,7 +133,7 @@ fn check_path(all: Vec<firecrest.indexes.Table>, start: str, deleted: bool) fail
             if !from.deleted && !from.columns.is_empty() && (to.find_index { c => from.columns.contains(c) }) is .None { continue }
             if (met.find_index { m => m.table == o.name }) is .Some(_) {
                 let does = if deleted { "a DELETE" } else { "an UPDATE" }
-                fail .Numbered { number: 1785, code: "42P16", msg: "$does of $start could come to ${o.name} in a cycle or by more than one path, the last one $name; one of these foreign keys has to be NO ACTION" }
+                fail .Numbered { number: 1785, msg: "$does of $start could come to ${o.name} in a cycle or by more than one path, the last one $name; one of these foreign keys has to be NO ACTION" }
             }
             met.push(Reached { table: o.name.clone(), deleted: from.deleted && what == .Cascade, columns: columns.clone() })
         } }

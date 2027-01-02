@@ -59,11 +59,8 @@ const HAVE: u64 = 23
 /// Who calls first says what it knows: 1 if it led until then and stopped, or 0,
 /// and the plan. A node that does not lead answers with the same.
 const STATE: u64 = 24
-/// Since version 7, the one that leads says where the backups go: its `backup.txt`, with the key.
+/// The one that leads says where the backups go: its `backup.txt`, with the key.
 const BACKUPS: u64 = 36
-const BACKS_UP: u64 = 7
-/// And the one that reads rows with values in pages apart.
-const SETS_APART: u64 = 8
 
 /// What `cluster.txt` says.
 struct Plan {
@@ -765,7 +762,7 @@ fn Cluster.attend(c: Cluster, dbs: firecrest.databases.Databases, move sock: std
     if l.peer.node != 0 {
         if p.address_of(l.peer.node).is_empty() { l.refuse("node ${l.peer.node} is not in the cluster any more"); c.note_refused(dbs, "node ${l.peer.node} is not in the cluster any more"); return }
         let first = l.receive(ANSWER) catch { _ => return }
-        if first.kind == firecrest.link.PASS { c.take_client(dbs, mut l, first.body.len() > 0); return }
+        if first.kind == firecrest.link.PASS { c.take_client(dbs, mut l); return }
         if first.kind == STATE && c.is_another(p, l.peer.node, first) {
             l.refuse("node ${l.peer.node} was removed, and another has its number now")
             c.note_refused(dbs, "one that was node ${l.peer.node} before it was removed")
@@ -784,11 +781,6 @@ fn Cluster.attend(c: Cluster, dbs: firecrest.databases.Databases, move sock: std
         return
     }
     let node = l.peer.node
-    if l.version < SETS_APART {
-        l.refuse("the files of this version are others; update this node first")
-        c.note_refused(dbs, "node $node is of firecrest ${l.peer.program}, which does not read the files of this version; update it")
-        return
-    }
     try {
         if node == 0 { node = c.admit(dbs, mut l)? }
         let .Some(q) = c.plan() else { return }
@@ -804,16 +796,15 @@ fn Cluster.attend(c: Cluster, dbs: firecrest.databases.Databases, move sock: std
 }
 
 /// In the one that leads: gives a client that another node passes to the server of this one.
-fn Cluster.take_client(c: Cluster, dbs: firecrest.databases.Databases, mut l: firecrest.link.Link, tds: bool) needs { std.sys.Net, std.sys.Poll } {
+fn Cluster.take_client(c: Cluster, dbs: firecrest.databases.Databases, mut l: firecrest.link.Link) needs { std.sys.Net, std.sys.Poll } {
     // It must not be passed on again.
     if c.role() != .Leads || c.is_deposed() || !dbs.are_ready() { l.refuse("it does not take clients now"); return }
     let port = c.state.with { mut s =>
-        let at = if tds { (s.args.find_index { a => a == "--tds" } ?? s.args.len()) + 1 } else { 1 }
-        if s.passed >= PASSED || s.args.len() <= at { return 0 }
+        if s.passed >= PASSED || s.args.len() < 2 { return 0 }
         s.passed += 1
-        std.num.parse_u64(s.args[at]) catch { _ => 0 }
+        std.num.parse_u64(s.args[1]) catch { _ => 0 }
     }
-    if port == 0 { l.refuse(if tds { "it has too many clients, or was started without --tds" } else { "it has too many clients" }); return }
+    if port == 0 { l.refuse("it has too many clients of other nodes; the limit is $PASSED"); return }
     defer c.state.with { mut s => s.passed -= 1 }
     let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => { l.refuse("its server does not answer"); return } }
     defer std.sys.Net.close_quiet(move sock)
@@ -823,7 +814,7 @@ fn Cluster.take_client(c: Cluster, dbs: firecrest.databases.Databases, mut l: fi
 
 /// In a node that follows: passes a client to the one that leads, until one of them leaves. Without
 /// a leader that takes it, the client was not touched, and the answer says why.
-pub fn Cluster.pass(c: Cluster, client: std.os.Fd, tds: bool) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn Cluster.pass(c: Cluster, client: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let .Some(p) = c.plan() else { return .Some("this node is in no cluster") }
     if p.node == 0 { return .Some("this node is joining the cluster") }
     if p.leads() { return .Some("this node leads and does not take clients yet") }
@@ -833,11 +824,7 @@ pub fn Cluster.pass(c: Cluster, client: std.os.Fd, tds: bool) -> Option<str> nee
         let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail firecrest.link.Error.Gone("${e.kind}") }
         let l = firecrest.link.call(move sock, key_of(p).view_of(), hello(p), 2)?
         defer l.close()
-        if tds && l.version < firecrest.link.PASSES_TDS { return .Some("$who its program is too old to take clients of SQL Server from here") }
-        // With something in it, for a client of SQL Server.
-        let what = std.bytes.Bytes.new()
-        if tds { what.push_byte(1) }
-        l.send(firecrest.link.PASS, what.view_of(), ANSWER)?
+        l.send(firecrest.link.PASS, [], ANSWER)?
         if l.receive(ANSWER)?.kind != firecrest.link.PASS { return .Some("$who did not take the client") }
         l.pass(client)
         .None
@@ -983,7 +970,7 @@ fn Cluster.feed(c: Cluster, dbs: firecrest.databases.Databases, mut l: firecrest
         }
         if c.version() != told { told = c.send_plan(mut l, node)? }
         let wanted = c.state.with { mut s => s.backups.clone() }
-        if l.version >= BACKS_UP && wanted != backups && !wanted.is_empty() {
+        if wanted != backups && !wanted.is_empty() {
             l.send(BACKUPS, std.bytes.of_str(wanted).view_of(), ANSWER)?
             backups = move wanted
         }

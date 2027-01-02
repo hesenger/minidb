@@ -36,7 +36,7 @@ fn Parser.sequence(mut p: Parser, act: SequenceAct) -> Stmt fails { firecrest.st
     let s = SequenceOf { name: p.table()?, act, lenient, start: .None, restart: false, step: .None, least: .None, most: .None, named: .Plain }
     if act == .Drop { return .Sequence(move s) }
     if act == .New && p.take("as") {
-        let (kind, named) = p.named_type(false, false)?
+        let (kind, named) = p.named_type(false)?
         match kind { .Int => s.named = named, .Decimal { scale: 0, .. } => {}, _ => fail bad("a sequence is of whole numbers") }
     }
     while true {

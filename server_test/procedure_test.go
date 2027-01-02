@@ -154,7 +154,7 @@ func TestProceduresAndTransactions(t *testing.T) {
 	do("CREATE PROCEDURE answers AS SELECT 1")
 	tdsIs(t, ask(t, db, "EXEC answers; SELECT COUNT(*) FROM sale"), "1\n--\n2")
 	do("BEGIN TRANSACTION")
-	refused("50000", "CREATE PROCEDURE z AS SELECT 1")
+	refused("226", "CREATE PROCEDURE z AS SELECT 1")
 	do("ROLLBACK")
 	do("DROP PROCEDURE ends")
 	do("DROP PROCEDURE IF EXISTS ends")
@@ -245,7 +245,7 @@ func TestProcedureNames(t *testing.T) {
 		}
 	}
 	// What goes by, because this driver does not look at capitals either.
-	c, err := net.Dial("tcp", s.tds)
+	c, err := net.Dial("tcp", s.addr)
 	if err != nil {
 		t.Fatal(err)
 	}

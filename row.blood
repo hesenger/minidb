@@ -244,9 +244,6 @@ pub fn parse_number(s: str) -> Option<Value> {
     .Some(.Decimal { units: if negative { -units } else { units }, scale })
 }
 
-/// The bytes of what `show` writes of a `BINARY`, which is how Postgres writes one.
-pub fn parse_binary(s: str) -> Option<Vec<u8>> { if s.starts_with("\\x") { (try std.text.from_hex(s[2..s.len()])).ok() } else { .None } }
-
 pub fn show(v: Value) -> str {
     match v {
         .Null => "NULL"
@@ -261,7 +258,7 @@ pub fn show(v: Value) -> str {
             let sign = if units < 0 { "-" } else { "" }
             if scale == 0 { "$sign$digits" } else { "$sign${digits[0..cut]}.${digits[cut..digits.len()]}" }
         }
-        .Binary(b) => "\\x${std.text.to_hex(b)}"
+        .Binary(b) => "0x${std.text.to_hex(b)}"
     }
 }
 
@@ -273,7 +270,6 @@ pub fn for_compare(v: Value, kind: firecrest.sql.Type) -> Option<Value> {
         .Text => if v is .Text(_) { .Some(v.clone()) } else { .None }
         .Binary => match v {
             .Binary(_) => .Some(v.clone())
-            .Text(s) => if parse_binary(s) is .Some(b) { .Some(.Binary(b.clone())) } else { .None }
             _ => .None
         }
         .Date => match v {

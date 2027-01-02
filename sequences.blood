@@ -120,7 +120,7 @@ fn take_numbers(mut db: firecrest.store.Db, name: str, count: u64) -> i64 needs 
     let from = s.given ?? s.start
     // How many steps there are until the end.
     let left = if s.step > 0 { s.most.saturating_sub(from) / s.step } else { s.least.saturating_sub(from) / s.step }
-    if more > left { fail .Numbered { number: 11_728, code: "2200H", msg: "the sequence $name reached its last number" } }
+    if more > left { fail .Numbered { number: 11_728, msg: "the sequence $name reached its last number" } }
     let last = from + more * s.step
     let _ = exec(mut db, firecrest.sql.parse("UPDATE $SEQUENCES SET given = ? WHERE name = ?", [.Int(last), .Text(name.clone())])?, true)?
     last - (count.to_i64() - 1) * s.step
@@ -150,7 +150,7 @@ fn change_sequence(mut db: firecrest.store.Db, s: firecrest.sql.SequenceOf) -> i
     }
     let .Some(now) = held_sequence(mut db, s.name)? else { if s.lenient { return 0 }; fail no_sequence(s.name) }
     if s.act == .Drop {
-        for t in firecrest.store.all_tables(db) { for c in t.columns { if c.preset is .Some(d) { if d.sequence()? == .Some(s.name.clone()) { fail .Numbered { number: 3729, code: "2BP01", msg: "column ${c.name} of ${t.name} takes its numbers from ${s.name}" } } } } }
+        for t in firecrest.store.all_tables(db) { for c in t.columns { if c.preset is .Some(d) { if d.sequence()? == .Some(s.name.clone()) { fail .Numbered { number: 3729, msg: "column ${c.name} of ${t.name} takes its numbers from ${s.name}" } } } } }
     }
     if s.act == .Drop { let _ = exec(mut db, firecrest.sql.parse("DELETE FROM $SEQUENCES WHERE name = ?", [.Text(s.name.clone())])?, true)?; return 0 }
     let start = if s.restart { s.start ?? now.start } else { now.start }

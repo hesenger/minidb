@@ -31,7 +31,7 @@ pub struct Plan {
     /// `outputs`, `order` and `wholes` are over `carried`, which are columns of that row, and the windows.
     pub windows: Vec<firecrest.sql.Expr>
     pub carried: Vec<firecrest.sql.Expr>
-    /// Whether the number of each row is asked for, and totals of all the rows, before `LIMIT`.
+    /// Whether the number of each row is asked for, and totals of all the rows, before `TOP`.
     /// `outputs` have them as `.Last`.
     pub numbered: bool
     pub wholes: Vec<firecrest.sql.Expr>
@@ -138,7 +138,7 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
         if q.distinct && !outputs.contains(by) { fail .Sql("with DISTINCT, what ORDER BY sorts by must be answered") }
         order.push((move by, o.descending))
     }
-    b.place = "LIMIT, TOP or OFFSET"
+    b.place = "TOP, OFFSET or FETCH"
     let limit: Option<firecrest.sql.Expr> = .None
     if q.limit is .Some(e) { limit = .Some(b.param(e, .Int)?) }
     let offset: Option<firecrest.sql.Expr> = .None
@@ -572,7 +572,7 @@ pub fn Plan.inputs(p: Plan) -> Vec<firecrest.sql.Expr> {
 
 /// How many rows can be answered.
 pub fn Plan.most(p: Plan) -> u64 fails { firecrest.store.Error } {
-    if p.limit is .Some(e) { counted(e, "LIMIT and TOP")? } else { std.u64.MAX }
+    if p.limit is .Some(e) { counted(e, "TOP and FETCH")? } else { std.u64.MAX }
 }
 
 /// How many are left out before them.

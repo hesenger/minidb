@@ -128,7 +128,7 @@ func TestTransaction(t *testing.T) {
 	wants(t, a, "SELECT MAX(v) FROM t", 3)
 	do(t, a, "SET XACT_ABORT OFF", "")
 	do(t, a, "BEGIN TRANSACTION", "")
-	do(t, a, "CREATE TABLE u (id INT)", "50000")
+	do(t, a, "CREATE TABLE u (id INT)", "226")
 	do(t, a, "ROLLBACK", "")
 	do(t, a, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "102")
 

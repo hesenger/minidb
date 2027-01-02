@@ -9,7 +9,6 @@ import (
 	"io"
 	"math/rand"
 	"net"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -27,7 +26,7 @@ func (s *server) tdsDB(t *testing.T, more string) *sql.DB {
 	if overTLS != nil {
 		return s.strictDB(t, overTLS.cert, more)
 	}
-	db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.tds+"?database=x&encrypt=disable"+more)
+	db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.addr+"?database=x&encrypt=disable"+more)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +39,7 @@ func freshTDS(t *testing.T, args ...string) (*server, *sql.DB) {
 	if overTLS != nil {
 		args = append(args, overTLS.args("--tls-only")...)
 	}
-	s := start(t, t.TempDir(), append([]string{"--tds", "0"}, args...)...)
+	s := start(t, t.TempDir(), args...)
 	c := s.on(t, "main")
 	if _, err := c.ExecContext(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)
@@ -196,7 +195,7 @@ func TestTDSTypes(t *testing.T) {
 // Each column is announced as it was declared, and what each sends is kept.
 func TestDeclaredTypes(t *testing.T) {
 	_, db := freshTDS(t)
-	tdsDo(t, db, "CREATE TABLE t (i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(4001), h CHAR(3), u UNIQUEIDENTIFIER, d DATETIME2, q SMALLDATETIME, z TIMESTAMP, p NUMERIC(6,1))")
+	tdsDo(t, db, "CREATE TABLE t (i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(4001), h CHAR(3), u UNIQUEIDENTIFIER, d DATETIME2, q SMALLDATETIME, z DATETIME2(3), p NUMERIC(6,1))")
 	id := "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
 	var guid mssql.UniqueIdentifier
 	if err := guid.Scan(id); err != nil {
@@ -437,7 +436,7 @@ func TestTDSErrors(t *testing.T) {
 		"INSERT INTO t VALUES (1, 2, '')":          2627,
 		"INSERT INTO t VALUES (2, 1, '')":          2601,
 		"SELECT 1 / 0":                             8134,
-		"BEGIN TRAN; CREATE TABLE z (id INT)":      50000,
+		"BEGIN TRAN; CREATE TABLE z (id INT)":      226,
 		"SELECT CAST('x' AS INT) FROM t":           50000,
 		"SELECT CAST('1700-01-01' AS DATETIME)":    242,
 		"SELECT id FROM t WHERE m = 'a' AND m = 1": 50000,
@@ -458,7 +457,7 @@ func TestTDSLogin(t *testing.T) {
 		"encrypt=disable": "", "database=x&encrypt=disable&packet+size=512": "", "database=x&encrypt=disable&packet+size=32767": "",
 		"database=nowhere&encrypt=disable": "nowhere", "database=x&encrypt=true": "encrypt", "database=x&encrypt=strict": "handshake failure",
 	} {
-		db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.tds+"?"+more+"&dial+timeout=3")
+		db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.addr+"?"+more+"&dial+timeout=3")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -468,7 +467,7 @@ func TestTDSLogin(t *testing.T) {
 		}
 		db.Close()
 	}
-	db, _ := sql.Open("sqlserver", "sqlserver://any:one@"+s.tds+"?database=nowhere&encrypt=disable")
+	db, _ := sql.Open("sqlserver", "sqlserver://any:one@"+s.addr+"?database=nowhere&encrypt=disable")
 	defer db.Close()
 	if err := db.Ping(); number(err) != 4060 {
 		t.Error(err)
@@ -548,7 +547,7 @@ func TestTDSCancel(t *testing.T) {
 	}
 
 	// Who leaves without a word stops too, which its lock shows.
-	gone, _ := net.Dial("tcp", s.tds)
+	gone, _ := net.Dial("tcp", s.addr)
 	tdsHello(t, gone)
 	gone.Write(tdsBatch("BEGIN TRAN; UPDATE big SET n = 5 WHERE id = 2; " + slow))
 	time.Sleep(200 * time.Millisecond)
@@ -646,23 +645,15 @@ func TestTDSManyRows(t *testing.T) {
 
 // A node that follows passes its clients to the one that leads.
 func TestTDSThroughFollower(t *testing.T) {
-	a := start(t, t.TempDir(), "--tds", "0")
+	a := start(t, t.TempDir())
 	exec1(t, a, "main", "CREATE DATABASE x")
-	b := start(t, filepath.Join(t.TempDir(), "b"), "--join", tokenOf(t, a.folder), "--tds", "0")
+	b := start(t, filepath.Join(t.TempDir(), "b"), "--join", tokenOf(t, a.folder))
 	inSync(t, a)
 	db := b.tdsDB(t, "")
 	tdsDo(t, db, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")
 	long := strings.Repeat("x", 4000)
 	tdsDo(t, db, "INSERT INTO t VALUES (1, @p1)", long)
 	tdsIs(t, ask(t, db, "SELECT name FROM t"), long)
-	// One whose leader has no such port says so.
-	a.cmd.Process.Kill()
-	a.cmd.Wait()
-	startCommand(t, a.folder, exec.Command("../firecrest", a.folder, "0"))
-	c := b.tdsDB(t, "")
-	if err := c.Ping(); number(err) != 40613 || !strings.Contains(err.Error(), "--tds") {
-		t.Error(err)
-	}
 }
 
 func packet(kind, status byte, body []byte) []byte {
@@ -752,7 +743,7 @@ func TestTDSBrokenPackets(t *testing.T) {
 	call = append(append(append(call, 2), utf16le("@a")...), 0, 0x26, 4, 4, 7, 0, 0, 0)
 	call = append(append(append(call, 2), utf16le("@b")...), 0, 0x6A, 5, 9, 2, 5, 1, 150, 0, 0, 0)
 	good := [][]byte{tdsPrelogin(), tdsLogin("x"), tdsBatch("SELECT 1; SELECT id FROM t"), packet(3, 1, call), packet(14, 1, append(slices.Clone(tdsHeaders), 5, 0, 2, 0)), packet(6, 1, nil)}
-	c, err := net.Dial("tcp", s.tds)
+	c, err := net.Dial("tcp", s.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -771,7 +762,7 @@ func TestTDSBrokenPackets(t *testing.T) {
 			defer all.Done()
 			r := rand.New(rand.NewSource(seed + int64(g)))
 			for range 400 {
-				c, err := net.Dial("tcp", s.tds)
+				c, err := net.Dial("tcp", s.addr)
 				if err != nil {
 					t.Error(err, "seed", seed)
 					return

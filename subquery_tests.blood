@@ -95,18 +95,16 @@ test "subqueries in from, union and with" {
             ("SELECT c.id FROM customer c WHERE EXISTS (SELECT 1 FROM (SELECT customer, SUM(amount) AS x FROM sale GROUP BY customer) t WHERE t.customer = c.id AND t.x > 0)", "1;4")
             ("SELECT id FROM (SELECT id, (SELECT COUNT(*) FROM sale s WHERE s.customer = c.id) AS n FROM customer c) t WHERE n = 1", "2;4"), ("SELECT id FROM (SELECT c.id FROM customer c WHERE c.id IN (SELECT customer FROM sale)) t WHERE id > 1", "2;4")
 
-            ("SELECT id FROM city UNION ALL SELECT city FROM customer", "1;2;3;1;2;NULL;1"), ("SELECT id FROM city UNION SELECT city FROM customer ORDER BY id", "NULL;1;2;3"), ("SELECT id AS n FROM city UNION ALL SELECT id FROM sale ORDER BY n DESC LIMIT 3", "5;4;3")
+            ("SELECT id FROM city UNION ALL SELECT city FROM customer", "1;2;3;1;2;NULL;1"), ("SELECT id FROM city UNION SELECT city FROM customer ORDER BY id", "NULL;1;2;3"), ("SELECT id AS n FROM city UNION ALL SELECT id FROM sale ORDER BY n DESC OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "5;4;3")
             // From left to right: what comes after the last UNION can repeat.
             ("SELECT 1 AS a UNION ALL SELECT 1 UNION SELECT 2", "1;2"), ("SELECT 1 AS a UNION SELECT 1 UNION ALL SELECT 1", "1;1"), ("SELECT 1 AS a UNION SELECT 1.5 UNION SELECT NULL ORDER BY a", "NULL;1.0;1.5"), ("SELECT id, name FROM city WHERE id = 1 UNION SELECT id, name + ' ' FROM city WHERE id = 1", "1|Lisbon")
-            ("SELECT 1 UNION SELECT 1, 2", "error: UNION of 1 columns with 2"), ("SELECT 1 UNION SELECT 'x'", "error: cannot convert x to INT"), ("SELECT id FROM city ORDER BY id UNION SELECT 1", "error: ORDER BY and LIMIT go after the last UNION")
+            ("SELECT 1 UNION SELECT 1, 2", "error: UNION of 1 columns with 2"), ("SELECT 1 UNION SELECT 'x'", "error: cannot convert x to INT"), ("SELECT id FROM city ORDER BY id UNION SELECT 1", "error: ORDER BY goes after the last UNION")
             ("SELECT TOP 1 x FROM (SELECT id AS x FROM city UNION ALL SELECT id + 10 FROM sale) t WHERE x > 3 ORDER BY x DESC", "15"), ("SELECT x, COUNT(*) FROM (SELECT city AS x FROM customer UNION ALL SELECT customer FROM sale) t GROUP BY x HAVING COUNT(*) > 1", "1|4;2|2")
 
             ("WITH t AS (SELECT customer, SUM(amount) AS sold FROM sale GROUP BY customer) SELECT c.id, t.sold FROM customer c JOIN t ON t.customer = c.id WHERE t.sold > 0", "1|30.55;4|0.01"), (";WITH a (x) AS (SELECT id FROM city), b AS (SELECT x + 1 AS y FROM a) SELECT a.x, b.y FROM a JOIN b ON b.y = a.x", "2|2;3|3")
             ("WITH city AS (SELECT id FROM dbo.city WHERE id > 1) SELECT id FROM city", "2;3"), ("WITH a AS (SELECT id FROM city UNION ALL SELECT id FROM a) SELECT id FROM a", "error: a WITH read itself more than 100 times; if it ends, OPTION (MAXRECURSION n) lets it go on, and 0 is without a limit"), ("WITH a AS (SELECT 1 AS b) SELECT id FROM city WHERE id IN (SELECT b FROM a)", "1")
         ]) == ""
         assert all(db, "WITH a AS (SELECT id FROM sale WHERE amount > @P1) SELECT id FROM a WHERE id < @P0", [.Int(5), .Int(5)]) == "1;2"
-        let kinds = [firecrest.sql.show_type(k.kind) for k in firecrest.param_kinds(db, firecrest.sql.prepare("SELECT id FROM (SELECT id FROM sale WHERE amount > @P1) t WHERE id IN (SELECT units FROM sale WHERE at < @P0)")?)?]
-        assert std.text.join(kinds, ";") == "DATETIME;DECIMAL(10,2)"
         // Many levels, but not without end.
         let deep = "SELECT id FROM city"
         for i in 0..31 { deep = "SELECT id FROM ($deep) t" }

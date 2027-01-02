@@ -10,8 +10,6 @@ namespace firecrest.link
 
 /// The first message of a connection that is only for a client, and its answer.
 pub const PASS: u64 = 25
-/// The version of the messages that has it also for clients of SQL Server.
-pub const PASSES_TDS: u64 = 6
 /// Bytes of the client or for it. With none it only says that this side is there.
 const BYTES: u64 = 26
 /// There is no more.

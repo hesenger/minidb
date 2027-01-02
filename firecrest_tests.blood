@@ -69,7 +69,7 @@ test "two tables grow interleaved and survive reopening" {
         for i in 0..60u64 { ids.push("$i") }
         assert all(again, "SELECT id FROM a")? == std.text.join(ids, ";")
         assert all(again, "SELECT id FROM b WHERE id > 1057")? == "1058;1059"
-        assert all(again, "SELECT name, columns FROM sys_tables")? == "a|id INTEGER, t TEXT;b|id INTEGER, t TEXT"
+        assert all(again, "SELECT name, columns FROM sys_tables")? == "a|id INT, t TEXT;b|id INT, t TEXT"
         assert firecrest.store.lsn(again) == 122
     }
 }
@@ -108,7 +108,7 @@ test "dates and decimals are exact" {
         run(mut db, "CREATE TABLE f (id INT, due DATE, price DECIMAL(10,2), rate DECIMAL(18,6))")?
         run(mut db, "INSERT INTO f VALUES (1, '2026-12-31', 0.10, 0.000001), (2, '2024-02-29', -0.05, 1), (3, '1969-07-20', 99999999.99, -123.5), (4, NULL, NULL, 0)")?
         assert all(db, "SELECT * FROM f")? == "1|2026-12-31|0.10|0.000001;2|2024-02-29|-0.05|1.000000;3|1969-07-20|99999999.99|-123.500000;4|NULL|NULL|0.000000"
-        assert all(db, "SELECT columns FROM sys_tables")? == "id INTEGER, due DATE, price DECIMAL(10,2), rate DECIMAL(18,6)"
+        assert all(db, "SELECT columns FROM sys_tables")? == "id INT, due DATE, price DECIMAL(10,2), rate DECIMAL(18,6)"
         assert all(db, "SELECT id FROM f WHERE due >= '2024-02-29' AND due < ?", [.Text("2026-12-31")])? == "2"
         assert all(db, "SELECT id FROM f WHERE price > 0.099")? == "1;3"
         assert all(db, "SELECT id FROM f WHERE price < 0")? == "2"
@@ -130,7 +130,7 @@ test "dates with time are whole seconds, also before 1970" {
         run(mut db, "CREATE TABLE sale (id INT, at DATETIME, day DATE)")?
         run(mut db, "INSERT INTO sale VALUES (1, '2026-01-31 23:59:59.999', '2026-01-31'), (2, '1969-12-31T23:59:58.5', '1969-12-31'), (3, '20260201', '02/01/2026'), (4, NULL, NULL)")?
         assert all(db, "SELECT at, day FROM sale")? == "2026-01-31 23:59:59|2026-01-31;1969-12-31 23:59:58|1969-12-31;2026-02-01 00:00:00|2026-02-01;NULL|NULL"
-        assert all(db, "SELECT columns FROM sys_tables")? == "id INTEGER, at DATETIME, day DATE"
+        assert all(db, "SELECT columns FROM sys_tables")? == "id INT, at DATETIME, day DATE"
         assert all(db, "SELECT id FROM sale ORDER BY at")? == "4;2;1;3"
         assert all(db, "SELECT id FROM sale WHERE at < '1970-01-01'")? == "2"
         assert all(db, "SELECT id FROM sale WHERE at >= '2026-01-31 23:59' AND at < '2026-02-01'")? == "1"
@@ -198,7 +198,7 @@ test "where on a column after texts, nulls and eight others" {
         assert all(db, "SELECT COUNT(*) FROM t WHERE b >= 20 OR a = 4")? == "3"
         assert all(db, "SELECT COUNT(*) FROM t WHERE s = 'x'")? == "1"
         assert all(db, "SELECT COUNT(*) FROM t WHERE a > 9")? == "0"
-        assert all(db, "SELECT COUNT(*) FROM t LIMIT 0")? == ""
+        assert all(db, "SELECT TOP 0 COUNT(*) FROM t")? == ""
         assert run(mut db, "UPDATE t SET s = 'new' WHERE z = 300")? == 1
         assert run(mut db, "DELETE FROM t WHERE z < 300")? == 2
         assert all(db, "SELECT s, b, z FROM t")? == "new|30|300;|NULL|NULL"
@@ -238,8 +238,8 @@ test "totals, groups, order and limit" {
         assert all(db, "SELECT COUNT(*), COUNT(price), SUM(price), MIN(due), MAX(id) FROM f")? == "4|3|6.60|2026-01-01|4"
         assert all(db, "SELECT team, SUM(price) AS total, COUNT(*) AS n FROM f GROUP BY team ORDER BY total DESC")? == "b|4.40|2;a|2.20|1;NULL|NULL|1"
         assert all(db, "SELECT id FROM f ORDER BY due DESC, id")? == "1;4;2;3"
-        assert all(db, "SELECT id AS x FROM f ORDER BY x DESC LIMIT 2")? == "4;3"
-        assert all(db, "SELECT id FROM f LIMIT 0")? == ""
+        assert all(db, "SELECT id AS x FROM f ORDER BY x DESC OFFSET 0 ROWS FETCH NEXT 2 ROWS ONLY")? == "4;3"
+        assert all(db, "SELECT TOP 0 id FROM f")? == ""
         let failures = ["SELECT id, SUM(price) FROM f", "SELECT SUM(team) FROM f", "SELECT STDEV(id) FROM f"]
         let messages: Vec<str> = []
         for q in failures { messages.push(try { all(db, q)? } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } | firecrest.store.Error.Numbered { msg: m, .. } => m.clone(), _ => "other" }) }
@@ -261,8 +261,8 @@ test "the parser refuses what it does not know" {
 
 test "a statement can end anywhere" {
     let long = [
-        "SELECT DISTINCT TOP 5 a.x AS [the x], COUNT(*), CASE WHEN -a.y > (1 + 2) THEN 'it''s' ELSE NULL END FROM dbo.t AS a WITH (NOLOCK) LEFT JOIN (SELECT x FROM u UNION ALL SELECT 1) b ON a.x = b.x AND NOT EXISTS (SELECT 1 FROM v WHERE v.x = a.x) WHERE a.x IN (1, 2, $1) AND a.y BETWEEN 1 AND 2 AND a.z LIKE 'a%' AND a.z IS NOT NULL GROUP BY a.x HAVING SUM(a.y) > 1.5 ORDER BY 1 DESC, a.x",
-        "WITH q (a, b) AS (SELECT x, CAST(y AS DECIMAL(9, 2)) FROM t) SELECT * FROM q JOIN q r ON q.a = r.a ORDER BY a LIMIT 3",
+        "SELECT DISTINCT TOP 5 a.x AS [the x], COUNT(*), CASE WHEN -a.y > (1 + 2) THEN 'it''s' ELSE NULL END FROM dbo.t AS a WITH (NOLOCK) LEFT JOIN (SELECT x FROM u UNION ALL SELECT 1) b ON a.x = b.x AND NOT EXISTS (SELECT 1 FROM v WHERE v.x = a.x) WHERE a.x IN (1, 2, @P0) AND a.y BETWEEN 1 AND 2 AND a.z LIKE 'a%' AND a.z IS NOT NULL GROUP BY a.x HAVING SUM(a.y) > 1.5 ORDER BY 1 DESC, a.x",
+        "WITH q (a, b) AS (SELECT x, CAST(y AS DECIMAL(9, 2)) FROM t) SELECT * FROM q JOIN q r ON q.a = r.a ORDER BY a OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY",
         "INSERT INTO t (a, b) VALUES (1, 'x'), (-2, NULL)", "UPDATE t SET a = 1, b = 'x' WHERE a = 2", "DELETE FROM t WHERE a = 1 OR b = 'x'",
         "CREATE TABLE t (a INT PRIMARY KEY, b TEXT, c DECIMAL(9, 2), d DATE)", "CREATE UNIQUE INDEX i ON t (a, b) INCLUDE (c)", "CREATE VIEW v AS SELECT a FROM t",
     ]
@@ -449,7 +449,7 @@ test "sorting in little memory answers the same" {
             sql.push("($i, $k, $v, '2026-01-${10 + k % 20}', '${"é".repeat(k)}')")
         }
         run(mut db, sql)?
-        for tail in ["ORDER BY k", "ORDER BY v DESC, t", "ORDER BY d, k DESC, v", "ORDER BY k LIMIT 7", "ORDER BY t DESC LIMIT 2500", "ORDER BY v LIMIT 0"] {
+        for tail in ["ORDER BY k", "ORDER BY v DESC, t", "ORDER BY d, k DESC, v", "ORDER BY k OFFSET 0 ROWS FETCH NEXT 7 ROWS ONLY", "ORDER BY t DESC OFFSET 0 ROWS FETCH NEXT 2500 ROWS ONLY", "ORDER BY v OFFSET 0 ROWS FETCH NEXT 0 ROWS ONLY"] {
             let query = "SELECT id, v, d, t FROM a $tail"
             let want = all(db, query)?
             // From one run per row, merged in many passes, to a few runs.
@@ -466,7 +466,7 @@ test "sort keys order as the values do" {
         defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, n BIGINT, v DECIMAL(9,2), d DATE, t TEXT)")?
         run(mut db, "INSERT INTO a VALUES (1, -1, -0.01, '1969-12-31', 'b'), (2, 0, 0, '1970-01-01', ''), (3, NULL, NULL, NULL, NULL), (4, -9223372036854775808, -9.5, '0001-01-01', 'ab'), (5, 9223372036854775807, 9.5, '2026-01-01', 'a'), (6, 256, 2.56, '1970-09-14', 'é'), (7, 255, 2.55, '1970-09-13', 'abcdefghijklmnopqrstuvwxyz')")?
-        run(mut db, "INSERT INTO a VALUES (8, 1, 0.01, '1970-01-02', $$1)", [.Text("a\0")])?
+        run(mut db, "INSERT INTO a VALUES (8, 1, 0.01, '1970-01-02', ?)", [.Text("a\0")])?
         for memory in [1u64, ENOUGH] {
             for column in ["n", "v", "d"] {
                 assert all(db, "SELECT id FROM a ORDER BY $column", [], memory)? == "3;4;1;2;8;7;6;5"

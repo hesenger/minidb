@@ -2,7 +2,7 @@
 ///
 /// Rows gather in memory. When there is no more for them they are sorted and written to a temporary
 /// file as one run, and at the end the runs are merged, reading a little of each at a time.
-/// With a `LIMIT` that fits in memory nothing is written: only the best rows so far are kept.
+/// With a limit that fits in memory nothing is written: only the best rows so far are kept.
 namespace firecrest.sort
 
 /// Read from each run at a time.

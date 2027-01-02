@@ -49,7 +49,7 @@ fn Parser.json(mut p: Parser, q: Query) -> Query fails { firecrest.store.Error }
         // The columns of `*` are known later, and each has its name.
         let any = star(items[i]) is .Some(_)
         let title = if any { "*$i" } else { given[i].title.clone() }
-        if title.is_empty() { fail .Numbered { number: 13605, code: "42601", msg: "the column ${i + 1} needs a name to be in JSON" } }
+        if title.is_empty() { fail .Numbered { number: 13605, msg: "the column ${i + 1} needs a name to be in JSON" } }
         let path: Vec<str> = if auto || any { [title.clone()] } else { [part.clone() for part in title.split(".")] }
         all.push(Property { path: move path, of: expr(.Call(.JsonPair { raw: raw[i], nulls, truth: false }), [constant(.Text("")), items[i].clone()]) })
     }
@@ -96,7 +96,7 @@ fn object(all: Vec<Property>, depth: u64) -> Expr fails { firecrest.store.Error 
     let i: u64 = 0
     while i < all.len() {
         let name = all[i].path[depth].clone()
-        if names.contains(name) { fail .Numbered { number: 13601, code: "42601", msg: "the property ${std.text.join(all[i].path, ".")} is twice in the JSON, or away from the others of the same object" } }
+        if names.contains(name) { fail .Numbered { number: 13601, msg: "the property ${std.text.join(all[i].path, ".")} is twice in the JSON, or away from the others of the same object" } }
         if all[i].path.len() == depth + 1 {
             let of = all[i].of.clone()
             of.args[0] = constant(.Text(name.clone()))
