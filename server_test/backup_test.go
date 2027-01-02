@@ -398,6 +398,10 @@ func transfers(t *testing.T, s *server, clients int) func() [][]sent {
 		c := s.on(t, "x")
 		n := 0
 		c.QueryRow(ctx, fmt.Sprintf("SELECT MAX(n) FROM w%d", w)).Scan(&n)
+		if n > 0 {
+			// The last one before a kill may be there without the answer, and now it is known.
+			confirmed[w] = append(confirmed[w], sent{n, time.Now(), time.Now()})
+		}
 		all.Go(func() {
 			for {
 				n++
