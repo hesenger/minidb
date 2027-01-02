@@ -29,6 +29,9 @@ pub enum Function {
     /// The digits of a binary, and the other way around. `prefix` is whether `0x` goes before them.
     ToHex { prefix: bool }
     FromHex { prefix: bool }
+    /// Bytes as they are written in XML, in base 64 or in hexadecimal, and the other way around.
+    Encoded { hex: bool }
+    Decoded { hex: bool }
     /// `wide` is for the types with an N, whose bytes are others.
     HashBytes { wide: bool }
     /// `"name":value`, or nothing for `NULL` without `nulls`. `raw` is for JSON, which goes as it is, and
@@ -133,7 +136,7 @@ pub fn widens(f: Function) -> Option<bool> {
 
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
 pub fn gives(f: Function) -> firecrest.sql.Type {
-    match f { .WholeSeconds | .Len | .Unicode | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) | .Checksum => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
+    match f { .WholeSeconds | .Len | .Unicode | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) | .Checksum => .Int, .DateFromParts => .Date, .FromHex { .. } | .Decoded { .. } | .HashBytes { .. } => .Binary, _ => .Text }
 }
 
 fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
@@ -248,6 +251,13 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         .DateName(part) => .Text(firecrest.dates.name_of(part, moment(args[0])))
         .DateFromParts => .Date(firecrest.dates.from_parts(int(args[0]), int(args[1]), int(args[2])) ?? fail .Sql("there is no date ${int(args[0])}-${int(args[1])}-${int(args[2])}"))
         .ToHex { prefix } => .Text("${if prefix { "0x" } else { "" }}${std.text.ascii_upper_str(std.text.to_hex(binary(args[0])))}")
+        .Encoded { hex } => .Text(if hex { std.text.ascii_upper_str(std.text.to_hex(binary(args[0]))) } else { std.enc.base64_str(binary(args[0]), .Standard) })
+        .Decoded { hex } => {
+            // What is not one is nothing, as any value that an XQuery cannot convert.
+            let digits = ""
+            for c in s.chars() { if c != ' ' && c != '\t' && c != '\r' && c != '\n' { digits.push_char(c) } }
+            if hex { .Binary(std.text.from_hex(digits) catch { _ => return .Null }) } else { .Binary(std.enc.base64_decode_vec(digits, .Standard) catch { _ => return .Null }) }
+        }
         .FromHex { prefix } => {
             let digits = if !prefix { s } else if s.starts_with("0x") || s.starts_with("0X") { s[2..s.len()].clone() } else { fail .Sql("$s does not begin with 0x, as the style 1 wants") }
             .Binary(std.text.from_hex(digits) catch { _ => fail .Sql("$s is not hexadecimal") })

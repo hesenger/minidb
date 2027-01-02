@@ -32,3 +32,35 @@ func TestWeeks(t *testing.T) {
 	}
 	tdsRefused(t, db, 102, "SELECT DATEPART(ISO_WEEK, GETDATE())")
 }
+
+func TestXMLPathsOfText(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, name NVARCHAR(50), photo VARBINARY(MAX)); INSERT INTO item VALUES (1, N'Cup', 0x414243), (2, N'Pl<te', 0x00FF), (3, N'Fork', NULL)")
+	for _, path := range []string{".", ".[1]", "(.)[1]", "(./text())[1]", "./text()[1]", "text()[1]", "(text())[1]"} {
+		tdsIs(t, ask(t, db, "SELECT STUFF((SELECT ',' + name FROM item ORDER BY id FOR XML PATH(N''), TYPE).value(N'"+path+"', N'nvarchar(max)'), 1, 1, N'')"), "Cup,Pl<te,Fork")
+	}
+	askAll(t, db, []asked{
+		{"SELECT (SELECT '' + name FROM item WHERE id = 9 FOR XML PATH(''), TYPE).value('(./text())[1]', 'varchar(9)'), (SELECT '' FROM item FOR XML PATH(''), TYPE).value('text()[1]', 'varchar(9)'), (SELECT '' FROM item FOR XML PATH(''), TYPE).value('.[1]', 'varchar(9)')", "<nil>|<nil>|"},
+		// The tag of a column with a name is an element, whose text is not the one of the root.
+		{"SELECT (SELECT name AS n FROM item ORDER BY id FOR XML PATH(''), TYPE).value('.[1]', 'varchar(20)')", "CupPl<teFork"},
+
+		{"DECLARE @b VARBINARY(MAX) = 0x414243; SELECT CAST(N'' AS XML).value('xs:base64Binary(xs:hexBinary(sql:variable(\"@b\")))', 'VARCHAR(MAX)')", "QUJD"},
+		{"DECLARE @b VARBINARY(MAX) = 0x00FF; SELECT CAST('' AS XML).value('xs:hexBinary(sql:variable(\"@B\"))', 'VARCHAR(MAX)'), CAST('' AS XML).value('xs:base64Binary(sql:variable(\"@b\"))', 'VARCHAR(MAX)')", "00FF|AP8="},
+		{"DECLARE @s VARCHAR(MAX) = 'QUJD'; SELECT CONVERT(VARCHAR(20), CAST('' AS XML).value('xs:base64Binary(sql:variable(\"@s\"))', 'VARBINARY(MAX)'), 1)", "0x414243"},
+		{"DECLARE @s VARCHAR(MAX) = '00ff', @x XML = ''; SELECT CONVERT(VARCHAR(20), @x.value('xs:hexBinary( sql:variable(\"@s\") )', 'VARBINARY(MAX)'), 1)", "0x00FF"},
+		{"DECLARE @b VARBINARY(9), @s VARCHAR(9) = 'QU', @e VARBINARY(9) = 0x; SELECT CAST('' AS XML).value('xs:base64Binary(sql:variable(\"@b\"))', 'VARCHAR(9)'), CAST('' AS XML).value('xs:base64Binary(sql:variable(\"@s\"))', 'VARBINARY(9)'), CAST('' AS XML).value('xs:base64Binary(sql:variable(\"@e\"))', 'VARCHAR(9)')", "<nil>|<nil>|"},
+		{"SELECT i.id, CAST('' AS XML).value('xs:base64Binary(sql:column(\"i.photo\"))', 'VARCHAR(MAX)') FROM item i ORDER BY id", "1|QUJD\n2|AP8=\n3|<nil>"},
+	})
+	tdsRefused(t, db, 137, "SELECT CAST('' AS XML).value('xs:base64Binary(sql:variable(\"@nope\"))', 'VARCHAR(MAX)')")
+	for _, q := range []string{
+		"SELECT (SELECT name AS n FROM item FOR XML PATH(''), TYPE).value('text()[1]', 'varchar(20)')",
+		"SELECT (SELECT name FROM item FOR XML PATH(''), TYPE).value('(a/b)[1]', 'varchar(20)')",
+		"SELECT CAST('<a>1</a>' AS XML).value('(/a)[1]', 'INT')",
+		"DECLARE @b INT = 1; SELECT CAST('' AS XML).value('sql:variable(\"@b\")', 'INT')",
+		"DECLARE @b VARBINARY(9) = 0x01; SELECT CAST('' AS XML).value('xs:base64Binary(sql:variable(\"@b\"))', 'INT')",
+	} {
+		if got, err := tryAsk(db, q); err == nil {
+			t.Errorf("%s: %q", q, got)
+		}
+	}
+}

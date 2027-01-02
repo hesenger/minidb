@@ -378,6 +378,12 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         return make(.Call(f), [move a], kind)
     }
     if f is .NewId { return firecrest.sql.Expr { what: .Call(f), args: e.args.clone(), kind: .Text, named: .Uuid } }
+    if f is .Encoded { .. } | .Decoded { .. } {
+        let a = b.value(e.args[0])?
+        if a.kind is .Binary && f is .Decoded { .. } { return a }
+        if f is .Decoded { .. } && !(a.kind is .Text) { fail .Sql("base64Binary and hexBinary take a text or a binary, not ${firecrest.sql.show_type(a.kind)}") }
+        return make(.Call(f), [move a], firecrest.calls.gives(f))
+    }
     if f is .JsonObject { .. } {
         let pairs: Vec<firecrest.sql.Expr> = []
         let names: Vec<str> = []

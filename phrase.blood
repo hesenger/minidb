@@ -339,6 +339,12 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
             p.expect("as")?
             let out = p.conversion(move of)?
             p.expect(")")?
+            // `CAST('' AS XML)` is only there to have something before `.value`.
+            if name == "cast" && p.calls_xml(p.at, "value") {
+                let path = p.xml_path()?
+                if p.coded(path)? is .Some(bytes) { if out.args[0].what is .Value(.Text(_)) { return p.as_coded(bytes)? } }
+                fail bad("after CAST, .value() only has xs:base64Binary or xs:hexBinary of sql:variable, and a text written there; for any other, put the XML in a variable")
+            }
             return if name == "cast" { out } else { tried(move out) }
         }
         // The type goes first, and a style says how the text is.
@@ -669,8 +675,45 @@ fn Parser.xml_value(mut p: Parser) -> Option<Expr> fails { firecrest.store.Error
         if p.calls_xml(p.at, "value") { expr(.Name(ColumnRef { table: "", name: move first }), []) } else { p.at += 1; expr(.Name(ColumnRef { table: move first, name: p.name()? }), []) }
     }
     let path = p.xml_path()?
+    if p.coded(path)? is .Some(bytes) { return .Some(expr(.Case, [expr(.IsNull, [move of]), expr(.Value(.Null), []), p.as_coded(bytes)?])) }
     if firecrest.xml.path(path)?.rooted && !whole { fail bad("the path of .value() of a node begins in the node, and not with /") }
     .Some(p.as_type(expr(.Call(.XmlValue { of_node: !whole }), [move of, constant(.Text(move path))]))?)
+}
+
+/// The bytes of `xs:base64Binary(xs:hexBinary(sql:variable("@b")))`, which is how SQL Server writes them in
+/// base 64 and reads them, or `.None` for a path of another kind.
+fn Parser.coded(mut p: Parser, path: str) -> Option<Expr> fails { firecrest.store.Error } {
+    let s = path.replace(" ", "")
+    let close = s.len() - std.num.min(s.len(), 1)
+    for t in [("xs:base64Binary(", false), ("xs:hexBinary(", true)] {
+        if !s.starts_with(t.0) { continue }
+        if s.ends_with("))") { if p.coded(s[t.0.len()..close].clone())? is .Some(of) { return .Some(expr(.Call(.Decoded { hex: t.1 }), [of.clone()])) } }
+        fail bad("'$path' is not supported: xs:base64Binary and xs:hexBinary take sql:variable(\"@name\") or sql:column(\"table.column\")")
+    }
+    for start in ["sql:variable(\"@", "sql:variable('@", "sql:column(\"", "sql:column('"] {
+        if !s.starts_with(start) || s.len() < start.len() + 3 || !(s.ends_with("\")") || s.ends_with("')")) { continue }
+        let name = std.text.ascii_lower_str(s[start.len()..s.len() - 2].clone())
+        if start.starts_with("sql:column") {
+            let parts = name.split(".")
+            if parts.len() > 2 { return .None }
+            return .Some(expr(.Name(if parts.len() == 2 { ColumnRef { table: parts[0].clone(), name: parts[1].clone() } } else { ColumnRef { table: "", name: move name } }), []))
+        }
+        let .Some(b) = p.batch else { return .None }
+        let n = b.names.get(name) catch { _ => fail undeclared(name) }
+        let out = b.typed(n)?
+        p.highest = std.num.max(p.highest, n)
+        p.uses.push(n)
+        return .Some(move out)
+    }
+    .None
+}
+
+/// The type that `.value()` gives to bytes: a text has them as they were written.
+fn Parser.as_coded(mut p: Parser, bytes: Expr) -> Expr fails { firecrest.store.Error } {
+    let .Call(.Decoded { hex }) = bytes.what else { fail bad("sql:variable and sql:column are only supported inside xs:base64Binary or xs:hexBinary") }
+    let out = p.as_type(bytes.clone())?
+    if out.kind is .Text { out.args = [expr(.Call(.Encoded { hex }), [bytes.clone()])] } else if !(out.kind is .Binary) { fail bad("base64Binary and hexBinary become a text or a VARBINARY") }
+    out
 }
 
 /// A subquery between parentheses as a value, when one comes.
@@ -678,15 +721,15 @@ fn Parser.single(mut p: Parser) -> Option<Expr> fails { firecrest.store.Error } 
     let .Some(q) = p.subquery(true)? else { return .None }
     let typed = std.mem.replace(mut p.xml, .None)
     let .Some(t) = typed else { return .Some(expr(.Subquery { how: .Value, of: [q.clone()] }, [])) }
-    let read = t && p.peek() == .Symbol(".")
-    let out = expr(.Subquery { how: .Value, of: [joined_texts(q, read)?] }, [])
-    if !read { return .Some(expr(.Call(.Escape), [move out])) }
+    if !(t && p.peek() == .Symbol(".")) { return .Some(expr(.Call(.Escape), [expr(.Subquery { how: .Value, of: [joined_texts(q, false)?] }, [])])) }
     // `.value('.', 'NVARCHAR(MAX)')` gives back the text as it was.
-    p.at += 1
-    p.expect("value")?
-    p.expect("(")?
-    if p.peek() != .Text(".") { fail p.fail_at("'.'") }
-    p.at += 1
+    if !p.calls_xml(p.at, "value") { p.at += 1; fail p.fail_at("value('.', 'a type')") }
+    let path = p.xml_path()?
+    let to = firecrest.xml.path(path)?
+    if !to.names.is_empty() || to.what is .Attribute(_) { fail bad("after FOR XML PATH('') the path of .value() is '.' or 'text()', also with [1], and not '$path'") }
+    let out = expr(.Subquery { how: .Value, of: [joined_texts(q, to.what is .Whole)?] }, [])
+    // Without a letter there is no `text()`.
+    if to.what is .Own { out = expr(.Case, [expr(.Compare(.Eq), [out.clone(), constant(.Text(""))]), expr(.Value(.Null), []), out.clone()]) }
     .Some(p.as_type(move out)?)
 }
 
