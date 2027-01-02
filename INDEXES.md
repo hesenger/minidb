@@ -42,4 +42,4 @@ A statement that wants few rows reads few pages, and a primary key or a unique i
 - [x] 1. **The tree**, alone: insert, remove, seek, ranges in both directions, pages that split, empty and are used again. Random operations against a sorted list.
 - [x] 2. **Primary keys** in the tree: one or several columns, never repeated, and used by `=` and `IN` in `SELECT`, `UPDATE` and `DELETE`. The file, its checkpoint and its rebuilding.
 - [x] 3. **`CREATE [UNIQUE] INDEX`**, `DROP INDEX`, `REINDEX` and the table `sys_indexes`. Several columns, also descending.
-- [x] 4. **Choosing** between the scan and each index, from what the tree says of its size. Joins that seek few rows, `ORDER BY` with `LIMIT`, and `EXPLAIN SELECT`.
+- [x] 4. **Choosing** between the scan and each index, from what the tree says of its size. Joins that seek few rows, `ORDER BY` with `TOP`, and `EXPLAIN SELECT`.
