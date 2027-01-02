@@ -315,7 +315,7 @@ func TestAlterView(t *testing.T) {
 	tdsDo(t, db, "CREATE OR ALTER VIEW dbo.few AS SELECT id, n FROM item WHERE id = 1;")
 	tdsIs(t, ask(t, db, "SELECT * FROM few"), "1|7")
 	tdsDo(t, db, "ALTER VIEW few AS SELECT n FROM item WHERE id = 2")
-	tdsIs(t, ask(t, db, "SELECT * FROM few; SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.few')); SELECT COUNT(*) FROM sys.sql_modules WHERE definition LIKE '%ALTER VIEW%'"), "8\n--\nALTER VIEW few AS SELECT n FROM item WHERE id = 2\n--\n1")
+	tdsIs(t, ask(t, db, "SELECT * FROM few; SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.few')); SELECT COUNT(*) FROM sys.sql_modules WHERE definition LIKE '%CREATE VIEW few%'"), "8\n--\nCREATE VIEW few AS SELECT n FROM item WHERE id = 2\n--\n1")
 	tdsRefused(t, db, 2714, "CREATE VIEW few AS SELECT 1 AS a")
 	tdsRefused(t, db, 2714, "CREATE OR ALTER VIEW item AS SELECT 1 AS a")
 	tdsRefused(t, db, 4429, "ALTER VIEW few AS SELECT n FROM few")

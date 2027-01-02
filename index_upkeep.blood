@@ -296,6 +296,20 @@ pub fn all_tables(db: Db) -> Vec<firecrest.indexes.Table> {
     Shared.with_mutex(db.common) { mut c => [t.as_of(db.at) for t in c.catalog.tables if (db.at == firecrest.pool.NEWEST || t.since <= db.at) && !t.name.starts_with("sys_")] }
 }
 
+/// The tables that have a constraint with this name. The one of a key without a name has the table's.
+pub fn tables_with(db: Db, name: str) -> Vec<firecrest.indexes.Table> {
+    Shared.with_mutex(db.common) { mut c =>
+        let out: Vec<firecrest.indexes.Table> = []
+        for t in c.catalog.tables {
+            if db.at != firecrest.pool.NEWEST && t.since > db.at { continue }
+            let has = (t.rules.find_index { r => r.name() == name }) is .Some(_) || (t.indexes.find_index { x => x.name == name }) is .Some(_)
+            for k in t.columns { if k.preset is .Some(d) { if d.name == name { has = true } } }
+            if has || name == "pk_${firecrest.sql.split_key(t.name).1}" { out.push(t.as_of(db.at)) }
+        }
+        out
+    }
+}
+
 /// The tables that have a foreign key to this one, as they are now.
 pub fn tables_that_name(db: Db, name: str) -> Vec<firecrest.indexes.Table> {
     Shared.with_mutex(db.common) { mut c => [t.as_of(firecrest.pool.NEWEST) for t in c.catalog.tables if t.refers_to(name)] }

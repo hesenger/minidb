@@ -91,7 +91,25 @@ fn things(db: firecrest.store.Db, asked: Option<str>) -> Vec<Thing> needs { std.
     out
 }
 
-fn kind_name(kind: str) -> str { match kind { "V" => "VIEW", "SO" => "SEQUENCE_OBJECT", "P" => "SQL_STORED_PROCEDURE", "FN" => "SQL_SCALAR_FUNCTION", "TT" => "TYPE_TABLE", "IF" => "SQL_INLINE_TABLE_VALUED_FUNCTION", _ => "USER_TABLE" } }
+fn kind_name(kind: str) -> str { match kind { "V" => "VIEW", "SO" => "SEQUENCE_OBJECT", "P" => "SQL_STORED_PROCEDURE", "FN" => "SQL_SCALAR_FUNCTION", "TT" => "TYPE_TABLE", "IF" => "SQL_INLINE_TABLE_VALUED_FUNCTION", "C" => "CHECK_CONSTRAINT", "D" => "DEFAULT_CONSTRAINT", "F" => "FOREIGN_KEY_CONSTRAINT", "PK" => "PRIMARY_KEY_CONSTRAINT", "UQ" => "UNIQUE_CONSTRAINT", _ => "USER_TABLE" } }
+
+/// The constraints of a table, in the schema that it has. Any unique index counts as one that is `UNIQUE`.
+fn constraints_of(t: firecrest.indexes.Table) -> Vec<Thing> {
+    let (schema, _) = firecrest.sql.split_key(t.name)
+    let found: Vec<(str, str)> = []
+    for x in t.indexes { if x.name.is_empty() { found.push((key_name(t), "PK")) } else if x.unique && x.only.is_empty() { found.push((x.name.clone(), "UQ")) } }
+    for r in t.rules { match r { .Check { name, .. } => found.push((name.clone(), "C")), .Reference { name, .. } => found.push((name.clone(), "F")), .Key(_) => {} } }
+    for c in t.columns { if !c.gone { if c.preset is .Some(d) { found.push((d.name.clone(), "D")) } } }
+    let out: Vec<Thing> = []
+    for f in found { let key = firecrest.sql.key_named(schema, f.0); let id = number_by_name(key); out.push(Thing { key: move key, id, kind: f.1.clone() }) }
+    out
+}
+
+/// What the primary key of a table is called.
+fn key_name(t: firecrest.indexes.Table) -> str {
+    for r in t.rules { if r is .Key(name) { return name.clone() } }
+    "pk_${firecrest.sql.split_key(t.name).1}"
+}
 
 /// The columns of a table or a view. One whose tables are gone has none.
 fn columns_of_thing(db: firecrest.store.Db, t: Thing) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -138,7 +156,18 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
         "information_schema.schemata" => { for s in schemas(db)? { rows.push([database.clone(), .Text(s.0.clone())]) } }
         "sys.objects" | "sys.all_objects" | "sys.tables" | "sys.views" | "sys.known_objects" | "information_schema.tables" => {
             let all = schemas(db)?
-            for t in things(db, asked)? {
+            let found = things(db, asked)?
+            if table is "sys.objects" | "sys.all_objects" || table == "sys.known_objects" && (asked is .None || found.is_empty()) {
+                for t in if asked is .Some(key) { firecrest.store.tables_with(db, firecrest.sql.split_key(key).1) } else { firecrest.store.all_tables(db) } {
+                    let parent = t.first.to_i64()
+                    for c in constraints_of(t) {
+                        if asked is .Some(key) { if key != c.key { continue } }
+                        let (schema, name) = firecrest.sql.split_key(c.key)
+                        rows.push(if table == "sys.known_objects" { [.Text(c.key.clone()), .Int(c.id), .Text(schema), .Text(name), .Text(c.kind.clone())] } else { [.Text(name), .Int(c.id), .Int(schema_number(all, schema)), .Int(parent), .Text(c.kind.clone()), .Text(kind_name(c.kind)), .Int(0)] })
+                    }
+                }
+            }
+            for t in found {
                 if table == "information_schema.tables" && t.kind is "SO" | "P" | "FN" | "IF" | "TT" { continue }
                 if table == "sys.tables" && t.kind != "U" || table == "sys.views" && t.kind != "V" { continue }
                 let (schema, name) = firecrest.sql.split_key(t.key)
@@ -152,7 +181,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
         "sys.procedures" => { let all = schemas(db)?; for m in modules(db, .None)? { let name = m.0.clone(); if m.1 != "P" { continue }; let (schema, short) = firecrest.sql.split_key(name); rows.push([.Text(short), .Int(number_by_name(name)), .Int(schema_number(all, schema)), .Int(0), .Text("P"), .Text(kind_name("P")), .Int(0)]) } }
         "sys.sql_modules" => for t in things(db, .None)? {
             let text = match t.kind { "V" => view_text(db, t.key)?, "P" | "FN" | "IF" => module_text(db, t.key)?, _ => "" }
-            if !text.is_empty() { rows.push([.Int(t.id), .Text(move text)]) }
+            if !text.is_empty() { rows.push([.Int(t.id), .Text(firecrest.sql.as_created(text))]) }
         }
         "sys.sequences" => {
             let all = schemas(db)?
@@ -179,7 +208,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                             let counts = c.kind is .Int | .Decimal { .. } && kind != "bit"
                             [database.clone(), .Text(schema.clone()), .Text(table_name.clone()), .Text(c.shown()), .Int(place), .Text(if nullable { "YES" } else { "NO" }), .Text(kind), size, if counts { .Int(digits) } else { .Null }, if counts { .Int(scale) } else { .Null }]
                         }
-                        _ => { let id = firecrest.system.number_of(kind); [.Int(t.id), .Text(c.shown()), .Int(place), .Int(id), .Int(id), .Int(bytes), .Int(digits), .Int(scale), yes_no(nullable), yes_no(!c.worked.is_empty()), yes_no(c.counter is .Some(_))] }
+                        _ => { let id = firecrest.system.number_of(kind); [.Int(t.id), .Text(c.shown()), .Int(place), .Int(id), .Int(id), .Int(bytes), .Int(digits), .Int(scale), yes_no(nullable), yes_no(!c.worked.is_empty()), yes_no(c.counter is .Some(_)), .Int(if c.preset is .Some(d) { number_by_name(firecrest.sql.key_named(schema, d.name)) } else { 0 })] }
                     })
                 }
             }
@@ -197,12 +226,18 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                     // 1 is for a table kept in the order of an index, and none is.
                     let place = i.to_i64() + 2
                     if table == "sys.indexes" {
-                        rows.push([.Int(id), .Text(if x.name.is_empty() { "pk_${firecrest.sql.split_key(t.name).1}" } else { x.name.clone() }), .Int(place), .Int(2), .Text("NONCLUSTERED"), yes_no(x.unique), yes_no(x.name.is_empty()), yes_no(!x.only.is_empty()), if x.only.is_empty() { .Null } else { .Text(x.only.clone()) }])
+                        rows.push([.Int(id), .Text(if x.name.is_empty() { key_name(t) } else { x.name.clone() }), .Int(place), .Int(2), .Text("NONCLUSTERED"), yes_no(x.unique), yes_no(x.name.is_empty()), yes_no(!x.only.is_empty()), if x.only.is_empty() { .Null } else { .Text(x.only.clone()) }])
                         continue
                     }
                     for k in 0..x.columns.len() { rows.push([.Int(id), .Int(place), .Int(k.to_i64() + 1), .Int(x.columns[k].0.to_i64() + 1), .Int(k.to_i64() + 1), yes_no(x.columns[k].1)]) }
                 }
             }
+        }
+        "sys.partitions" => for t in firecrest.store.all_tables(db) {
+            let id = t.first.to_i64()
+            let count = rows_about(db, t)?
+            rows.push([.Int(id), .Int(id), .Int(0), .Int(1), .Int(count)])
+            for i in 0..t.indexes.len() { if t.indexes[i].only.is_empty() { rows.push([.Int(t.indexes[i].root.to_i64()), .Int(id), .Int(i.to_i64() + 2), .Int(1), .Int(count)]) } }
         }
         _ => {}
     }
@@ -236,6 +271,21 @@ fn rule_rows(db: firecrest.store.Db, list: str, all: Vec<(str, i64)>, t: firecre
 
 /// An action as SQL Server numbers it.
 fn numbered(a: firecrest.sql.Action) -> (i64, str) { match a { .Nothing => (0, "NO_ACTION"), .Cascade => (1, "CASCADE"), .SetNull => (2, "SET_NULL") } }
+
+/// Up to this many rows are counted, and over it an index says more or less how many there are.
+const COUNTED: f64 = 10000.0
+
+/// The rows of a table for `sys.partitions`. Without an index they can only be counted.
+fn rows_about(db: firecrest.store.Db, t: firecrest.indexes.Table) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    for x in t.indexes {
+        if !x.only.is_empty() { continue }
+        let entries = firecrest.tree.guess(db, x.root, [], [])?.entries
+        if entries > COUNTED { return entries.to_i64() }
+        break
+    }
+    let scan = start_scan(db, t, everything(), Vec.filled(t.columns.len(), false))?
+    count_rows(db, mut scan)?
+}
 
 fn schema_number(all: Vec<(str, i64)>, name: str) -> i64 {
     for s in all { if s.0 == name { return s.1 } }

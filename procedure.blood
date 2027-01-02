@@ -49,6 +49,22 @@ fn Parser.module_act(mut p: Parser) -> Option<ModuleAct> {
     .None
 }
 
+/// The text of a procedure, a function or a view as the one that makes it: SQL Server keeps `CREATE` of
+/// what came as `ALTER` or as `CREATE OR ALTER`, and programs put there again what they need.
+pub fn as_created(text: str) -> str {
+    let places: Vec<u64> = []
+    let tokens = scan(text, true, mut places) catch { _ => return text.clone() }
+    let first = (tokens.find_index { t => t != .Symbol(";") }) ?? return text.clone()
+    let .Word(s) = tokens[first] else { return text.clone() }
+    let at = places[first]
+    if std.text.eq_ignore_ascii_case(s, "alter") { return "${text[0..at]}CREATE${text[at + s.len()..text.len()]}" }
+    if first + 2 >= tokens.len() { return text.clone() }
+    let .Word(or) = tokens[first + 1] else { return text.clone() }
+    let .Word(what) = tokens[first + 2] else { return text.clone() }
+    if !std.text.eq_ignore_ascii_case(or, "or") { return text.clone() }
+    "${text[0..places[first + 1]]}${text[places[first + 1] + or.len()..places[first + 2]]}${text[places[first + 2] + what.len()..text.len()]}"
+}
+
 /// Whether the text makes or changes one, which goes alone.
 fn Parser.is_module(mut p: Parser) -> bool {
     let start = p.at

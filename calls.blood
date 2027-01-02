@@ -4,7 +4,7 @@ namespace firecrest.calls
 @derive(Copy, Eq)
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
-    CharIndex, Char, NChar, Replicate, Translate, Abs, Reverse, QuoteName, IsNumeric, Stuff, PatIndex
+    CharIndex, Char, NChar, Unicode, Replicate, Translate, Abs, Reverse, QuoteName, IsNumeric, Stuff, PatIndex
     /// A text as it is compared when capitals and accents do not count.
     Folded
     Round, Ceiling, Floor, Power
@@ -72,6 +72,7 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "abs" => (.Abs, 1, 1)
         "reverse" => (.Reverse, 1, 1)
         "quotename" => (.QuoteName, 1, 2)
+        "unicode" => (.Unicode, 1, 1)
         "isnumeric" => (.IsNumeric, 1, 1)
         "stuff" => (.Stuff, 4, 4)
         "json_value" => (.JsonValue, 2, 2)
@@ -122,9 +123,18 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
     if number { .Int } else { .Text }
 }
 
+/// Whether its text is of a type with an N whatever it takes, or `.None` when it is as its arguments.
+pub fn widens(f: Function) -> Option<bool> {
+    match f {
+        .QuoteName | .NChar | .Format | .DateName(_) | .JsonValue | .JsonQuery => .Some(true)
+        .Char => .Some(false)
+        _ => .None
+    }
+}
+
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
 pub fn gives(f: Function) -> firecrest.sql.Type {
-    match f { .WholeSeconds | .Len | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) | .Checksum => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
+    match f { .WholeSeconds | .Len | .Unicode | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) | .Checksum => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
 }
 
 fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
@@ -187,6 +197,7 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         .Char => firecrest.texts.character(int(args[0]))?
         // The ones that take two characters there are out of reach of it.
         .NChar => { let n = int(args[0]); if n < 0 || n > 0xFFFF || (n >= 0xD800 && n < 0xE000) { .Null } else { .Text(std.text.from_scalar(n.to_u32())) } }
+        .Unicode => { for c in s.chars() { return .Int(c.to_i64()) }; .Null }
         .Replicate => if int(args[1]) < 0 { .Null } else { .Text(firecrest.texts.repeated(s, int(args[1]).to_u64())) }
         .Translate => .Text(firecrest.texts.translated(s, text(args[1]), text(args[2]))?)
         .Abs => match args[0] {
@@ -282,8 +293,21 @@ pub fn is_date_pattern(pattern: str) -> bool {
     false
 }
 
+/// The languages with a code of two letters in ISO 639-1, and the codes that were there before.
+const LANGUAGES: str = " aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz ia id ie ig ii ik in io is it iu iw ja ji jv jw ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv mg mh mi mk ml mn mo mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw sa sc sd se sg sh si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz ve vi vo wa wo xh yi yo za zh zu "
+
+/// Whether a culture, in lower case, is written as one and is of no language, as `pd-br`. .NET takes it, and
+/// its numbers and dates are the ones of no place, which for these patterns are as in English. One of a
+/// language that is real has rules that are not here, so it stays an error.
+fn is_nowhere(culture: str) -> bool {
+    let parts = culture.split("-")
+    if parts.len() != 2 || parts[0].len() != 2 || parts[1].len() != 2 { return false }
+    for i in 0..culture.len() { if i != 2 && (culture.byte(i) < 'a' || culture.byte(i) > 'z') { return false } }
+    !LANGUAGES.contains(" ${parts[0]} ")
+}
+
 fn formatted(v: firecrest.row.Value, pattern: str, culture: str) -> str fails { firecrest.store.Error } {
-    let portuguese = match std.text.ascii_lower_str(culture) { "pt-br" => true, "en-us" => false, _ => fail .Sql("FORMAT does not support the culture $culture") }
+    let portuguese = match std.text.ascii_lower_str(culture) { "pt-br" => true, "en-us" => false, name => if is_nowhere(name) { false } else { fail .Sql("FORMAT does not support the culture $culture") } }
     let out = match v {
         .Date(_) | .DateTime(_) => firecrest.dates.format(moment(v), pattern, portuguese)
         _ => firecrest.numbers.format(v, pattern, portuguese)?

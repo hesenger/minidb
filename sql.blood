@@ -234,6 +234,9 @@ struct Parser {
     /// The text, and the line of each token, which only a batch has.
     text: str
     lines: Vec<u64>
+    /// The tokens that were written `N'..'`, and whether the bytes of what is being read count.
+    wide: Vec<u64> = []
+    weighs: bool = false
     /// What the statement being read uses, by number, the variables that it gives a value to, and
     /// whether it asks for the time.
     uses: Vec<u64>

@@ -40,7 +40,7 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
         "sys.types" => .Some([text("name"), number("system_type_id"), number("user_type_id"), number("schema_id"), number("max_length"), number("precision"), number("scale"), flag("is_nullable"), flag("is_user_defined"), flag("is_table_type")])
         "sys.schemas" => .Some([text("name"), number("schema_id")])
         "sys.objects" | "sys.all_objects" | "sys.tables" | "sys.views" | "sys.procedures" => .Some([text("name"), number("object_id"), number("schema_id"), number("parent_object_id"), text("type"), text("type_desc"), flag("is_ms_shipped")])
-        "sys.columns" | "sys.all_columns" => .Some([number("object_id"), text("name"), number("column_id"), number("system_type_id"), number("user_type_id"), number("max_length"), number("precision"), number("scale"), flag("is_nullable"), flag("is_computed"), flag("is_identity")])
+        "sys.columns" | "sys.all_columns" => .Some([number("object_id"), text("name"), number("column_id"), number("system_type_id"), number("user_type_id"), number("max_length"), number("precision"), number("scale"), flag("is_nullable"), flag("is_computed"), flag("is_identity"), number("default_object_id")])
         "sys.sql_modules" => .Some([number("object_id"), firecrest.sql.Column { name: "definition", kind: .Text, named: .NVarChar(0) }])
         // Also one that is off is in the list, and only the ones that are trusted are true of every row.
         "sys.foreign_keys" => .Some([text("name"), number("object_id"), number("schema_id"), number("parent_object_id"), text("type"), text("type_desc"), flag("is_ms_shipped"), number("referenced_object_id"), number("key_index_id"), flag("is_disabled"), flag("is_not_trusted"), number("delete_referential_action"), text("delete_referential_action_desc"), number("update_referential_action"), text("update_referential_action_desc")])
@@ -49,6 +49,7 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
         "sys.sequences" => .Some([text("name"), number("object_id"), number("schema_id"), big("start_value"), big("increment"), big("minimum_value"), big("maximum_value"), big("current_value"), flag("is_cycling")])
         "sys.indexes" => .Some([number("object_id"), text("name"), number("index_id"), number("type"), text("type_desc"), flag("is_unique"), flag("is_primary_key"), flag("has_filter"), text("filter_definition")])
         "sys.index_columns" => .Some([number("object_id"), number("index_id"), number("index_column_id"), number("column_id"), number("key_ordinal"), flag("is_descending_key")])
+        "sys.partitions" => .Some([big("partition_id"), number("object_id"), number("index_id"), number("partition_number"), big("rows")])
         "information_schema.schemata" => .Some([text("catalog_name"), text("schema_name")])
         "information_schema.tables" => .Some([text("table_catalog"), text("table_schema"), text("table_name"), text("table_type")])
         "information_schema.columns" => .Some([text("table_catalog"), text("table_schema"), text("table_name"), text("column_name"), number("ordinal_position"), text("is_nullable"), text("data_type"), number("character_maximum_length"), number("numeric_precision"), number("numeric_scale")])

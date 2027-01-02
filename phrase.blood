@@ -316,7 +316,10 @@ fn Parser.signed(mut p: Parser) -> Expr fails { firecrest.store.Error } {
         if p.batch is .Some(b) { return b.typed(n)? }
         return expr(.Param { n, v: if p.preparing { p.params.get_cloned(n - 1) ?? .Null } else { p.given(n)? } }, [])
     }
-    expr(.Value(p.literal()?), [])
+    let wide = p.weighs && p.wide.contains(p.at)
+    let out = expr(.Value(p.literal()?), [])
+    if p.weighs && p.batch is .Some(_) { if out.what is .Value(.Text(_)) { out.named = if wide { .NVarChar(0) } else { .VarChar(0) } } }
+    out
 }
 
 /// What begins with a word: a column or a function.
@@ -332,6 +335,9 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
     let name = p.name()?
     p.expect("(")?
+    let weighs = p.weighs
+    defer p.weighs = weighs
+    if name is "datalength" | "hashbytes" { p.weighs = true }
     match name {
         "serverproperty" => {
             let about = p.expr()?

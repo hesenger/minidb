@@ -178,6 +178,7 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
         .Subquery { how, of } => firecrest.plan.subquery(mut b, how, of[0], e.args)?
         .Value(v) => {
             let c = constant(v.clone(), type_of(v))
+            c.named = e.named
             if v is .Int(_) { c.named = if firecrest.convert.limited(v.clone(), .Int) is .Some(_) { .Int } else { .BigInt } }
             c
         }
@@ -470,7 +471,7 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         let how = converted(b.param(e.args[0], .Text)?, .Text)
         let a = b.value(e.args[1])?
         if !(a.kind is .Text | .Binary) { fail .Sql("HASHBYTES needs a text or a binary, not ${firecrest.sql.show_type(a.kind)}; use CAST") }
-        let wide = name_of(a) is .NVarChar(_) | .NChar(_) | .Name
+        let wide = is_wide(a) == .Some(true)
         return make(.Call(.HashBytes { wide }), [move how, move a], .Binary)
     }
     if f is .Round | .Ceiling | .Floor | .Power { return b.rounded(e, f)? }
@@ -577,6 +578,27 @@ fn Binder.rounded(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Funct
     make(.Call(f), move out, kind)
 }
 
+/// Whether the characters of a text have two bytes in SQL Server, as the type with an N has, when its
+/// type or what it is made of says it.
+fn is_wide(e: firecrest.sql.Expr) -> Option<bool> {
+    match name_of(e) { .VarChar(_) | .Char(_) => return .Some(false), .NVarChar(_) | .NChar(_) | .Name => return .Some(true), _ => {} }
+    let all: Vec<firecrest.sql.Expr> = match e.what {
+        .Call(f) => { if firecrest.calls.widens(f) is .Some(wide) { return .Some(wide) }; e.args.clone() }
+        .Add | .Append | .Coalesce => e.args.clone()
+        // The type is the one of the first.
+        .Isnull => [e.args[0].clone()]
+        .Case => [e.args[i].clone() for i in 0..e.args.len() if i % 2 == 1 || i + 1 == e.args.len()]
+        _ => return .None
+    }
+    let out: Option<bool> = .None
+    for a in all {
+        if !(a.kind is .Text) || a.what is .Value(.Null) { continue }
+        let .Some(wide) = is_wide(a) else { return .None }
+        out = .Some(wide || out == .Some(true))
+    }
+    out
+}
+
 /// `DATALENGTH`, which depends on what the type is called.
 fn length_of(a: firecrest.sql.Expr) -> firecrest.calls.Function fails { firecrest.store.Error } {
     match (a.kind, name_of(a)) {
@@ -588,6 +610,9 @@ fn length_of(a: firecrest.sql.Expr) -> firecrest.calls.Function fails { firecres
         (.Int, _) | (.DateTime, _) => .DataLength { bytes: 8, each: false }
         (.Date, _) => .DataLength { bytes: 3, each: false }
         (.Binary, _) => .DataLength { bytes: 0, each: false }
+        (.Text, .Uuid) => .DataLength { bytes: 16, each: false }
+        (.Text, _) if is_wide(a) == .Some(true) => .DataLength { bytes: 2, each: true }
+        (.Text, _) if is_wide(a) == .Some(false) => .DataLength { bytes: 1, each: true }
         _ => fail .Sql("DATALENGTH needs a value whose type says how many bytes it has, as a column VARCHAR(50)")
     }
 }
@@ -811,7 +836,7 @@ fn folded(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
     for a in e.args { if !(a.what is .Value(_) | .Known(_)) { return e } }
     let none = firecrest.cells.new([], [])
     let out = try {
-        if is_condition(e) { make(.Known(truth(e, none)?), []) } else { let c = constant(value(e, none)?, e.kind); c.named = name_of(e); c }
+        if is_condition(e) { make(.Known(truth(e, none)?), []) } else { let c = constant(value(e, none)?, e.kind); c.named = name_of(e); if c.named is .Plain && c.kind is .Text { if is_wide(e) is .Some(wide) { c.named = if wide { .NVarChar(0) } else { .VarChar(0) } } }; c }
     } catch { _ => return e }
     out
 }

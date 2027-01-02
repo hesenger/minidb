@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,7 +164,7 @@ func TestSchemas(t *testing.T) {
 	tdsIs(t, ask(t, db, "SELECT shop, name FROM a.both"), "8|one")
 
 	tdsIs(t, ask(t, db, "SELECT COL_LENGTH('item', 'Name'), COL_LENGTH(N'dbo.item', 'price'), COL_LENGTH('item', 'nothing'), SCHEMA_NAME(SCHEMA_ID('LOG.SHOP')), SCHEMA_ID(), SCHEMA_ID('dbo'), DB_NAME()"), "20|5|<nil>|log.shop|1|1|x")
-	tdsIs(t, ask(t, db, "SELECT SCHEMA_NAME(schema_id), name, type, OBJECT_NAME(object_id) FROM sys.objects ORDER BY type, 1"), "a|item|U|item\ndbo|item|U|item\nlog.shop|item|U|item\na|both|V|both")
+	tdsIs(t, ask(t, db, "SELECT SCHEMA_NAME(schema_id), name, type, OBJECT_NAME(object_id) FROM sys.objects WHERE parent_object_id = 0 ORDER BY type, 1"), "a|item|U|item\ndbo|item|U|item\nlog.shop|item|U|item\na|both|V|both")
 	tdsIs(t, ask(t, db, "SELECT CASE WHEN OBJECT_ID('a.item') = OBJECT_ID(@p1, 'U') AND OBJECT_ID('item') <> OBJECT_ID('a.item') AND OBJECT_ID('a.both', 'V') > 0 AND OBJECT_ID('a.both', 'U') IS NULL THEN 1 END", "[A].[ITEM]"), "1")
 	tdsIs(t, ask(t, db, "SELECT c.name, t.name, c.max_length, c.is_nullable FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID('item') ORDER BY c.column_id"), "id|int|4|false\nname|varchar|20|true\nprice|decimal|5|true")
 	tdsIs(t, ask(t, db, "SELECT s.name, t.name, i.name, c.name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id JOIN sys.columns c ON c.object_id = i.object_id AND c.column_id = k.column_id WHERE i.is_primary_key = 0"), "log.shop|item|ix_id|id")

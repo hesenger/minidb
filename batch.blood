@@ -47,6 +47,7 @@ fn Parser.hold(mut p: Parser, batch: Batch, text: str, places: Vec<u64>) {
     for i in 0..p.tokens.len() { if p.tokens[i] is .Variable(s) { p.tokens[i] = .Param(b.number(s)) } }
     p.batch = .Some(move b)
     p.text = text.clone()
+    for i in 0..p.tokens.len() { if p.tokens[i] is .Text(_) && text.byte(places[i]) | 32 == 'n' { p.wide.push(i) } }
     let (line, at): (u64, u64) = (1, 0)
     for place in places {
         while at < place { if text.byte(at) == '\n' { line += 1 }; at += 1 }
