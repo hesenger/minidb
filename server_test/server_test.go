@@ -58,6 +58,9 @@ func startCommand(t *testing.T, folder string, cmd *exec.Cmd) *server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cmd.SysProcAttr, err = family(); err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +98,7 @@ func (s *said) Write(b []byte) (int, error) {
 func (s *server) says(t *testing.T, what string) {
 	t.Helper()
 	text := ""
-	for range 100 {
+	for range patience {
 		s.said.Lock()
 		text = s.said.text.String()
 		s.said.Unlock()
