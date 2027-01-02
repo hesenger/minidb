@@ -1,0 +1,152 @@
+package server
+
+import (
+	"database/sql"
+	"testing"
+
+	mssql "github.com/microsoft/go-mssqldb"
+)
+
+func TestProcedures(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE sale (id INT PRIMARY KEY, qty INT)")
+	tdsDo(t, db, "INSERT INTO sale VALUES (1, 5), (2, 7), (3, 9)")
+	tdsDo(t, db, `CREATE OR ALTER PROCEDURE dbo.close_sale @id BIGINT, @done INT OUTPUT AS
+BEGIN
+  SET NOCOUNT ON; SET XACT_ABORT ON;
+  BEGIN TRY BEGIN TRAN; UPDATE sale SET qty = 0 WHERE id = @id; SET @done = @@ROWCOUNT; COMMIT; END TRY
+  BEGIN CATCH IF @@TRANCOUNT > 0 ROLLBACK; THROW; END CATCH
+END`)
+	tdsIs(t, ask(t, db, "DECLARE @n INT; EXEC close_sale 2, @n OUTPUT; SELECT @n; EXEC dbo.close_sale @id = 99, @done = @n OUTPUT; SELECT @n; SELECT qty FROM sale WHERE id = 2"), "1\n--\n0\n--\n0")
+	// By RPC, as a driver calls it.
+	var done int
+	var status mssql.ReturnStatus
+	if _, err := db.Exec("close_sale", sql.Named("id", 3), sql.Named("done", sql.Out{Dest: &done}), &status); err != nil || done != 1 || status != 0 {
+		t.Errorf("%d %d %v", done, status, err)
+	}
+
+	tdsDo(t, db, "CREATE PROC find_sale (@least INT = 1, @name VARCHAR(5) = 'all') WITH RECOMPILE AS SELECT id, @name FROM sale WHERE id >= @least ORDER BY id; RETURN @least * 10")
+	tdsIs(t, ask(t, db, "DECLARE @r INT; EXEC @r = find_sale 3; SELECT @r; EXEC find_sale @name = 'some text', @least = 2; EXECUTE find_sale DEFAULT, 'x'"), "3|all\n--\n30\n--\n2|some \n3|some \n--\n1|x\n2|x\n3|x")
+	rows, err := db.Query("find_sale", sql.Named("least", 2), &status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	if rows.Close(); n != 2 || status != 20 {
+		t.Errorf("%d rows, and it returned %d", n, status)
+	}
+	tdsRefused(t, db, 201, "EXEC close_sale 1")
+	tdsRefused(t, db, 8145, "EXEC find_sale @other = 1")
+	tdsRefused(t, db, 8144, "EXEC find_sale 1, 'a', 3")
+	tdsRefused(t, db, 8162, "DECLARE @a INT; EXEC find_sale @a OUTPUT")
+	tdsRefused(t, db, 2714, "CREATE PROC find_sale AS SELECT 1")
+	tdsRefused(t, db, 2812, "ALTER PROC nothing AS SELECT 1")
+	tdsRefused(t, db, 102, "CREATE PROC wrong AS SELEC 1")
+	tdsRefused(t, db, 102, "CREATE PROC wrong AS")
+	tdsRefused(t, db, 137, "CREATE PROC wrong AS SELECT @a")
+
+	// A change is seen by who ran it before, and one that calls itself keeps its variables.
+	tdsDo(t, db, "ALTER PROCEDURE find_sale AS SELECT 'new'")
+	tdsIs(t, ask(t, db, "EXEC find_sale"), "new")
+	tdsDo(t, db, "CREATE PROC down @n INT, @sum INT OUTPUT AS BEGIN DECLARE @rest INT = 0, @left INT = @n - 1; IF @n > 0 EXEC down @left, @rest OUTPUT; SET @sum = @rest + @n END")
+	tdsIs(t, ask(t, db, "DECLARE @s INT; EXEC down 20, @s OUTPUT; SELECT @s; EXEC down 3, @s OUTPUT; SELECT @s"), "210\n--\n6")
+	tdsRefused(t, db, 217, "DECLARE @s INT; EXEC down 40, @s OUTPUT")
+	tdsIs(t, ask(t, db, "DECLARE @a UNIQUEIDENTIFIER, @b UNIQUEIDENTIFIER, @i INT = 0; WHILE @i < 2 BEGIN SET @b = @a; SET @a = NEWID(); SET @i += 1 END; SELECT CASE WHEN @a = @b THEN 'same' ELSE 'two' END, LEN(CAST(@b AS VARCHAR(40)))"), "two|36")
+	tdsDo(t, db, "CREATE PROC twice @a INT AS DECLARE @n INT; SELECT @n; SET @n = @a")
+	tdsIs(t, ask(t, db, "EXEC twice 1; EXEC twice 2"), "<nil>\n--\n<nil>")
+
+	// Errors know where they come from, and a TRY outside catches the ones inside.
+	tdsDo(t, db, "CREATE PROC fails @n INT AS\nBEGIN\n  CREATE TABLE #a (id INT PRIMARY KEY)\n  INSERT INTO #a VALUES (@n)\n  INSERT INTO #a VALUES (@n)\nEND")
+	tdsIs(t, ask(t, db, "BEGIN TRY EXEC fails 1 END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_PROCEDURE(), ERROR_LINE(), OBJECT_ID('tempdb..#a') END CATCH; SELECT ERROR_NUMBER()"), "2627|fails|5|<nil>\n--\n<nil>")
+	tdsDo(t, db, "CREATE PROC opens AS BEGIN TRAN")
+	c, _ := db.Conn(ctx)
+	defer c.Close()
+	tdsRefused(t, c, 266, "EXEC opens")
+	tdsIs(t, ask(t, c, "SELECT @@TRANCOUNT"), "1")
+	tdsDo(t, c, "ROLLBACK")
+	tdsIs(t, ask(t, c, "SET NOCOUNT OFF; EXEC close_sale 1, 0; UPDATE sale SET qty = 1; SELECT XACT_STATE()"), "0")
+
+	tdsIs(t, ask(t, db, "SELECT name, type_desc FROM sys.procedures WHERE name = 'down'; SELECT OBJECT_ID('down', 'P') - object_id FROM sys.procedures WHERE name = 'down'; SELECT definition FROM sys.sql_modules WHERE object_id = OBJECT_ID('opens')"), "down|SQL_STORED_PROCEDURE\n--\n0\n--\nCREATE PROC opens AS BEGIN TRAN")
+	tdsDo(t, db, "DROP PROCEDURE opens, fails; DROP PROC IF EXISTS opens")
+	tdsRefused(t, db, 2812, "EXEC opens")
+	tdsRefused(t, db, 3701, "DROP PROCEDURE opens")
+}
+
+func TestProcedureCursors(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20))")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, 'nail'), (2, 'saw'), (3, 'lamp')")
+	tdsIs(t, ask(t, db, `DECLARE @id INT, @name VARCHAR(20), @all VARCHAR(99) = '', @from INT = 2
+		DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT id, name FROM item WHERE id >= @from ORDER BY id
+		SET @from = 99
+		OPEN c
+		FETCH NEXT FROM c INTO @id, @name
+		WHILE @@FETCH_STATUS = 0
+		BEGIN
+			SET @all += @name + ';'
+			DELETE FROM item WHERE id = 3
+			FETCH NEXT FROM c INTO @id, @name
+		END
+		CLOSE c
+		DEALLOCATE c
+		SELECT @all, @id, @@FETCH_STATUS`), "saw;lamp;|3|-1")
+	tdsIs(t, ask(t, db, "DECLARE @n INT; DECLARE c CURSOR SCROLL FOR SELECT id FROM item ORDER BY id; OPEN c; FETCH LAST FROM c INTO @n; SELECT @n; FETCH PRIOR FROM c INTO @n; SELECT @n; FETCH ABSOLUTE -1 FROM c INTO @n; SELECT @n; FETCH RELATIVE 5 FROM c INTO @n; SELECT @@FETCH_STATUS"), "2\n--\n1\n--\n2\n--\n-1")
+	tdsRefused(t, db, 16916, "OPEN c")
+	tdsRefused(t, db, 16917, "DECLARE @n INT; DECLARE c CURSOR FOR SELECT 1; FETCH c INTO @n")
+	tdsRefused(t, db, 16915, "DECLARE c CURSOR FOR SELECT 1; DECLARE c CURSOR FOR SELECT 1")
+	tdsRefused(t, db, 16924, "DECLARE @n INT; DECLARE c CURSOR FOR SELECT 1, 2; OPEN c; FETCH c INTO @n")
+}
+
+// The same procedures, for the clients of Postgres.
+func TestProceduresCall(t *testing.T) {
+	s, db := freshTDS(t)
+	c := s.on(t, "x")
+	do := func(q string, args ...any) {
+		t.Helper()
+		if _, err := c.Exec(ctx, q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	refused := func(want, q string, args ...any) {
+		t.Helper()
+		if _, err := c.Exec(ctx, q, args...); code(err) != want {
+			t.Errorf("%s: %v, and not %s", q, err, want)
+		}
+	}
+	do("CREATE TABLE sale (id INT PRIMARY KEY, qty INT)")
+	do("CREATE PROCEDURE add_sale @id INT, @qty INT = 1, @count INT OUTPUT, @name VARCHAR(20) OUTPUT AS BEGIN TRAN; INSERT INTO sale VALUES (@id, @qty); PRINT 'x'; COMMIT; SELECT @count = COUNT(*) FROM sale; SET @name = 'sale ' + CAST(@id AS VARCHAR(9))")
+	var n int
+	var name string
+	if err := c.QueryRow(ctx, "CALL add_sale($1, $2, NULL, NULL)", 7, 3).Scan(&n, &name); err != nil || n != 1 || name != "sale 7" {
+		t.Errorf("%d %q %v", n, name, err)
+	}
+	refused("23505", "CALL add_sale(7, 1, NULL, NULL)")
+	refused("42883", "CALL add_sale(7)")
+	refused("42883", "CALL nothing(7)")
+	tdsIs(t, ask(t, db, "DECLARE @n INT, @s VARCHAR(9); EXEC add_sale 8, DEFAULT, @n OUTPUT, @s OUTPUT; SELECT @n, @s"), "2|sale 8")
+	// Inside a transaction it is part of it.
+	do("BEGIN")
+	do("CALL add_sale(9, 1, NULL, NULL)")
+	do("ROLLBACK")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sale"), "2")
+	do("CREATE OR REPLACE PROCEDURE ends AS ROLLBACK")
+	do("BEGIN")
+	do("INSERT INTO sale VALUES (10, 1)")
+	refused("42000", "CALL ends()")
+	refused("25P02", "SELECT 1")
+	do("ROLLBACK")
+	do("CREATE PROCEDURE raises AS THROW 50007, 'no more', 1")
+	refused("P0001", "CALL raises()")
+	do("CREATE PROCEDURE answers AS SELECT 1")
+	refused("P0001", "CALL answers()")
+	tdsIs(t, ask(t, db, "EXEC answers; SELECT COUNT(*) FROM sale"), "1\n--\n2")
+	do("BEGIN")
+	refused("25001", "CREATE PROCEDURE z AS SELECT 1")
+	do("ROLLBACK")
+	do("DROP PROCEDURE ends")
+	do("DROP PROCEDURE IF EXISTS ends")
+	refused("42883", "DROP PROCEDURE ends")
+}

@@ -52,7 +52,7 @@ struct Left {}
 
 struct Prepared { text: str, declared: str }
 
-struct Session {
+pub struct Session {
     input: std.bytes.Bytes
     output: std.bytes.Bytes
     /// The size of the packets that it gets, and the number of the last one.
@@ -84,6 +84,13 @@ struct Session {
     depth: u64
     /// The procedure that is running, or empty.
     procedure: str
+    cursors: Vec<Cursor>
+    /// `@@FETCH_STATUS`
+    fetched: i64
+    /// The procedures that it ran, as they were read.
+    modules: Map<str, Ready>
+    /// For a client of Postgres, which hears nothing of what the procedure says.
+    quiet: bool
     /// Whether the last statement said that others follow.
     goes_on: bool
     prepared: Map<u64, Prepared>
@@ -201,6 +208,7 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
     s.xact_abort = false
     s.rows = 0
     s.error = 0
+    s.fetched = 0
     db.locks.release_named()
     db.tx.end_temps(0)
     s.prepared = Map.new()
@@ -251,6 +259,8 @@ fn Session.undo(mut s: Session, mut db: firecrest.store.Db) {
 
 fn undone() -> Fault { .Refused { number: UNDONE, msg: "after the error before this the transaction can only read and be ended with ROLLBACK" } }
 
+fn outside() -> Fault { .Refused { number: OTHER, msg: "tables, views, indexes, procedures and databases are created and dropped outside a transaction" } }
+
 /// Runs a statement that is not about the program itself.
 fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
@@ -277,13 +287,14 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
     }
     if s.failed && !(stmt is .Select(_)) { fail undone() }
     // These take effect at once, so they cannot be undone with the rest.
-    if s.open > 0 && firecrest.server.is_lasting(stmt) { fail Fault.Refused { number: OTHER, msg: "tables, views, indexes and databases are created and dropped outside a transaction" } }
+    if s.open > 0 && firecrest.server.is_lasting(stmt) { fail outside() }
     let needs_lease = dbs.is_shared() && !firecrest.server.is_status(stmt)
     if needs_lease { dbs.wait_to_answer()? }
     let command: u64 = 0
     let count: Option<u64> = .None
     match stmt {
         .Select { .. } | .CheckIndexes | .Explain { .. } => {
+            if s.quiet { fail Fault.Refused { number: OTHER, msg: "the procedure answers rows, which CALL cannot" } }
             firecrest.begin_reading(mut db, stmt, s.open > 0)?
             defer firecrest.store.end(mut db)
             // What was true when it began stays a good answer, however long it takes.
@@ -431,6 +442,8 @@ fn read(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecr
         .Begin => { if s.failed { fail undone() }; true }
         .Commit { again } => { s.commit(dbs, mut db)?; again }
         .Rollback { again } => { s.rollback(mut db)?; again }
+        .Save(name) => { s.save(mut db, name)?; false }
+        .Back(name) => { s.back_to(mut db, name)?; false }
     }
     if again { s.begin() }
     push_done(mut s.output, 0xFD, s.status(0), 0, 0)
@@ -541,15 +554,19 @@ fn talk(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecr
     }
 }
 
+pub fn new_session() -> Session {
+    Session {
+        input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), packet: 4096, count: 0, database: "", number: 0, open: 0, transaction: 0, transactions: 0,
+        failed: false, ends: false, nocount: false, xact_abort: false, rows: 0, error: 0, called: "", saves: [], caught: [], trying: 0, depth: 0, procedure: "", cursors: [], fetched: 0, modules: Map.new(), quiet: false, goes_on: false, prepared: Map.new(), handles: 0,
+    }
+}
+
 /// Attends a client of SQL Server, from its first byte.
 pub fn attend(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let passed = firecrest.server.pass(sock, cluster, dbs, true)
     if passed is .Done { return }
-    let s = Session {
-        input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), packet: 4096, count: 0, database: "", number: 0, open: 0, transaction: 0, transactions: 0,
-        failed: false, ends: false, nocount: false, xact_abort: false, rows: 0, error: 0, called: "", saves: [], caught: [], trying: 0, depth: 0, procedure: "", goes_on: false, prepared: Map.new(), handles: 0,
-    }
+    let s = new_session()
     let last: Option<Told> = try {
         let login = greet(sock, mut s)?
         let n = clients.fetch_add(1, .AcqRel)

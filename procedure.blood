@@ -1,0 +1,96 @@
+/// Procedures, as `CREATE PROCEDURE` says them: parameters and a program.
+namespace firecrest.sql
+
+pub struct Formal {
+    pub name: str
+    pub kind: Option<Type>
+    pub named: Alias
+    /// What it is when a call leaves it out.
+    pub default: Option<firecrest.row.Value>
+    pub output: bool
+    /// Its number among the variables of the program.
+    pub n: u64
+}
+
+/// The text of one, and what it says. `New` fails when there is one already, `Change` when there is
+/// none, and `Put` is `CREATE OR ALTER`.
+pub struct Module { pub name: str, pub act: ModuleAct, pub params: Vec<Formal>, pub program: Program, pub text: str }
+
+@derive(Copy, Eq)
+pub enum ModuleAct { New, Change, Put }
+
+/// Takes the words that begin a procedure, or nothing when it is another statement.
+fn Parser.module_act(mut p: Parser) -> Option<ModuleAct> {
+    let start = p.at
+    let act: Option<ModuleAct> = if p.take("alter") { .Some(.Change) } else if p.take("create") { if p.take("or") { if p.take("alter") || p.take("replace") { .Some(.Put) } else { .None } } else { .Some(.New) } } else { .None }
+    if act is .Some(_) && (p.take("procedure") || p.take("proc")) { return act }
+    p.at = start
+    .None
+}
+
+/// Whether the text makes or changes a procedure, which goes alone.
+fn Parser.is_module(mut p: Parser) -> bool {
+    let start = p.at
+    let is_one = p.module_act() is .Some(_)
+    p.at = start
+    is_one
+}
+
+/// The same for a text that no one read yet.
+fn makes_module(text: str) -> bool {
+    let start = text.trim_start()
+    if start.len() < 6 { return false }
+    let first = std.text.ascii_lower_str(start[0..std.num.min(start.len(), 6)].clone())
+    if !first.starts_with("create") && !first.starts_with("alter") { return false }
+    let p = Parser.new(text, [], false, 0, .Some(batch_of([]))) catch { _ => return false }
+    p.is_module()
+}
+
+/// Reads all of `CREATE PROCEDURE`.
+pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.store.Error } {
+    let p = Parser.new(text, [], false, now, .Some(batch_of([])), seed)?
+    while p.take(";") {}
+    let act = p.module_act() ?? fail p.fail_at("CREATE PROCEDURE")
+    let name = p.table()?
+    if name.starts_with("#") { fail bad("temporary procedures are not supported") }
+    let params: Vec<Formal> = []
+    let wrapped = p.take("(")
+    while p.peek() is .Param(n) {
+        p.at += 1
+        let _ = p.take("as")
+        if p.declared(n) { fail .Numbered { number: 134, code: "42723", msg: "the parameter @${p.variable_name(n)} is there twice" } }
+        let (kind, named): (Option<Type>, Alias) = if p.take("sql_variant") { (.None, .Plain) } else { let t = p.named_type(false, false)?; (.Some(t.0), t.1) }
+        let default: Option<firecrest.row.Value> = .None
+        if p.take("=") { let v = p.literal()?; default = .Some(if kind is .Some(k) { firecrest.convert.cast(v, k, named)? } else { move v }) }
+        let output = p.take("output") || p.take("out")
+        if p.take("readonly") { fail bad("READONLY is for parameters that are tables") }
+        p.declare(n, kind, named)
+        params.push(Formal { name: p.variable_name(n), kind, named, default: move default, output, n })
+        if !p.take(",") { break }
+    }
+    if wrapped { p.expect(")")? }
+    if p.take("with") {
+        // There are no users to run it as, and it is read again when it changes.
+        while true {
+            if p.take("execute") || p.take("exec") { p.expect("as")?; if p.peek() is .Text(_) { p.at += 1 } else { let _ = p.name()? } } else { p.expect("recompile")? }
+            if !p.take(",") { break }
+        }
+    }
+    p.expect("as")?
+    let code: Vec<Instr> = []
+    while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? }
+    if code.is_empty() { fail p.fail_at("what the procedure does") }
+    Module { name: move name, act, params: move params, program: Program { p: move p, code: move code, changes: 0 }, text: text.clone() }
+}
+
+/// Leaves the variables as they are before a program runs: without values.
+pub fn Program.reset(mut g: Program) {
+    g.changes += 1
+    let b = std.mem.replace(mut g.p.batch, .None) ?? return
+    for i in 0..b.given.len() {
+        b.given[i].value = .Null
+        b.given[i].local = .Null
+        b.given[i].changed = g.changes
+    }
+    g.p.batch = .Some(move b)
+}

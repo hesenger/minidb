@@ -455,6 +455,7 @@ fn prepared(db: firecrest.store.Db, q: firecrest.sql.Query) -> (firecrest.plan.P
 pub fn answer_columns(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if stmt is .CheckIndexes { return checked_columns() }
     if stmt is .Explain(_) { return explained_columns() }
+    if stmt is .Call { name, .. } { return called_columns(db, name)? }
     let .Select(q) = stmt else { return [] }
     columns_of(prepared(db, q)?.0)
 }
@@ -469,6 +470,11 @@ fn columns_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Column> { [firecrest.
 pub fn param_kinds(db: firecrest.store.Db, p: firecrest.sql.Prepared) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let out: Vec<firecrest.sql.Column> = [firecrest.sql.Column { name: "", kind: .Text } for _ in 0..p.params]
     if p.params == 0 { return out }
+    if p.stmt is .Call { name, .. } {
+        let params = module_params(db, name)?
+        for s in p.slots { if s.place is .Position(i) { if i < params.len() { out[s.param] = firecrest.sql.Column { name: "", kind: params[i].kind ?? .Text, named: params[i].named } } } }
+        return out
+    }
     let (scope, found) = match p.stmt {
         .Select(q) | .Explain(q) => {
             let none: Vec<firecrest.filter.Source> = []

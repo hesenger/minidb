@@ -42,9 +42,9 @@ pub fn sequences(db: firecrest.store.Db, asked: Option<str>) -> Vec<Sequence> ne
     out
 }
 
-/// Whether a table, a view or a sequence has this name.
+/// Whether a table, a view, a sequence or a procedure has this name.
 fn is_taken(db: firecrest.store.Db, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    find_table(db, name)? is .Some(_) || view_named(db, name, 0)? is .Some(_) || !sequences(db, .Some(name.clone()))?.is_empty()
+    find_table(db, name)? is .Some(_) || view_named(db, name, 0)? is .Some(_) || !sequences(db, .Some(name.clone()))?.is_empty() || !modules(db, .Some(name.clone()))?.is_empty()
 }
 
 fn int_of(v: firecrest.row.Value) -> i64 { if v is .Int(n) { n } else { 0 } }

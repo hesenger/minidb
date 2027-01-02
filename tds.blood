@@ -447,7 +447,8 @@ fn from_float(text: str) -> firecrest.row.Value fails { Fault } {
 pub struct Call { pub name: str, pub number: u64, pub given: Vec<Sent> }
 
 /// A parameter as it came. `output` is whether the client wants it back.
-pub struct Sent { pub name: str, pub output: bool, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type> }
+/// `missing` is for `DEFAULT`, in place of a value.
+pub struct Sent { pub name: str, pub output: bool, pub missing: bool = false, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type> }
 
 pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
     let out: Vec<Call> = []
@@ -472,7 +473,7 @@ pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
             let (value, offset) = read_value(mut f, kind)?
             if call.given.len() == MAX_PARAMS { fail .Refused { number: 8003, msg: "there are more than $MAX_PARAMS parameters" } }
             let local: firecrest.row.Value = match value { .DateTime(t) => .DateTime(t + offset * 60), v => v.clone() }
-            call.given.push(Sent { name: if name.starts_with("@") { name[1..name.len()].clone() } else { name }, output: flags & 1 != 0, value: move value, local: move local, kind: kind.of() })
+            call.given.push(Sent { name: if name.starts_with("@") { name[1..name.len()].clone() } else { name }, output: flags & 1 != 0, missing: flags & 2 != 0, value: move value, local: move local, kind: kind.of() })
         }
         out.push(move call)
     }
@@ -482,21 +483,20 @@ pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
 
 /// What is asked of a transaction.
 @derive(Eq)
-pub enum Request { Begin, Commit { again: bool }, Rollback { again: bool } }
+pub enum Request { Begin, Commit { again: bool }, Rollback { again: bool }, Save { name: str }, Back { name: str } }
 
 pub fn read_request(mut f: Input) -> Request fails { Fault } {
     let what = f.u16()?
     match what {
         5 => { f.isolation()?; .Begin }
         7 | 8 => {
-            let name = f.u8()?.to_u64()
-            f.skip(name)?
-            if what == 8 && name > 0 { fail unsupported("going back to a savepoint") }
+            let name = f.utf16(f.u8()?.to_u64() / 2)?
             let again = f.u8()? & 1 != 0
             if again { f.isolation()? }
+            if what == 8 && !name.is_empty() { return .Back(std.text.ascii_lower_str(name)) }
             if what == 7 { .Commit { again } } else { .Rollback { again } }
         }
-        9 => fail unsupported("savepoints")
+        9 => .Save(std.text.ascii_lower_str(f.utf16(f.u8()?.to_u64() / 2)?))
         0 | 1 | 6 => fail unsupported("distributed transactions")
         _ => fail .Broken("there is no request $what about a transaction")
     }

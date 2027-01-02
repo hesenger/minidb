@@ -1,0 +1,66 @@
+/// Cursors: the rows of a query, one at a time. All of them are read when it opens, so that what the
+/// program changes after that does not move it.
+namespace firecrest.tds
+
+const NO_CURSOR: u32 = 16_916
+const NOT_OPEN: u32 = 16_917
+
+/// It goes with the program that declares it, which is `depth` programs deep.
+struct Cursor {
+    name: str, depth: u64, q: firecrest.sql.Query
+    rows: Option<Vec<Vec<firecrest.row.Value>>>
+    /// The row where it is, from 1. 0 is before the first one.
+    at: u64
+}
+
+fn Session.cursor(s: Session, name: str) -> u64 fails { Fault } {
+    let i = s.cursors.len()
+    while i > 0 { i -= 1; if s.cursors[i].name == name { return i } }
+    fail .Refused { number: NO_CURSOR, msg: "there is no cursor $name" }
+}
+
+/// Runs a statement about a cursor.
+fn run_cursor(mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, mut g: firecrest.sql.Program, c: firecrest.sql.CursorAct)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault } {
+    match c {
+        .Declare { name, q } => {
+            if (s.cursors.find_index { o => o.name == name && o.depth == s.depth }) is .Some(_) { fail Fault.Refused { number: 16_915, msg: "there is already a cursor $name" } }
+            s.cursors.push(Cursor { name: name.clone(), depth: s.depth, q: q.clone(), rows: .None, at: 0 })
+        }
+        .Open(name) => {
+            let i = s.cursor(name)?
+            if s.cursors[i].rows is .Some(_) { fail Fault.Refused { number: 16_905, msg: "the cursor $name is already open" } }
+            if dbs.is_shared() { dbs.wait_to_answer()? }
+            let all: Vec<Vec<firecrest.row.Value>> = []
+            {
+                firecrest.store.begin(mut db)
+                defer firecrest.store.end(mut db)
+                let rows = firecrest.select(db, .Select(s.cursors[i].q.clone()))?
+                defer rows.close()
+                while rows.next(db)? is .Some(values) { all.push(values.clone()) }
+            }
+            s.cursors[i].at = 0
+            s.cursors[i].rows = .Some(move all)
+        }
+        .Fetch { name, way, by, into } => {
+            let i = s.cursor(name)?
+            let n: i64 = if by is .Some(q) { if values_of(mut db, dbs, q)?[0] is .Int(k) { k } else { 0 } } else { 0 }
+            let .Some(rows) = s.cursors[i].rows else { fail Fault.Refused { number: NOT_OPEN, msg: "the cursor $name is not open" } }
+            let (at, count) = (s.cursors[i].at.to_i64(), rows.len().to_i64())
+            let to = match way { .Next => at + 1, .Prior => at - 1, .First => 1, .Last => count, .Absolute => if n < 0 { count + 1 + n } else { n }, .Relative => at + n }
+            s.cursors[i].at = std.num.clamp(to, 0, count + 1).to_u64()
+            s.fetched = -1
+            if to < 1 || to > count { return }
+            let row = rows[(to - 1).to_u64()].clone()
+            if row.len() != into.len() { fail Fault.Refused { number: 16_924, msg: "the cursor $name has ${row.len()} columns and INTO has ${into.len()} variables" } }
+            for k in 0..row.len() { assign(mut g, into[k], row[k])? }
+            s.fetched = 0
+        }
+        .Close(name) => {
+            let i = s.cursor(name)?
+            if s.cursors[i].rows is .None { fail Fault.Refused { number: NOT_OPEN, msg: "the cursor $name is not open" } }
+            s.cursors[i].rows = .None
+        }
+        .Deallocate(name) => { let i = s.cursor(name)?; let _ = s.cursors.try_remove(i) }
+    }
+}

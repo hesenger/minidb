@@ -2,6 +2,8 @@
 namespace firecrest.tds
 
 const TOO_DEEP: u32 = 217
+/// A procedure left more or less transactions than it found.
+const UNEVEN: u32 = 266
 const NO_SAVEPOINT: u32 = 6401
 const NOTHING_TO_SAVE: u32 = 628
 /// The batch ended with a transaction that could only be undone.
@@ -27,6 +29,8 @@ fn Session.state(s: Session, db: firecrest.store.Db, name: str) -> firecrest.row
         "@lock_timeout" => if db.locks.timeout == 0 { -1 } else { db.locks.timeout.to_i64() }
         "@max_precision" => firecrest.row.MAX_DIGITS.to_i64()
         "@nestlevel" => s.depth.to_i64() - 1
+        "@fetch_status" => s.fetched
+        "@procid" => if s.procedure.is_empty() { 0 } else { firecrest.number_by_name(s.procedure) }
         "xact_state()" => if s.open == 0 { 0 } else if s.failed { -1 } else { 1 }
         "@version" => return .Text("firecrest ${firecrest.status.VERSION}")
         "@servername" => return .Text("firecrest")
@@ -69,7 +73,7 @@ fn run_program(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs:
     let (trying, caught) = (s.trying, s.caught.len())
     s.depth += 1
     // What is made in a batch stays for the connection, and the variables do not.
-    defer { db.tx.end_temps(s.depth); s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
+    defer { db.tx.end_temps(s.depth); s.cursors.retain { c => c.depth < s.depth }; s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
     for t in g.tables() {
         firecrest.create_temp(mut db, t.0, t.1, s.depth) catch { e => fail Raised { told: told_of(e) } }
     }
@@ -198,6 +202,18 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
                 if s.open == 0 { db.tx.settle() }
                 s.done(token, more, 0, 0)
             }
+            .Cursor(act) => { run_cursor(mut s, mut db, dbs, mut g, act)?; s.rows = 0 }
+            .Module(m) => {
+                if s.open > 0 { fail outside() }
+                firecrest.keep_module(mut db, m.name, m.act, m.text)?
+                dbs.tidy()?
+                s.done(token, more, 0, 0)
+            }
+            .DropModules { names, lenient } => {
+                if s.open > 0 { fail outside() }
+                firecrest.drop_modules(mut db, names, lenient)?
+                s.done(token, more, 0, 0)
+            }
             .Exec(call) => run_exec(sock, mut s, mut db, dbs, place, mut g, call, more)?
             .Print(q) => {
                 let text = match values_of(mut db, dbs, q)?[0] { .Text(t) => t.clone(), .Null => " ", v => firecrest.row.show(v) }
@@ -206,7 +222,7 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
             .Raise(what) => {
                 let t = raised(values_of(mut db, dbs, what)?)?
                 let is_error = t.severity > 10
-                if is_error && s.trying > 0 { fail Raised { told: s.settle(mut db, move t) } }
+                if is_error && (s.trying > 0 || s.quiet) { fail Raised { told: s.settle(mut db, move t) } }
                 // Out of a TRY what follows runs, as in SQL Server.
                 push_error(mut s.output, t.number, t.severity, t.msg, t.state, g.code[at].line, s.procedure)
                 if is_error { s.error = t.number; s.done(token, more | ERROR, 0, 0) }
@@ -216,9 +232,7 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
                 fail Raised { told: s.settle(mut db, move t) }
             }
             .Save(name) => {
-                if s.open == 0 { fail Fault.Refused { number: NOTHING_TO_SAVE, msg: "SAVE TRANSACTION without a transaction" } }
-                if s.failed { fail undone() }
-                s.saves.push((name.clone(), db.tx.mark()))
+                s.save(mut db, name)?
                 s.done(token, more, 0, 0)
             }
             .Back(name) => { s.back_to(mut db, name)?; s.done(token, more, 0, 0) }
@@ -227,6 +241,12 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
     }
     g.keep(at, move step)
     next
+}
+
+fn Session.save(mut s: Session, mut db: firecrest.store.Db, name: str) fails { Fault } {
+    if s.open == 0 { fail .Refused { number: NOTHING_TO_SAVE, msg: "SAVE TRANSACTION without a transaction" } }
+    if s.failed { fail undone() }
+    s.saves.push((name.clone(), db.tx.mark()))
 }
 
 /// `ROLLBACK` to a savepoint, or all of the transaction when it is the name of that.
@@ -325,16 +345,11 @@ fn run_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
         return
     }
     let sent: Vec<Sent> = []
-    for i in 0..values.len() { if !call.args[i].missing { sent.push(Sent { name: call.args[i].name.clone(), output: call.args[i].back is .Some(_), value: values[i].clone(), local: values[i].clone(), kind: .None }) } }
+    for i in 0..values.len() { sent.push(Sent { name: call.args[i].name.clone(), output: call.args[i].back is .Some(_), missing: call.args[i].missing, value: values[i].clone(), local: values[i].clone(), kind: .None }) }
     let (status, outs) = execute(sock, mut s, mut db, dbs, place, call.name, sent)?
     push_returned(mut s.output, (status & 0xFFFF_FFFF).to_u32())
     s.done(0xFE, more, 0, 0)
-    let k: u64 = 0
-    for a in call.args {
-        if a.missing { continue }
-        if a.back is .Some(to) { if outs[k] is .Some(o) { assign(mut g, to, o.value)? } }
-        k += 1
-    }
+    for k in 0..call.args.len() { if call.args[k].back is .Some(to) { if outs[k] is .Some(o) { assign(mut g, to, o.value)? } } }
     if call.into is .Some(to) { assign(mut g, to, .Int(status))? }
 }
 
@@ -375,8 +390,64 @@ fn execute(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fir
             }
             (0, move out)
         }
-        _ => fail Fault.Refused { number: NO_PROCEDURE, msg: "there is no procedure $name" }
+        _ => run_module(sock, mut s, mut db, dbs, place, name, sent)?
     }
+}
+
+/// A procedure that was read, and what its catalog said then.
+struct Ready { stamp: i64, of: firecrest.sql.Module }
+
+/// Runs a procedure of the database.
+fn run_module(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, name: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
+    if dbs.is_shared() { dbs.wait_to_answer()? }
+    let stamp = firecrest.module_stamp(db, name)? ?? fail Fault.Refused { number: NO_PROCEDURE, msg: "there is no procedure $name" }
+    // While it runs it is not there for the calls inside, which read it again.
+    let found = s.modules.remove(name)
+    let same = if found is .Some(r) { r.stamp == stamp } else { false }
+    let m = if same { found ?? return (0, []) } else { Ready { stamp, of: firecrest.sql.module(firecrest.module_text(db, name)?, clock(), dbs.status.seed())? } }
+    let places = fill(mut m.of, sent)?
+    // What it sets is for itself.
+    let (before, nocount, xact_abort, timeout, open) = (s.procedure.clone(), s.nocount, s.xact_abort, db.locks.timeout, s.open)
+    s.procedure = name.clone()
+    defer { s.procedure = before.clone(); s.nocount = nocount; s.xact_abort = xact_abort; db.locks.timeout = timeout }
+    let status = run_program(sock, mut s, mut db, dbs, place, mut m.of.program, 0xFF)?
+    let outs = outputs(m.of.program, sent, places)
+    if s.open != open { s.complain(mut db, told_plain(UNEVEN, 16, "the procedure $name began with $open transactions open and ended with ${s.open}"))? }
+    s.modules.insert(name.clone(), move m)
+    (status, move outs)
+}
+
+/// Gives the parameters of a procedure what was sent, and answers the variable of each one sent.
+fn fill(mut m: firecrest.sql.Module, sent: Vec<Sent>) -> Vec<u64> fails { firecrest.store.Error, Fault } {
+    m.program.reset()
+    let places: Vec<u64> = []
+    let given: Vec<bool> = Vec.filled(m.params.len(), false)
+    for i in 0..sent.len() {
+        let at: Option<u64> = if sent[i].name.is_empty() { if i < m.params.len() { .Some(i) } else { .None } } else { m.params.find_index { p => p.name == sent[i].name } }
+        let .Some(k) = at else { fail Fault.Refused { number: if sent[i].name.is_empty() { 8144 } else { NO_PARAMETER }, msg: if sent[i].name.is_empty() { "the procedure ${m.name} has ${m.params.len()} parameters, and ${sent.len()} came" } else { "@${sent[i].name} is not a parameter of the procedure ${m.name}" } } }
+        let p = m.params[k].clone()
+        if given[k] { fail Fault.Refused { number: 8143, msg: "the parameter @${p.name} came twice" } }
+        if sent[i].output && !p.output { fail Fault.Refused { number: 8162, msg: "the parameter @${p.name} of ${m.name} is not OUTPUT" } }
+        places.push(p.n)
+        if sent[i].missing { continue }
+        given[k] = true
+        m.program.set(p.n, if p.kind is .Some(kind) { firecrest.convert.cast(sent[i].local, kind, p.named)? } else { sent[i].value.clone() })
+    }
+    for k in 0..m.params.len() {
+        if given[k] { continue }
+        let .Some(v) = m.params[k].default else { fail Fault.Refused { number: 201, msg: "the procedure ${m.name} expects the parameter @${m.params[k].name}, which was not supplied" } }
+        m.program.set(m.params[k].n, v)
+    }
+    places
+}
+
+/// Tells an error that does not stop a program, unless there is a `TRY` for it.
+fn Session.complain(mut s: Session, mut db: firecrest.store.Db, move t: Told) fails { Raised } {
+    if s.trying > 0 || s.quiet { fail Raised { told: s.settle(mut db, move t) } }
+    push_error(mut s.output, t.number, t.severity, t.msg, t.state, t.line, t.procedure)
+    s.error = t.number
+    push_done(mut s.output, 0xFF, s.status(MORE | ERROR), 0, 0)
 }
 
 /// Runs a text with parameters, and answers what it leaves in each of the ones that were sent.

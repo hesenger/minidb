@@ -93,6 +93,11 @@ pub enum Stmt {
     DropSchema { name: str, lenient: bool }
     DropIndex { name: str, table: str }
     Sequence { of: SequenceOf }
+    /// `CALL` of a procedure, with its parameters in order.
+    Call { name: str, args: Vec<firecrest.row.Value> }
+    /// `CREATE PROCEDURE`, as a client of Postgres sends it.
+    Keep { name: str, act: ModuleAct, text: str }
+    DropModule { name: str, lenient: bool }
     /// Makes the indexes of a table again.
     Reindex { table: str }
     /// Compares every index with its table, and answers a row for each.
@@ -874,6 +879,11 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         if p.take("view") { return .DropView(p.table()?) }
         if p.take("schema") { return p.old_schema()? }
         if p.take("sequence") { return p.sequence(.Drop)? }
+        if p.take("procedure") {
+            let lenient = p.take("if")
+            if lenient { p.expect("exists")? }
+            return .DropModule { name: p.table()?, lenient }
+        }
         p.expect("database")?
         return .DropDatabase(p.name()?)
     }
@@ -899,6 +909,13 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         }
         p.options()?
         return .Insert { table: move table, columns: move columns, rows: move rows }
+    }
+    if p.take("call") {
+        let name = p.table()?
+        p.expect("(")?
+        if p.take(")") { return .Call { name: move name, args: [] } }
+        p.at -= 1
+        return .Call { name: move name, args: p.row_values([])? }
     }
     if p.take("reindex") {
         let _ = p.take("table")
@@ -938,6 +955,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
 
 /// `now` is in seconds since 1970, for `GETDATE()`, and `seed` is for `NEWID()`.
 pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0, seed: Vec<u8> = []) -> Stmt fails { firecrest.store.Error } {
+    if makes_module(text) { let m = module(text, now, seed)?; return .Keep { name: m.name.clone(), act: m.act, text: text.clone() } }
     let p = Parser.new(text, params, false, now, .None, seed)?
     let stmt = p.whole()?
     if p.highest < p.params.len() { fail bad("too many parameters") }
@@ -948,6 +966,7 @@ pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0, see
 /// Reads a statement whose parameters come later. `samples` has one of the type of each that is
 /// known already, and `NULL` for the others.
 pub fn prepare(text: str, samples: Vec<firecrest.row.Value> = []) -> Prepared fails { firecrest.store.Error } {
+    if makes_module(text) { return Prepared { stmt: parse(text, [], 0, [0])?, params: 0, slots: [] } }
     let p = Parser.new(text, samples, true)?
     let stmt = p.whole()?
     Prepared { stmt: move stmt, params: p.highest, slots: p.slots.clone() }
@@ -955,6 +974,7 @@ pub fn prepare(text: str, samples: Vec<firecrest.row.Value> = []) -> Prepared fa
 
 /// Whether the text holds no statement: only spaces, comments or `;`.
 pub fn is_blank(text: str) -> bool fails { firecrest.store.Error } {
+    if makes_module(text) { return false }
     for t in tokenize(text)? { if !(t is .End) && t != .Symbol(";") { return false } }
     true
 }

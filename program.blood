@@ -41,7 +41,7 @@ pub struct Program { p: Parser, pub code: Vec<Instr>, pub changes: u64 }
 /// are written as functions have their parentheses in the name.
 fn state_kind(name: str) -> Option<(Type, Alias)> {
     match name {
-        "@trancount" | "@rowcount" | "@error" | "@spid" | "@lock_timeout" | "@max_precision" | "@fetch_status" | "@nestlevel" => .Some((.Int, .Int))
+        "@trancount" | "@rowcount" | "@error" | "@spid" | "@lock_timeout" | "@max_precision" | "@fetch_status" | "@nestlevel" | "@procid" => .Some((.Int, .Int))
         "error_number()" | "error_line()" | "error_severity()" | "error_state()" | "xact_state()" => .Some((.Int, .Int))
         "@version" | "@servername" | "@language" | "error_message()" | "error_procedure()" => .Some((.Text, .Plain))
         _ => if named_lock(name) is .Some(_) { .Some((.Text, .Plain)) } else { .None }
@@ -75,6 +75,10 @@ pub fn named_lock(name: str) -> Option<(str, bool)> {
 pub fn program(text: str, move given: Vec<Given>, now: i64, seed: Vec<u8> = []) -> Program fails { firecrest.store.Error } {
     let p = Parser.new(text, [], false, now, .Some(batch_of(move given)), seed)?
     let code: Vec<Instr> = []
+    if p.more()? && p.is_module() {
+        code.push(p.instr(.Do, p.at, .Some(.Module(module(text, now, seed)?))))
+        return Program { p: move p, code: move code, changes: 0 }
+    }
     while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? }
     Program { p: move p, code: move code, changes: 0 }
 }
@@ -166,6 +170,7 @@ fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
         return p.ended()?
     }
     if p.take("declare") {
+        if p.at_name() { p.at = first; code.push(p.cursor_step()?); return p.ended()? }
         while true { p.declaration(mut code)?; if !p.take(",") { break } }
         return p.ended()?
     }
@@ -216,6 +221,13 @@ fn Parser.read_try(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
     p.expect("catch")?
     p.catches -= 1
     code[over].act = .Jump(code.len())
+}
+
+/// `DECLARE name CURSOR`
+fn Parser.cursor_step(mut p: Parser) -> Instr fails { firecrest.store.Error } {
+    let first = p.at
+    let step = p.step()?
+    p.instr(.Do, first, .Some(move step))
 }
 
 /// The condition of `IF` and `WHILE`. Answers its step, which does not know yet where to go.

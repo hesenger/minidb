@@ -88,6 +88,11 @@ pub enum Step {
     Raise { what: Query }
     /// The number, the text and the state, or nothing to fail again with the error of `CATCH`.
     Throw { what: Option<Query> }
+    Cursor { act: CursorAct }
+    /// A whole procedure.
+    Module { of: Module }
+    /// `DROP PROCEDURE`, which is lenient with `IF EXISTS`.
+    DropModules { names: Vec<str>, lenient: bool }
     /// `SAVE TRAN`, and the `ROLLBACK` to it.
     Save { name: str }
     Back { name: str }
@@ -153,6 +158,15 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
         return .DropTables { names: move names, lenient }
     }
     p.at = here
+    if p.take("drop") && (p.take("procedure") || p.take("proc")) {
+        let lenient = p.take("if")
+        if lenient { p.expect("exists")? }
+        let names: Vec<str> = [p.table()?]
+        while p.take(",") { names.push(p.table()?) }
+        return .DropModules { names: move names, lenient }
+    }
+    p.at = here
+    if p.cursor_act()? is .Some(act) { return .Cursor(act.clone()) }
     let stmt = p.statement()?
     p.check_locks(stmt)?
     if p.into is .Some(table) {
@@ -220,6 +234,50 @@ fn Parser.setting(mut p: Parser) -> Step fails { firecrest.store.Error } {
         if wanted is .Some(w) { if w != on { fail bad("SET ${std.text.ascii_upper_str(n)} ${if on { "ON" } else { "OFF" }} is not supported") } }
     }
     .Nothing
+}
+
+/// What is done with a cursor. `by` is the number of `ABSOLUTE` and `RELATIVE`.
+pub enum CursorAct {
+    Declare { name: str, q: Query }
+    Open { name: str }
+    Fetch { name: str, way: Way, by: Option<Query>, into: Vec<u64> }
+    Close { name: str }
+    Deallocate { name: str }
+}
+
+@derive(Copy)
+pub enum Way { Next, Prior, First, Last, Absolute, Relative }
+
+fn Parser.cursor_act(mut p: Parser) -> Option<CursorAct> fails { firecrest.store.Error } {
+    if p.take("declare") {
+        let name = p.name()?
+        let _ = p.take("insensitive")
+        let _ = p.take("scroll")
+        p.expect("cursor")?
+        while !p.take("for") {
+            // It is a copy of the rows, which goes both ways.
+            match p.name()? { "local" | "global" | "forward_only" | "scroll" | "static" | "fast_forward" | "read_only" | "type_warning" => {}, w => fail bad("a cursor that is ${std.text.ascii_upper_str(w)} is not supported; STATIC is how it always works") }
+        }
+        return .Some(.Declare { name: move name, q: p.select()? })
+    }
+    if p.take("open") { let _ = p.take("global"); return .Some(.Open(p.name()?)) }
+    if p.take("close") { let _ = p.take("global"); return .Some(.Close(p.name()?)) }
+    if p.take("deallocate") { let _ = p.take("global"); return .Some(.Deallocate(p.name()?)) }
+    if !p.take("fetch") { return .None }
+    let way: Way = if p.take("prior") { .Prior } else if p.take("first") { .First } else if p.take("last") { .Last } else if p.take("absolute") { .Absolute } else if p.take("relative") { .Relative } else { let _ = p.take("next"); .Next }
+    let by: Option<Query> = if way is .Absolute | .Relative { .Some(p.one_value()?) } else { .None }
+    let _ = p.take("from")
+    let _ = p.take("global")
+    let name = p.name()?
+    if !p.take("into") { fail bad("FETCH needs INTO, with a variable for each column") }
+    let into: Vec<u64> = []
+    while true {
+        let .Param(n) = p.peek() else { fail p.fail_at("a variable") }
+        p.at += 1
+        into.push(p.variable_named(n)?)
+        if !p.take(",") { break }
+    }
+    .Some(.Fetch { name: move name, way, by: move by, into: move into })
 }
 
 /// The declarations of `sp_executesql`, `@a INT, @b NVARCHAR(40)`: each name, without the `@` and in

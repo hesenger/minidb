@@ -1,0 +1,46 @@
+/// Procedures for the clients of Postgres: `CALL` runs one as a client of SQL Server would, and keeps
+/// what it says for itself, except for the error that ends it and its `OUTPUT` parameters.
+namespace firecrest.tds
+
+/// How the clients of Postgres know an error that has a number.
+fn code_of(number: u32) -> str {
+    match number {
+        CANCELLED => "57014"
+        SYNTAX => "42601"
+        NO_COLUMN => "42703"
+        NO_TABLE => "42P01"
+        DEADLOCK => "40P01"
+        LOCK_TIMEOUT => "55P03"
+        DUPLICATE | DUPLICATE_KEY => "23505"
+        515 => "23502"
+        547 => "23503"
+        NO_PROCEDURE => "42883"
+        NOT_AVAILABLE => "57P03"
+        201 | 8144 => "42883"
+        // What the program of the procedure raises.
+        n => if n >= OTHER { "P0001" } else { "42000" }
+    }
+}
+
+/// Runs a procedure, inside the transaction of the client when it has one, and answers the values of
+/// its `OUTPUT` parameters.
+pub fn call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, name: str, args: Vec<firecrest.row.Value>, inside: bool) -> Vec<firecrest.row.Value>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
+    s.quiet = true
+    s.open = if inside { 1 } else { 0 }
+    s.failed = false
+    let formals = firecrest.module_params(db, name)?
+    let sent: Vec<Sent> = []
+    for i in 0..args.len() { sent.push(Sent { name: "", output: i < formals.len() && formals[i].output, value: args[i].clone(), local: args[i].clone(), kind: .None }) }
+    let out: Vec<firecrest.row.Value> = []
+    let told: Option<Told> = try { for o in run_module(sock, mut s, mut db, dbs, place, name, sent)?.1 { if o is .Some(v) { out.push(v.value.clone()) } }; .None } catch {
+        Left {} => .Some(told_plain(CANCELLED, 16, "the client left"))
+        Raised { told } => .Some(move told)
+        Fault.Refused { number, msg } => .Some(told_plain(number, 16, msg))
+        Fault.Broken(msg) => .Some(told_plain(OTHER, 16, msg))
+        e => fail e
+    }
+    s.output.clear()
+    if told is .Some(t) { fail firecrest.databases.Refused { code: code_of(t.number), msg: if t.procedure.is_empty() { t.msg.clone() } else { "${t.msg} (procedure ${t.procedure}, line ${t.line})" } } }
+    out
+}
