@@ -85,3 +85,46 @@ func TestWriteInto(t *testing.T) {
 	tdsRefused(t, db, 213, "DECLARE @r TABLE (n INT); DELETE FROM counter OUTPUT deleted.n, deleted.name INTO @r")
 	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM counter"), "2")
 }
+
+// TRUNCATE empties a table and begins its numbers again, and a ROLLBACK brings both back.
+func TestTruncate(t *testing.T) {
+	_, db := freshTDS(t)
+	c, _ := db.Conn(ctx)
+	defer c.Close()
+	tdsDo(t, c, "CREATE TABLE item (id INT IDENTITY(10, 5) PRIMARY KEY, name VARCHAR(20), above INT, CONSTRAINT fk_above FOREIGN KEY (above) REFERENCES item (id))")
+	tdsDo(t, c, "INSERT INTO item (name) VALUES ('cup'), ('pen'), ('hat'); UPDATE item SET above = 10 WHERE id > 10")
+	tdsIs(t, ask(t, c, "BEGIN TRAN; TRUNCATE TABLE item; SELECT COUNT(*) FROM item; INSERT INTO item (name) VALUES ('saw'), ('lamp'); SELECT MIN(id), MAX(id), SCOPE_IDENTITY() FROM item; ROLLBACK; INSERT INTO item (name) VALUES ('nail'); SELECT COUNT(*), MAX(id) FROM item"), "0\n--\n10|15|15\n--\n4|25")
+	// Only back to the point that was saved.
+	tdsIs(t, ask(t, c, "BEGIN TRAN; SAVE TRAN here; TRUNCATE TABLE item; ROLLBACK TRAN here; INSERT INTO item (name) VALUES ('box'); COMMIT; SELECT COUNT(*), MAX(id) FROM item"), "5|30")
+	// Who adds a row before the commit goes on after the old numbers, and so do the next ones.
+	tdsDo(t, c, "BEGIN TRAN; TRUNCATE TABLE item")
+	tdsDo(t, db, "INSERT INTO item (name) VALUES ('rope')")
+	tdsDo(t, c, "COMMIT")
+	tdsIs(t, ask(t, db, "INSERT INTO item (name) VALUES ('oil'); SELECT id, name FROM item ORDER BY id"), "35|rope\n40|oil")
+	tdsDo(t, db, "TRUNCATE TABLE dbo.item")
+	tdsIs(t, ask(t, db, "INSERT INTO item (name) VALUES ('cup'); SELECT id FROM item; CREATE TABLE #a (id INT IDENTITY, n INT); INSERT INTO #a (n) VALUES (1), (2); TRUNCATE TABLE #a; INSERT INTO #a (n) VALUES (3); SELECT id, n FROM #a"), "10\n--\n1|3")
+
+	tdsDo(t, db, "CREATE TABLE sale (id INT PRIMARY KEY, item INT CONSTRAINT fk_item REFERENCES item (id))")
+	tdsRefused(t, db, 4712, "TRUNCATE TABLE item")
+	tdsDo(t, db, "TRUNCATE TABLE sale")
+	tdsDo(t, db, "CREATE VIEW some AS SELECT id FROM item")
+	for _, name := range []string{"some", "sys_indexes"} {
+		if _, err := db.Exec("TRUNCATE TABLE " + name); err == nil {
+			t.Errorf("%s was truncated", name)
+		}
+	}
+	tdsRefused(t, db, 208, "TRUNCATE TABLE nothing")
+}
+
+// The numbers that began again are in the files too.
+func TestTruncateIsKept(t *testing.T) {
+	folder := t.TempDir()
+	s := start(t, folder)
+	c := s.on(t, "main")
+	answer(t, c, "CREATE TABLE item (id INT IDENTITY PRIMARY KEY, name VARCHAR(20))")
+	answer(t, c, "INSERT INTO item (name) VALUES ('cup'), ('pen')")
+	answer(t, c, "TRUNCATE TABLE item")
+	s.kill()
+	c = start(t, folder).on(t, "main")
+	expect(t, c, "1", "INSERT INTO item (name) VALUES ('hat') RETURNING id")
+}

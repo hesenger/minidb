@@ -269,3 +269,11 @@ fn Parser.delete(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     let sources: Vec<Join> = if p.take("from") || p.take("using") { p.sources()? } else { [] }
     .Delete(p.write(t, [], move sources, limit, move answer)?)
 }
+
+/// `DELETE FROM table`.
+pub fn everything_in(table: str) -> Stmt {
+    let q = everything_of(Source { table: table.clone(), alias: table.clone() })
+    q.outputs = []
+    q.reads = [table.clone()]
+    .Delete(Write { table: table.clone(), alias: table.clone(), at: 0, sets: [], q: move q, lock: .None, answer: no_answer(), gives: [] })
+}

@@ -152,6 +152,7 @@ pub enum Stmt {
     /// In milliseconds; 0 waits for as long as it takes.
     SetLockTimeout(u64)
     SetIdentityInsert { table: str, on: bool }
+    Truncate { table: str }
 }
 
 @derive(Eq)
@@ -1029,6 +1030,10 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         if p.take(")") { return .Call { name: move name, args: [] } }
         p.at -= 1
         return .Call { name: move name, args: p.plain_values([])? ?? fail p.fail_at("a plain value") }
+    }
+    if p.take("truncate") {
+        p.expect("table")?
+        return .Truncate(p.table()?)
     }
     if p.take("reindex") {
         let _ = p.take("table")

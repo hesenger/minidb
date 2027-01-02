@@ -23,12 +23,35 @@ pub fn take_numbers(mut db: Db, table: u64, c: firecrest.sql.Counter, count: u64
         db.tx.temps[i].next = .Some(n + count.to_i64() * c.by)
         return n
     }
+    if (db.tx.again.find_index { a => a.table == table }) is .Some(i) {
+        let n = db.tx.again[i].next
+        db.tx.again[i].next = std.i64.checked_add(n, std.i64.checked_mul(count.to_i64(), c.by) catch { _ => fail no_more() }) catch { _ => fail no_more() }
+        return n
+    }
     know_next(mut db, table, c)?
     let first: Option<i64> = Shared.with_mutex(db.common) { mut s =>
         let n = (try s.counters.get(table)).ok() ?? c.from
         try { s.counters.insert(table, std.i64.checked_add(n, std.i64.checked_mul(count.to_i64(), c.by)?)?); .Some(n) } catch { _ => .None }
     }
-    first ?? fail .Numbered { number: 8115, code: "22003", msg: "there are no more numbers for this IDENTITY" }
+    first ?? fail no_more()
+}
+
+fn no_more() -> Error { .Numbered { number: 8115, code: "22003", msg: "there are no more numbers for this IDENTITY" } }
+
+/// The numbers of an empty table begin again, for the others when the transaction commits.
+pub fn start_again(mut db: Db, table: u64, c: firecrest.sql.Counter) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if temp_of(db, table) is .Some(i) { db.tx.start_temp_again(i); return }
+    know_next(mut db, table, c)?
+    let was = next_known(db, table) ?? c.from
+    db.tx.start_again(table, c.from, was)
+}
+
+fn next_known(db: Db, table: u64) -> Option<i64> { Shared.with_mutex(db.common) { mut s => (try s.counters.get(table)).ok() } }
+
+/// Tells the others where the numbers of a truncated table go on, when `from` is where they are. When
+/// someone else took some meanwhile, those rows stay, so the numbers go on after them.
+fn move_next(db: Db, table: u64, from: i64, to: i64) {
+    Shared.with_mutex(db.common) { mut s => if (try s.counters.get(table)).ok() == .Some(from) { s.counters.insert(table, to) } }
 }
 
 /// Which temporary table this is, if it is one.
@@ -39,6 +62,11 @@ pub fn pass_number(mut db: Db, table: u64, c: firecrest.sql.Counter, n: i64) nee
     if temp_of(db, table) is .Some(i) {
         let next = db.tx.temps[i].next ?? c.from
         if if c.by > 0 { n >= next } else { n <= next } { db.tx.temps[i].next = .Some(n + c.by) }
+        return
+    }
+    if (db.tx.again.find_index { a => a.table == table }) is .Some(i) {
+        let next = db.tx.again[i].next
+        if if c.by > 0 { n >= next } else { n <= next } { db.tx.again[i].next = std.i64.checked_add(n, c.by) catch { _ => n } }
         return
     }
     know_next(mut db, table, c)?
@@ -73,7 +101,7 @@ fn kept_counter(db: Db, table: u64) -> Option<(u64, i64)> needs { std.sys.Fs } f
 
 /// Writes the next number of a table, in the commit that adds rows to it.
 fn keep_counter(mut db: Db, table: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let next = Shared.with_mutex(db.common) { mut c => (try c.counters.get(table)).ok() } ?? return
+    let next = next_known(db, table) ?? return
     let row = firecrest.row.encode([.Int(table.to_i64()), .Int(next)])
     if kept_counter(db, table)? is .Some(k) {
         if k.1 == next { return }

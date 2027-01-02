@@ -47,6 +47,8 @@ pub struct Tx {
     pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange>, pub altered: Option<Altered>
     /// They stay after the transaction.
     pub temps: Vec<Temp>
+    /// The tables whose `IDENTITY` began again.
+    pub again: Vec<Again>
     /// How many there were.
     priv numbered: u64
     /// How to undo what it did to the rows and keys, the oldest first.
@@ -54,6 +56,10 @@ pub struct Tx {
     /// Where the last mark was put.
     priv marked: u64
 }
+
+/// The numbers of a table that this transaction truncated. Until the commit, `next` is only for it.
+/// The others go on from `was`.
+pub struct Again { pub table: u64, pub next: i64, pub was: i64 }
 
 /// What something was before, in the table that begins in page `table`.
 struct Undo { table: u64, was: Before }
@@ -66,12 +72,15 @@ enum Before {
     /// A temporary table that was made, or that was dropped.
     Made
     Dropped { temp: Temp, rows: Writes }
+    /// What `again` had of the table, or for a temporary one the next number of its `IDENTITY`.
+    Again { was: Option<Again> }
+    Next { was: Option<i64> }
 }
 
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: .None, temps: [], numbered: 0, journal: [], marked: 0 } }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: .None, temps: [], again: [], numbered: 0, journal: [], marked: 0 } }
 
 pub fn Tx.is_empty(t: Tx) -> bool {
-    if !t.created.is_empty() || t.index is .Some(_) || t.altered is .Some(_) { return false }
+    if !t.created.is_empty() || t.index is .Some(_) || t.altered is .Some(_) || !t.again.is_empty() { return false }
     for w in t.tables { if w.table < TEMP && (!w.changes.is_empty() || !w.added.is_empty()) { return false } }
     true
 }
@@ -170,6 +179,12 @@ pub fn Tx.back_to(mut t: Tx, mark: u64, variables: bool = true) {
                 continue
             }
             .Dropped { temp, rows } => { t.temps.push(move temp); t.tables.push(move rows); continue }
+            .Again { was } => {
+                t.again.retain { a => a.table != table }
+                if was is .Some(a) { t.again.push(Again { table, next: a.next, was: a.was }) }
+                continue
+            }
+            .Next { was } => { for i in 0..t.temps.len() { if t.temps[i].table.first == table && (variables || !t.temps[i].table.name.starts_with("@")) { t.temps[i].next = was } }; continue }
             other => other
         }
         // One that went with its program does not come back.
@@ -201,6 +216,20 @@ pub fn Tx.set(mut t: Tx, table: u64, page: u64, slot: u64, move row: Option<Vec<
     let i = t.on(table)
     let was = t.tables[i].set(page, slot, move row)
     t.journal.push(Undo { table, was: .Row { page, slot, row: move was } })
+}
+
+/// Begins the numbers of a table again, whose next one is now `was`.
+pub fn Tx.start_again(mut t: Tx, table: u64, from: i64, was: i64) {
+    let at = t.again.find_index { a => a.table == table }
+    let before: Option<Again> = if at is .Some(i) { .Some(Again { table, next: t.again[i].next, was: t.again[i].was }) } else { .None }
+    t.journal.push(Undo { table, was: .Again { was: move before } })
+    if at is .Some(i) { t.again[i].next = from } else { t.again.push(Again { table, next: from, was }) }
+}
+
+/// The same for the temporary table in this place.
+pub fn Tx.start_temp_again(mut t: Tx, i: u64) {
+    t.journal.push(Undo { table: t.temps[i].table.first, was: .Next { was: t.temps[i].next } })
+    t.temps[i].next = .None
 }
 
 /// Notes that a key entered a unique index, or left it.

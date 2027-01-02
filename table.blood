@@ -1228,7 +1228,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .Merge(m) => m.table.clone()
         .CreateIndex(x) => x.table.clone()
         .DropIndex { table, .. } => table.clone()
-        .Reindex(table) => table.clone()
+        .Reindex(table) | .Truncate(table) => table.clone()
         _ => ""
     }
     // These names are the system's, whether the table exists or not.
@@ -1261,6 +1261,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .Update(w) => update(mut db, w)?
         .Delete(w) => delete(mut db, w)?
         .Merge(m) => merge(mut db, m)?
+        .Truncate(table) => truncate(mut db, table)?
         _ => fail firecrest.store.Error.Sql("this statement does not change rows")
     }
 }

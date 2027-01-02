@@ -347,3 +347,15 @@ fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecr
     while r.next(db, b.subs, mut memo)? is .Some(values) { out.push(values.clone()) }
     out
 }
+
+/// Deletes every row, and begins the numbers of the `IDENTITY` again. Only what refers to other rows
+/// of the same table can refer to it, even when there are none.
+/// https://learn.microsoft.com/sql/t-sql/statements/truncate-table-transact-sql
+fn truncate(mut db: firecrest.store.Db, name: str) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let t = open_writable(db, name)?
+    for r in referring_to(db, t)? { if r.table.name != t.name { fail .Numbered { number: 4712, code: "0A000", msg: "the table $name cannot be truncated: ${r.rule} of ${r.table.name} refers to it" } } }
+    let .Delete(all) = firecrest.sql.everything_in(name) else { fail firecrest.store.Error.Sql("$name cannot be truncated") }
+    let _ = delete(mut db, all)?
+    for c in t.columns { if c.counter is .Some(counter) { firecrest.store.start_again(mut db, t.first, counter)? } }
+    touched(0)
+}
