@@ -99,6 +99,9 @@ struct Total {
     most_written: std.sync.Atomic<u64>
     /// How many times a request ended because there was no more for it.
     refused: std.sync.Atomic<u64>
+    /// How many requests wrote to temporary files because their memory was not enough, and how much.
+    spilled: std.sync.Atomic<u64>
+    spilled_bytes: std.sync.Atomic<u64>
 }
 
 /// A handle of the memory of the server.
@@ -110,6 +113,7 @@ pub fn new(move l: Limits) -> Memory {
         total: Shared.new(Total {
             limits: move l, paged: std.sync.Atomic.new(0u64), worked: std.sync.Atomic.new(0u64), most: std.sync.Atomic.new(0u64), stays: std.sync.Atomic.new(0u64),
             written: std.sync.Atomic.new(0u64), most_written: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64),
+            spilled: std.sync.Atomic.new(0u64), spilled_bytes: std.sync.Atomic.new(0u64),
         }),
         gate: firecrest.requests.new(requests, budget, spare),
     }
@@ -155,6 +159,9 @@ struct Own {
     too_much: std.sync.Atomic<bool>
     /// How many files are open.
     files: std.sync.Atomic<u64>
+    /// Whether something went to a file and no statement has the blame yet, and what the connection kept then.
+    spilled: std.sync.Atomic<bool>
+    passed: std.sync.Atomic<u64>
 }
 
 /// What one connection takes. Only its thread uses it.
@@ -175,6 +182,7 @@ pub fn Memory.account(m: Memory, path: str, gate: firecrest.requests.Gate) -> Ac
     let own = Shared.new(Own {
         work: std.sync.Atomic.new(0u64), held: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), parts: move parts,
         part: std.sync.Atomic.new(part), alone: std.sync.Atomic.new(alone), own: std.sync.Atomic.new(false), too_much: std.sync.Atomic.new(false), files: std.sync.Atomic.new(0u64),
+        spilled: std.sync.Atomic.new(false), passed: std.sync.Atomic.new(0u64),
     })
     Account { total: m.total.share(), own: move own, gate: gate.same(), files: no_files(), path: path.clone() }
 }
@@ -202,7 +210,7 @@ pub fn Account.end(move a: Account) needs { std.sys.Fs } {
     a.close()
 }
 
-/// The rows of `sys_memory`, in bytes except the last three.
+/// The rows of `sys_memory`, in bytes except the last four.
 pub fn Account.state(a: Account) -> Vec<Vec<u8>> {
     let all: Vec<(str, u64)> = Shared.with(a.total) { t =>
         let l = t.limits
@@ -210,7 +218,7 @@ pub fn Account.state(a: Account) -> Vec<Vec<u8>> {
             ("limit", l.total), ("pages", t.paged.load(.Relaxed)), ("pages_limit", l.pages),
             ("requests", t.worked.load(.Relaxed)), ("requests_most", t.most.load(.Relaxed)), ("requests_limit", l.requests * l.budget), ("request_limit", l.budget),
             ("transactions", t.stays.load(.Relaxed)), ("transactions_limit", l.stays), ("transaction_limit", l.alone),
-            ("files", t.written.load(.Relaxed)), ("files_most", t.most_written.load(.Relaxed)), ("files_limit", l.files),
+            ("files", t.written.load(.Relaxed)), ("files_most", t.most_written.load(.Relaxed)), ("files_limit", l.files), ("spilled_bytes", t.spilled_bytes.load(.Relaxed)), ("spilled_requests", t.spilled.load(.Relaxed)),
             ("requests_at_once", l.requests), ("request_seconds", l.time / 1000), ("refused", t.refused.load(.Relaxed)),
         ]
     }
@@ -265,8 +273,9 @@ pub fn Account.little(a: Account) -> u64 { std.num.clamp(a.part() / 32, 1, LITTL
 pub fn Account.grow(a: Account, mut held: u64, most: u64) -> bool {
     let little = a.little()
     let more = if held < little { std.num.min(std.num.max(held, FIRST), little) } else { held / 4 }
-    if held + more > most || !a.try_take(more) {
-        if held >= little { return false }
+    let fits = held + more <= most
+    if !fits || !a.try_take(more) {
+        if held >= little { if !fits { Shared.with(a.own) { o => o.own.store(true, .Relaxed) } }; return false }
         a.take_anyway(more)
     }
     held += more

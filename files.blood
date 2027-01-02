@@ -15,10 +15,10 @@ const PIECE: u64 = 65_536
 @derive(Copy, Eq)
 pub enum Life { Statement, Answer, Connection }
 
-/// The place of a file is its number less one. With the size of each, and how long it lasts.
-linear struct Files { open: Vec<Option<std.os.Fd>>, sizes: Vec<(u64, Life)> }
+/// The place of a file is its number less one. With the size of each, how long it lasts and what it is for.
+linear struct Files { open: Vec<Option<std.os.Fd>>, sizes: Vec<(u64, Life, Job)>, spill: Spill }
 
-fn no_files() -> Shared<Mutex<Files>> { Shared.new_mutex(Files { open: Vec.new_linear<Option<std.os.Fd>>(), sizes: [] }) }
+fn no_files() -> Shared<Mutex<Files>> { Shared.new_mutex(Files { open: Vec.new_linear<Option<std.os.Fd>>(), sizes: [], spill: no_spill() }) }
 
 /// Removes the ones that a process left in a folder, if it ended just after making one.
 pub fn clean(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -35,15 +35,15 @@ pub fn make_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.Io
 }
 
 /// Makes a file and answers its number.
-pub fn Account.new_file(a: Account, life: Life) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Account.new_file(a: Account, life: Life, job: Job) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let made: Option<std.os.Fd> = .Some(make_file(a.path)?)
     Shared.with(a.own) { o => let _ = o.files.fetch_add(1, .Relaxed) }
     Shared.with_mutex(a.files) { mut f =>
         let free: Option<u64> = .None
         for i in 0..f.open.len() { if f.open[i] is .None { free = .Some(i); break } }
-        let .Some(i) = free else { f.open.push_linear(move made); f.sizes.push((0, life)); return f.open.len() }
+        let .Some(i) = free else { f.open.push_linear(move made); f.sizes.push((0, life, job)); return f.open.len() }
         close(std.mem.replace(mut f.open[i], move made))
-        f.sizes[i] = (0, life)
+        f.sizes[i] = (0, life, job)
         i + 1
     }
 }
@@ -59,6 +59,7 @@ fn Files.end(mut f: Files, i: u64) -> u64 needs { std.sys.Fs } {
 /// Adds to the end of a file, and answers where that is.
 pub fn Account.append(a: Account, file: u64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     a.write_more(bytes.len)?
+    a.spills(Shared.with_mutex(a.files) { mut f => f.sizes[file - 1].2 }, bytes.len)
     Shared.with_mutex(a.files) { mut f =>
         let at = f.sizes[file - 1].0
         if f.open[file - 1] is .Some(fd) { write(fd, at, bytes) catch { e => { a.wrote(bytes.len); fail e } } }
@@ -127,11 +128,13 @@ pub struct Pile {
     pub count: u64
     /// When it outlives the statement only a little of it is in memory, and who has it counts that.
     life: Life
+    job: Job
     /// Whether the file is of another one, which has the same rows.
     lent: bool
 }
 
-pub fn pile(life: Life = .Statement) -> Pile { Pile { text: std.bytes.Bytes.new(), held: 0, file: 0, written: 0, count: 0, life, lent: false } }
+/// What outlives its statement goes to a file by rule.
+pub fn pile(life: Life = .Statement, job: Job = .Rows) -> Pile { Pile { text: std.bytes.Bytes.new(), held: 0, file: 0, written: 0, count: 0, life, job: if life == .Statement { job } else { .Aside }, lent: false } }
 
 /// What it takes in memory: a list that grows can have twice what is in it.
 pub fn Pile.size(p: Pile) -> u64 { 2 * p.text.len() }
@@ -154,7 +157,7 @@ fn Pile.grow(mut p: Pile, a: Account) -> bool {
 /// Writes the rows that are in memory.
 fn Pile.flush(mut p: Pile, a: Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if p.text.is_empty() { return }
-    if p.file == 0 { p.file = a.new_file(p.life)? }
+    if p.file == 0 { p.file = a.new_file(p.life, p.job)? }
     let _ = a.append(p.file, p.text.view_of())?
     p.written += p.text.len()
     p.text.clear()
@@ -164,13 +167,13 @@ fn Pile.flush(mut p: Pile, a: Account) needs { std.sys.Fs } fails { std.sys.IoEr
 pub fn Pile.free(mut p: Pile, a: Account) needs { std.sys.Fs } {
     a.give(p.held)
     if !p.lent { a.close_file(p.file) }
-    p = pile(p.life)
+    p = pile(p.life, p.job)
 }
 
 /// Another pile with the same rows, which ends before this one. No more rows can come to this one.
 pub fn Pile.lend(mut p: Pile, a: Account) -> Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !a.try_take(p.size()) { p.flush(a)? }
-    Pile { text: p.text.clone(), held: p.size(), file: p.file, written: p.written, count: p.count, life: p.life, lent: true }
+    Pile { text: p.text.clone(), held: p.size(), file: p.file, written: p.written, count: p.count, life: p.life, job: p.job, lent: true }
 }
 
 /// A pile of these rows.

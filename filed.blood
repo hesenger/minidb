@@ -24,7 +24,7 @@ fn filing(db: firecrest.store.Db, kinds: Vec<firecrest.sql.Type>) -> Filing {
     let columns: Vec<firecrest.sql.Column> = [firecrest.sql.Column { name: "", kind: .Binary }]
     for k in kinds { columns.push(firecrest.sql.Column { name: "", kind: k }) }
     for c in columns { let _ = row.compute(c.kind) }
-    Filing { sorter: firecrest.sort.new(db.path, columns, [i for i in 0..columns.len()], [(0, false)], std.u64.MAX, db.memory.share()), row: move row, columns: move columns }
+    Filing { sorter: firecrest.sort.new(db.path, columns, [i for i in 0..columns.len()], [(0, false)], std.u64.MAX, db.memory.share(), .Subquery), row: move row, columns: move columns }
 }
 
 fn Filing.close(move f: Filing) needs { std.sys.Fs } {
@@ -41,7 +41,7 @@ fn Filing.add(mut f: Filing, key: [u8], values: Vec<firecrest.row.Value>) needs 
 /// No more rows. Of each key only the first `most` stay.
 fn Filing.finish(mut f: Filing, most: u64, a: firecrest.memory.Account) -> Filed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     f.sorter.finish()?
-    let out = Filed { columns: f.columns.clone(), file: a.new_file(.Statement)?, blocks: [], held: 0, now: firecrest.cells.NONE, text: [] }
+    let out = Filed { columns: f.columns.clone(), file: a.new_file(.Statement, .Subquery)?, blocks: [], held: 0, now: firecrest.cells.NONE, text: [] }
     let text = std.bytes.Bytes.new()
     let (first, last): (Vec<u8>, Vec<u8>) = ([], [])
     let count: u64 = 0

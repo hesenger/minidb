@@ -759,7 +759,7 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
         tie = .Some(at)
     }
     let columns = if late { [firecrest.sql.Column { name: "", kind: e.kind }  for e in kept] } else { columns_of(p) }
-    let sorter = firecrest.sort.new(db.path, columns, shape.columns.slice(0, keeps), order, reach, db.memory.share())
+    let sorter = firecrest.sort.new(db.path, columns, shape.columns.slice(0, keeps), order, reach, db.memory.share(), .Order)
     let stage: Stage = if sorts || late { .Unsorted } else { .Streaming }
     Reading {
         source: move source, grouped: p.grouped, groups: move groups, having: p.having.clone(), windowed, windows: move windows, inputs: move inputs, shape: shape.clone(), distinct: p.distinct, different: different(if p.distinct { [e.kind for e in wanted] } else { [] }, sorts || p.limit is .None), stage, sorter: move sorter, tie

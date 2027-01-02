@@ -276,7 +276,7 @@ pub fn start(path: str, p: firecrest.plan.Plan, memory: firecrest.memory.Account
     let all: Vec<u64> = [i for i in 0..columns.len()]
     Windows {
         row: move row, windows: move windows, columns: columns.clone(), given: given.len(), picked: move picked, groups: move groups, now: 0, complete: false, path: path.clone(), memory: memory.share(),
-        sorter: firecrest.sort.new(path, columns, all, order, std.u64.MAX, memory.share()), ready: [], next: 0, size: 0, held: 0, rows: firecrest.memory.pile(), places: firecrest.memory.pile(), equals: firecrest.memory.pile(), at: firecrest.memory.reader(), answered: 0, equal: firecrest.memory.reader(), more: 0, up_to: [], others: [], after: .None, part: [], place: [], seen: 0, rank: 0, dense: 0, so_far: []
+        sorter: firecrest.sort.new(path, columns, all, order, std.u64.MAX, memory.share(), .Window), ready: [], next: 0, size: 0, held: 0, rows: firecrest.memory.pile(.Statement, .Window), places: firecrest.memory.pile(.Statement, .Window), equals: firecrest.memory.pile(.Statement, .Window), at: firecrest.memory.reader(), answered: 0, equal: firecrest.memory.reader(), more: 0, up_to: [], others: [], after: .None, part: [], place: [], seen: 0, rank: 0, dense: 0, so_far: []
     }
 }
 
@@ -325,7 +325,7 @@ pub fn Windows.finish(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoErr
     w.complete = true
     while w.now + 1 < w.groups.len() {
         let all: Vec<u64> = [i for i in 0..w.columns.len()]
-        let next = firecrest.sort.new(w.path, w.columns, all, sorted_by(w.windows[w.groups[w.now + 1][0]]), std.u64.MAX, w.memory.share())
+        let next = firecrest.sort.new(w.path, w.columns, all, sorted_by(w.windows[w.groups[w.now + 1][0]]), std.u64.MAX, w.memory.share(), .Window)
         errdefer next.close()
         while w.step()? { next.add(w.row)? }
         next.finish()?

@@ -209,6 +209,14 @@ A request is what a client sends at once, with everything it runs: a batch, or a
 - A cancel, or a client that leaves, ends a request at once, also while it waits
 - `SELECT * FROM sys_requests` has the ones that run now: the client, whether it is `running` or `waiting`, and for `memory` or a `lock`, its time in milliseconds, its memory, and its temporary files in bytes
 
+**When a request uses the disk because its memory was not enough, the server says so when it ends**, in its error output and in `sys_events`, as `memory was not enough`. The client gets nothing. The line has how much was written and for what (`JOIN`, `GROUP BY`, `DISTINCT`, `ORDER BY`, `OVER`, `#temp`, ..), the memory it had, its time and how long it was in line, the database, the client, the procedure, and the statement that wrote the most, **with a `?` in the place of each value**. The same statement many times in a minute is one line, with how many times and the largest of each. So it is written a minute after the first one, and `sys_events` shows it at once. What to do depends on what the line says:
+
+- *Its own budget was not enough*: give more with `--request-memory`, or make the query need less, with an index or a `WHERE` that leaves fewer rows before the sort or the join. When it is rare and its time is fine, nothing is wrong: the disk is there for that
+- *The whole server was short*: requests with locks had already taken what there is for them, or all the transactions together what there is for those. Give more with `--memory`, or make the transactions shorter
+- Much time in line, and not much written: more `--requests`
+
+`spilled_requests` and `spilled_bytes` of `sys_memory` count them since the server started. What always goes to a file is not in any of this: the rows of a cursor and of an `OUTPUT`, after the first 256 KB.
+
 What goes to temporary files, and what has to fit:
 
 - Sorting goes to temporary files when it needs more, and so do the rows that `INSERT .. SELECT`, `UPDATE`, `DELETE`, `SELECT .. INTO`, cursors and subqueries in `FROM` have to hold
@@ -501,7 +509,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `joining.blood`: joins of tables that do not fit in memory
 - `parts.blood`, `different.blood`, `filed.blood`: rows in files by the hash of a value, for joins and groups, the different rows, and what a subquery gives in the order of a key
 - `sort.blood`: `ORDER BY`, going to a temporary file when the rows do not fit
-- `memory.blood`, `files.blood`, `requests.blood`: how much each connection has, the temporary files, and which requests may have much memory
+- `memory.blood`, `files.blood`, `spills.blood`, `requests.blood`: how much each connection has, the temporary files, and which requests may have much memory
 - `index_file.blood`, `index_upkeep.blood`: `NAME.idx`, the indexes of each database in a file that is made again when it is missing or in doubt, and how they follow the rows. The plan is in [INDEXES.md](INDEXES.md)
 - `tree.blood`, `node.blood`, `entries.blood`: the B+ tree, its pages, and the keys as bytes whose order is the order of the values
 - `paths.blood`: which index finds the rows of a statement, if one is better than reading the table

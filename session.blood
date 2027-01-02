@@ -556,6 +556,16 @@ fn told_of_fault(f: Fault) -> Told fails { Fault } {
     }
 }
 
+/// Says that the request that ends wrote to temporary files because its memory was not enough, if it did.
+fn warn(s: Session, db: firecrest.store.Db, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(w) = db.memory.end_request() else { return }
+    let (since, waited) = db.locks.gate.times()
+    dbs.status.spilled(firecrest.status.Spilled {
+        database: s.database.clone(), client: s.number, procedure: w.procedure.clone(), text: w.text.clone(), jobs: w.jobs(), own: w.own, short: w.short,
+        bytes: w.bytes, used: w.used, limit: db.memory.part(), ms: firecrest.databases.clock() - since, waited,
+    }, firecrest.databases.wall())
+}
+
 /// Answers one request.
 fn answer(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, move m: Message)
     needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { Fault, Left } {
@@ -568,6 +578,8 @@ fn answer(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
     }
     dbs.stops.runs(s.number, true, .Some(s.time))
     defer dbs.stops.runs(s.number, false)
+    db.memory.begin_request()
+    defer warn(s, db, dbs)
     // Its cancel can be here already.
     if !s.input.is_empty() { db.locks.gate.stop(db.locks.gate.number()) }
     s.ends = false

@@ -59,7 +59,7 @@ struct Piece { order: Vec<u8>, at: u64, before: str, text: str }
 pub fn new(keys: Vec<firecrest.sql.Expr>, totals: Vec<firecrest.sql.Expr>, rolled: u64 = 0) -> Groups {
     let g = Groups {
         keys: keys.len(), rolled, totals: [], inputs: [], columns: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0, spaced: false, more: [], held: 0, size: 0, met: 0, full: false,
-        rows: firecrest.memory.nothing_waits(), values: firecrest.memory.nothing_waits(), texts: firecrest.memory.nothing_waits(), whole: false, ready: [], read: 0, done: []
+        rows: firecrest.memory.nothing_waits(.Groups), values: firecrest.memory.nothing_waits(.Groups), texts: firecrest.memory.nothing_waits(.Groups), whole: false, ready: [], read: 0, done: []
     }
     for k in keys { let _ = g.row.compute(k.kind); g.columns.push(column_of(k)) }
     let next = keys.len()

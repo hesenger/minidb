@@ -1,0 +1,84 @@
+/// What a request wrote to temporary files because its memory was not enough, for the warning that the
+/// server gives when it ends. What always goes to a file, as the rows of a cursor, is not part of it.
+namespace firecrest.memory
+
+/// What the memory was for. `Aside` is for what goes to a file by rule.
+@derive(Copy, Eq)
+pub enum Job { Join, Groups, Different, Order, Window, Subquery, Rows, Changes, Temporary, Undo, Index, Aside }
+
+fn Job.show(j: Job) -> str {
+    match j {
+        .Join => "JOIN", .Groups => "GROUP BY", .Different => "DISTINCT", .Order => "ORDER BY", .Window => "OVER", .Subquery => "subquery", .Rows => "rows between steps"
+        .Changes => "rows to change", .Temporary => "#temp", .Undo => "how to undo the transaction", .Index => "CREATE INDEX", .Aside => ""
+    }
+}
+
+pub struct Spill {
+    jobs: Vec<Job>
+    pub bytes: u64
+    /// The most memory that it had when it wrote.
+    pub used: u64
+    /// Whether its own budget was not enough, and whether the whole server was short.
+    pub own: bool
+    pub short: bool
+    /// The statement that wrote the most, without its values, and the procedure that it is in.
+    pub text: str
+    pub procedure: str
+    largest: u64
+    /// How much of `bytes` is of statements that ended.
+    told: u64
+}
+
+fn no_spill() -> Spill { Spill { jobs: [], bytes: 0, used: 0, own: false, short: false, text: "", procedure: "", largest: 0, told: 0 } }
+
+pub fn Spill.jobs(s: Spill) -> str { std.text.join([j.show() for j in s.jobs], ", ") }
+
+/// Notes that `n` bytes go to a file.
+pub fn Account.spills(a: Account, job: Job, n: u64) {
+    if job == .Aside { return }
+    let (own, used) = Shared.with(a.own) { o =>
+        o.spilled.store(true, .Relaxed)
+        (o.own.load(.Relaxed), std.num.max(o.held.load(.Relaxed), o.passed.load(.Relaxed)))
+    }
+    Shared.with_mutex(a.files) { mut f =>
+        if !f.spill.jobs.contains(job) { f.spill.jobs.push(job) }
+        f.spill.bytes += n
+        f.spill.used = std.num.max(f.spill.used, used)
+        if own { f.spill.own = true } else { f.spill.short = true }
+    }
+}
+
+/// What the connection keeps in memory is this much, and some of it goes to files. `own` is whether that is too much
+/// for one, and not for all of them. 0 is for when it is done.
+pub fn Account.passes(a: Account, size: u64, own: bool) { Shared.with(a.own) { o => o.passed.store(size, .Relaxed); if size > 0 { o.own.store(own, .Relaxed) } } }
+
+/// A request begins.
+pub fn Account.begin_request(a: Account) {
+    Shared.with(a.own) { o => o.spilled.store(false, .Relaxed) }
+    Shared.with_mutex(a.files) { mut f => if f.spill.bytes > 0 { f.spill = no_spill() } }
+}
+
+/// Whether something went to files since the last `blame`.
+@inline
+pub fn Account.has_spilled(a: Account) -> bool { Shared.with(a.own) { o => o.spilled.load(.Relaxed) } }
+
+/// A statement ended, and what went to files since the last one did was for it.
+pub fn Account.blame(a: Account, text: str, procedure: str) {
+    Shared.with(a.own) { o => o.spilled.store(false, .Relaxed) }
+    Shared.with_mutex(a.files) { mut f =>
+        let n = f.spill.bytes - f.spill.told
+        f.spill.told = f.spill.bytes
+        if n <= f.spill.largest { return }
+        f.spill.largest = n
+        f.spill.text = text.clone()
+        f.spill.procedure = procedure.clone()
+    }
+}
+
+/// The request ended. Answers what it wrote, if it did.
+pub fn Account.end_request(a: Account) -> Option<Spill> {
+    let s = Shared.with_mutex(a.files) { mut f => std.mem.replace(mut f.spill, no_spill()) }
+    if s.bytes == 0 { return .None }
+    Shared.with(a.total) { t => let _ = t.spilled.fetch_add(1, .Relaxed); let _ = t.spilled_bytes.fetch_add(s.bytes, .Relaxed) }
+    .Some(move s)
+}

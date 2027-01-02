@@ -101,7 +101,7 @@ fn Sorted.read(mut s: Sorted, file: u64, lot: u64, a: firecrest.memory.Account) 
 fn Hints.put_away(mut h: Hints, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if h.used == 0 { return }
     if h.lists.len() == LISTS { h.join(a)? }
-    if h.file == 0 { h.file = a.new_file(.Connection)? }
+    if h.file == 0 { h.file = a.new_file(.Connection, .Temporary)? }
     let words = [w for w in h.words if w != 0]
     words.sort()
     let out = Writing { list: Sorted { at: 0, count: 0, firsts: [], now: 0, text: [] }, text: std.bytes.Bytes.new() }
@@ -135,7 +135,7 @@ fn Writing.end(mut w: Writing, file: u64, a: firecrest.memory.Account) -> Sorted
 
 /// Makes one list of all of them, in another file.
 fn Hints.join(mut h: Hints, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let file = a.new_file(.Connection)?
+    let file = a.new_file(.Connection, .Temporary)?
     errdefer a.close_file(file)
     let out = Writing { list: Sorted { at: 0, count: 0, firsts: [], now: 0, text: [] }, text: std.bytes.Bytes.new() }
     let next: Vec<u64> = Vec.filled(h.lists.len(), 0u64)

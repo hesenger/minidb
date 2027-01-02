@@ -22,6 +22,34 @@ pub const MEMORY: str = "sys_memory"
 pub const REQUESTS: str = "sys_requests"
 const LIMIT: u64 = 1_048_576
 
+/// Requests that wrote to temporary files because their memory was not enough. Nothing in it is a value that a
+/// client sent.
+pub struct Spilled {
+    pub database: str, pub client: u64, pub procedure: str, pub text: str, pub jobs: str
+    /// Whether its own budget was not enough, and whether the whole server was short.
+    pub own: bool, pub short: bool
+    pub bytes: u64, pub used: u64, pub limit: u64, pub ms: u64, pub waited: u64
+}
+
+/// The ones of the same statement since `first`. What is in `s` is the most of each, and the last client.
+struct Spills { first: u64, count: u64, s: Spilled }
+
+/// How long the same ones are gathered in one line, in milliseconds, and how many different ones. What comes
+/// after that many is together in one more, without its statement.
+const GATHER: u64 = 60_000
+const DIFFERENT: u64 = 20
+
+fn megabytes(n: u64) -> str { "${n / 1_048_576}.${n % 1_048_576 * 10 / 1_048_576} MB" }
+
+fn Spills.show(g: Spills) -> str {
+    let s = g.s
+    let times = if g.count > 1 { "${g.count} times in a minute, at most: " } else { "" }
+    let place = if s.procedure.is_empty() { "" } else { ", procedure ${s.procedure}" }
+    let why = if s.own && s.short { "its own budget was not enough, and the whole server was short: see --request-memory and --memory" } else if s.own { "its own budget was not enough: see --request-memory" } else { "the whole server was short: see --memory" }
+    let text = if s.text.is_empty() { "" } else { ": ${s.text}" }
+    "$times${megabytes(s.bytes)} written for ${s.jobs}, with ${megabytes(s.used)} of memory of ${megabytes(s.limit)}, in ${s.ms} ms, ${s.waited} of them in line; database ${s.database}, client ${s.client}$place; $why$text"
+}
+
 struct Alert { what: str, since: str, why: str }
 
 struct State {
@@ -35,6 +63,8 @@ struct State {
     backups: Vec<Vec<firecrest.row.Value>>
     /// Lines for the error output.
     unsaid: Vec<str>
+    /// Not written yet, because more like them can come.
+    spills: Vec<Spills>
     /// A secret of this process, which makes what `NEWID()` gives impossible to guess.
     seed: Vec<u8>
 }
@@ -43,7 +73,7 @@ pub linear struct Status { priv state: Shared<Mutex<State>> }
 
 /// The status of the server of a folder, or of none when it is empty.
 pub fn new(folder: str) -> Status {
-    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], nodes: [], backups: Vec.filled(firecrest.vault.MOST, []), unsaid: [], seed: [] }) }
+    Status { state: Shared.new_mutex(State { folder: folder.clone(), node: 1, epoch: 0, alerts: [], nodes: [], backups: Vec.filled(firecrest.vault.MOST, []), unsaid: [], spills: [], seed: [] }) }
 }
 
 pub fn Status.share(s: Status) -> Status { Status { state: s.state.share() } }
@@ -93,9 +123,51 @@ pub fn Status.note(s: Status, what: str, why: str) needs { std.sys.Fs, std.sys.C
     Shared.with_mutex(s.state) { mut t => t.note(what, why) }
 }
 
-fn State.note(mut t: State, what: str, why: str) needs { std.sys.Fs, std.sys.Clock } {
+/// A request that ended wrote to temporary files. Clients can see it at once in `sys_events`, and it is written when
+/// the same ones of a minute are together.
+pub fn Status.spilled(s: Status, move one: Spilled, now: u64) {
+    let fresh = move one
+    Shared.with_mutex(s.state) { mut t =>
+        let at = t.spills.find_index { g => g.s.text == fresh.text && g.s.procedure == fresh.procedure && g.s.database == fresh.database && g.s.own == fresh.own && g.s.short == fresh.short }
+        if at is .None && t.spills.len() >= DIFFERENT {
+            at = t.spills.find_index { g => g.s.text == OTHERS }
+            if at is .None { t.spills.push(Spills { first: now, count: 0, s: Spilled { text: OTHERS, procedure: "", ..fresh.clone() } }); at = .Some(t.spills.len() - 1) }
+        }
+        let .Some(i) = at else { t.spills.push(Spills { first: now, count: 1, s: fresh.clone() }); return }
+        let g = t.spills[i].clone()
+        g.count += 1
+        for job in fresh.jobs.split(", ") { if !g.s.jobs.split(", ").contains(job) { g.s.jobs = "${g.s.jobs}, $job" } }
+        g.s.client = fresh.client
+        g.s.own = g.s.own || fresh.own
+        g.s.short = g.s.short || fresh.short
+        g.s.bytes = std.num.max(g.s.bytes, fresh.bytes)
+        g.s.used = std.num.max(g.s.used, fresh.used)
+        g.s.ms = std.num.max(g.s.ms, fresh.ms)
+        g.s.waited = std.num.max(g.s.waited, fresh.waited)
+        t.spills[i] = move g
+    }
+}
+
+const OTHERS: str = "other statements"
+const SPILLED: str = "memory was not enough"
+
+/// Writes the ones that were gathered for long enough. Call it from time to time.
+pub fn Status.tell_spilled(s: Status, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    Shared.with_mutex(s.state) { mut t =>
+        if (t.spills.find_index { g => now >= g.first + GATHER }) is .None { return }
+        let all = std.mem.replace(mut t.spills, [])
+        for g in move all {
+            if now < g.first + GATHER { t.spills.push(move g); continue }
+            t.unsaid.push("warning: $SPILLED: ${plain(g.show())}")
+            t.note(SPILLED, g.show(), moment(g.first))
+        }
+    }
+}
+
+/// `at` is when it was, if that is not now.
+fn State.note(mut t: State, what: str, why: str, at: str = "") needs { std.sys.Fs, std.sys.Clock } {
     if t.folder.is_empty() { return }
-    let line = "${now()}\t${t.node}\t${t.epoch}\t${plain(what)}\t${plain(why)}\n"
+    let line = "${if at.is_empty() { now() } else { at.clone() }}\t${t.node}\t${t.epoch}\t${plain(what)}\t${plain(why)}\n"
     try { append(t.folder, line)? } catch { e => t.unsaid.push("cannot write ${e.path}: ${e.kind}; not written: ${plain(line)}") }
 }
 
@@ -178,6 +250,7 @@ pub fn Status.rows(s: Status, table: str) -> Vec<Vec<u8>> needs { std.sys.Fs } f
             for b in t.backups { if !b.is_empty() { out.push(firecrest.row.encode(b)) } }
         } else if !t.folder.is_empty() {
             for name in ["events.1.txt", "events.txt"] { read("${t.folder}/$name", mut out)? }
+            for g in t.spills { out.push(firecrest.row.encode([.Text(moment(g.first)), .Int(t.node.to_i64()), .Int(t.epoch.to_i64()), .Text(SPILLED), .Text(plain(g.show()))])) }
         }
     }
     out
@@ -194,5 +267,35 @@ fn read(path: str, mut out: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.I
         if numbers is .Some(n) {
             out.push(firecrest.row.encode([.Text(f[0].clone()), .Int(n.0.to_i64()), .Int(n.1.to_i64()), .Text(f[3].clone()), .Text(f[4].clone())]))
         }
+    }
+}
+
+test "requests that did not fit are one line for each statement in a minute" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/spilled")?
+        let s = new("/spilled")
+        defer s.close()
+        let one = Spilled { database: "shop", client: 7, procedure: "", text: "SELECT ?", jobs: "ORDER BY", own: true, short: false, bytes: 3_145_728, used: 1_048_576, limit: 2_097_152, ms: 40, waited: 0 }
+        s.spilled(one.clone(), 1000)
+        s.spilled(Spilled { bytes: 5_767_168, ms: 30, waited: 9, client: 8, jobs: "JOIN", ..one.clone() }, 50_000)
+        s.spilled(Spilled { own: false, short: true, ..one.clone() }, 50_000)
+        let seen = s.rows(EVENTS)?
+        assert seen.len() == 2
+        s.tell_spilled(60_999)
+        assert s.unsaid().is_empty()
+        s.tell_spilled(61_000)
+        let said = s.unsaid()
+        assert said.len() == 1
+        assert said[0] == "warning: memory was not enough: 2 times in a minute, at most: 5.5 MB written for ORDER BY, JOIN, with 1.0 MB of memory of 2.0 MB, in 40 ms, 9 of them in line; database shop, client 8; its own budget was not enough: see --request-memory: SELECT ?"
+        // The other one is still gathered, and both can be seen.
+        assert s.rows(EVENTS)?.len() == 2
+        s.tell_spilled(110_000)
+        let last = s.unsaid()
+        assert last.len() == 1 && !last[0].contains("times") && last[0].contains("the whole server was short: see --memory")
+        for i in 0..50u64 { s.spilled(Spilled { text: "SELECT a$i", ..one.clone() }, 200_000) }
+        assert s.rows(EVENTS)?.len() == 2 + DIFFERENT + 1
+        s.tell_spilled(300_000)
+        let many = s.unsaid()
+        assert many.len() == DIFFERENT + 1 && many[DIFFERENT].contains("30 times") && many[DIFFERENT].ends_with(OTHERS)
     }
 }

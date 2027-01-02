@@ -114,6 +114,9 @@ fn Tx.loose(t: Tx) -> u64 {
 /// Not when that is less than `least`.
 pub fn Tx.put_away(mut t: Tx, most: u64, least: u64, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if t.size() <= most || t.loose() < least { return }
+    // With nothing it may have, others took the memory.
+    a.passes(t.size(), most > 0)
+    defer a.passes(0, false)
     t.journal.put_away(a)?
     for i in 0..t.tables.len() {
         if t.tables[i].table < TEMP { continue }

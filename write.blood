@@ -157,7 +157,7 @@ fn Finding.all(f: Finding, db: firecrest.store.Db, alone: bool = false) -> firec
     let memo = memo_for(f.subs)
     let r = begin_query(db, f.subs, mut memo, p, [])?
     defer r.close()
-    let out = firecrest.memory.pile()
+    let out = firecrest.memory.pile(.Statement, .Changes)
     let met: Set<u64> = Set.new()
     let held: u64 = 0
     while out.count < most {
@@ -368,7 +368,7 @@ fn Incoming.next(mut g: Incoming, db: firecrest.store.Db) -> Vec<Vec<firecrest.r
     out
 }
 
-fn given_rows(rows: Vec<Vec<firecrest.row.Value>>) -> Incoming { Incoming { rows: rows.clone(), pile: firecrest.memory.pile(), columns: [], at: firecrest.memory.reader() } }
+fn given_rows(rows: Vec<Vec<firecrest.row.Value>>) -> Incoming { Incoming { rows: rows.clone(), pile: firecrest.memory.pile(.Statement, .Changes), columns: [], at: firecrest.memory.reader() } }
 
 /// The rows that the query of an `INSERT` answers, in the order of its columns.
 fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecrest.sql.Column>) -> Incoming needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -380,7 +380,7 @@ fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecr
     let memo = memo_for(b.subs)
     let r = begin_query(db, b.subs, mut memo, p, [])?
     defer r.close()
-    let out = firecrest.memory.pile()
+    let out = firecrest.memory.pile(.Statement, .Changes)
     while r.next(db, b.subs, mut memo)? is .Some(values) { out.push(firecrest.row.encode(values).view_of(), db.memory)? }
     Incoming { rows: [], pile: move out, columns: columns_of(p), at: firecrest.memory.reader() }
 }

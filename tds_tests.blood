@@ -82,3 +82,14 @@ test "a batch can end anywhere" {
     assert firecrest.sql.declared(types)?.len() == 6
     for n in 0..types.len() { try { let _ = firecrest.sql.declared(types[0..n].clone())? } catch { _ => {} } }
 }
+
+test "what is kept of a statement has no value of it" {
+    let given: Vec<firecrest.sql.Given> = [firecrest.sql.Given { name: "who", value: .Text("secret1"), kind: .Some(.Text), local: .Null }]
+    let text = "/* secret2 */ SELECT TOP 77 [a b], t.c * -1.5 -- secret3\nFROM dbo.t t WHERE t.a = 'secret''4' AND b IN (1, 2, 3, N'secret5') AND c = 0xABCD AND d = @who ORDER BY t.c; INSERT INTO #u (a, b) VALUES (1, 'secret6'), (2, 'secret7'), (3, NULL)"
+    let g = firecrest.sql.program(text, move given, 0)?
+    assert g.shape(0) == "SELECT TOP ? [a b], t.c * - ? FROM dbo.t t WHERE t.a = ? AND b IN (?) AND c = ? AND d = ? ORDER BY t.c"
+    assert g.shape(1) == "INSERT INTO #u (a, b) VALUES (?), (?, NULL)"
+    let long = "SELECT a FROM t WHERE ${std.text.join(["çolumn$i = '${i}secret'" for i in 0..90u64], " OR ")}"
+    let h = firecrest.sql.program(long, [], 0)?
+    assert h.shape(0).len() < 310 && h.shape(0).ends_with("..") && !h.shape(0).contains("secret")
+}

@@ -44,6 +44,8 @@ struct Seat {
     client: std.sync.Atomic<u64>
     since: std.sync.Atomic<u64>
     limit: std.sync.Atomic<u64>
+    /// How long it waited for a slot.
+    waited: std.sync.Atomic<u64>
     /// What it takes in memory, how much of that is not in a slot, and what it has in files.
     memory: std.sync.Atomic<u64>
     extra: std.sync.Atomic<u64>
@@ -73,7 +75,7 @@ fn All.seat<R>(a: All, i: u64, use: |Seat| -> R from { use }) -> R { use(a.seats
 fn new_seat() -> Seat {
     Seat {
         bed: std.sync.Semaphore.new(0), how: std.sync.Atomic.new(NONE), stop: std.sync.Atomic.new(0u64), locks: std.sync.Atomic.new(0u64), asleep: std.sync.Atomic.new(false),
-        client: std.sync.Atomic.new(0u64), since: std.sync.Atomic.new(0u64), limit: std.sync.Atomic.new(0u64), memory: std.sync.Atomic.new(0u64), extra: std.sync.Atomic.new(0u64), files: std.sync.Atomic.new(0u64),
+        client: std.sync.Atomic.new(0u64), since: std.sync.Atomic.new(0u64), limit: std.sync.Atomic.new(0u64), waited: std.sync.Atomic.new(0u64), memory: std.sync.Atomic.new(0u64), extra: std.sync.Atomic.new(0u64), files: std.sync.Atomic.new(0u64),
     }
 }
 
@@ -116,6 +118,7 @@ pub fn Gate.begin_in(g: Gate, who: u64, client: u64, now: u64, limit: u64) {
         s.stop.store(0, .Relaxed)
         s.client.store(client, .Relaxed)
         s.limit.store(limit, .Relaxed)
+        s.waited.store(0, .Relaxed)
         s.how.store(SHORT, .Relaxed)
         s.since.store(now, .Release)
     } }
@@ -201,6 +204,9 @@ fn Gate.note(g: Gate, now: u64, always: bool) -> bool {
     } }
 }
 
+/// Since when what runs here does, and how long it waited for a slot, in milliseconds.
+pub fn Gate.times(g: Gate) -> (u64, u64) { Shared.with(g.all) { a => a.seat(g.me) { s => (s.since.load(.Relaxed), s.waited.load(.Relaxed)) } } }
+
 /// What the requests take beyond the slots.
 pub fn Gate.extra(g: Gate) -> u64 { Shared.with(g.all) { a => a.extra.load(.Relaxed) } }
 
@@ -217,6 +223,8 @@ fn Gate.ask(g: Gate) -> bool {
             how
         }
         if how != WAITS { return true }
+        let began = std.perf.now_ns()
+        defer { let _ = s.waited.fetch_add((std.perf.now_ns() - began) / 1_000_000, .Relaxed) }
         while !s.bed.acquire_timeout(1, std.time.millis(SLICE.to_i64())) {
             if s.stop.load(.Relaxed) == 0 { continue }
             let gave_up = Shared.with_mutex(g.line) { mut l =>

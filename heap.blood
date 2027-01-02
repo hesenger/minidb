@@ -201,7 +201,7 @@ fn Heap.put_away(mut h: Heap, a: firecrest.memory.Account) needs { std.sys.Fs } 
         h.wasted = 0
     }
     defer a.close_file(old)
-    if h.file == 0 { h.file = a.new_file(.Connection)? }
+    if h.file == 0 { h.file = a.new_file(.Connection, .Temporary)? }
     for b in 0..h.blocks.len() {
         let text = std.bytes.Bytes.new()
         if h.blocks[b].rows.is_empty() {

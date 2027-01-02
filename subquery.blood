@@ -327,7 +327,7 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
     // A UNION without ALL compares whole rows.
     let whole = false
     for i in 1..parts.len() { if !subs[n].all[i] { whole = true } }
-    let out = firecrest.memory.pile()
+    let out = firecrest.memory.pile(.Statement, .Subquery)
     // The different rows of a UNION without ALL, and whether all that is in `out` is known there.
     let met = different([])
     let knows = false
@@ -345,7 +345,7 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
         if once && i == 0 { met = different(kinds_of(parts[0])); knows = true }
         if i > 0 && !subs[n].all[i] && !knows {
             let before = move out
-            out = firecrest.memory.pile()
+            out = firecrest.memory.pile(.Statement, .Subquery)
             met.free(db.memory)
             met = different(kinds_of(parts[i]))
             knows = true
@@ -375,7 +375,7 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
 /// The rows of `before`, all different, that the query `r` has too, or the ones that it does not have. What the
 /// query gives is in memory a block at a time, and the rows are looked for in each.
 fn compare(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Reading, move before: firecrest.memory.Pile, columns: Vec<firecrest.sql.Column>, both: bool) -> firecrest.memory.Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let found = firecrest.memory.pile()
+    let found = firecrest.memory.pile(.Statement, .Subquery)
     let held: u64 = 0
     let ends = false
     while !ends {
@@ -388,7 +388,7 @@ fn compare(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo
             here.insert(move key)
             if !db.memory.fit(mut held, size, db.memory.room()) { break }
         }
-        let left = firecrest.memory.pile()
+        let left = firecrest.memory.pile(.Statement, .Subquery)
         let at = firecrest.memory.reader()
         while at.move_on(before, db.memory)? {
             if !here.contains(key_of_values(values_of(at.row(before), columns)?)) { left.push(at.row(before), db.memory)? } else if both { found.push(at.row(before), db.memory)? }
@@ -404,7 +404,7 @@ fn compare(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo
 
 /// The rows that are remembered of subquery `n`.
 fn Memo.lend(mut m: Memo, n: u64, a: firecrest.memory.Account) -> firecrest.memory.Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let own = std.mem.replace(mut m.seen[n].rows, .None) ?? firecrest.memory.pile()
+    let own = std.mem.replace(mut m.seen[n].rows, .None) ?? firecrest.memory.pile(.Statement, .Subquery)
     let out = own.lend(a)?
     m.seen[n].rows = .Some(move own)
     out
@@ -422,12 +422,12 @@ fn read_again(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: M
     // UNION without ALL leaves out the rows that there were already, and so may end where ALL does not.
     let once = subs[n].all.contains(false)
     let met: Set<Vec<u8>> = Set.new()
-    let out = firecrest.memory.pile()
+    let out = firecrest.memory.pile(.Statement, .Subquery)
     let held: u64 = 0
     let times: u64 = 0
     memo.depth += 1
     while true {
-        let found = firecrest.memory.pile()
+        let found = firecrest.memory.pile(.Statement, .Subquery)
         for i in (if times == 0 { 0u64 } else { 1 })..(if times == 0 { 1 } else { subs[n].parts.len() }) {
             let r = begin_query(db, subs, mut memo, subs[n].parts[i], values)?
             defer r.close()

@@ -28,7 +28,7 @@ struct Different {
 fn different(kinds: Vec<firecrest.sql.Type>, settles: bool = false) -> Different {
     let row = firecrest.cells.new([], [])
     for k in kinds { let _ = row.compute(k) }
-    Different { seen: Set.new(), size: 0, held: 0, full: false, settles, spaced: Map.new(), late: [], given: 0, waits: firecrest.memory.nothing_waits(), row: move row, columns: [firecrest.sql.Column { name: "", kind: k } for k in kinds], again: false, reads: false }
+    Different { seen: Set.new(), size: 0, held: 0, full: false, settles, spaced: Map.new(), late: [], given: 0, waits: firecrest.memory.nothing_waits(.Different), row: move row, columns: [firecrest.sql.Column { name: "", kind: k } for k in kinds], again: false, reads: false }
 }
 
 fn Different.free(mut d: Different, a: firecrest.memory.Account) needs { std.sys.Fs } {

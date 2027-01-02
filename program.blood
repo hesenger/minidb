@@ -472,6 +472,32 @@ pub fn Program.read(mut g: Program, i: u64, now: i64) -> Step fails { firecrest.
     out
 }
 
+/// The step `i` as it is written, with a mark in the place of each value, for what is kept of it: a value can be
+/// something that no one else may read. What is long is cut.
+pub fn Program.shape(g: Program, i: u64) -> str {
+    let end = g.p.tokens.len()
+    for c in g.code { if c.at > g.code[i].at && c.at < end { end = c.at } }
+    let out = ""
+    let last = ""
+    for k in g.code[i].at..end {
+        let t = match g.p.tokens[k] { .Number(_) | .Text(_) | .Binary(_) | .Param(_) | .Variable(_) => "?", .End => break, t => t.show() }
+        if t == ";" { break }
+        if !out.is_empty() && !(last is "." | "(") && !(t is "." | "," | ")") { out.push(" ") }
+        out.push(t)
+        last = t.clone()
+        // A list of values says the same with any number of them.
+        for again in ["?, ?", "(?), (?)"] { if out.ends_with(again) { out = out[0..out.len() - again.len() + (again.len() - 2) / 2].clone() } }
+        if out.len() > SHAPE {
+            let n = SHAPE
+            while !out.is_char_boundary(n) { n -= 1 }
+            return "${out[0..n]}.."
+        }
+    }
+    out
+}
+
+const SHAPE: u64 = 300
+
 /// Keeps what was read, for the next time.
 pub fn Program.keep(mut g: Program, i: u64, move step: Step) { if g.code.len() <= STEPS { g.code[i].step = [move step] } }
 

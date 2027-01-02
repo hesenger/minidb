@@ -45,6 +45,8 @@ pub linear struct Sorter {
     /// Where the memory comes from, and how much of it the rows have.
     priv memory: firecrest.memory.Account
     priv held: u64
+    /// What it sorts for.
+    priv job: firecrest.memory.Job
     priv entries: Vec<Entry>
     priv records: std.bytes.Bytes
     /// The key of the row being added.
@@ -60,10 +62,10 @@ pub linear struct Sorter {
     priv heap: Vec<u64>
 }
 
-pub fn new(path: str, columns: Vec<firecrest.sql.Column>, picked: Vec<u64>, order: Vec<(u64, bool)>, limit: u64, move memory: firecrest.memory.Account) -> Sorter {
+pub fn new(path: str, columns: Vec<firecrest.sql.Column>, picked: Vec<u64>, order: Vec<(u64, bool)>, limit: u64, move memory: firecrest.memory.Account, job: firecrest.memory.Job) -> Sorter {
     Sorter {
         path: path.clone(), file: .None, file_len: 0, columns: columns.clone(), picked: picked.clone(), order: order.clone(),
-        limit, memory: move memory, held: 0, entries: [], records: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), worst: std.bytes.Bytes.new(),
+        limit, memory: move memory, job, held: 0, entries: [], records: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), worst: std.bytes.Bytes.new(),
         at: 0, runs: [], cursors: [], heap: [],
     }
 }
@@ -190,6 +192,7 @@ fn Sorter.settle(mut s: Sorter) {
 /// Appends to the temporary file, making it first if needed.
 fn Sorter.write(mut s: Sorter, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     s.memory.write_more(bytes.len)?
+    s.memory.spills(s.job, bytes.len)
     s.file_len += bytes.len
     if s.file is .None {
         let made: Option<std.os.Fd> = .Some(firecrest.memory.make_file(s.path)?)

@@ -72,8 +72,8 @@ fn merge(mut db: firecrest.store.Db, m: firecrest.sql.Merge) -> Changed needs { 
     let tell = told(t, m.alias, m.answer, true, true, goes_to(db, m.answer)?, true)?
     let out = tell.begin()
     let (both, alone) = (chosen(db, m, .Both)?, chosen(db, m, .Alone)?)
-    let pairs = if both is .Some(c) { c.f.all(db, true)? } else { firecrest.memory.pile() }
-    let others = if alone is .Some(c) { c.f.all(db)? } else { firecrest.memory.pile() }
+    let pairs = if both is .Some(c) { c.f.all(db, true)? } else { firecrest.memory.pile(.Statement, .Changes) }
+    let others = if alone is .Some(c) { c.f.all(db)? } else { firecrest.memory.pile(.Statement, .Changes) }
     let added = m.added(mut db, t)?
     let keep = upkeep(db, t, [i for i in 0..t.columns.len()])?
     if both is .Some(c) { c.apply(mut db, pairs, mut keep, mut tell, mut out)? }
@@ -97,7 +97,7 @@ fn merge(mut db: firecrest.store.Db, m: firecrest.sql.Merge) -> Changed needs { 
 /// The rows to add.
 fn firecrest.sql.Merge.added(m: firecrest.sql.Merge, mut db: firecrest.store.Db, t: firecrest.indexes.Table) -> firecrest.memory.Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let clauses = [c.clone() for c in m.clauses if c.of == .Missing]
-    if clauses.is_empty() { return firecrest.memory.pile() }
+    if clauses.is_empty() { return firecrest.memory.pile(.Statement, .Changes) }
     let q = m.missing.clone()
     q.outputs = []
     let (goes, from): (Vec<firecrest.sql.Column>, Vec<u64>) = ([], [])
@@ -112,7 +112,7 @@ fn firecrest.sql.Merge.added(m: firecrest.sql.Merge, mut db: firecrest.store.Db,
     }
     let rules = rules_of(db, t)?
     let rows = rows_from(db, q, goes)?
-    let out = firecrest.memory.pile()
+    let out = firecrest.memory.pile(.Statement, .Changes)
     for w in 0..clauses.len() {
         let .Insert { columns, .. } = clauses[w].act else { continue }
         let targets = targets_of(t, columns)?

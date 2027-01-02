@@ -98,7 +98,7 @@ fn Journal.tighten(mut j: Journal, a: firecrest.memory.Account) needs { std.sys.
     for p in j.pieces { size += p.1 }
     if j.file == 0 || size > a.length(j.file) / 2 { return }
     if size == 0 { a.close_file(std.mem.replace(mut j.file, 0)); return }
-    let file = a.new_file(.Connection)?
+    let file = a.new_file(.Connection, .Undo)?
     errdefer a.close_file(file)
     let places: Vec<u64> = []
     for p in j.pieces { places.push(a.append(file, a.read(j.file, p.0, p.1)?.view_of())?) }
@@ -131,7 +131,7 @@ fn Journal.put_away(mut j: Journal, a: firecrest.memory.Account) needs { std.sys
     for i in 0..j.lines.len() {
         write(mut text, j.lines[i])
         if text.len() < 65_536 && i + 1 < j.lines.len() { continue }
-        if j.file == 0 { j.file = a.new_file(.Connection)? }
+        if j.file == 0 { j.file = a.new_file(.Connection, .Undo)? }
         j.pieces.push((a.append(j.file, text.view_of())?, text.len(), i + 1 - first, j.lines[i].turn))
         first = i + 1
         text.clear()

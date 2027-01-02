@@ -104,6 +104,9 @@ fn run_program(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.
     let states = g.states()
     let at: u64 = 0
     while at < g.code.len() {
+        let here = at
+        // What it wrote to temporary files was for this statement, unless one inside it has the blame.
+        defer { if db.memory.has_spilled() { db.memory.blame(g.shape(here), s.procedure) } }
         let guard = g.code[at].guard
         s.trying = trying + if guard is .Some(_) { 1 } else { 0 }
         s.caught.truncate(caught + g.code[at].catches)
