@@ -57,6 +57,9 @@ pub struct Tied { pub all: Plan, pub by: Vec<firecrest.sql.Expr> }
 pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<firecrest.sql.Expr>) -> (Plan, Vec<firecrest.sql.Expr>) fails { firecrest.store.Error } {
     let level = b.levels.len()
     let place = b.place.clone()
+    let targets = std.mem.replace(mut b.targets, [])
+    // The parts of a `UNION` are what goes to the columns.
+    if !targets.is_empty() && !q.from.parts.is_empty() && q.joins.is_empty() { b.targets = targets.clone() }
     // Views over views can be deeper than what a statement says.
     if level > 64 { fail .Sql("more than 64 queries one inside another") }
     b.levels.push(firecrest.expr.Level { scope: [], outer: move outer })
@@ -87,33 +90,12 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     b.levels[level].scope = scope.clone()
     b.place = "WHERE"
     if q.conds is .Some(e) { for c in firecrest.expr.parts(b.condition(e)?) { conds.push(c.clone()) } }
+    link(from, scope, mut on, mut conds)
     b.place = "GROUP BY"
     let keys: Vec<firecrest.sql.Expr> = []
     for e in q.group { keys.push(b.value(e)?) }
     b.place = ""
-    let names: Vec<str> = []
-    let titles: Vec<str> = []
-    let outputs: Vec<firecrest.sql.Expr> = []
-    for o in q.outputs {
-        if firecrest.sql.star(o.item) is .Some(of) {
-            let found = false
-            for t in 0..scope.len() {
-                if !of.is_empty() && scope[t].alias != of { continue }
-                found = true
-                for i in 0..scope[t].columns.len() {
-                    let c = scope[t].columns[i].clone()
-                    names.push(c.name.clone())
-                    titles.push(if from[t].titles.is_empty() { c.name.clone() } else { from[t].titles[i].clone() })
-                    outputs.push(firecrest.expr.column(scope[t].offset + i, c))
-                }
-            }
-            if !found { fail .Missing { msg: "no table $of", column: false } }
-            continue
-        }
-        names.push(o.name.clone())
-        titles.push(o.title.clone())
-        outputs.push(b.value(o.item)?)
-    }
+    let (names, titles, outputs) = answers(mut b, q.outputs, scope, [f.titles.clone() for f in from], targets)?
     let having: Vec<firecrest.sql.Expr> = if q.having is .Some(e) { firecrest.expr.parts(b.condition(e)?) } else { [] }
     for e in having { if firecrest.window.has_window(e) { fail .Sql("OVER cannot be in HAVING") } }
     let order: Vec<(firecrest.sql.Expr, bool)> = []
@@ -151,6 +133,57 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     (move p, move out)
 }
 
+/// What a list of columns answers: their names, as they were written, and what each one is. `written`
+/// has the names of the columns of each table as they were written, or nothing when they are the same.
+pub fn answers(mut b: firecrest.expr.Binder, asked: Vec<firecrest.sql.Output>, scope: Vec<firecrest.filter.Source>, written: Vec<Vec<str>>, targets: Vec<Option<firecrest.sql.Column>>) -> (Vec<str>, Vec<str>, Vec<firecrest.sql.Expr>) fails { firecrest.store.Error } {
+    let names: Vec<str> = []
+    let titles: Vec<str> = []
+    let outputs: Vec<firecrest.sql.Expr> = []
+    for o in asked {
+        if firecrest.sql.star(o.item) is .Some(of) {
+            let found = false
+            for t in 0..scope.len() {
+                if !of.is_empty() && scope[t].alias != of { continue }
+                found = true
+                for i in 0..scope[t].columns.len() {
+                    let c = scope[t].columns[i].clone()
+                    names.push(c.name.clone())
+                    titles.push(if written[t].is_empty() { c.name.clone() } else { written[t][i].clone() })
+                    let all = firecrest.expr.column(scope[t].offset + i, c)
+                    outputs.push(if target(targets, outputs.len()) is .Some(to) { firecrest.expr.for_column(move all, to.kind) } else { all })
+                }
+            }
+            if !found { fail .Missing { msg: "no table $of", column: false } }
+            continue
+        }
+        names.push(o.name.clone())
+        titles.push(o.title.clone())
+        outputs.push(if target(targets, outputs.len()) is .Some(to) { b.assigned(o.item, to)? } else { b.value(o.item)? })
+    }
+    (move names, move titles, move outputs)
+}
+
+fn target(targets: Vec<Option<firecrest.sql.Column>>, i: u64) -> Option<firecrest.sql.Column> { if i < targets.len() { targets[i].clone() } else { .None } }
+
+/// Moves to the `ON` of a table what `WHERE` says that it has equal to the ones before, as in
+/// `FROM a, b WHERE a.id = b.id`, so that its rows are looked for and not tried one by one.
+fn link(from: Vec<From>, scope: Vec<firecrest.filter.Source>, mut on: Vec<Vec<firecrest.sql.Expr>>, mut conds: Vec<firecrest.sql.Expr>) {
+    let rest: Vec<firecrest.sql.Expr> = []
+    for e in conds {
+        let t: u64 = 0
+        if e.what is .Compare(.Eq) {
+            let used: Vec<u64> = []
+            firecrest.expr.columns(e, mut used)
+            if used.len() == 2 && e.args[0].args.is_empty() && e.args[1].args.is_empty() {
+                let (x, y) = (firecrest.filter.table_of(scope, used[0]), firecrest.filter.table_of(scope, used[1]))
+                if x != y { t = std.num.max(x, y) }
+            }
+        }
+        if t > 0 && !from[t].left { on[t - 1].push(e.clone()) } else { rest.push(e.clone()) }
+    }
+    conds = move rest
+}
+
 /// Where the rows of a source are.
 fn table_of(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -> From fails { firecrest.store.Error } {
     if !s.parts.is_empty() { return derived(mut b, s, left)? }
@@ -176,7 +209,9 @@ pub fn listing(move columns: Vec<firecrest.sql.Column>) -> firecrest.indexes.Tab
 fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -> From fails { firecrest.store.Error } {
     let sub = Sub { how: .Rows, parts: [], all: [], tied: .None }
     let outer: Vec<firecrest.sql.Expr> = []
+    let targets = std.mem.replace(mut b.targets, [])
     for part in s.parts {
+        b.targets = targets.clone()
         let (p, all) = of(mut b, part.q, move outer)?
         outer = move all
         if !p.is_cut() && !p.numbered { p.order = [] }

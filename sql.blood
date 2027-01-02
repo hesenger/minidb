@@ -26,7 +26,7 @@ pub enum Op { Eq, Ne, Lt, Le, Gt, Ge }
 /// With `schema.table.column`, `key` is the table as the catalog calls it.
 pub struct ColumnRef { pub table: str, pub name: str, pub key: str = "" }
 
-pub struct Assign { pub column: str, pub value: firecrest.row.Value }
+pub struct Assign { pub column: str, pub value: Expr }
 
 @derive(Eq)
 pub struct Source {
@@ -62,6 +62,7 @@ pub struct Query {
     pub outputs: Vec<Output>
     /// An empty name when there is no `FROM`, which gives one row.
     pub from: Source
+    /// The ones with a comma or `CROSS JOIN` have a condition that is always true.
     pub joins: Vec<Join>
     pub conds: Option<Expr>
     pub group: Vec<Expr>
@@ -104,11 +105,11 @@ pub enum Stmt {
     CheckIndexes
     /// Says how each table of a `SELECT` is read.
     Explain { query: Query }
-    /// Empty `columns` means all, in table order.
-    Insert { table: str, columns: Vec<str>, rows: Vec<Vec<firecrest.row.Value>> }
+    /// Empty `columns` means all, in table order. The rows are `rows`, or what `source` answers.
+    Insert { table: str, alias: str, columns: Vec<str>, rows: Vec<Vec<firecrest.row.Value>>, source: Option<Query>, answer: Answer }
     Select { query: Query }
-    Update { table: str, sets: Vec<Assign>, conds: Option<Expr>, lock: Lock }
-    Delete { table: str, conds: Option<Expr>, lock: Lock }
+    Update { write: Write }
+    Delete { write: Write }
     /// `from` is a file to copy.
     CreateDatabase { name: str, from: Option<str> }
     DropDatabase { name: str }
@@ -418,20 +419,6 @@ fn Parser.value(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.Er
     .Null
 }
 
-/// The values of one inserted row; `columns` is empty when the statement did not list them.
-fn Parser.row_values(mut p: Parser, columns: Vec<str>) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
-    p.expect("(")?
-    let out: Vec<firecrest.row.Value> = []
-    while true {
-        let i = out.len()
-        p.place = if i < columns.len() { .Column(ColumnRef { table: "", name: columns[i].clone() }) } else { .Position(i) }
-        out.push(p.value()?)
-        if !p.take(",") { break }
-    }
-    p.expect(")")?
-    out
-}
-
 fn Parser.names(mut p: Parser) -> Vec<str> fails { firecrest.store.Error } {
     let out: Vec<str> = []
     while true {
@@ -711,24 +698,27 @@ fn Parser.titles(mut p: Parser) -> Vec<str> fails { firecrest.store.Error } {
     names
 }
 
+/// `WITH a AS (SELECT ..), ..`, when it comes. The names are for what is left of the statement.
+fn Parser.commons(mut p: Parser) fails { firecrest.store.Error } {
+    if !p.take("with") { return }
+    while true {
+        let name = p.name()?
+        let titles = p.titles()?
+        p.expect("as")?
+        p.naming = name.clone()
+        let q = p.subquery()? ?? fail p.fail_at("(SELECT")
+        p.naming = ""
+        p.named.push(Named { name: move name, q: move q, titles: move titles })
+        if !p.take(",") { break }
+    }
+}
+
 /// `SELECT ..` or `WITH a AS (SELECT ..), .. SELECT ..`.
 fn Parser.select(mut p: Parser) -> Query fails { firecrest.store.Error } {
-    if p.take("with") {
-        while true {
-            let name = p.name()?
-            let titles = p.titles()?
-            p.expect("as")?
-            p.naming = name.clone()
-            let q = p.subquery()? ?? fail p.fail_at("(SELECT")
-            p.naming = ""
-            p.named.push(Named { name: move name, q: move q, titles: move titles })
-            if !p.take(",") { break }
-        }
-    }
+    p.commons()?
     p.expect("select")?
     let q = p.query()?
-    q.reads = p.reads.clone()
-    q.now = p.now
+    p.finish(mut q)
     q
 }
 
@@ -736,14 +726,7 @@ fn Parser.select(mut p: Parser) -> Query fails { firecrest.store.Error } {
 fn Parser.one_select(mut p: Parser) -> Query fails { firecrest.store.Error } {
     let distinct = p.take("distinct")
     if !distinct { let _ = p.take("all") }
-    let limit: Option<Expr> = .None
-    if p.take("top") {
-        // Without parentheses it is a number, and what follows is the first column.
-        let wrapped = p.take("(")
-        limit = .Some(if wrapped { p.expr()? } else { expr(.Value(.Int(p.size()?.to_i64())), []) })
-        if wrapped { p.expect(")")? }
-        for word in ["percent", "with"] { if p.take(word) { fail bad("TOP with ${std.text.ascii_upper_str(word)} is not supported") } }
-    }
+    let limit = p.top()?
     let outputs: Vec<Output> = []
     while true {
         outputs.push(p.output()?)
@@ -805,8 +788,11 @@ fn Parser.source(mut p: Parser) -> Source fails { firecrest.store.Error } {
 fn Parser.joins(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {
     let out: Vec<Join> = []
     while true {
-        for word in ["right", "full", "cross", "outer"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} ${std.text.ascii_upper_str(p.peek().show())} is not supported") } }
-        if p.peek() == .Symbol(",") { fail bad("FROM with a comma is not supported; use JOIN") }
+        for word in ["right", "full", "outer"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} ${std.text.ascii_upper_str(p.peek().show())} is not supported") } }
+        let every = p.take("cross")
+        if every && p.at_word("apply") { fail bad("CROSS APPLY is not supported") }
+        if every { p.expect("join")? }
+        if every || p.take(",") { out.push(Join { source: p.source()?, left: false, on: always() }); continue }
         let left = p.take("left")
         if left { let _ = p.take("outer"); p.how_to_join(); p.expect("join")? }
         else if p.take("inner") { p.how_to_join(); p.expect("join")? }
@@ -891,31 +877,12 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         if !p.take("sequence") { fail bad("ALTER is only supported for a SEQUENCE") }
         return p.sequence(.Change)?
     }
-    if p.take("insert") {
-        p.expect("into")?
-        let table = p.table()?
-        let _ = p.hints(true)?
-        let columns: Vec<str> = []
-        if p.take("(") {
-            columns = p.names()?
-            p.expect(")")?
-        }
-        p.expect("values")?
-        let rows: Vec<Vec<firecrest.row.Value>> = []
-        while true {
-            rows.push(p.row_values(columns)?)
-            p.row += 1
-            if !p.take(",") { break }
-        }
-        p.options()?
-        return .Insert { table: move table, columns: move columns, rows: move rows }
-    }
     if p.take("call") {
         let name = p.table()?
         p.expect("(")?
         if p.take(")") { return .Call { name: move name, args: [] } }
         p.at -= 1
-        return .Call { name: move name, args: p.row_values([])? }
+        return .Call { name: move name, args: p.plain_values([])? ?? fail p.fail_at("a plain value") }
     }
     if p.take("reindex") {
         let _ = p.take("table")
@@ -924,32 +891,11 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     if p.take("check") { p.expect("indexes")?; return .CheckIndexes }
     for word in ["exec", "execute", "declare", "if"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     if p.take("explain") { return .Explain(p.select()?) }
-    if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "select") || std.text.eq_ignore_ascii_case(s, "with") { return .Select(p.select()?) } }
-    if p.take("update") {
-        let table = p.table()?
-        let lock = p.hints(true)?
-        p.expect("set")?
-        let sets: Vec<Assign> = []
-        while true {
-            let column = p.name()?
-            p.expect("=")?
-            p.place = .Column(ColumnRef { table: "", name: column.clone() })
-            let value = p.value()?
-            sets.push(Assign { column: move column, value: move value })
-            if !p.take(",") { break }
-        }
-        let conds = p.where_clause()?
-        p.options()?
-        return .Update { table: move table, sets: move sets, conds: move conds, lock }
-    }
-    if p.take("delete") {
-        p.expect("from")?
-        let table = p.table()?
-        let lock = p.hints(true)?
-        let conds = p.where_clause()?
-        p.options()?
-        return .Delete { table: move table, conds: move conds, lock }
-    }
+    p.commons()?
+    if p.at_word("select") { return .Select(p.select()?) }
+    if p.take("insert") { return p.insert()? }
+    if p.take("update") { return p.update()? }
+    if p.take("delete") { return p.delete()? }
     fail p.fail_at("CREATE, DROP, INSERT, SELECT, UPDATE or DELETE")
 }
 

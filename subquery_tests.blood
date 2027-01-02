@@ -44,10 +44,6 @@ test "a subquery as a value" {
             ("SELECT id FROM city WHERE id = (SELECT 1 FROM nowhere)", "error: no table nowhere")
         ]) == ""
         assert all(db, "SELECT id FROM sale WHERE customer = (SELECT id FROM customer WHERE name = @P0) AND amount > @P1", [.Text("Ann"), .Int(15)]) == "2"
-        for text in ["DELETE FROM city WHERE id = (SELECT 1)", "UPDATE city SET id = 2 WHERE EXISTS (SELECT 1)"] {
-            let failed = try { run(mut db, text)?; "" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } | firecrest.store.Error.Numbered { msg: m, .. } => m, _ => "other" }
-            assert failed == "subqueries are only supported in SELECT"
-        }
     }
 }
 

@@ -128,8 +128,8 @@ fn Batch.read(mut b: Batch, bytes: [u8]) {
 /// Notes where the last row that was read is stored. Either all the rows of a table have it, or none.
 pub fn Row.mark(mut r: Row, place: u64) { r.batches[0].places.push(place) }
 
-/// Where the row of a table is stored.
-pub fn Row.place(r: Row, table: u64) -> u64 { r.batches[table].places[r.at[table]] }
+/// Where the row of a table is stored, or `NULL` when a join found none.
+pub fn Row.place(r: Row, table: u64) -> firecrest.row.Value { if r.at[table] == NONE { .Null } else { .Int(r.batches[table].places[r.at[table]].to_i64()) } }
 
 /// Undoes the last `read`.
 pub fn Row.unread(mut r: Row) {

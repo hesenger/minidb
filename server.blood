@@ -130,13 +130,13 @@ fn push_ready(mut c: Client) {
 }
 
 /// Runs a statement that changes rows, and commits it when it is not in a transaction.
-fn save(c: Client, dbs: firecrest.databases.Databases, mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+fn save(c: Client, dbs: firecrest.databases.Databases, mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> firecrest.Changed needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     // It takes effect at once, and a number that was given does not come back.
-    if stmt is .Sequence(s) { firecrest.sequence(mut db, s)?; return 0 }
-    if c.state != 'I' { return firecrest.change(mut db, stmt)? }
-    let count = firecrest.exec(mut db, stmt)?
+    if stmt is .Sequence(s) { firecrest.sequence(mut db, s)?; return firecrest.touched(0) }
+    if c.state != 'I' { return firecrest.changed(mut db, stmt)? }
+    let out = firecrest.save(mut db, stmt)?
     dbs.tidy()?
-    count
+    out
 }
 
 /// Ends the transaction of the client and answers how: a failed one is undone whatever was asked.
@@ -166,6 +166,21 @@ pub fn is_status(stmt: firecrest.sql.Stmt) -> bool {
     !q.reads.is_empty()
 }
 
+/// Sends the rows, and answers how many there were.
+fn send_rows(sock: std.os.Fd, mut c: Client, db: firecrest.store.Db, move rows: firecrest.Rows, p: Portal, described: bool) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, Gone } {
+    defer rows.close()
+    let count: u64 = 0
+    let named = if described { rows.named.clone() } else { firecrest.wire.as_described(p.columns, rows.kinds, rows.named)? }
+    while rows.next(db)? is .Some(values) {
+        if named != rows.named { firecrest.wire.check_sizes(values, named)? }
+        firecrest.wire.push_row(mut c.output, values, named, p.formats)
+        count += 1
+        if c.output.len() >= BATCH { flush(sock, mut c)? }
+    }
+    count
+}
+
 /// Runs one statement and answers its rows and how it ended. `described` sends the columns first.
 fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, p: Portal, described: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Gone } {
@@ -187,22 +202,12 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
     if needs_lease { dbs.wait_to_answer()? }
     let tag = match stmt {
         .Select { .. } | .CheckIndexes | .Explain { .. } => {
-            let count: u64 = 0
             firecrest.begin_reading(mut db, stmt, c.state == 'T')?
             defer firecrest.store.end(mut db)
             // What was true when it began stays a good answer, however long it takes.
             if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
             if described { firecrest.wire.push_columns(mut c.output, firecrest.answer_columns(db, stmt)?, p.formats) }
-            let rows = firecrest.select(db, stmt)?
-            defer rows.close()
-            let named = if described { rows.named.clone() } else { firecrest.wire.as_described(p.columns, rows.kinds, rows.named)? }
-            while rows.next(db)? is .Some(values) {
-                if named != rows.named { firecrest.wire.check_sizes(values, named)? }
-                firecrest.wire.push_row(mut c.output, values, named, p.formats)
-                count += 1
-                if c.output.len() >= BATCH { flush(sock, mut c)? }
-            }
-            "SELECT $count"
+            "SELECT ${send_rows(sock, mut c, db, firecrest.select(db, stmt)?, p, described)?}"
         }
         .Create { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE TABLE" }
         .CreateView { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE VIEW" }
@@ -213,9 +218,14 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
         .DropIndex { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP INDEX" }
         .Reindex(_) => { let _ = save(c, dbs, mut db, stmt)?; "REINDEX" }
         .Sequence(s) => { let _ = save(c, dbs, mut db, stmt)?; match s.act { .New => "CREATE SEQUENCE", .Change => "ALTER SEQUENCE", .Drop => "DROP SEQUENCE" } }
-        .Insert { .. } => "INSERT 0 ${save(c, dbs, mut db, stmt)?}"
-        .Update { .. } => "UPDATE ${save(c, dbs, mut db, stmt)?}"
-        .Delete { .. } => "DELETE ${save(c, dbs, mut db, stmt)?}"
+        .Insert { .. } | .Update(_) | .Delete(_) => {
+            let done = save(c, dbs, mut db, stmt)?
+            if !done.columns.is_empty() {
+                if described { firecrest.wire.push_columns(mut c.output, done.columns, p.formats) }
+                let _ = send_rows(sock, mut c, db, firecrest.answered(db, done)?, p, described)?
+            }
+            "${match stmt { .Insert { .. } => "INSERT 0", .Update(_) => "UPDATE", _ => "DELETE" }} ${done.count}"
+        }
         .Call { name, args } => {
             let columns = firecrest.called_columns(db, name)?
             if described && !columns.is_empty() { firecrest.wire.push_columns(mut c.output, columns, p.formats) }

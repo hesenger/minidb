@@ -1,0 +1,228 @@
+/// Statements that write: `INSERT`, `UPDATE` and `DELETE`, as SQL Server and as Postgres write them.
+namespace firecrest.sql
+
+/// What an `UPDATE` or a `DELETE` does, and to which rows.
+pub struct Write {
+    /// The table that changes, its alias, and its place among the ones that `q` joins.
+    pub table: str
+    pub alias: str
+    pub at: u64
+    /// Empty in a `DELETE`.
+    pub sets: Vec<Assign>
+    /// The rows that change, without saying what it answers of them. Its limit is the one of `TOP`.
+    pub q: Query
+    pub lock: Lock
+    pub answer: Answer
+}
+
+/// What a statement that writes answers of each row. With `OUTPUT` the row has two names, `inserted`
+/// for what it is now and `deleted` for what it was; with `RETURNING`, the one of its table.
+pub struct Answer { pub outputs: Vec<Output>, pub returning: bool }
+
+/// The table that a statement says it changes, before knowing what its `FROM` says.
+struct Target { table: str, alias: str, aliased: bool, lock: Lock }
+
+/// `TOP (10)`, or `TOP 10`, where what follows is the first column.
+fn Parser.top(mut p: Parser) -> Option<Expr> fails { firecrest.store.Error } {
+    if !p.take("top") { return .None }
+    let wrapped = p.take("(")
+    let limit = if wrapped { p.expr()? } else { expr(.Value(.Int(p.size()?.to_i64())), []) }
+    if wrapped { p.expect(")")? }
+    for word in ["percent", "with"] { if p.take(word) { fail bad("TOP with ${std.text.ascii_upper_str(word)} is not supported") } }
+    .Some(move limit)
+}
+
+/// `OUTPUT ..` or `RETURNING ..`, when it comes.
+fn Parser.answer(mut p: Parser, mut a: Answer, word: str) fails { firecrest.store.Error } {
+    if !p.take(word) { return }
+    if !a.outputs.is_empty() { fail bad("OUTPUT and RETURNING do not go together") }
+    a.returning = word == "returning"
+    while true {
+        a.outputs.push(p.output()?)
+        if !p.take(",") { break }
+    }
+    if p.take("into") { fail bad("OUTPUT INTO is not supported") }
+}
+
+pub fn no_answer() -> Answer { Answer { outputs: [], returning: false } }
+
+/// `INSERT [INTO] table [(columns)] VALUES (..), (..)`, or a query instead of `VALUES`.
+fn Parser.insert(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
+    let _ = p.take("into")
+    let (table, name) = p.table_and_name()?
+    let alias = if p.take("as") { p.name()? } else { move name }
+    let _ = p.hints(true)?
+    let columns: Vec<str> = []
+    if p.peek() == .Symbol("(") && !p.opens_query() {
+        p.at += 1
+        columns = p.names()?
+        p.expect(")")?
+    }
+    let answer = no_answer()
+    p.answer(mut answer, "output")?
+    let rows: Vec<Vec<firecrest.row.Value>> = []
+    let source: Option<Query> = .None
+    if p.take("values") {
+        let worked_out: Vec<Query> = []
+        while true {
+            let from = p.at
+            let row = p.plain_values(columns)?
+            if row is .Some(values) { if worked_out.is_empty() { rows.push(values.clone()) } else { worked_out.push(one_row([constant(v) for v in values])) } }
+            else {
+                // From here on they are queries, and the ones before too.
+                p.at = from
+                for values in rows { worked_out.push(one_row([constant(v) for v in values])) }
+                rows = []
+                p.expect("(")?
+                worked_out.push(one_row(p.exprs()?))
+                p.expect(")")?
+            }
+            p.row += 1
+            if !p.take(",") { break }
+        }
+        if worked_out.len() == 1 { source = .Some(worked_out[0].clone()) }
+        if worked_out.len() > 1 { source = .Some(everything_of(Source { table: "", alias: "", parts: [Part { q: q.clone(), all: true } for q in worked_out] })) }
+        p.options()?
+    } else if p.subquery()? is .Some(q) { source = .Some(q.clone()) } else {
+        if !p.at_word("select") && !p.at_word("with") { fail p.fail_at("VALUES or SELECT") }
+        source = .Some(p.select()?)
+    }
+    p.answer(mut answer, "returning")?
+    if source is .Some(q) { let whole = q.clone(); p.finish(mut whole); source = .Some(move whole) }
+    .Insert { table: move table, alias: move alias, columns: move columns, rows: move rows, source: move source, answer: move answer }
+}
+
+/// What only the query of a statement has.
+fn Parser.finish(p: Parser, mut q: Query) { q.reads = p.reads.clone(); q.now = p.now }
+
+fn Parser.at_word(p: Parser, word: str) -> bool { if p.peek() is .Word(s) { std.text.eq_ignore_ascii_case(s, word) } else { false } }
+
+fn Parser.opens_query(p: Parser) -> bool { if p.tokens[p.at + 1] is .Word(s) { std.text.eq_ignore_ascii_case(s, "select") } else { false } }
+
+fn constant(v: firecrest.row.Value) -> Expr { expr(.Value(v.clone()), []) }
+
+/// A `SELECT` of these values, without `FROM`.
+fn one_row(es: Vec<Expr>) -> Query {
+    let q = everything_of(Source { table: "", alias: "" })
+    q.outputs = [Output { item: e.clone(), name: "" } for e in es]
+    q
+}
+
+/// A row of `VALUES` with nothing to work out, which is how almost all of them are. `.None` when it
+/// has an expression.
+fn Parser.plain_values(mut p: Parser, columns: Vec<str>) -> Option<Vec<firecrest.row.Value>> fails { firecrest.store.Error } {
+    p.expect("(")?
+    let (used, highest, slots) = (p.used, p.highest, p.slots.len())
+    let out: Vec<firecrest.row.Value> = []
+    while true {
+        let i = out.len()
+        let plain = match p.peek() {
+            .Number(_) | .Text(_) | .Binary(_) | .Param(_) => true
+            .Symbol(s) => s == "-" || s == "?"
+            .Word(s) => std.text.eq_ignore_ascii_case(s, "null")
+            _ => false
+        }
+        p.place = if i < columns.len() { .Column(ColumnRef { table: "", name: columns[i].clone() }) } else { .Position(i) }
+        if plain { plain = if p.peek() == .Symbol("-") { p.tokens[p.at + 1] is .Number(_) } else { true } }
+        if plain { out.push(p.value()?) }
+        if !plain || !(p.peek() == .Symbol(",") || p.peek() == .Symbol(")")) {
+            p.used = used
+            p.highest = highest
+            p.slots.truncate(slots)
+            return .None
+        }
+        if !p.take(",") { break }
+    }
+    p.expect(")")?
+    .Some(move out)
+}
+
+/// The table after `UPDATE` or `DELETE FROM`, which may be an alias of one in `FROM`.
+fn Parser.target(mut p: Parser) -> Target fails { firecrest.store.Error } {
+    let (table, name) = p.table_and_name()?
+    let aliased = p.take("as") || (p.at_name() && !p.at_word("output") && !p.at_word("using"))
+    Target { table: move table, alias: if aliased { p.name()? } else { move name }, aliased, lock: p.hints(true)? }
+}
+
+/// The tables of a second `FROM`, each with how it joins the ones before.
+fn Parser.sources(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {
+    let out = [Join { source: p.source()?, left: false, on: always() }]
+    for j in p.joins()? { out.push(j.clone()) }
+    out
+}
+
+/// The condition of a join that has none.
+fn always() -> Expr { expr(.Compare(.Eq), [constant(.Int(1)), constant(.Int(1))]) }
+
+/// Puts together what a statement changes and what its `FROM` joins. As in SQL Server, the table is
+/// the one in `FROM` with its name; when it is not there, as in Postgres, `FROM` joins it.
+fn Parser.write(mut p: Parser, t: Target, move sets: Vec<Assign>, move sources: Vec<Join>, limit: Option<Expr>, move answer: Answer) -> Write fails { firecrest.store.Error } {
+    // Without a schema, what goes after UPDATE may be an alias.
+    let bare = split_key(t.table).1 == t.table
+    let at = sources.find_index { s => s.source.alias == t.alias && (bare || s.source.table == t.table) }
+    if at is .None && !t.aliased {
+        for i in 0..sources.len() {
+            if sources[i].source.table != t.table { continue }
+            if at is .Some(_) { fail bad("FROM has ${t.table} twice; say which one changes by its alias") }
+            at = .Some(i)
+        }
+    }
+    let lock = t.lock
+    if at is .Some(i) {
+        // The rows that change are locked anyway.
+        if sources[i].source.lock != .None { p.locks -= 1; if lock != .Keys { lock = sources[i].source.lock } }
+        sources[i].source.lock = .None
+    } else {
+        if !p.reads.contains(t.table) { p.reads.push(t.table.clone()) }
+        let all: Vec<Join> = [Join { source: Source { table: t.table.clone(), alias: t.alias.clone() }, left: false, on: always() }]
+        for s in sources { all.push(s.clone()) }
+        sources = move all
+    }
+    let k = at ?? 0
+    if sources[k].source.table.is_empty() { fail bad("${t.alias} is not a table, and only the rows of a table can change") }
+    let q = everything_of(sources[0].source.clone())
+    q.joins = sources.slice(1, sources.len())
+    q.conds = p.where_clause()?
+    q.limit = if limit is .Some(e) { .Some(e.clone()) } else { .None }
+    p.options()?
+    p.answer(mut answer, "returning")?
+    p.finish(mut q)
+    Write { table: sources[k].source.table.clone(), alias: sources[k].source.alias.clone(), at: k, sets: move sets, q: move q, lock, answer: move answer }
+}
+
+/// `UPDATE [TOP (n)] table SET a = .., b = .. [OUTPUT ..] [FROM ..] [WHERE ..] [RETURNING ..]`.
+fn Parser.update(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
+    let limit = p.top()?
+    let t = p.target()?
+    p.expect("set")?
+    let sets: Vec<Assign> = []
+    while true {
+        let column = p.name()?
+        if p.take(".") {
+            if column != t.alias { fail bad("SET changes columns of ${t.alias}, and not of $column") }
+            column = p.name()?
+        }
+        // `n += 1` is `n = n + 1`.
+        let more: Option<What> = if p.take("+") { .Some(.Add) } else if p.take("-") { .Some(.Subtract) } else if p.take("*") { .Some(.Multiply) } else if p.take("/") { .Some(.Divide) } else { .None }
+        p.expect("=")?
+        let value = p.expr()?
+        if more is .Some(what) { value = expr(what.clone(), [expr(.Name(ColumnRef { table: t.alias.clone(), name: column.clone() }), []), move value]) }
+        sets.push(Assign { column: move column, value: move value })
+        if !p.take(",") { break }
+    }
+    let answer = no_answer()
+    p.answer(mut answer, "output")?
+    let sources: Vec<Join> = if p.take("from") { p.sources()? } else { [] }
+    .Update(p.write(t, move sets, move sources, limit, move answer)?)
+}
+
+/// `DELETE [TOP (n)] [FROM] table [OUTPUT ..] [FROM .. | USING ..] [WHERE ..] [RETURNING ..]`.
+fn Parser.delete(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
+    let limit = p.top()?
+    let _ = p.take("from")
+    let t = p.target()?
+    let answer = no_answer()
+    p.answer(mut answer, "output")?
+    let sources: Vec<Join> = if p.take("from") || p.take("using") { p.sources()? } else { [] }
+    .Delete(p.write(t, [], move sources, limit, move answer)?)
+}

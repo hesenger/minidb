@@ -299,29 +299,35 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
             defer firecrest.store.end(mut db)
             // What was true when it began stays a good answer, however long it takes.
             if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
-            let rows = firecrest.select(db, stmt)?
-            defer rows.close()
-            push_columns(mut s.output, rows.names, rows.titles, rows.kinds, rows.named)
-            let n: u64 = 0
-            while rows.next(db)? is .Some(values) {
-                let at = s.output.len()
-                push_row(mut s.output, values, rows.kinds, rows.named) catch { e => { s.output.truncate(at); fail e } }
-                n += 1
-                if s.output.len() >= GATHER { send(sock, mut s, false)? }
-            }
-            count = .Some(n)
+            count = .Some(send_rows(sock, mut s, db, firecrest.select(db, stmt)?)?)
             command = SELECT
         }
         .CreateDatabase { name, from } => dbs.create(place, mut db, name, from)?
         .DropDatabase(name) => dbs.drop(place, mut db, name)?
         _ => {
-            let n = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; 0 } else if s.open > 0 { firecrest.change(mut db, stmt)? } else { let n = firecrest.exec(mut db, stmt)?; dbs.tidy()?; n }
+            let done = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; firecrest.touched(0) } else if s.open > 0 { firecrest.changed(mut db, stmt)? } else { let done = firecrest.save(mut db, stmt)?; dbs.tidy()?; done }
+            if !done.columns.is_empty() { let _ = send_rows(sock, mut s, db, firecrest.answered(db, done)?)? }
             command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, _ => 0 }
-            if command != 0 { count = .Some(n) }
+            if command != 0 { count = .Some(done.count) }
         }
     }
     s.rows = count ?? 0
     s.done(token, more | (if count is .Some(_) && !s.nocount { COUNT } else { 0 }), command, if s.nocount { 0 } else { s.rows })
+}
+
+/// Sends the rows with their columns, and answers how many there were.
+fn send_rows(sock: std.os.Fd, mut s: Session, db: firecrest.store.Db, move rows: firecrest.Rows) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, Fault, Left } {
+    defer rows.close()
+    push_columns(mut s.output, rows.names, rows.titles, rows.kinds, rows.named)
+    let n: u64 = 0
+    while rows.next(db)? is .Some(values) {
+        let at = s.output.len()
+        push_row(mut s.output, values, rows.kinds, rows.named) catch { e => { s.output.truncate(at); fail e } }
+        n += 1
+        if s.output.len() >= GATHER { send(sock, mut s, false)? }
+    }
+    n
 }
 
 /// What a call gives to a statement, as its declarations say, and the number of the variable that

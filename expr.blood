@@ -14,6 +14,8 @@ pub struct Binder {
     /// a `SELECT`, and cannot have subqueries.
     pub tables: Option<Vec<firecrest.plan.Known>>
     pub subs: Vec<firecrest.plan.Sub>
+    /// The columns that the next query is for, when what it answers is stored.
+    pub targets: Vec<Option<firecrest.sql.Column>>
 }
 
 pub struct Level {
@@ -23,7 +25,7 @@ pub struct Level {
 }
 
 pub fn binder(scope: Vec<firecrest.filter.Source>, place: str) -> Binder {
-    Binder { levels: [Level { scope: scope.clone(), outer: [] }], params: [], place: place.clone(), tables: .None, subs: [] }
+    Binder { levels: [Level { scope: scope.clone(), outer: [] }], params: [], place: place.clone(), tables: .None, subs: [], targets: [] }
 }
 
 /// The column `c` as the query of this level sees it. The names of the query come before the ones outside.
@@ -205,6 +207,25 @@ fn Binder.given(mut b: Binder, n: u64, v: firecrest.row.Value, kind: firecrest.s
     // Rounding it here would go unnoticed.
     if firecrest.row.for_store(v, kind) is .Some(exact) { return constant(exact.clone(), kind) }
     constant(if v is .Text(_) | .Decimal { .. } && kind is .Decimal { .. } | .Int { fail .Sql("parameter $n does not fit ${firecrest.sql.show_type(kind)}; use CAST") } else { firecrest.convert.to(v, kind)? }, kind)
+}
+
+/// A value for a column. What is written in the statement or sent by the client has to fit in it as
+/// it is. What is worked out changes its type, and is rounded to the decimals of the column, as in
+/// SQL Server and in Postgres.
+pub fn Binder.assigned(mut b: Binder, e: firecrest.sql.Expr, c: firecrest.sql.Column) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    if e.what is .Param { n, v } {
+        b.seen(n, c.kind, c.named)
+        return constant(firecrest.stored(c, v)?, c.kind)
+    }
+    let out = b.value(e)?
+    if out.what is .Value(v) { if e.what is .Value(_) | .Negate { return constant(firecrest.stored(c, v)?, c.kind) } }
+    for_column(move out, c.kind)
+}
+
+/// The same for what is not written in the statement.
+pub fn for_column(move e: firecrest.sql.Expr, kind: firecrest.sql.Type) -> firecrest.sql.Expr {
+    let changes = match (e.kind, kind) { (.Decimal { .. }, .Decimal { .. }) | (.Int, .Text) | (.Decimal { .. }, .Text) | (.DateTime, .Date) => true, _ => false }
+    if changes { converted(move e, kind) } else { e }
 }
 
 fn Binder.seen(mut b: Binder, n: u64, kind: firecrest.sql.Type, named: firecrest.sql.Alias = .Plain) {
@@ -579,6 +600,7 @@ fn not_ready() -> firecrest.store.Error { .Sql("an expression was not prepared")
 pub fn value(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> firecrest.row.Value fails { firecrest.store.Error } {
     match e.what {
         .Column(at) => row.value(at)?
+        .Place(t) => row.place(t)
         .Value(v) => v.clone()
         .Outer(at) => row.outer[at].clone()
         .Answer { n, .. } => answered(e, n, row)?

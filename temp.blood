@@ -69,5 +69,5 @@ pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str
         defer rows.close()
         while rows.next(db)? is .Some(values) { all.push(values.clone()) }
     }
-    change(mut db, .Insert { table: name.clone(), columns: [], rows: move all })?
+    change(mut db, .Insert { table: name.clone(), alias: name.clone(), columns: [], rows: move all, source: .None, answer: firecrest.sql.no_answer() })?
 }

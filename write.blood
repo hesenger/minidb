@@ -1,0 +1,245 @@
+/// Running `UPDATE` and `DELETE`, and what a statement that writes answers.
+///
+/// A query finds the rows that change, where each is stored and what goes to its columns. All of it
+/// is read before the first row changes. Then each row is locked. When someone else changed it after
+/// the statement began, the query runs again with the new row alone in the place of its table.
+namespace firecrest
+
+/// What a statement that changes rows did: how many, and what it answers of them, if anything.
+pub struct Changed { pub count: u64, pub columns: Vec<firecrest.sql.Column>, pub titles: Vec<str>, rows: Vec<Vec<u8>> }
+
+pub fn touched(count: u64) -> Changed { Changed { count, columns: [], titles: [], rows: [] } }
+
+/// What it answers, as the rows of a `SELECT`.
+pub fn answered(db: firecrest.store.Db, c: Changed) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let out = listing(db, c.columns, c.rows, firecrest.sort.MEMORY)?
+    out.titles = c.titles.clone()
+    out
+}
+
+/// What `OUTPUT` or `RETURNING` asks for, over a row with the columns of the table. An `UPDATE` with
+/// `OUTPUT` has them twice: as they are, and then as they were.
+struct Told { columns: Vec<firecrest.sql.Column>, titles: Vec<str>, row: firecrest.cells.Row, shape: firecrest.plan.Shape, width: u64, twice: bool }
+
+fn told(t: firecrest.indexes.Table, alias: str, a: firecrest.sql.Answer, old: bool, new: bool) -> Told fails { firecrest.store.Error } {
+    let scope: Vec<firecrest.filter.Source> = []
+    let width = t.columns.len()
+    let twice = old && new && !a.returning
+    if a.returning { scope.push(firecrest.filter.Source { alias: alias.clone(), columns: t.columns.clone(), offset: 0 }) } else {
+        if new { scope.push(firecrest.filter.Source { alias: "inserted", columns: t.columns.clone(), offset: 0 }) }
+        if old { scope.push(firecrest.filter.Source { alias: "deleted", columns: t.columns.clone(), offset: if new { width } else { 0 } }) }
+    }
+    let b = firecrest.expr.binder(scope, if a.returning { "RETURNING" } else { "OUTPUT" })
+    let (names, titles, outputs) = firecrest.plan.answers(mut b, a.outputs, scope, [[] for s in scope], [])?
+    let row = firecrest.cells.new([], [])
+    for s in scope { for c in s.columns { let _ = row.compute(c.kind) } }
+    let shape = firecrest.plan.shape(mut row, outputs)
+    let columns = [firecrest.sql.Column { name: names[i].clone(), kind: outputs[i].kind, named: firecrest.expr.name_of(outputs[i]) } for i in 0..names.len()]
+    Told { columns: move columns, titles: move titles, row: move row, shape: move shape, width, twice }
+}
+
+/// What it answers of a row that is `now`, and was `before` if that is asked too.
+fn Told.add(mut t: Told, mut out: Changed, now: Vec<firecrest.row.Value>, before: Vec<firecrest.row.Value>) fails { firecrest.store.Error } {
+    out.count += 1
+    if t.columns.is_empty() { return }
+    for i in 0..t.width { t.row.set(i, now[i].clone()) }
+    if t.twice { for i in 0..t.width { t.row.set(t.width + i, before[i].clone()) } }
+    t.shape.fill(mut t.row)?
+    out.rows.push(firecrest.row.encode(t.row.pick(t.shape.columns.view_of())?))
+}
+
+fn Told.begin(t: Told) -> Changed { Changed { count: 0, columns: t.columns.clone(), titles: t.titles.clone(), rows: [] } }
+
+/// What a statement that writes answers of each row, and the types of its parameters.
+fn answer_of(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    match stmt {
+        .Insert { table, alias, answer, .. } => told(open_table(db, table)?, alias, answer, false, true)?.columns.clone()
+        .Update(w) => told(open_table(db, w.table)?, w.alias, w.answer, true, true)?.columns.clone()
+        .Delete(w) => told(open_table(db, w.table)?, w.alias, w.answer, true, false)?.columns.clone()
+        _ => []
+    }
+}
+
+/// The query that finds the rows of an `UPDATE` or a `DELETE`. It answers where the row is, its
+/// columns, and the new values.
+struct Finding { t: firecrest.indexes.Table, plan: firecrest.plan.Plan, subs: Vec<firecrest.plan.Sub>, params: Vec<Option<firecrest.sql.Column>>, targets: Vec<u64>, at: u64 }
+
+fn finding(db: firecrest.store.Db, w: firecrest.sql.Write) -> Finding needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let t = open_writable(db, w.table)?
+    let q = w.q.clone()
+    q.outputs = []
+    let targets: Vec<u64> = []
+    let goes: Vec<Option<firecrest.sql.Column>> = []
+    for s in w.sets {
+        if firecrest.expr.has(s.value, { e => e is .Total(_) | .Average | .Window { .. } }) { fail .Sql("SET cannot have a total or OVER, except in a subquery") }
+        let i = column_index(t, s.column)?
+        if targets.contains(i) { fail .Sql("column ${s.column} appears twice") }
+        targets.push(i)
+        goes.push(.Some(t.columns[i].clone()))
+        q.outputs.push(firecrest.sql.Output { item: s.value.clone(), name: "" })
+    }
+    let (p, b) = prepared(db, q, goes)?
+    let outputs: Vec<firecrest.sql.Expr> = [firecrest.expr.make(.Place(w.at), [])]
+    for i in 0..t.columns.len() { outputs.push(firecrest.expr.column(p.scope[w.at].offset + i, t.columns[i])) }
+    for e in p.outputs { outputs.push(e.clone()) }
+    p.names = Vec.filled(outputs.len(), "")
+    p.outputs = move outputs
+    Finding { t: move t, plan: move p, subs: b.subs.clone(), params: b.params.clone(), targets: move targets, at: w.at }
+}
+
+/// Locks the key that the conditions of a statement with `HOLDLOCK` say.
+fn hold_written(mut db: firecrest.store.Db, w: firecrest.sql.Write) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if w.lock != .Keys { return }
+    let f = finding(db, w)?
+    if f.plan.from.len() > 1 { fail .Sql("HOLDLOCK is only supported when the statement reads one table") }
+    let _ = hold_key(mut db, f.t, f.plan.conds)?
+}
+
+/// A row that changes: where it is, its columns and then the new values, and which of its values are
+/// in pages apart, where they stay unless they change.
+struct Claimed { page: u64, slot: u64, values: Vec<firecrest.row.Value>, apart: Vec<firecrest.row.Kept> }
+
+/// The values of a stored row that are in pages apart.
+fn apart_of(row: [u8]) -> Vec<firecrest.row.Kept> { [firecrest.row.Kept { column: v.column, size: v.size, page: v.page } for v in firecrest.row.list(row) if v.page > 0] }
+
+/// The same for a row that no one else can change now.
+fn apart_at(db: firecrest.store.Db, table: u64, page: u64, slot: u64) -> Vec<firecrest.row.Kept> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if db.tx.find(table) is .Some(i) { if db.tx.tables[i].now(page, slot) is .Some(own) { return apart_of(own.view_of()) } }
+    if firecrest.store.newest(db, page, slot)?.0 is .Some(bytes) { apart_of(bytes.view_of()) } else { [] }
+}
+
+/// Reads all of them. A row that joins with several is there once, with the first.
+fn Finding.all(f: Finding, db: firecrest.store.Db) -> (Vec<u64>, Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let p = f.plan.clone()
+    let most = p.most()?
+    p.limit = .None
+    let memo = memo_for(f.subs)
+    let r = begin_query(db, f.subs, mut memo, p, [], firecrest.sort.MEMORY)?
+    defer r.close()
+    let (places, rows): (Vec<u64>, Vec<Vec<u8>>) = ([], [])
+    let met: Set<u64> = Set.new()
+    while places.len() < most {
+        let .Some(values) = r.next(db, f.subs, mut memo)? else { break }
+        // In an outer join, a row that has none of the table.
+        let .Int(place) = values[0] else { continue }
+        if p.from.len() > 1 && !met.insert(place.to_u64()) { continue }
+        places.push(place.to_u64())
+        rows.push(firecrest.row.encode(values.slice(1, values.len())))
+    }
+    (move places, move rows)
+}
+
+/// The columns and the new values, as the query answers them for a row that changed meanwhile, or
+/// `.None` when the statement is not for it any more.
+fn Finding.again(f: Finding, db: firecrest.store.Db, move bytes: Vec<u8>) -> Option<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let p = f.plan.clone()
+    let subs = f.subs.clone()
+    p.limit = .None
+    p.outputs[0] = firecrest.expr.constant(.Null, .Int)
+    p.from[f.at] = firecrest.plan.From { table: firecrest.plan.listing(f.t.columns.clone()), left: p.from[f.at].left, derived: [firecrest.expr.make(.Answer { n: subs.len(), how: .Rows }, [])] }
+    subs.push(firecrest.plan.Sub { how: .Rows, parts: [], all: [], tied: .None })
+    let memo = memo_for(subs)
+    memo.seen[subs.len() - 1].rows = .Some([move bytes])
+    let r = begin_query(db, subs, mut memo, p, [], firecrest.sort.MEMORY)?
+    defer r.close()
+    let .Some(values) = r.next(db, subs, mut memo)? else { return .None }
+    .Some(values.slice(1, values.len()))
+}
+
+/// Locks a row that was found, and takes it as it is now.
+fn Finding.claim(f: Finding, mut db: firecrest.store.Db, place: u64, bytes: Vec<u8>, kinds: Vec<firecrest.sql.Column>) -> Option<Claimed> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let (page, slot) = firecrest.locks.place(place)
+    let is_new = page != firecrest.tx.OWN && db.locks.take(place)?
+    if !is_new || !firecrest.store.may_have_changed(db, page) {
+        let values = firecrest.row.decode(bytes.view_of(), kinds, Vec.filled(kinds.len(), true)) catch { _ => fail firecrest.store.Error.Corrupt("a row that was just read") }
+        // Nothing of a short row is apart.
+        let apart = if bytes.len() > firecrest.row.LONG && !f.targets.is_empty() { apart_at(db, f.t.first, page, slot)? } else { [] }
+        return .Some(Claimed { page, slot, values: move values, apart: move apart })
+    }
+    while true {
+        let (now, to) = firecrest.store.newest(db, page, slot)?
+        if now is .Some(fresh) {
+            let apart = apart_of(fresh.view_of())
+            // Its long values may be newer than the statement too.
+            let whole: Vec<u8> = []
+            {
+                let before = firecrest.store.look_now(mut db)
+                defer firecrest.store.look_back(mut db, before)
+                whole = firecrest.store.whole(db, fresh.view_of())?
+            }
+            let .Some(values) = f.again(db, move whole)? else { return .None }
+            return .Some(Claimed { page, slot, values: move values, apart: move apart })
+        }
+        // It moved, or was deleted.
+        let .Some(there) = to else { return .None }
+        let place = firecrest.locks.place(there)
+        page = place.0
+        slot = place.1
+        let _ = db.locks.take(there)?
+    }
+    .None
+}
+
+fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let f = finding(db, w)?
+    let t = f.t.clone()
+    let tell = told(t, w.alias, w.answer, true, true)?
+    let out = tell.begin()
+    let kinds = columns_of(f.plan).slice(1, f.plan.outputs.len())
+    let (places, rows) = f.all(db)?
+    // The unique indexes that the statement may change.
+    let keys = new_keys(t)
+    keys.retain { k => k.index.columns.find_index { c => f.targets.contains(c.0) } is .Some(_) }
+    for r in 0..places.len() {
+        let .Some(c) = f.claim(mut db, places[r], rows[r].clone(), kinds)? else { continue }
+        let was = c.values.slice(0, t.columns.len())
+        let values = was.clone()
+        for i in 0..f.targets.len() { values[f.targets[i]] = stored(t.columns[f.targets[i]], c.values[t.columns.len() + i])? }
+        for k in 0..keys.len() {
+            let before = firecrest.entries.key_of_values(was, keys[k].index.columns)
+            if before == firecrest.entries.key_of_values(values, keys[k].index.columns) { continue }
+            remove_key(mut db, t, keys[k].index, before.view_of())?
+            keys[k].add(t, values)?
+        }
+        db.tx.set(t.first, c.page, c.slot, .Some(encode(values, [k.clone() for k in c.apart if !f.targets.contains(k.column)])?))
+        tell.add(mut out, values, was)?
+    }
+    // After all the old ones left.
+    add_keys(mut db, t, keys)?
+    out
+}
+
+fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let f = finding(db, w)?
+    let t = f.t.clone()
+    let tell = told(t, w.alias, w.answer, true, false)?
+    let out = tell.begin()
+    let keys = new_keys(t)
+    // Only the keys are needed of each row, unless it is answered.
+    for i in 0..t.columns.len() {
+        let in_key = keys.find_index { k => k.index.columns.find_index { c => c.0 == i } is .Some(_) } is .Some(_)
+        if !in_key && tell.columns.is_empty() { f.plan.outputs[1 + i] = firecrest.expr.constant(.Null, t.columns[i].kind) }
+    }
+    let kinds = columns_of(f.plan).slice(1, f.plan.outputs.len())
+    let (places, rows) = f.all(db)?
+    for r in 0..places.len() {
+        let .Some(c) = f.claim(mut db, places[r], rows[r].clone(), kinds)? else { continue }
+        for k in keys { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? }
+        db.tx.set(t.first, c.page, c.slot, .None)
+        tell.add(mut out, c.values, [])?
+    }
+    out
+}
+
+/// The rows that the query of an `INSERT` answers, in the order of its columns.
+fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecrest.sql.Column>) -> Vec<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let goes: Vec<Option<firecrest.sql.Column>> = [.Some(c.clone()) for c in columns]
+    let (p, b) = prepared(db, q, goes)?
+    if p.outputs.len() != columns.len() { fail .Sql("${columns.len()} columns but ${p.outputs.len()} values") }
+    let memo = memo_for(b.subs)
+    let r = begin_query(db, b.subs, mut memo, p, [], firecrest.sort.MEMORY)?
+    defer r.close()
+    let out: Vec<Vec<firecrest.row.Value>> = []
+    while r.next(db, b.subs, mut memo)? is .Some(values) { out.push(values.clone()) }
+    out
+}

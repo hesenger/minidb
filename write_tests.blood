@@ -1,0 +1,103 @@
+/// Statements that write: where their rows and values come from, and what they answer.
+namespace firecrest.write_tests
+
+/// What a statement says: how many rows it changed, and what it answers of them.
+fn done(mut db: firecrest.store.Db, text: str, params: Vec<firecrest.row.Value> = []) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let stmt = firecrest.sql.parse(text, params)?
+        if stmt is .Select(_) { return firecrest.expr_tests.all(db, text, params) }
+        let c = firecrest.save(mut db, stmt)?
+        if c.columns.is_empty() { return "${c.count}" }
+        let rows = firecrest.answered(db, c)?
+        defer rows.close()
+        let out: Vec<str> = []
+        while rows.next(db)? is .Some(values) { out.push(std.text.join([firecrest.row.show(v) for v in values], "|")) }
+        "${c.count}: ${std.text.join(out, ";")}"
+    } catch { firecrest.store.Error.Sql(msg) | firecrest.store.Error.Missing { msg, .. } | firecrest.store.Error.Duplicate { msg, .. } | firecrest.store.Error.Numbered { msg, .. } => "error: $msg", _ => "another error" }
+}
+
+/// Runs each statement and answers the ones that did not say what they should.
+fn wrong(mut db: firecrest.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<str> = []
+    for c in cases { let got = done(mut db, c.0); if got != c.1 { out.push("${c.0}: $got and not ${c.1}") } }
+    std.text.join(out, "\n")
+}
+
+fn stock() -> firecrest.store.Db needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let db = firecrest.store.open("/stock.db")?
+    errdefer firecrest.store.close(move db)
+    for text in [
+        "CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20), price DECIMAL(9, 2), qty INT)", "CREATE TABLE sale (id INT PRIMARY KEY, item INT, qty INT, sold DATE)"
+        "INSERT INTO item VALUES (1, 'cup', 2.50, 10), (2, 'pen', 0.75, 100), (3, 'bag', 9.00, NULL)"
+        "INSERT INTO sale VALUES (1, 1, 2, '2026-01-10'), (2, 1, 3, '2026-02-10'), (3, 2, 5, '2026-03-10'), (4, 7, 1, '2026-04-10')"
+    ] { let _ = firecrest.exec(mut db, firecrest.sql.parse(text)?)? }
+    db
+}
+
+test "an INSERT of what a query answers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = stock()?
+        defer firecrest.store.close(move db)
+        assert wrong(mut db, [
+            ("INSERT INTO sale (id, item, qty) SELECT id + 10, id, 1 FROM item WHERE price > 1", "2"), ("SELECT * FROM sale WHERE id > 10", "11|1|1|NULL;13|3|1|NULL")
+            ("INSERT sale (id, item) VALUES (20, 1)", "1"), ("INSERT INTO sale (id, item) (SELECT 21, 1)", "1"), ("DELETE sale WHERE id > 10", "4")
+            // The same table, which is read before.
+            ("INSERT INTO item SELECT id + 3, name, price, qty FROM item", "3"), ("INSERT INTO item SELECT id + 6, name, price, qty FROM item", "6"), ("SELECT COUNT(*), MAX(id) FROM item", "12|12"), ("DELETE FROM item WHERE id > 3", "9")
+            ("INSERT INTO item SELECT * FROM item", "error: id 1 already exists in item"), ("INSERT INTO item (id, name) SELECT id FROM sale", "error: 2 columns but 1 values"), ("INSERT INTO item (id, name) SELECT 9, 'a name with more than twenty'", "error: a name with more than twenty does not fit column name, which is VARCHAR(20)")
+            ("WITH big AS (SELECT id, qty FROM sale WHERE qty > 2) INSERT INTO item (id, qty) SELECT id + 30, qty FROM big", "2"), ("INSERT INTO item (id, qty) SELECT id + 40, qty FROM sale UNION ALL SELECT 50, NULL ORDER BY 1", "5"), ("SELECT id, qty FROM item WHERE id > 30 ORDER BY id", "32|3;33|5;41|2;42|3;43|5;44|1;50|NULL"), ("DELETE item WHERE id > 30", "7")
+            // Values that have to be worked out, and the others next to them.
+            ("INSERT INTO item (id, name, price) VALUES (60, 'x', 1.25), (61, UPPER('y'), 1 + 1.5), ((SELECT MAX(id) FROM item) + 59, NULL, -1)", "3"), ("SELECT id, name, price FROM item WHERE id >= 60", "60|x|1.25;61|Y|2.50;62|NULL|-1.00"), ("DELETE FROM item WHERE id >= 60", "3")
+            // What is worked out is rounded to the column, and what is written has to fit.
+            ("INSERT INTO item (id, price) SELECT 70, price * 1.155 FROM item WHERE id = 1", "1"), ("SELECT price FROM item WHERE id = 70", "2.89"), ("INSERT INTO item (id, price) VALUES (71, 1.155)", "error: 1.155 does not fit column price"), ("INSERT INTO item (id, price) SELECT 71, 1.155", "error: 1.155 does not fit column price"), ("INSERT INTO item (id, qty) SELECT 71, price FROM item WHERE id = 1", "error: 2.50 does not fit column qty"), ("DELETE FROM item WHERE id = 70", "1")
+            ("INSERT INTO item (id, name) SELECT 80, id * 2 FROM sale WHERE id = 4", "1"), ("SELECT name FROM item WHERE id = 80", "8"), ("INSERT INTO item", "error: expected VALUES or SELECT, found end of statement"), ("INSERT INTO item VALUES (1 2)", "error: expected ), found 2")
+        ]) == ""
+        assert done(mut db, "INSERT INTO item (id, name, qty) SELECT $1, $2, $3", [.Int(90), .Text("new"), .Int(4)]) == "1"
+        assert done(mut db, "INSERT INTO item (id, name, qty) VALUES ($1, LOWER($2), $3)", [.Int(91), .Text("NEW"), .Null]) == "1"
+        assert done(mut db, "SELECT id, name, qty FROM item WHERE id >= 90") == "90|new|4;91|new|NULL"
+    }
+}
+
+test "an UPDATE with expressions and other tables" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = stock()?
+        defer firecrest.store.close(move db)
+        assert wrong(mut db, [
+            // Every right side sees the row as it was.
+            ("UPDATE item SET price = price + 1, qty = qty - 1 WHERE id = 1", "1"), ("UPDATE item SET qty = id, id = id + qty WHERE id < 3", "2"), ("SELECT * FROM item ORDER BY id", "3|bag|9.00|NULL;10|cup|3.50|1;102|pen|0.75|2"), ("UPDATE item SET id = qty WHERE qty IS NOT NULL", "2")
+            ("UPDATE item SET name = (SELECT MAX(x.name) FROM item x) WHERE id = 1", "1"), ("SELECT name FROM item WHERE id = 1", "pen"), ("UPDATE item SET qty += 5, price *= 2 WHERE id = 2", "1"), ("SELECT price, qty FROM item WHERE id = 2", "1.50|7"), ("UPDATE item SET name = name", "3")
+            ("UPDATE item SET qty = (SELECT SUM(s.qty) FROM sale s WHERE s.item = item.id)", "3"), ("SELECT id, qty FROM item ORDER BY id", "1|5;2|5;3|NULL"), ("UPDATE item SET qty = 0 WHERE NOT EXISTS (SELECT 1 FROM sale s WHERE s.item = item.id)", "1")
+            // A row that joins with several changes once.
+            ("UPDATE i SET i.qty = s.qty, name = 'sold' FROM item i INNER JOIN sale s ON s.item = i.id WHERE s.qty > 1", "2"), ("SELECT id, name, qty FROM item ORDER BY id", "1|sold|2;2|sold|5;3|bag|0"), ("UPDATE item SET qty = 9 FROM sale s WHERE s.item = item.id AND s.id = 3", "1"), ("UPDATE item AS x SET qty = x.qty + s.qty FROM sale s WHERE s.item = x.id AND s.id = 3", "1"), ("SELECT qty FROM item WHERE id = 2", "14")
+            ("UPDATE s SET qty = 0 FROM item i LEFT JOIN sale s ON s.item = i.id WHERE i.id > 1", "1"), ("UPDATE TOP (2) sale SET sold = NULL", "2"), ("SELECT COUNT(*) FROM sale WHERE sold IS NULL", "2"), ("UPDATE item SET qty = DATEDIFF(DAY, '2026-01-01', s.sold) FROM item, sale s WHERE s.item = item.id AND s.id = 3", "1"), ("SELECT qty FROM item WHERE id = 2", "68")
+            ("UPDATE item SET price = price / 3 WHERE id = 3", "1"), ("SELECT price FROM item WHERE id = 3", "3.00"), ("UPDATE item SET price = 1.005", "error: 1.005 does not fit column price"), ("UPDATE item SET id = 1", "error: id 1 already exists in item"), ("UPDATE item SET qty = 1, qty = 2", "error: column qty appears twice")
+            ("UPDATE item SET qty = COUNT(*)", "error: SET cannot have a total or OVER, except in a subquery"), ("UPDATE q SET n = 1 FROM (SELECT 1 AS n) q", "error: q is not a table, and only the rows of a table can change"), ("UPDATE item SET x.qty = 1", "error: SET changes columns of item, and not of x"), ("UPDATE item SET qty = 1 FROM item a JOIN item b ON a.id = b.id", "error: FROM has item twice; say which one changes by its alias")
+        ]) == ""
+        assert done(mut db, "UPDATE item SET qty = qty + $1, name = $2 WHERE id = $3", [.Int(2), .Text("box"), .Int(2)]) == "1"
+        assert done(mut db, "SELECT name, qty FROM item WHERE id = 2") == "box|70"
+    }
+}
+
+test "a DELETE with other tables" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = stock()?
+        defer firecrest.store.close(move db)
+        assert wrong(mut db, [
+            ("DELETE s FROM sale s WHERE NOT EXISTS (SELECT 1 FROM item i WHERE i.id = s.item)", "1"), ("DELETE FROM sale WHERE item IN (SELECT id FROM item WHERE price < 1)", "1"), ("SELECT id FROM sale", "1;2"), ("DELETE TOP (1) FROM sale WHERE sold < '2027-01-01'", "1"), ("SELECT id FROM sale", "2")
+            ("DELETE i FROM item i JOIN sale s ON s.item = i.id", "1"), ("DELETE FROM sale USING item WHERE item.id = 3 AND sale.id < item.id", "1"), ("DELETE item WHERE id = (SELECT MAX(id) FROM item)", "1"), ("SELECT id FROM item", "2"), ("DELETE item", "1"), ("DELETE item", "0"), ("DELETE nothing", "error: no table nothing")
+        ]) == ""
+    }
+}
+
+test "what a statement that writes answers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = stock()?
+        defer firecrest.store.close(move db)
+        assert wrong(mut db, [
+            ("INSERT INTO item (id, name) OUTPUT INSERTED.id, inserted.name + '!' AS n VALUES (4, 'hat'), (5, 'cap')", "2: 4|hat!;5|cap!"), ("INSERT INTO item (id, name) VALUES (6, 'net') RETURNING id, qty", "1: 6|NULL"), ("INSERT INTO item (id) OUTPUT inserted.* SELECT id + 3 FROM item WHERE id = 4", "1: 7|NULL|NULL|NULL")
+            ("UPDATE item SET qty = id + 1 OUTPUT deleted.qty, inserted.qty, inserted.id WHERE id IN (1, 4)", "2: 10|2|1;NULL|5|4"), ("UPDATE item SET qty = qty + 1 WHERE id = 1 RETURNING *", "1: 1|cup|2.50|3"), ("UPDATE item AS i SET qty = s.qty FROM sale s WHERE s.item = i.id AND s.id = 3 RETURNING i.id, qty", "1: 2|5")
+            ("DELETE FROM item OUTPUT deleted.id, deleted.name WHERE id > 4", "3: 5|cap;6|net;7|NULL"), ("DELETE FROM item WHERE id = 4 RETURNING name", "1: hat"), ("DELETE FROM item OUTPUT deleted.id WHERE id > 100", "0: ")
+            ("DELETE FROM item OUTPUT inserted.id", "error: no column inserted.id"), ("DELETE FROM item OUTPUT COUNT(*)", "error: COUNT cannot be in OUTPUT"), ("SELECT COUNT(*) FROM item", "3")
+        ]) == ""
+        assert [c.name.clone() for c in firecrest.answer_columns(db, firecrest.sql.parse("INSERT INTO item (id) OUTPUT inserted.id AS Number, inserted.name VALUES (1)")?)?] == ["number", "name"]
+    }
+}
