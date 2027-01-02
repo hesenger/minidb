@@ -24,7 +24,7 @@ blood build -o firecrest
 psql "host=127.0.0.1 port=5433 dbname=main"
 ```
 
-There is no password and no encryption: any program on the same machine can connect. The server only listens on `127.0.0.1`.
+There are no users and no passwords: any program on the same machine can connect. The clients of SQL Server can come [inside TLS](#encryption). The server only listens on `127.0.0.1`.
 
 To stop it, `kill PID`, which sends SIGTERM. It ends at once, and starts again with all that it confirmed. Ctrl-C also works in a terminal, but a script that starts it with `&` makes it ignore SIGINT, as the shell does with any program.
 
@@ -89,7 +89,7 @@ These are refused, and the message says why. Nothing was done.
 | A `CONVERT` with a style that is not in [the list](#sql), and a `FORMAT` with other patterns or cultures | |
 | Cursors that are `DYNAMIC` or `KEYSET`, and `WHERE CURRENT OF` | a `STATIC` one, and a condition on the key |
 | `BULK INSERT`, bulk load, `BACKUP`, `DBCC`, `KILL`, synonyms, partitions, full text, linked servers, distributed transactions, and `sp_help`, `sp_who` and the like | [backups](#backups) are of the whole server |
-| MARS, Windows authentication, and a connection with encryption | see [the drivers](#clients-of-sql-server) |
+| MARS, Windows authentication, and `Encrypt=True` | see [the drivers](#clients-of-sql-server); for encryption use [`Encrypt=Strict`](#encryption) |
 
 ## Databases
 
@@ -212,9 +212,44 @@ With `--tds PORT` the server also speaks TDS, the protocol of SQL Server, on a s
 | Microsoft.Data.SqlClient, also under NHibernate | `Server=127.0.0.1,1433;Database=shop;User Id=any;Password=any;Encrypt=false` |
 | go-mssqldb | `sqlserver://any:any@127.0.0.1:1433?database=shop&encrypt=disable` |
 
-There is no encryption. In SqlClient `Encrypt=false` and `Encrypt=Optional` work; `Encrypt=true`, which is what it does when nothing is said, and `Encrypt=Strict` fail, also with `TrustServerCertificate=true`. In go-mssqldb `encrypt=disable`, `encrypt=false` and nothing work, and `encrypt=true` fails. There are no users: any name and password are accepted, and they are neither looked at nor written anywhere. Windows authentication is refused. Without `Database` it is `main`.
+Without a certificate there is no encryption, and the driver has to say so: `Encrypt=false` or `Encrypt=Optional` in SqlClient, which asks for encryption when nothing is said, and `encrypt=disable`, `encrypt=false` or nothing in go-mssqldb. **There are no users yet**: any name and password are accepted, and they are neither looked at nor written anywhere. Windows authentication is refused. Without `Database` it is `main`.
 
 These have 100 clients of their own, as many as a pool of SqlClient, apart from the 60 of Postgres. A node that follows passes them to the one that leads, which also needs `--tds`.
+
+### Encryption
+
+With a certificate the same port also takes clients inside TLS, with `Encrypt=Strict`: version 8.0 of TDS, where TLS 1.3 begins with the first byte and nothing goes in clear.
+
+```sh
+# A certificate for a test on this machine. The key stays readable only by you.
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout test.key -out test.pem \
+  -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE"
+chmod 600 test.key
+
+./firecrest data --tds 1433 --tls-cert test.pem --tls-key test.key --tls-only
+```
+
+| Driver | Connection string |
+| --- | --- |
+| Microsoft.Data.SqlClient, also under NHibernate | `Server=localhost,1433;Database=shop;User Id=any;Password=any;Encrypt=Strict;ServerCertificate=/path/test.pem` |
+| go-mssqldb | `sqlserver://any:any@localhost:1433?database=shop&encrypt=strict&certificate=/path/test.pem` |
+
+**TLS does not say who the client is.** It keeps others from reading or changing what goes by, and lets the client know the server. Who reaches the port can still do everything, with any password, so the server only listens on `127.0.0.1` also with TLS.
+
+- `--tls-cert` has the certificate, and after it the ones that signed it, if any. `--tls-key` has its key, RSA or EC with P-256 or P-384, without a password. Both are PEM files. The server does not start when one is missing, when they do not go together, or when others can read the key. The first certificate has to be one of a server, and not one that signs others (`CA:TRUE`), which `openssl req -x509` makes when nothing is said
+- `--tls-only` refuses who comes in clear, before the client sends its login. Without it both can come
+- A certificate that is renewed is read again within a second, without starting again. The connections that are open go on. When the new files do not serve, the one of before stays, and `sys_events` says why
+- A node that follows passes the bytes on as they come, so the client sees the certificate of the node that **leads**, and that node says whether TLS is needed. Give both nodes a certificate, with the names that the clients use for either
+- A client has 10 seconds until the end of its login. A handshake that fails is in `sys_events` with the reason, and the same reason only once a minute
+- `ServerCertificate` in SqlClient, and `serverCertificate` in go-mssqldb, compare the certificate with the file, and then **do not look at its name or whether it expired**. `certificate` in go-mssqldb checks the name, the dates and who signed it
+- **.NET on macOS** only has TLS 1.3 with `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1` in its environment. That part of .NET has no time limit in calls that are not async: `CommandTimeout` only works in `ExecuteReaderAsync` and the others like it. Many connections opened at once from calls that are not async also need `ThreadPool.SetMinThreads`
+- With `encrypt=strict` go-mssqldb takes the server for an old one, and sends a `time.Time` as a `DATETIME`, **without its zone**. Give it in UTC, or as `mssql.DateTimeOffset`
+
+- As a measure, in clear and then inside TLS: to connect takes 0.6 ms and 1.1 ms, or 1.6 ms with an RSA key; a small query 71 and 76 microseconds; and an answer of 490 MB comes at 770 and 570 MB per second
+
+**Not supported**: `Encrypt=True` and `Mandatory`, where the TLS goes inside of TDS, and which fail with a message, also with `TrustServerCertificate=true`; TLS 1.2; and certificates of clients.
+
+### What a program can use
 
 **What works**: batches with several statements, parameters with names and declared types, prepared statements, cancel and `CommandTimeout`, transactions from the driver or in the text, `@@TRANCOUNT`, `@@ROWCOUNT`, `@@SPID` and a few more, the reset of the connections of a pool, and what programs ask when they start: `SERVERPROPERTY`, `sys.types` and `sys.assemblies`. Each column arrives as it was declared, except that `VARCHAR` arrives as `nvarchar` and `CHAR` as `nchar`, which have room for every character, `TEXT` as `nvarchar(max)`, and `TIMESTAMP` as `datetime2`.
 
@@ -432,6 +467,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `heap.blood`, `keys.blood`, `journal.blood`: the rows that a transaction added, where the unique keys of the temporary tables are, and how to undo what it did, each in memory or in a file
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever
 - `tds.blood`, `session.blood`: the protocol of SQL Server and its connections
+- `socket.blood`: what comes and goes in a connection, in clear or inside TLS, and the certificate
 - `batch.blood`, `program.blood`, `run.blood`: what a batch says, as steps that jump to each other, and what runs them
 - `procedure.blood`, `modules.blood`, `functions.blood`, `cursor.blood`, `outside.blood`: what `CREATE PROCEDURE` and `CREATE FUNCTION` say, where they are kept, running a function, cursors, and `CALL`
 - `stops.blood`: ending a statement that runs, when its client asks for it, as drivers do for a timeout: from another connection with Postgres, and in the same one with SQL Server. Who reads or waits for a lock ends at once; a commit that began, or the making of an index, does not
