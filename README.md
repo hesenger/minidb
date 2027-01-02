@@ -28,6 +28,69 @@ There is no password and no encryption: any program on the same machine can conn
 
 To stop it, `kill PID`, which sends SIGTERM. It ends at once, and starts again with all that it confirmed. Ctrl-C also works in a terminal, but a script that starts it with `&` makes it ignore SIGINT, as the shell does with any program.
 
+## Where it differs from SQL Server
+
+**Read this before moving a program here.** Firecrest speaks the protocol and the SQL of SQL Server, but it is not SQL Server.
+
+### Without an error
+
+Nothing warns about these: the same statement gives another answer.
+
+| | SQL Server | Firecrest | What to do |
+| --- | --- | --- | --- |
+| **Who can connect** | users, passwords and permissions | **any name and password is accepted, and can do everything** | let only programs that you trust reach the port |
+| **`COLLATE`** | chooses how texts compare | is accepted everywhere, with any name, and **changes nothing** | do not count on it: the next rows say how texts compare |
+| **`=`, `<>`, `IN`, `JOIN`, `GROUP BY`, `DISTINCT`, unique keys** | by the collation, and with the usual one `'sao' = 'SAO'` | **exact**: `'sao'`, `'SAO'` and `'São'` are three texts, and three rows of a unique index | keep the texts written in one way, or look for them with `LIKE 'sao'` |
+| `NULLIF`, `CASE a WHEN b`, `CHARINDEX`, `REPLACE`, `STRING_SPLIT` | by the collation | exact: `CHARINDEX('A', 'cat')` is 0 | `PATINDEX('%A%', 'cat')` is 2, or `UPPER` on both |
+| Spaces at the end of a text | do not count in `=`, and count in the text of `LIKE` | do not count in either: `'a ' = 'a'` and `'a ' LIKE 'a'`. Spaces at the end of a pattern do | |
+| **`LIKE` and `PATINDEX`** | by the collation | **ignore capitals and accents, always**: `'São' LIKE '%SAO%'` | for an exact one, `CHARINDEX('SAO', name) > 0` |
+| `ORDER BY`, `<`, `>`, `BETWEEN`, `MIN`, `MAX` of texts | by the collation | by the letters without accents and capitals, in the order of Unicode, and then by the exact text: `1`, `_x`, `Ação`, `co-op`, `coop`, `Zebra`. A hyphen counts as any other character | |
+| A moment: `DATETIME`, `DATETIME2` | has parts of a second | has **whole seconds**, and what comes with more is cut. `GETDATE()` too, and `fff` in `FORMAT` is `000` | order by an `IDENTITY` what can happen in the same second |
+| `GETDATE()`, `SYSDATETIME()` | the time of the machine | is always in **UTC**, as `GETUTCDATE()` | `GETDATE() AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo'` |
+| A moment that becomes a text without a style | `Jan  5 2026 10:20AM` | `2026-01-05 10:20:30` | give the style: `CONVERT(VARCHAR(19), made, 120)` |
+| `SET DATEFIRST`, `SET DATEFORMAT`, `SET LANGUAGE` | change the days, the dates and the names | are accepted and change nothing: a week begins on Sunday, `'05/01/2026'` is the 1st of May, and the names are in English | write dates as `'20260105'`, and read others with `CONVERT(DATE, '05/01/2026', 103)` |
+| `/` with decimals | up to 38 digits: `DECIMAL(18,2)` by an `INT` has 13 after the point | fewer, and 6 in most: `2.00 / 3` is `0.666666` | multiply before dividing |
+| A row that another transaction is changing | who reads waits for it, unless the database has `READ_COMMITTED_SNAPSHOT` | who reads **never waits**, and sees the row as it was before | `WITH (UPDLOCK)` in a transaction, to read and then write |
+| `NOLOCK` and `READ UNCOMMITTED` | read what is not committed | are accepted, and read only what is committed | |
+| `CREATE SEQUENCE` and `ROLLBACK` | the sequence goes away | it stays, with the numbers it gave | |
+| `CHECKSUM`, `BINARY_CHECKSUM` | | other numbers, and capitals change them | calculate again the ones that were stored |
+| `HASHBYTES` of a `VARCHAR` with accents | the bytes of the code page | the bytes of UTF-8. Of an `NVARCHAR` it is the same as there | calculate again the ones that were stored |
+| `UNIQUEIDENTIFIER` | as a text it has capitals, and sorts by its last bytes | as a text it has small letters, and sorts as that text | |
+| `VARBINARY` | `0x01 = 0x0100` is true | is false | |
+| `ISNUMERIC` | 1 also for `'-'`, `'$1'` and `'1e5'` | 1 only when the text can become a `DECIMAL` | |
+| `TIMESTAMP` as a type | is `ROWVERSION` | is a date with time | use `DATETIME2`, and for versions of rows a number of your own |
+| `CLUSTERED`, `INCLUDE`, `FILLFACTOR`, `INDEX(..)`, `MAXDOP` and other ways to go faster | change the speed | are accepted and change nothing | `EXPLAIN SELECT ..` says which index is used |
+
+### An error ends more
+
+- **An error ends the batch.** SQL Server goes on with the next statement after many of them, such as a repeated key or a division by zero. Here `INSERT ..; INSERT ..` stops at the first one that fails. In a transaction only that statement is undone and the transaction stays open, so a `COMMIT` or `ROLLBACK` later in the same batch does not run: use `SET XACT_ABORT ON`, which undoes all of it, or `TRY` and `CATCH`
+- All of a batch is read before any of it runs, so a mistake in its last statement runs none of it. A table that does not exist is only an error when its statement runs, as in SQL Server
+- A view cannot be created in a batch with other statements, as in SQL Server
+
+### With an error
+
+These are refused, and the message says why. Nothing was done.
+
+| | What to do |
+| --- | --- |
+| `FLOAT` and `REAL`, `1e3`, and `SQRT`, `EXP`, `LOG` and `RAND` | use `DECIMAL(p,s)`. A parameter that a driver sends as `FLOAT` becomes a decimal, and is refused if it needs more than 18 digits |
+| A number with more than 18 digits, also as a result. `DECIMAL(38,0)` can be declared | `CAST` to fewer decimals before multiplying |
+| `TIME`, `DATETIMEOFFSET`, `ROWVERSION`, `SQL_VARIANT`, `IMAGE`, and columns of `XML` | a time as a text or as seconds, a moment in UTC, `VARBINARY(MAX)`, and a text |
+| `SERIALIZABLE`, `REPEATABLE READ` and `SNAPSHOT` | there is only `READ COMMITTED`. `WITH (UPDLOCK, HOLDLOCK)` keeps one key, and `sp_getapplock` anything |
+| The hints `TABLOCK`, `TABLOCKX`, `READPAST` and `SERIALIZABLE` | the same |
+| `CREATE`, `ALTER` and `DROP` of a table, an index, a view or a procedure inside a transaction, and `SELECT .. INTO` | do it outside. Temporary tables can be created in one, and so can a sequence |
+| Triggers | `CHECK`, `ON DELETE CASCADE`, or a procedure that does both things |
+| Functions that fill a table, and tables `##a` | `RETURNS TABLE AS RETURN (SELECT ..)`, and a table |
+| `USE` and names of another database, such as `other.dbo.item` | one connection for each database |
+| `CREATE LOGIN`, `CREATE USER`, `GRANT` | there are no users |
+| `SELECT @a = @a + name` over several rows | `STRING_AGG(name, '') WITHIN GROUP (ORDER BY ..)` |
+| `CUBE`, `GROUPING SETS`, `PIVOT`, `NTILE`, `PERCENT_RANK`, windows such as `1 PRECEDING`, `TOP .. PERCENT` and `WITH TIES` | `ROLLUP`, `SUM(CASE ..)`, `ROW_NUMBER`, `RANK` |
+| `SET ROWCOUNT 10`, `SET ANSI_NULLS OFF`, `SET IMPLICIT_TRANSACTIONS ON`, `SET FMTONLY ON` | `TOP`, `IS NULL`, `BEGIN TRANSACTION` |
+| A `CONVERT` with a style that is not in [the list](#sql), and a `FORMAT` with other patterns or cultures | |
+| Cursors that are `DYNAMIC` or `KEYSET`, and `WHERE CURRENT OF` | a `STATIC` one, and a condition on the key |
+| `BULK INSERT`, bulk load, `BACKUP`, `DBCC`, `KILL`, synonyms, partitions, full text, linked servers, distributed transactions, and `sp_help`, `sp_who` and the like | [backups](#backups) are of the whole server |
+| MARS, Windows authentication, and a connection with encryption | see [the drivers](#clients-of-sql-server) |
+
 ## Databases
 
 `main` always exists, and its table `sys_databases` lists the others. The connection chooses the database by name.
@@ -111,23 +174,13 @@ ALTER TABLE sale DROP CONSTRAINT ck_qty, COLUMN note;
 - All of these wait for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
 - A batch that creates or changes many tables through the protocol of SQL Server waits for the disk once, before it answers, and not at each statement. No client gets an answer that a crash could undo; a batch cut by a crash leaves its first statements done and the others not
 
-### One behaviour
+### What is as in SQL Server
 
-There is one SQL for both protocols. It is neither the one of SQL Server nor the one of Postgres, but what differs without an error is here:
+Where databases differ from each other, these follow SQL Server:
 
-| | Firecrest | SQL Server | Postgres |
-| --- | --- | --- | --- |
-| `NULL` in `ORDER BY` | the least: first, and last with `DESC` | the same | the greatest |
-| `NULL` in a unique index | one row | the same | any number |
-| An error in a transaction | undoes the statement with TDS, unless `XACT_ABORT` is on, and all of it with the protocol of Postgres, where the clients expect it | the same as with TDS | undoes all of it, and refuses what comes until `ROLLBACK` |
-| Capitals and accents in texts | count in every comparison, except in `LIKE` and `PATINDEX`, and with the names of `sys` and `information_schema`; `COLLATE` changes nothing | depends on the collation, and often capitals do not | always count |
-| Spaces at the end of a text | do not count when comparing, and `LEN` leaves them out | the same | count, except in `CHAR` |
-| The order of texts | by the letters, and capitals and accents decide only between texts that are equal without them: `A`, `a`, `á`, `b`. It is one order for `ORDER BY`, `<`, `>`, `BETWEEN`, `MIN` and `MAX`, so `'Zebra' > 'apple'`; only equal texts are neither before nor after each other | by the collation | by the collation |
-| `7 / 2` | 3 | the same | the same |
-| `+` between texts, with a `NULL` | `NULL` | the same | does not exist |
-| A text with a number or a date | becomes one, or is an error | the same | an error |
-| A `DECIMAL` with more digits after the point than the column | is rounded, halves away from zero | the same | the same |
-| A moment with a fraction of a second | is cut | `DATETIME` rounds to 1/300 | is kept |
+- A `NULL` is the least in `ORDER BY`: first, and last with `DESC`. A unique index takes one row with `NULL`
+- `7 / 2` is 3. `+` between texts with a `NULL` gives `NULL`. A text with a number or a date becomes one when it is compared with one, or is an error
+- A `DECIMAL` with more digits after the point than the column is rounded, halves away from zero
 
 Each database has a data file in the folder and its own locks. They share one log, in `log/`. All of them share 60 clients and the memory.
 
@@ -165,15 +218,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 
 **What works**: batches with several statements, parameters with names and declared types, prepared statements, cancel and `CommandTimeout`, transactions from the driver or in the text, `@@TRANCOUNT`, `@@ROWCOUNT`, `@@SPID` and a few more, the reset of the connections of a pool, and what programs ask when they start: `SERVERPROPERTY`, `sys.types` and `sys.assemblies`. Each column arrives as it was declared, except that `VARCHAR` arrives as `nvarchar` and `CHAR` as `nchar`, which have room for every character, `TEXT` as `nvarchar(max)`, and `TIMESTAMP` as `datetime2`.
 
-**What is different**:
-
-- All of a batch is read before any of it runs, and an error ends the batch. SQL Server goes on after some
-- The isolation is `READ COMMITTED`, where reads wait for no one. `READ UNCOMMITTED` is accepted and is the same. The others are refused
-- `LOCK_TIMEOUT` is -1 until it is set: who waits for a lock waits until the command times out
-- A `DATETIME` has whole seconds: the fraction of a parameter is cut. A moment before 1753 does not fit it, as in SQL Server: error 242. `DATE` and `DATETIME2` go from the year 1 to 9999, and `SMALLDATETIME` from 1900 to June of 2079
-- Numbers have up to 18 digits
-
-**What is refused**, with an error that says so: triggers, functions that fill a table, tables `##a` for every connection, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+What is different is in [a part of its own](#where-it-differs-from-sql-server). `LOCK_TIMEOUT` is -1 until it is set: who waits for a lock waits until the command times out. `DATETIME` begins in 1753, and a moment before is error 242, as there. `SMALLDATETIME` goes from 1900 to June of 2079, and `DATE` and `DATETIME2` from the year 1 to 9999.
 
 **Batches** have `DECLARE`, `SET @a = ..` and `+=`, `SELECT @a = ..`, `IF` and `ELSE`, `BEGIN` and `END`, `WHILE` with `BREAK` and `CONTINUE`, `GOTO`, `RETURN`, `PRINT`, `EXEC ('text')`, `sp_executesql` with `OUTPUT`, `@@ROWCOUNT`, `@@ERROR`, `TRY` and `CATCH` with `ERROR_NUMBER()` and the others, `THROW`, `RAISERROR`, `XACT_STATE()`, `SAVE TRAN` and `ROLLBACK TRAN name`, and the locks with a name, `sp_getapplock` and `sp_releaseapplock`, only in the mode `Exclusive`. `INSERT .. EXEC` puts in a table the rows that a procedure or a text answers, and `WAITFOR DELAY` waits.
 
