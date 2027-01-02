@@ -38,6 +38,9 @@ func TestScenarios(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if olderCommit == "" && strings.Contains(string(text), "version older") {
+				t.Skip("no program of before the change of format can be updated; this waits for the commit that is the base of the new one")
+			}
 			l := testLab(t)
 			if err := l.Run(string(text)); err != nil {
 				for _, e := range l.view().Events {

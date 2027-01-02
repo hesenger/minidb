@@ -59,8 +59,8 @@ func call(t *testing.T, token string, node uint64) *peer {
 	l := &peer{Conn: conn}
 	l.out, _ = chacha20poly1305.New(keys[:32])
 	l.in, _ = chacha20poly1305.New(keys[32:])
-	hello := binary.LittleEndian.AppendUint32(nil, 8)
-	hello = binary.LittleEndian.AppendUint32(hello, 8)
+	hello := binary.LittleEndian.AppendUint32(nil, 9)
+	hello = binary.LittleEndian.AppendUint32(hello, 9)
 	hello = binary.LittleEndian.AppendUint64(hello, node)
 	l.send(kindHello, text(text(hello, p[1]), "9.9.9"))
 	if kind, body := l.receive(t); kind != kindHello || !strings.Contains(string(body), p[1]) {
