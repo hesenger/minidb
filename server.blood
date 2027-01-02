@@ -150,7 +150,7 @@ fn finish(mut c: Client, dbs: firecrest.databases.Databases, mut db: firecrest.s
 
 /// What takes effect at once.
 pub fn is_lasting(stmt: firecrest.sql.Stmt) -> bool {
-    stmt is .Create { .. } | .CreateView { .. } | .DropView(_) | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_)
+    stmt is .Create { .. } | .CreateView { .. } | .DropView(_) | .CreateSchema { .. } | .DropSchema { .. } | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_)
 }
 
 /// Whether it only asks how this node is.
@@ -201,6 +201,8 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
         .Create { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE TABLE" }
         .CreateView { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE VIEW" }
         .DropView(_) => { let _ = save(c, dbs, mut db, stmt)?; "DROP VIEW" }
+        .CreateSchema { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE SCHEMA" }
+        .DropSchema { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP SCHEMA" }
         .CreateIndex(_) => { let _ = save(c, dbs, mut db, stmt)?; "CREATE INDEX" }
         .DropIndex { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP INDEX" }
         .Reindex(_) => { let _ = save(c, dbs, mut db, stmt)?; "REINDEX" }

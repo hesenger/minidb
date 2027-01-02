@@ -354,7 +354,7 @@ test "names, comments, hints and parameters as SQL Server writes them" {
         defer firecrest.store.close(move db)
         let cases: Vec<(str, str)> = [
             ("SELECT s.id Number, s.units AS 'How many' FROM sale s WHERE s.id = 1;;", "1|3"), ("SELECT [s].[ID] AS [The Order] FROM [dbo].[Sale] AS [s] WHERE [s].[id] = 1", "1")
-            ("SELECT id FROM any.city c WHERE c.id = 1", "1"), ("SELECT id AS [from] FROM city ORDER BY [from] DESC", "3;2;1"), ("SELECT city.id FROM x.city WHERE city.name = N'Porto'", "2")
+            ("SELECT id FROM public.city c WHERE c.id = 1", "1"), ("SELECT id FROM any.city c WHERE c.id = 1", "error: no table any.city"), ("SELECT dbo.city.id FROM city WHERE \"city\".name = 'Porto'", "2"), ("SELECT id AS [from] FROM city ORDER BY [from] DESC", "3;2;1"), ("SELECT city.id FROM dbo.city WHERE city.name = N'Porto'", "2")
             ("SELECT /* a /* b */ 'c' */ id -- d ' \n FROM city WHERE id = 1 /**/", "1"), ("SELECT id FROM city WHERE name = '/* no */'", ""), ("SELECT 4/2 x FROM city WHERE id = 1", "2"), ("SELECT id FROM city /* open", "error: unclosed comment")
             ("SELECT c.id FROM city c WITH (NOLOCK) JOIN customer u WITH (INDEX(ix_a), FORCESEEK (ix_b (city, name))) ON u.city = c.id WHERE c.id = 2 OPTION (RECOMPILE, MAXDOP 1)", "2")
             ("SELECT id AS ção FROM city WHERE id = 1", "1")
@@ -430,5 +430,15 @@ test "a text compared with a date or a number becomes one" {
                 assert all(db, "EXPLAIN SELECT x.id FROM a x WHERE EXISTS (SELECT 1 FROM a y WHERE y.d = x.s)").contains("a_d by d")
             }
         }
+    }
+}
+
+test "a table has one name in the catalog, however it was written" {
+    for c in [
+        ("item", "item"), ("dbo.Item", "item"), ("[public].[item]", "item"), ("a.item", "a.item"), ("[log.shop].[item]", "[log.shop].item"), (" [a]]b] . \"c\" ", "[a]]b].c"), ("[a.b]", "[a.b]"), ("..item", "error"), ("[a", "error"), ("a b", "a b"), ("x.y.z", "error"),
+    ] {
+        let key = (try firecrest.sql.key_of_text(c.0)).ok() ?? "error"
+        assert "${c.0}: $key" == "${c.0}: ${c.1}"
+        if key != "error" { let (schema, name) = firecrest.sql.split_key(key); assert firecrest.sql.key_named(schema, name) == key }
     }
 }

@@ -52,9 +52,12 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     let scope: Vec<firecrest.filter.Source> = []
     let width: u64 = 0
     for i in 0..from.len() {
-        let alias = if i == 0 { q.from.alias.clone() } else { q.joins[i - 1].source.alias.clone() }
-        for s in scope { if s.alias == alias { fail .Sql("table $alias appears twice; give it an alias") } }
-        scope.push(firecrest.filter.Source { alias: move alias, columns: from[i].table.columns.clone(), offset: width })
+        let of = if i == 0 { q.from.clone() } else { q.joins[i - 1].source.clone() }
+        let alias = of.alias.clone()
+        let key = if !of.table.is_empty() && firecrest.sql.split_key(of.table).1 == alias { of.table.clone() } else { "" }
+        // Two tables with the same name in two schemas are not the same.
+        for s in scope { if s.alias == alias && (key.is_empty() || s.key.is_empty() || s.key == key) { fail .Sql("table $alias appears twice; give it an alias") } }
+        scope.push(firecrest.filter.Source { alias: move alias, columns: from[i].table.columns.clone(), offset: width, key: move key })
         width += from[i].table.columns.len()
     }
     b.place = "ON"

@@ -2,7 +2,11 @@
 namespace firecrest.filter
 
 /// A table taking part in a statement. Its columns start at `offset` in the joined row.
-pub struct Source { pub alias: str, pub columns: Vec<firecrest.sql.Column>, pub offset: u64 }
+/// `key` is how the catalog calls the table, when it has no alias.
+pub struct Source { pub alias: str, pub columns: Vec<firecrest.sql.Column>, pub offset: u64, pub key: str = "" }
+
+/// Whether `c` can be a column of this table, by what it says of it.
+pub fn Source.is_of(s: Source, c: firecrest.sql.ColumnRef) -> bool { if c.key.is_empty() { c.table.is_empty() || s.alias == c.table } else { s.key == c.key } }
 
 /// A row passes when every one of these conditions is true.
 pub struct Filter { pub parts: Vec<firecrest.sql.Expr> }
@@ -11,7 +15,7 @@ pub struct Filter { pub parts: Vec<firecrest.sql.Expr> }
 pub fn find(scope: Vec<Source>, c: firecrest.sql.ColumnRef) -> Option<u64> fails { firecrest.store.Error } {
     let found: Option<u64> = .None
     for s in scope {
-        if !c.table.is_empty() && s.alias != c.table { continue }
+        if !s.is_of(c) { continue }
         for i in 0..s.columns.len() {
             if s.columns[i].name == c.name {
                 if found is .Some(_) { fail .Sql("column ${c.name} is ambiguous") }

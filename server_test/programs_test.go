@@ -129,3 +129,53 @@ func TestReadToWrite(t *testing.T) {
 		t.Errorf("%d and not %d, %v", n, added.Load(), err)
 	}
 }
+
+func TestSchemas(t *testing.T) {
+	s, db := freshTDS(t)
+	tdsRefused(t, db, 2760, "CREATE TABLE a.item (id INT)")
+	tdsDo(t, db, "CREATE SCHEMA a")
+	tdsDo(t, db, "CREATE SCHEMA [log.shop]")
+	tdsRefused(t, db, 2714, "CREATE SCHEMA A")
+	c := s.on(t, "x")
+	for _, q := range []string{"CREATE SCHEMA IF NOT EXISTS a", "CREATE SCHEMA b AUTHORIZATION me", "DROP SCHEMA b", "DROP SCHEMA IF EXISTS b", "CREATE TABLE public.item (id INT PRIMARY KEY, name VARCHAR(20), price DECIMAL(9,2))"} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	tdsDo(t, db, "CREATE TABLE a.item (id INT PRIMARY KEY, shop INT) WITH (DATA_COMPRESSION = PAGE) ON [PRIMARY]")
+	// Its own table is not there, and the one of the default schema is not in its place.
+	tdsIs(t, ask(t, db, "SELECT OBJECT_ID(N'[log.shop].[item]', N'U'), COL_LENGTH('[log.shop].item', 'id'), SCHEMA_ID('none')"), "<nil>|<nil>|<nil>")
+	tdsDo(t, db, "CREATE TABLE [log.shop].[item] (revision INT, id INT, PRIMARY KEY (revision, id)) CREATE INDEX [ix_id] ON [log.shop].[item] (id) WITH (DATA_COMPRESSION = PAGE)")
+	tdsDo(t, db, "INSERT INTO dbo.item VALUES (1, 'one', 1.5); INSERT INTO a.item VALUES (1, 7); INSERT INTO [Log.Shop].Item VALUES (9, 1)")
+	tdsIs(t, ask(t, db, "SELECT * FROM item; SELECT * FROM a.item; SELECT * FROM [log.shop].item"), "1|one|1.50\n--\n1|7\n--\n9|1")
+	tdsDo(t, db, "UPDATE a.item SET shop = 8 WHERE id = 1; DELETE FROM [log.shop].item WHERE id = 2")
+	tdsIs(t, ask(t, db, "SELECT a.item.shop, dbo.item.name, l.revision FROM a.item JOIN item ON dbo.item.id = a.item.id JOIN [log.shop].item l ON l.id = a.item.id"), "8|one|9")
+	if _, err := tryAsk(db, "SELECT 1 FROM a.item JOIN a.item ON 1 = 1"); err == nil {
+		t.Error("the same table twice without an alias")
+	}
+	tdsRefused(t, db, 208, "SELECT * FROM b.item")
+	tdsRefused(t, db, 208, "SELECT * FROM sys.nothing")
+	tdsRefused(t, db, 3729, "DROP SCHEMA a")
+	tdsRefused(t, db, 50000, "INSERT INTO sys.schemas VALUES ('a', 1)")
+
+	// A view over two of them.
+	tdsDo(t, db, "CREATE VIEW a.both AS SELECT i.id, i.shop, d.name FROM a.item i JOIN item d ON d.id = i.id")
+	tdsIs(t, ask(t, db, "SELECT shop, name FROM a.both"), "8|one")
+
+	tdsIs(t, ask(t, db, "SELECT COL_LENGTH('item', 'Name'), COL_LENGTH(N'dbo.item', 'price'), COL_LENGTH('item', 'nothing'), SCHEMA_NAME(SCHEMA_ID('LOG.SHOP')), SCHEMA_ID(), SCHEMA_ID('dbo'), DB_NAME()"), "20|5|<nil>|log.shop|1|1|x")
+	tdsIs(t, ask(t, db, "SELECT SCHEMA_NAME(schema_id), name, type, OBJECT_NAME(object_id) FROM sys.objects ORDER BY type, 1"), "a|item|U|item\ndbo|item|U|item\nlog.shop|item|U|item\na|both|V|both")
+	tdsIs(t, ask(t, db, "SELECT CASE WHEN OBJECT_ID('a.item') = OBJECT_ID(@p1, 'U') AND OBJECT_ID('item') <> OBJECT_ID('a.item') AND OBJECT_ID('a.both', 'V') > 0 AND OBJECT_ID('a.both', 'U') IS NULL THEN 1 END", "[A].[ITEM]"), "1")
+	tdsIs(t, ask(t, db, "SELECT c.name, t.name, c.max_length, c.is_nullable FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID('item') ORDER BY c.column_id"), "id|int|4|false\nname|varchar|20|true\nprice|decimal|5|true")
+	tdsIs(t, ask(t, db, "SELECT s.name, t.name, i.name, c.name FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.index_columns k ON k.object_id = i.object_id AND k.index_id = i.index_id JOIN sys.columns c ON c.object_id = i.object_id AND c.column_id = k.column_id WHERE i.is_primary_key = 0"), "log.shop|item|ix_id|id")
+	q := "SELECT table_schema, table_name, column_name, data_type, character_maximum_length, numeric_scale FROM information_schema.columns WHERE table_name = 'both' OR table_schema = 'dbo' ORDER BY 1, 2, ordinal_position"
+	tdsIs(t, ask(t, db, q), "a|both|id|int|<nil>|0\na|both|shop|int|<nil>|0\na|both|name|varchar|20|<nil>\ndbo|item|id|int|<nil>|0\ndbo|item|name|varchar|20|<nil>\ndbo|item|price|decimal|<nil>|2")
+	tdsIs(t, ask(t, db, "SELECT table_type FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'a' ORDER BY 1"), "BASE TABLE\nVIEW")
+
+	// In the two protocols they are the same.
+	n := 0
+	if err := c.QueryRow(ctx, "SELECT shop FROM a.item WHERE id = $1", 1).Scan(&n); err != nil || n != 8 {
+		t.Error(n, err)
+	}
+	_, err := c.Exec(ctx, "CREATE TABLE c.item (id INT)")
+	tdsIs(t, code(err), "3F000")
+}

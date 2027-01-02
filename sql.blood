@@ -23,7 +23,8 @@ pub enum Op { Eq, Ne, Lt, Le, Gt, Ge }
 
 /// `column`, or `table.column`; `table` is empty when it was not written.
 @derive(Eq)
-pub struct ColumnRef { pub table: str, pub name: str }
+/// With `schema.table.column`, `key` is the table as the catalog calls it.
+pub struct ColumnRef { pub table: str, pub name: str, pub key: str = "" }
 
 pub struct Assign { pub column: str, pub value: firecrest.row.Value }
 
@@ -86,6 +87,9 @@ pub enum Stmt {
     /// `text` is the whole statement, which is what is kept of it.
     CreateView { name: str, view: Source, text: str }
     DropView { name: str }
+    /// `lenient` is with `IF NOT EXISTS`, or `IF EXISTS`.
+    CreateSchema { name: str, lenient: bool }
+    DropSchema { name: str, lenient: bool }
     DropIndex { name: str, table: str }
     /// Makes the indexes of a table again.
     Reindex { table: str }
@@ -201,10 +205,15 @@ fn tokenize(s: str, batch: Option<Batch> = .None) -> Vec<Token> fails { firecres
                 if open == 0 { break }
             }
         } else if c == '[' {
-            let end = s.find_from("]", i) catch { NotFound { .. } => fail bad("unclosed [ at byte $i") }
-            if end == i + 1 { fail bad("a name is empty at byte $i") }
-            out.push(.Name(s[i + 1..end].clone()))
-            i = end + 1
+            let (name, end) = bracketed(s, i, "]") ?? fail bad("unclosed [ at byte $i")
+            if name.is_empty() { fail bad("a name is empty at byte $i") }
+            out.push(.Name(move name))
+            i = end
+        } else if c == '"' {
+            let (name, end) = bracketed(s, i, "\"") ?? fail bad("unclosed \" at byte $i")
+            if name.is_empty() { fail bad("a name is empty at byte $i") }
+            out.push(.Name(move name))
+            i = end
         } else if c == '@' && batch is .Some(_) {
             i += 1
             while i < s.len() && (is_letter(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) == '@' || s.byte(i) == '$' || s.byte(i) == '#') { i += 1 }
@@ -461,6 +470,7 @@ fn Parser.index(mut p: Parser) -> IndexOf fails { firecrest.store.Error } {
         p.expect(")")?
     }
     if p.take("where") { fail bad("an index of only some rows (CREATE INDEX .. WHERE) is not supported") }
+    p.storage_options()?
     IndexOf { name: move name, table: move table, columns: move columns, unique, included: move included }
 }
 
@@ -487,7 +497,11 @@ pub fn parse_key(text: str) -> Vec<(str, bool)> fails { firecrest.store.Error } 
 
 fn Parser.column_ref(mut p: Parser) -> ColumnRef fails { firecrest.store.Error } {
     let first = p.name()?
-    if p.take(".") { ColumnRef { table: move first, name: p.name()? } } else { ColumnRef { table: "", name: move first } }
+    if !p.take(".") { return ColumnRef { table: "", name: move first } }
+    let second = p.name()?
+    if !p.take(".") { return ColumnRef { table: move first, name: move second } }
+    let key = key_named(first, second)
+    ColumnRef { table: move second, name: p.name()?, key: move key }
 }
 
 /// Expressions separated by commas.
@@ -660,15 +674,6 @@ fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { firecrest.store.Er
 /// Whether a name comes next, and not a word of SQL.
 fn Parser.at_name(p: Parser) -> bool { match p.peek() { .Word(s) => !is_reserved(s) && !(p.batch is .Some(_) && begins_statement(std.text.ascii_lower_str(s))), .Name(_) => true, _ => false } }
 
-/// The name of a table. A database has no schemas: in `x.table`, the `x` is read and ignored, unless
-/// it is one of the two that describe the database.
-fn Parser.table(mut p: Parser) -> str fails { firecrest.store.Error } {
-    let name = p.name()?
-    if !p.take(".") { return name }
-    let table = p.name()?
-    if firecrest.system.is_schema(name) { "$name.$table" } else { table }
-}
-
 /// `table [[AS] alias] [WITH (hint, ..)]`, or `(SELECT ..) [AS] alias [(names)]`.
 fn Parser.source(mut p: Parser) -> Source fails { firecrest.store.Error } {
     if p.subquery()? is .Some(q) {
@@ -678,17 +683,17 @@ fn Parser.source(mut p: Parser) -> Source fails { firecrest.store.Error } {
         return Source { table: "", alias: move alias, parts: [Part { q: q.clone(), all: true }], titles: p.titles()? }
     }
     let plain = p.peek() == .End || p.tokens[p.at + 1] != .Symbol(".")
-    let table = p.table()?
+    let (table, name) = p.table_and_name()?
     if p.peek() == .Symbol("(") { fail bad("the function $table in FROM is not supported") }
-    let alias = if p.take("as") || p.at_name() { p.name()? } else { table.clone() }
+    let alias = if p.take("as") || p.at_name() { p.name()? } else { name.clone() }
     let lock = p.hints(false)?
     if lock != .None { p.locks += 1 }
     if plain {
         // The last one with that name.
         let found: Option<u64> = .None
-        for i in 0..p.named.len() { if p.named[i].name == table { found = .Some(i) } }
+        for i in 0..p.named.len() { if p.named[i].name == name { found = .Some(i) } }
         if found is .Some(i) { return Source { table: "", alias: move alias, parts: [Part { q: p.named[i].q.clone(), all: true }], titles: p.named[i].titles.clone() } }
-        if table == p.naming { fail bad("WITH $table, which reads itself, is not supported") }
+        if name == p.naming { fail bad("WITH $table, which reads itself, is not supported") }
     }
     if !p.reads.contains(table) { p.reads.push(table.clone()) }
     Source { table: move table, alias: move alias, lock }
@@ -743,20 +748,22 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
             p.at += 1
             return .CreateDatabase { name: move name, from: .Some(from.clone()) }
         }
+        if p.take("schema") { return p.new_schema()? }
         if p.take("view") {
-            let name = p.table()?
+            let (key, name) = p.table_and_name()?
             let titles = p.titles()?
             if p.take("with") { fail bad("CREATE VIEW .. WITH is not supported") }
             p.expect("as")?
             let q = p.select()?
             if p.highest > 0 { fail bad("a view cannot have parameters") }
-            return .CreateView { name: name.clone(), view: Source { table: "", alias: move name, parts: [Part { q: move q, all: true }], titles: move titles }, text: "" }
+            return .CreateView { name: move key, view: Source { table: "", alias: move name, parts: [Part { q: move q, all: true }], titles: move titles }, text: "" }
         }
         if !p.take("table") { return .CreateIndex(p.index()?) }
         let table = p.table()?
         p.expect("(")?
         let columns = p.columns(false)?
         p.expect(")")?
+        p.storage_options()?
         return .Create { table: move table, columns: move columns }
     }
     if p.take("drop") {
@@ -766,6 +773,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
             return .DropIndex { name: move name, table: p.table()? }
         }
         if p.take("view") { return .DropView(p.table()?) }
+        if p.take("schema") { return p.old_schema()? }
         p.expect("database")?
         return .DropDatabase(p.name()?)
     }

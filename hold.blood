@@ -10,7 +10,7 @@ pub fn begin_reading(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, in_tr
     let .Select(q) = stmt else { return }
     if q.from.lock == .None || !in_transaction { return }
     let t = find_table(db, q.from.table)? ?? fail firecrest.store.Error.Sql("${q.from.table} is not a table, and only the rows of one can stay locked")
-    let conds = firecrest.filter.bind([firecrest.filter.Source { alias: q.from.alias.clone(), columns: t.columns.clone(), offset: 0 }], q.conds)?
+    let conds = firecrest.filter.bind([firecrest.filter.Source { alias: q.from.alias.clone(), columns: t.columns.clone(), offset: 0, key: if firecrest.sql.split_key(t.name).1 == q.from.alias { t.name.clone() } else { "" } }], q.conds)?
     // What was waited for may have changed since the statement began. When all of it was locked
     // before beginning, what the statement sees is what there is.
     while lock_all(mut db, t, conds, q.from.lock)? {

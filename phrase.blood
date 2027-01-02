@@ -264,6 +264,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         }
         _ => {}
     }
+    if asks_catalog(name) { return p.catalog_call(name)? }
     if is_clock(name) {
         p.expect(")")?
         return expr(.Value(.DateTime(p.now)), [])

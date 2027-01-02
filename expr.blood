@@ -29,7 +29,7 @@ pub fn binder(scope: Vec<firecrest.filter.Source>, place: str) -> Binder {
 /// The column `c` as the query of this level sees it. The names of the query come before the ones outside.
 fn Binder.name(mut b: Binder, c: firecrest.sql.ColumnRef, level: u64) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     if firecrest.filter.find(b.levels[level].scope, c)? is .Some(at) { return column(at, firecrest.filter.column_at(b.levels[level].scope, at)) }
-    for s in b.levels[level].scope { if s.alias == c.table { fail firecrest.filter.no_column(c) } }
+    for s in b.levels[level].scope { if !c.table.is_empty() && s.is_of(c) { fail firecrest.filter.no_column(c) } }
     if level == 0 { fail firecrest.filter.no_column(c) }
     let e = b.name(c, level - 1)?
     let (kind, named) = (e.kind, e.named)

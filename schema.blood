@@ -1,0 +1,159 @@
+/// Schemas: the first part of `schema.table`. The catalog has one name for each table, with the two
+/// parts in it, and the tables of the default schema have only their own.
+namespace firecrest.sql
+
+/// Where a table is when nothing is said. It is the same one for both kinds of clients, each with its
+/// own name for it.
+pub const DEFAULT: str = "dbo"
+
+pub fn is_default(schema: str) -> bool { schema.is_empty() || schema == DEFAULT || schema == "public" }
+
+/// What is between the quote at `i` and `close`, which is twice when it is part of the name, and
+/// where it ends.
+fn bracketed(s: str, i: u64, close: str) -> Option<(str, u64)> {
+    let name = ""
+    let from = i + 1
+    while true {
+        let end = s.find_from(close, from) catch { NotFound { .. } => return .None }
+        name.push(s[from..end])
+        if end + 1 >= s.len() || s.byte(end + 1) != close.byte(0) { return .Some((name, end + 1)) }
+        name.push(close)
+        from = end + 2
+    }
+    .None
+}
+
+/// A part of a name, in brackets when its end would not be known without them.
+fn part(name: str) -> str { if name.contains(".") || name.contains("[") || name.contains("]") { "[${name.replace("]", "]]")}]" } else { name.clone() } }
+
+/// How the catalog calls a table.
+pub fn key_named(schema: str, name: str) -> str { if is_default(schema) { part(name) } else { "${part(schema)}.${part(name)}" } }
+
+/// The parts of a name that came in a text, or nothing when it is not one.
+fn parts_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while true {
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        if i < text.len() && (text.byte(i) == '[' || text.byte(i) == '"') {
+            let (name, end) = bracketed(text, i, if text.byte(i) == '[' { "]" } else { "\"" }) ?? return []
+            out.push(move name)
+            i = end
+            while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        } else {
+            let start = i
+            while i < text.len() && text.byte(i) != '.' { i += 1 }
+            out.push(text[start..i].trim().clone())
+        }
+        if i == text.len() { return out }
+        if text.byte(i) != '.' { return [] }
+        i += 1
+    }
+    out
+}
+
+/// The schema and the name that are in a name of the catalog.
+pub fn split_key(key: str) -> (str, str) {
+    let parts = parts_of(key)
+    if parts.len() == 2 { (parts[0].clone(), parts[1].clone()) } else if parts.len() == 1 { (DEFAULT, parts[0].clone()) } else { (DEFAULT, key.clone()) }
+}
+
+/// The name of the catalog for what a program wrote in a text, as in `OBJECT_ID('[a].[b]')`.
+pub fn key_of_text(text: str) -> str fails { firecrest.store.Error } {
+    let parts = parts_of(std.text.ascii_lower_str(text))
+    match parts.len() {
+        1 => key_named("", parts[0])
+        2 => key_named(parts[0], parts[1])
+        3 => fail bad("$text has the name of a database, and here only names of this one are looked for; write it without that")
+        _ => fail bad("$text is not the name of a table")
+    }
+}
+
+/// The name of a table: as the catalog has it, and without its schema.
+fn Parser.table_and_name(mut p: Parser) -> (str, str) fails { firecrest.store.Error } {
+    let name = p.name()?
+    if !p.take(".") { return (key_named("", name), name) }
+    let table = p.name()?
+    if p.peek() == .Symbol(".") { fail bad("a table is only looked for in the database of the connection; write $table without $name") }
+    (key_named(name, table), table)
+}
+
+fn Parser.table(mut p: Parser) -> str fails { firecrest.store.Error } { p.table_and_name()?.0 }
+
+/// What follows `CREATE SCHEMA`.
+fn Parser.new_schema(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
+    let lenient = p.take("if")
+    if lenient { p.expect("not")?; p.expect("exists")? }
+    let name = p.name()?
+    // There are no users to own it.
+    if p.take("authorization") { let _ = p.name()? }
+    .CreateSchema { name: move name, lenient }
+}
+
+/// What follows `DROP SCHEMA`.
+fn Parser.old_schema(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
+    let lenient = p.take("if")
+    if lenient { p.expect("exists")? }
+    .DropSchema { name: p.name()?, lenient }
+}
+
+/// What can follow a new table or index and only says how its pages are kept, which here is always
+/// the same: `WITH (DATA_COMPRESSION = PAGE)` and `ON [PRIMARY]`.
+fn Parser.storage_options(mut p: Parser) fails { firecrest.store.Error } {
+    if p.take("with") {
+        p.expect("(")?
+        while true {
+            let name = p.name()?
+            p.expect("=")?
+            let value = if p.peek() is .Number(_) { p.at += 1; "" } else { p.name()? }
+            match name {
+                "data_compression" | "fillfactor" | "pad_index" | "online" | "sort_in_tempdb" | "maxdop" | "statistics_norecompute" | "allow_row_locks" | "allow_page_locks" | "optimize_for_sequential_key" => {}
+                "ignore_dup_key" | "drop_existing" if value == "off" => {}
+                _ => fail bad("WITH (${std.text.ascii_upper_str(name)} = ${std.text.ascii_upper_str(value)}) is not supported")
+            }
+            if !p.take(",") { break }
+        }
+        p.expect(")")?
+    }
+    for word in ["on", "textimage_on"] {
+        if p.take(word) { if p.name()? != "primary" { fail bad("there is only the filegroup PRIMARY") } }
+    }
+}
+
+/// The functions that look something up in the catalog.
+fn asks_catalog(name: str) -> bool {
+    match name { "schema_id" | "schema_name" | "object_id" | "object_name" | "object_schema_name" | "col_length" | "db_name" => true, _ => false }
+}
+
+/// One of them, after its parenthesis, as a subquery over the tables that `firecrest.system` has for
+/// this. The names of their columns have spaces, so that no column of the query outside is hidden.
+fn Parser.catalog_call(mut p: Parser, name: str) -> Expr fails { firecrest.store.Error } {
+    let args: Vec<Expr> = if p.take(")") { [] } else { let a = p.exprs()?; p.expect(")")?; a }
+    let (least, most): (u64, u64) = match name { "schema_id" | "schema_name" => (0, 1), "db_name" => (0, 0), "object_id" => (1, 2), "col_length" => (2, 2), _ => (1, 1) }
+    if args.len() < least || args.len() > most { fail bad("$name with ${args.len()} arguments") }
+    if args.is_empty() && name != "db_name" { return expr(.Value(if name == "schema_id" { .Int(1) } else { .Text(DEFAULT) }), []) }
+    match name {
+        "db_name" => p.lookup("sys.known_database", "known name", [])
+        "schema_id" => p.lookup("sys.known_schemas", "known id", [("known name", expr(.Call(.Lower), [args[0].clone()]))])
+        "schema_name" => p.lookup("sys.known_schemas", "known name", [("known id", args[0].clone())])
+        "object_name" => p.lookup("sys.known_objects", "known name", [("known id", args[0].clone())])
+        "object_schema_name" => p.lookup("sys.known_objects", "known schema", [("known id", args[0].clone())])
+        "col_length" => p.lookup("sys.known_columns", "known length", [("known key", expr(.Call(.TableKey), [args[0].clone()])), ("known name", expr(.Call(.Lower), [args[1].clone()]))])
+        _ => {
+            let conds: Vec<(str, Expr)> = [("known key", expr(.Call(.TableKey), [args[0].clone()]))]
+            if args.len() == 2 { conds.push(("known type", args[1].clone())) }
+            p.lookup("sys.known_objects", "known id", conds)
+        }
+    }
+}
+
+fn known(name: str) -> Expr { expr(.Name(ColumnRef { table: "known here", name: name.clone() }), []) }
+
+fn Parser.lookup(mut p: Parser, table: str, answer: str, conds: Vec<(str, Expr)>) -> Expr {
+    let q = everything_of(Source { table: table.clone(), alias: "known here" })
+    q.outputs = [Output { item: known(answer), name: answer.clone() }]
+    let tests: Vec<Expr> = [expr(.Compare(.Eq), [known(c.0), c.1.clone()]) for c in conds]
+    if !tests.is_empty() { q.conds = .Some(joined(.And, move tests)) }
+    if !p.reads.contains(table) { p.reads.push(table.clone()) }
+    expr(.Subquery { how: .Value, of: [move q] }, [])
+}

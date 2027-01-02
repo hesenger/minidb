@@ -10,6 +10,8 @@ pub enum Function {
     DatePart { part: firecrest.dates.Part }
     DateFromParts
     Format
+    /// How the catalog calls the table with this name.
+    TableKey
 }
 
 /// The function with this name, in lower case, and the fewest and the most arguments it takes.
@@ -115,6 +117,7 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
             _ => fail .Sql("${firecrest.row.show(args[0])} is not a number")
         }
         .Format => .Text(formatted(args[0], text(args[1]), if args.len() == 3 { text(args[2]) } else { "en-us" })?)
+        .TableKey => .Text(firecrest.sql.key_of_text(s)?)
         .DateAdd(part) => {
             let t = firecrest.dates.add(part, int(args[0]), moment(args[1])) ?? fail .Sql("DATEADD leaves the years 1 to 9999")
             if args[1] is .Date(_) { .Date(firecrest.dates.day_of(t)) } else { .DateTime(t) }

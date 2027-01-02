@@ -197,6 +197,11 @@ pub fn table_named(db: Db, name: str) -> Option<firecrest.indexes.Table> {
     }
 }
 
+/// Every table that the current statement sees, except the ones of the system.
+pub fn all_tables(db: Db) -> Vec<firecrest.indexes.Table> {
+    Shared.with_mutex(db.common) { mut c => [t.as_of(db.at) for t in c.catalog.tables if (db.at == firecrest.pool.NEWEST || t.since <= db.at) && !t.name.starts_with("sys_")] }
+}
+
 /// An index as the current statement sees it, from how another one saw it.
 pub fn index_named(db: Db, table: u64, name: str) -> Option<firecrest.indexes.Index> {
     Shared.with_mutex(db.common) { mut c =>

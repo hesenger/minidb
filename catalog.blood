@@ -1,0 +1,176 @@
+/// The rows of the tables in `firecrest.system`, and the schemas.
+namespace firecrest
+
+/// The schemas that were created, besides the default one.
+const SCHEMAS: str = "sys_schemas"
+/// Views have no page that is theirs, so their number comes from their name, and is over this one.
+const NAMED: u64 = 1 << 30
+
+/// Something with a name: its key in the catalog, its number and its type in SQL Server.
+struct Thing { key: str, id: i64, kind: str }
+
+fn number_by_name(key: str) -> i64 { (NAMED | firecrest.locks.hash(key) & (NAMED - 1)).to_i64() }
+
+/// The schemas and their numbers.
+fn schemas(db: firecrest.store.Db) -> Vec<(str, i64)> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let out: Vec<(str, i64)> = [(firecrest.sql.DEFAULT, 1), ("information_schema", 3), ("sys", 4)]
+    if find_table(db, SCHEMAS)? is .None { return out }
+    let rows = select(db, firecrest.sql.parse("SELECT name, id FROM $SCHEMAS ORDER BY id")?)?
+    defer rows.close()
+    while rows.next(db)? is .Some(v) { if v[0] is .Text(name) { if v[1] is .Int(id) { out.push((name.clone(), id)) } } }
+    out
+}
+
+/// Fails when a new table or view is for a schema that is not there.
+fn check_schema(db: firecrest.store.Db, key: str) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let (schema, _) = firecrest.sql.split_key(key)
+    if firecrest.sql.is_default(schema) { return }
+    if firecrest.system.is_schema(schema) { fail .Sql("$key is read-only") }
+    for s in schemas(db)? { if s.0 == schema { return } }
+    fail .Numbered { number: 2760, code: "3F000", msg: "there is no schema $schema; CREATE SCHEMA ${firecrest.sql.show_name(schema)} makes it" }
+}
+
+/// Makes a table of the system the first time that something goes in it.
+fn have_table(mut db: firecrest.store.Db, name: str, columns: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    if has_table(db, name)? { return }
+    try { let _ = exec(mut db, firecrest.sql.parse("CREATE TABLE $name ($columns)")?, true)? } catch {
+        // Someone else made it meanwhile.
+        firecrest.store.Error.Numbered { .. } => {}
+        e => fail e
+    }
+}
+
+fn create_schema(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    have_table(mut db, SCHEMAS, "name TEXT PRIMARY KEY, id INT")?
+    errdefer firecrest.store.rollback(mut db)
+    // One at a time, for each to have a number of its own.
+    let _ = db.locks.take(firecrest.locks.key(firecrest.store.CATALOG, firecrest.locks.hash(SCHEMAS)))?
+    let last: i64 = 4
+    for s in schemas(db)? {
+        if s.0 == name || firecrest.sql.is_default(name) {
+            firecrest.store.rollback(mut db)
+            if lenient { return 0 }
+            fail .Numbered { number: 2714, code: "42P06", msg: "schema $name already exists" }
+        }
+        last = std.num.max(last, s.1)
+    }
+    exec(mut db, firecrest.sql.parse("INSERT INTO $SCHEMAS VALUES (?, ?)", [.Text(name.clone()), .Int(last + 1)])?, true)?
+}
+
+fn drop_schema(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    if firecrest.sql.is_default(name) || firecrest.system.is_schema(name) { fail .Sql("the schema $name cannot be dropped") }
+    for t in things(db, .None)? { if firecrest.sql.split_key(t.key).0 == name { fail .Numbered { number: 3729, code: "2BP01", msg: "the schema $name still has ${t.key}" } } }
+    let gone = has_table(db, SCHEMAS)? && exec(mut db, firecrest.sql.parse("DELETE FROM $SCHEMAS WHERE name = ?", [.Text(name.clone())])?, true)? == 1
+    if !gone && !lenient { fail .Sql("there is no schema $name") }
+    0
+}
+
+/// The tables and views, or only the one with this key.
+fn things(db: firecrest.store.Db, asked: Option<str>) -> Vec<Thing> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let out: Vec<Thing> = []
+    let tables: Vec<firecrest.indexes.Table> = if asked is .Some(key) { if firecrest.store.table_named(db, key) is .Some(t) { if key.starts_with("sys_") { [] } else { [t.clone()] } } else { [] } } else { firecrest.store.all_tables(db) }
+    for t in tables { out.push(Thing { key: t.name.clone(), id: t.first.to_i64(), kind: "U" }) }
+    if find_table(db, VIEWS)? is .None { return out }
+    let params: Vec<firecrest.row.Value> = if asked is .Some(key) { [.Text(key.clone())] } else { [] }
+    let rows = select(db, firecrest.sql.parse("SELECT name FROM $VIEWS WHERE piece = 1${if params.is_empty() { "" } else { " AND name = ?" }}", params)?)?
+    defer rows.close()
+    while rows.next(db)? is .Some(v) { if v[0] is .Text(name) { out.push(Thing { key: name.clone(), id: number_by_name(name), kind: "V" }) } }
+    out
+}
+
+fn kind_name(kind: str) -> str { if kind == "V" { "VIEW" } else { "USER_TABLE" } }
+
+/// The columns of a table or a view. One whose tables are gone has none.
+fn columns_of_thing(db: firecrest.store.Db, t: Thing) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if t.kind == "U" { return open_table(db, t.key)?.columns.clone() }
+    let .Some(view) = view_named(db, t.key, 0)? else { return [] }
+    try { let columns = columns_of(prepared(db, view.parts[0].q)?.0); for i in 0..view.titles.len() { columns[i].name = view.titles[i].clone() }; columns } catch {
+        firecrest.store.Error.Missing { .. } | firecrest.store.Error.Sql(_) => []
+        e => fail e
+    }
+}
+
+/// The text that the first column has to be, when the conditions say it, so that only that is read.
+fn asked_for(conds: Vec<firecrest.sql.Expr>) -> Option<str> {
+    for e in conds {
+        if !(e.what is .Compare(.Eq)) || e.args[0].what != .Column(0) { continue }
+        if e.args[1].what is .Value(.Text(s)) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+fn yes_no(b: bool) -> firecrest.row.Value { .Int(if b { 1 } else { 0 }) }
+
+/// The rows of one of the tables of `firecrest.system`, as `firecrest.row.encode` writes them.
+/// Maybe only the ones that can pass `conds`.
+fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let rows: Vec<Vec<firecrest.row.Value>> = []
+    let database = firecrest.row.Value.Text(firecrest.store.name_of(db.path))
+    let asked: Option<str> = if table.starts_with("sys.known_") { asked_for(conds) } else { .None }
+    match table {
+        "sys.types" => { for t in firecrest.system.TYPES { rows.push([.Text(t.0.clone()), .Int(t.1), .Int(t.1), .Int(4), .Int(t.2), .Int(t.3), .Int(t.4), .Int(1), .Int(0), .Int(0)]) } }
+        "sys.known_database" => rows.push([database.clone()])
+        "sys.schemas" | "sys.known_schemas" => {
+            for s in schemas(db)? { rows.push([.Text(s.0.clone()), .Int(s.1)]) }
+            // The other name of the default one.
+            if asked is .Some(name) { if name == "public" { rows.push([.Text("public"), .Int(1)]) } }
+        }
+        "information_schema.schemata" => { for s in schemas(db)? { rows.push([database.clone(), .Text(s.0.clone())]) } }
+        "sys.objects" | "sys.all_objects" | "sys.tables" | "sys.views" | "sys.known_objects" | "information_schema.tables" => {
+            let all = schemas(db)?
+            for t in things(db, asked)? {
+                if table == "sys.tables" && t.kind != "U" || table == "sys.views" && t.kind != "V" { continue }
+                let (schema, name) = firecrest.sql.split_key(t.key)
+                rows.push(match table {
+                    "sys.known_objects" => [.Text(t.key.clone()), .Int(t.id), .Text(schema), .Text(name), .Text(t.kind.clone())]
+                    "information_schema.tables" => [database.clone(), .Text(schema), .Text(name), .Text(if t.kind == "V" { "VIEW" } else { "BASE TABLE" })]
+                    _ => [.Text(name), .Int(t.id), .Int(schema_number(all, schema)), .Int(0), .Text(t.kind.clone()), .Text(kind_name(t.kind)), .Int(0)]
+                })
+            }
+        }
+        "sys.columns" | "sys.all_columns" | "sys.known_columns" | "information_schema.columns" => {
+            for t in things(db, asked)? {
+                let (schema, table_name) = firecrest.sql.split_key(t.key)
+                let columns = columns_of_thing(db, t)?
+                for i in 0..columns.len() {
+                    let c = columns[i].clone()
+                    let (kind, bytes, digits, scale) = firecrest.system.described(c.kind, c.named)
+                    let nullable = c.key == 0
+                    let place = i.to_i64() + 1
+                    rows.push(match table {
+                        "sys.known_columns" => [.Text(t.key.clone()), .Text(c.name.clone()), .Int(bytes)]
+                        "information_schema.columns" => {
+                            let size: firecrest.row.Value = if !(c.kind is .Text) || kind == "uniqueidentifier" { .Null } else if c.named.size() == 0 { .Int(-1) } else { .Int(c.named.size().to_i64()) }
+                            let counts = c.kind is .Int | .Decimal { .. } && kind != "bit"
+                            [database.clone(), .Text(schema.clone()), .Text(table_name.clone()), .Text(c.name.clone()), .Int(place), .Text(if nullable { "YES" } else { "NO" }), .Text(kind), size, if counts { .Int(digits) } else { .Null }, if counts { .Int(scale) } else { .Null }]
+                        }
+                        _ => { let id = firecrest.system.number_of(kind); [.Int(t.id), .Text(c.name.clone()), .Int(place), .Int(id), .Int(id), .Int(bytes), .Int(digits), .Int(scale), yes_no(nullable), .Int(0)] }
+                    })
+                }
+            }
+        }
+        "sys.indexes" | "sys.index_columns" => {
+            for t in firecrest.store.all_tables(db) {
+                let id = t.first.to_i64()
+                if table == "sys.indexes" { rows.push([.Int(id), .Null, .Int(0), .Int(0), .Text("HEAP"), .Int(0), .Int(0)]) }
+                for i in 0..t.indexes.len() {
+                    let x = t.indexes[i].clone()
+                    // 1 is for a table kept in the order of an index, and none is.
+                    let place = i.to_i64() + 2
+                    if table == "sys.indexes" {
+                        rows.push([.Int(id), .Text(if x.name.is_empty() { "pk_${firecrest.sql.split_key(t.name).1}" } else { x.name.clone() }), .Int(place), .Int(2), .Text("NONCLUSTERED"), yes_no(x.unique), yes_no(x.name.is_empty())])
+                        continue
+                    }
+                    for k in 0..x.columns.len() { rows.push([.Int(id), .Int(place), .Int(k.to_i64() + 1), .Int(x.columns[k].0.to_i64() + 1), .Int(k.to_i64() + 1), yes_no(x.columns[k].1)]) }
+                }
+            }
+        }
+        _ => {}
+    }
+    [firecrest.row.encode(r) for r in rows]
+}
+
+fn schema_number(all: Vec<(str, i64)>, name: str) -> i64 {
+    for s in all { if s.0 == name { return s.1 } }
+    0
+}
