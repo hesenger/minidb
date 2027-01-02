@@ -4,6 +4,10 @@ namespace firecrest
 /// The lock that who writes in a table shares, and who changes what the table is has alone.
 fn table_lock(name: str) -> u64 { firecrest.locks.key(firecrest.store.CATALOG, firecrest.locks.hash(name)) }
 
+/// Takes the lock of a row or of a key of a table, and answers whether it is new. Who has the whole table alone needs
+/// none: all who write in it, look for a key in it or lock its rows share the table before.
+fn lock_in(mut db: firecrest.store.Db, table: str, what: u64) -> bool fails { firecrest.store.Error } { !db.locks.has_alone(table_lock(table)) && db.locks.take(what)? }
+
 /// Takes it for a statement, until its transaction ends. Before seeing what the table is, so that what is
 /// written has the columns and passes the rules of the table as it will be.
 fn hold_tables(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, target: str) fails { firecrest.store.Error } {

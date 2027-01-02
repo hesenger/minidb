@@ -324,3 +324,8 @@ test "locks are shared, pass on in order and never wait in a circle" {
         for me in 0..6u64 { if t.wanted[me] == NOTHING { let next: Vec<u64> = []; for w in mine[me] { t.pass_on(w, me, mut next) } } }
     }
 }
+
+/// Whether this one has a lock that it does not share.
+pub fn Locks.has_alone(l: Locks, what: u64) -> bool {
+    Shared.with_mutex(l.table) { mut t => if t.held.get_view(what) is .Some(k) { !k.shared && k.owners[0] == l.me } else { false } }
+}

@@ -60,6 +60,9 @@ fn Asked.add(mut a: Asked, t: firecrest.indexes.Table, values: Vec<firecrest.row
 /// other.
 fn check_asked(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<Asked>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     for a in all {
+        if a.keys.is_empty() { continue }
+        // Who has the whole table alone takes no locks of its keys.
+        db.locks.share_in(table_lock(a.table.name))?
         let own = db.tx.find(a.table.first)
         let left: Vec<Vec<u8>> = []
         for key in a.keys.keys() {

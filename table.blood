@@ -1642,7 +1642,7 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
                 // Removed before by this transaction.
                 .Some(false) => {}
                 .None => {
-                    let _ = db.locks.take(firecrest.locks.key(k.index.id(t.first), firecrest.locks.hash(k.keys[i].view_of())))?
+                    let _ = lock_in(mut db, t.name, firecrest.locks.key(k.index.id(t.first), firecrest.locks.hash(k.keys[i].view_of())))?
                     some.push(i)
                 }
             }
@@ -1664,7 +1664,7 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
 /// Records that a key left a unique index.
 fn remove_key(mut db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, key: [u8]) fails { firecrest.store.Error } {
     if t.first >= firecrest.tx.TEMP { return }
-    let _ = db.locks.take(firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key)))?
+    let _ = lock_in(mut db, t.name, firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key)))?
     db.tx.set_key(t.first, own_key(x, key), false)
 }
 

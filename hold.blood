@@ -5,6 +5,8 @@ namespace firecrest
 /// Begins a statement that reads, and answers after locking what its hints ask for. Outside a
 /// transaction nothing would stay locked, so there it only reads.
 pub fn begin_reading(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, in_transaction: bool) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    // Before seeing what there is, as who writes does.
+    if stmt is .Select(q) { if q.from.lock != .None && in_transaction { share_tables(mut db, q.from.table, "")? } }
     firecrest.store.begin(mut db)
     errdefer firecrest.store.end(mut db)
     let .Select(q) = stmt else { return }
@@ -25,7 +27,7 @@ fn lock_all(mut db: firecrest.store.Db, t: firecrest.indexes.Table, conds: firec
     let scan = start_scan(db, t, conds.clone(), all_columns(t))?
     while next_match(db, mut scan)? is .Some(found) {
         // The ones it added are its own.
-        if found.page_no < CHANGED { if db.locks.take(firecrest.locks.row(found.page_no, found.slot))? { fresh = true } }
+        if found.page_no < CHANGED { if lock_in(mut db, t.name, firecrest.locks.row(found.page_no, found.slot))? { fresh = true } }
     }
     fresh
 }
@@ -35,7 +37,7 @@ fn lock_all(mut db: firecrest.store.Db, t: firecrest.indexes.Table, conds: firec
 fn hold_key(mut db: firecrest.store.Db, t: firecrest.indexes.Table, conds: firecrest.filter.Filter) -> bool fails { firecrest.store.Error } {
     for x in t.indexes {
         if !x.unique || !x.only.is_empty() { continue }
-        if firecrest.paths.whole_key(x, conds.parts) is .Some(key) { return db.locks.take(firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key.view_of())))? }
+        if firecrest.paths.whole_key(x, conds.parts) is .Some(key) { return lock_in(mut db, t.name, firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key.view_of())))? }
     }
     fail .Sql("HOLDLOCK needs conditions that give every column of a unique key of ${t.name}, because only that key can be kept from others")
 }

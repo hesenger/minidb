@@ -160,7 +160,7 @@ fn hold_merged(mut db: firecrest.store.Db, m: firecrest.sql.Merge) needs { std.s
     }
     // Always in the same order, so that two of them do not wait for each other.
     locks.sort()
-    for l in locks { let _ = db.locks.take(l)? }
+    for l in locks { let _ = lock_in(mut db, m.table, l)? }
 }
 
 /// The types of its parameters.

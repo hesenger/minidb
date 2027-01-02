@@ -84,7 +84,7 @@ fn hold_row(mut db: firecrest.store.Db, t: firecrest.indexes.Table, found: u64, 
     let place = found
     while true {
         let (page, slot) = firecrest.locks.place(place)
-        if page != firecrest.tx.OWN { let _ = db.locks.take(place)? }
+        if page != firecrest.tx.OWN { let _ = lock_in(mut db, t.name, place)? }
         let own = db.tx.find(t.first) ?? db.tx.tables.len()
         let is_own = page == firecrest.tx.OWN || (own < db.tx.tables.len() && db.tx.tables[own].at(page, slot) is .Some(_))
         let (row, to): (Option<Vec<u8>>, Option<u64>) = if is_own { (db.tx.tables[own].now(page, slot, db.memory)?, .None) } else { firecrest.store.newest(db, page, slot)? }

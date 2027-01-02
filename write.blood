@@ -198,7 +198,7 @@ fn Finding.claim(f: Finding, mut db: firecrest.store.Db, bytes: [u8], kinds: Vec
     let .Int(at) = found[0] else { return .None }
     let place = at.to_u64()
     let (page, slot) = firecrest.locks.place(place)
-    let is_new = page != firecrest.tx.OWN && db.locks.take(place)?
+    let is_new = page != firecrest.tx.OWN && lock_in(mut db, f.t.name, place)?
     if !is_new || !firecrest.store.may_have_changed(db, page) {
         // Nothing of a short row is apart.
         let apart = if bytes.len > firecrest.row.LONG && !f.targets.is_empty() { apart_at(db, f.t.first, page, slot)? } else { [] }
@@ -223,7 +223,7 @@ fn Finding.claim(f: Finding, mut db: firecrest.store.Db, bytes: [u8], kinds: Vec
         let place = firecrest.locks.place(there)
         page = place.0
         slot = place.1
-        let _ = db.locks.take(there)?
+        let _ = lock_in(mut db, f.t.name, there)?
     }
     .None
 }
