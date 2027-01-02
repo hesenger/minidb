@@ -44,6 +44,8 @@ fn fact(e: firecrest.sql.Expr, column: u64) -> Option<Fact> {
         .IsNull => .Some(Fact { op: .Eq, parts: [.Null] })
         .Compare(op) => {
             if op == .Ne || !(e.args[0].kind is .Text | .Binary) { return .None }
+            // The index has the texts by the code of their characters, and a limit goes by their letters.
+            if op != .Eq && e.args[0].kind is .Text { return .None }
             match e.args[1].what {
                 .Value(.Text(s)) => .Some(Fact { op, parts: [.Text(s.clone())] })
                 .Value(.Binary(b)) => .Some(Fact { op, parts: [.Binary(b.clone())] })

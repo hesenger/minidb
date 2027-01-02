@@ -122,7 +122,7 @@ There is one SQL for both protocols. It is neither the one of SQL Server nor the
 | An error in a transaction | undoes the statement with TDS, unless `XACT_ABORT` is on, and all of it with the protocol of Postgres, where the clients expect it | the same as with TDS | undoes all of it, and refuses what comes until `ROLLBACK` |
 | Capitals and accents in texts | count in every comparison, except in `LIKE` and `PATINDEX`, and with the names of `sys` and `information_schema`; `COLLATE` changes nothing | depends on the collation, and often capitals do not | always count |
 | Spaces at the end of a text | do not count when comparing, and `LEN` leaves them out | the same | count, except in `CHAR` |
-| The order of texts | `ORDER BY` goes by the letters, and capitals and accents decide only between texts that are equal without them: `A`, `a`, `á`, `b`. `<`, `>`, `MIN` and `MAX` go by the code of each character | by the collation | by the collation |
+| The order of texts | by the letters, and capitals and accents decide only between texts that are equal without them: `A`, `a`, `á`, `b`. It is one order for `ORDER BY`, `<`, `>`, `BETWEEN`, `MIN` and `MAX`, so `'Zebra' > 'apple'`; only equal texts are neither before nor after each other | by the collation | by the collation |
 | `7 / 2` | 3 | the same | the same |
 | `+` between texts, with a `NULL` | `NULL` | the same | does not exist |
 | A text with a number or a date | becomes one, or is an error | the same | an error |

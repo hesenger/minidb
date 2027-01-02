@@ -195,6 +195,37 @@ fn asked(c: u32) -> u32 {
     small
 }
 
+/// Where a text ends once it has no capitals and no accents: without the spaces at its end, which count for
+/// nothing, also when an accent was written after one.
+pub fn end(s: [u8]) -> u64 {
+    let at = firecrest.row.unpadded(s).len
+    while true {
+        let letter = at
+        while letter >= 2 && is_mark(s, letter - 2) { letter -= 2 }
+        if letter == at || letter == 0 || s[letter - 1] != ' ' { return at }
+        at = firecrest.row.unpadded(s[0..letter]).len
+    }
+    at
+}
+
+/// The one order of texts, for `ORDER BY`, `<`, `MIN` and the indexes: by the letters, and then, only between
+/// texts that are equal without capitals and accents, by the code of each character. So only equal texts are `.Equal`.
+pub fn compare(a: [u8], b: [u8]) -> Ordering {
+    let (a_end, b_end) = (end(a), end(b))
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a_end && j < b_end {
+        let (c, after_c) = read(a, i, false)
+        let (d, after_d) = read(b, j, false)
+        if c != d { return c.cmp(d) }
+        i = after_c
+        j = after_d
+    }
+    if i < a_end { return .Greater }
+    if j < b_end { return .Less }
+    std.bytes.cmp(firecrest.row.unpadded(a), firecrest.row.unpadded(b))
+}
+
 /// A text as it is compared when capitals and accents do not count.
 pub fn folded(s: str) -> str {
     if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }

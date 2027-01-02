@@ -130,3 +130,35 @@ test "the collation of a column changes nothing" {
         assert firecrest.sql.parse("CREATE DATABASE other COLLATE Latin1_General_CI_AI")? is .CreateDatabase { from: .None, .. }
     }
 }
+
+test "limits, MIN and MAX go in the order of ORDER BY" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        let texts = ["", " ", "A", "a", "a ", "á", "A\u{301}", "a \u{301}", "Ab", "aB", "áb", "b", "B ", "É", "e\u{301}", "zebra", "Zebra", "ß", "æ", "1", "_", "ж", "Ж", "日本"]
+        firecrest.constraint_tests.run(mut db, "CREATE TABLE item (id INT PRIMARY KEY, name NVARCHAR(40), CONSTRAINT low CHECK (name < 'zoo' OR id < 100))")?
+        for i in 0..texts.len() { firecrest.constraint_tests.run(mut db, "INSERT INTO item VALUES ($i, '${texts[i]}')")? }
+        firecrest.constraint_tests.run(mut db, "INSERT INTO item VALUES (50, NULL)")?
+        for indexed in [false, true] {
+            if indexed { firecrest.constraint_tests.run(mut db, "CREATE INDEX by_name ON item (name)")? }
+            let sorted = firecrest.expr_tests.all(db, "SELECT id FROM item WHERE name IS NOT NULL ORDER BY name").split(";")
+            for s in texts {
+                // A text goes after all of the ones before it, and no other.
+                let sides: Vec<str> = []
+                for op in ["<", "<=", ">=", ">"] { sides.push(firecrest.expr_tests.all(db, "SELECT COUNT(*) FROM item WHERE name $op '$s'")) }
+                let (before, equal) = (std.num.parse_i64(sides[0])?, std.num.parse_i64(firecrest.expr_tests.all(db, "SELECT COUNT(*) FROM item WHERE name = '$s'"))?)
+                assert sides == ["$before", "${before + equal}", "${texts.len().to_i64() - before}", "${texts.len().to_i64() - before - equal}"]
+                let first = firecrest.expr_tests.all(db, "SELECT TOP 1 id FROM item WHERE name = '$s' ORDER BY name")
+                assert sorted[before.to_u64()] == first
+                assert firecrest.expr_tests.all(db, "SELECT COUNT(*) FROM item WHERE name BETWEEN '$s' AND '$s'") == "$equal"
+                assert firecrest.expr_tests.all(db, "SELECT COUNT(*) FROM item WHERE id < 0 OR NOT name >= '$s'") == "$before"
+            }
+            for c in [
+                ("SELECT MIN(name), MAX(name) FROM item WHERE id IN (2, 3, 5)", "A|á"), ("SELECT MIN(name), MAX(name) FROM item WHERE id IN (11, 15, 16)", "b|zebra"), ("SELECT MAX(name) FROM item", "日本")
+                ("SELECT id, MAX(name) OVER (ORDER BY id) FROM item WHERE id IN (2, 5, 8, 11)", "2|A;5|á;8|Ab;11|b"), ("SELECT IIF('Zebra' > 'apple', 1, 0), IIF('a' > 'A', 1, 0), IIF('a' = 'A', 1, 0)", "1|1|0")
+                ("SELECT a.id FROM item a JOIN item b ON a.name < b.name WHERE b.id = 11 AND a.id IN (2, 8, 15)", "2;8")
+            ] { assert "${c.0}: ${firecrest.expr_tests.all(db, c.0)}" == "${c.0}: ${c.1}" }
+            assert (try { firecrest.constraint_tests.run(mut db, "INSERT INTO item VALUES (200, 'Zulu')")? }).ok() is .None
+        }
+    }
+}

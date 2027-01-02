@@ -349,7 +349,7 @@ pub fn unpadded(s: [u8]) -> [u8] {
 pub fn compare(a: Value, b: Value) -> Option<Ordering> {
     match (a, b) {
         (.Int(x), .Int(y)) => .Some(x.cmp(y))
-        (.Text(x), .Text(y)) => .Some(std.bytes.cmp(unpadded(x), unpadded(y)))
+        (.Text(x), .Text(y)) => .Some(firecrest.like.compare(x, y))
         (.Binary(x), .Binary(y)) => .Some(std.bytes.cmp(x.view_of(), y.view_of()))
         (.Date(x), .Date(y)) => .Some(x.cmp(y))
         (.DateTime(x), .DateTime(y)) => .Some(x.cmp(y))

@@ -77,7 +77,7 @@ fn Gates.holds(g: Gates, i: u64, bytes: [u8]) -> bool {
             if at == 0 { return false }
             let s = firecrest.row.unpadded(bytes[at + 4..at + 4 + std.bytes.load_u32_le(bytes, at).to_u64()])
             for t in texts { if std.bytes.eq(s, firecrest.row.unpadded(t)) { return equal } }
-            if below == above { below } else if std.bytes.cmp(s, firecrest.row.unpadded(texts[0])) is .Less { below } else { above }
+            if below == above { below } else if firecrest.like.compare(s, texts[0]) is .Less { below } else { above }
         }
         .Null { spot, wanted } => (spot.find(bytes) == 0) == wanted
         .Both { a, b } => g.holds(a, bytes) && g.holds(b, bytes)

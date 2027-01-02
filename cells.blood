@@ -254,7 +254,7 @@ pub fn Row.values(r: Row) -> Vec<firecrest.row.Value> fails { firecrest.store.Er
 /// `.None` when either side is `NULL`.
 pub fn Row.compare(r: Row, column: u64, v: firecrest.row.Value) -> Option<Ordering> fails { firecrest.store.Error } {
     if r.is_null(column) { return .None }
-    if v is .Text(s) { return .Some(std.bytes.cmp(r.compared(column), firecrest.row.unpadded(s))) }
+    if v is .Text(s) { return .Some(firecrest.like.compare(r.text(column), s)) }
     if v is .Binary(b) { return .Some(std.bytes.cmp(r.compared(column), b.view_of())) }
     firecrest.row.compare(r.value(column)?, v)
 }
