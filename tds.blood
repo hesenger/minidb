@@ -709,7 +709,9 @@ fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Ty
             let at = out.len()
             out.push_u16_le(0)
             push_utf16(mut out, s)
-            out.put_u16_le(at, (out.len() - at - 2).to_u16())
+            let size = out.len() - at - 2
+            if size > named.size() * 2 { fail .Sql("a text of an answer does not fit ${minidb.sql.say_named(kind, named)}") }
+            out.put_u16_le(at, size.to_u16())
         }
         (.Text(s), .Text) => {
             // All of it in one piece, or none when it is empty.

@@ -337,6 +337,9 @@ func TestTDSParameters(t *testing.T) {
 	tdsIs(t, ask(t, c, "sp_execute", h2, 2), "b")
 	tdsIs(t, ask(t, c, "sp_executesql", "SELECT @a + @b", "@a INT, @b INT", sql.Named("b", 2), sql.Named("a", 1)), "3")
 	tdsIs(t, ask(t, c, "sp_executesql", "SELECT COUNT(*) FROM t"), "3")
+	// The declaration counts, and not how the value came.
+	tdsIs(t, ask(t, c, "sp_executesql", "SELECT @a, @b, LEN(@a)", "@a NVARCHAR(3), @b DECIMAL(5,1)", "abcdef", "2.5"), "abc|2.5|3")
+	tdsRefused(t, c, 50000, "sp_executesql", "SELECT @a", "@a TINYINT", 256)
 }
 
 func TestTDSBatches(t *testing.T) {
