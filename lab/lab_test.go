@@ -204,8 +204,10 @@ func TestPlay(t *testing.T) {
 	for end := time.Now().Add(60 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		v := l.view()
 		if v.Playing == "" {
-			if last := v.Events[len(v.Events)-1]; last.Text != "scenario hand-over passed" || v.Broken != "" {
-				t.Errorf("%v %s", last, v.Broken)
+			// A server may have said something after it.
+			passed := slices.ContainsFunc(v.Events, func(e Event) bool { return e.Text == "scenario hand-over passed" })
+			if !passed || v.Broken != "" {
+				t.Errorf("%v %s", v.Events, v.Broken)
 			}
 			return
 		}
