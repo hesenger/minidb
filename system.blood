@@ -1,0 +1,52 @@
+/// What the schemas `sys` and `information_schema` say of a database, for the programs of SQL Server
+/// that ask it. They are tables that nobody can change.
+namespace firecrest.system
+
+pub fn is_schema(name: str) -> bool { name == "sys" || name == "information_schema" }
+
+/// As `SERVERPROPERTY`. The edition is the one that has every feature for the programs that ask.
+pub fn property(name: str) -> firecrest.row.Value {
+    match std.text.ascii_lower_str(name) {
+        "engineedition" => .Int(3)
+        "edition" => .Text("Firecrest")
+        "productversion" => .Text("16.0.1000.0")
+        "productmajorversion" => .Int(16)
+        "productminorversion" => .Int(0)
+        "productlevel" => .Text("RTM")
+        // Two texts are equal only when they are the same.
+        "collation" => .Text("Latin1_General_100_CS_AS")
+        "servername" | "machinename" => .Text("firecrest")
+        "isclustered" | "isintegratedsecurityonly" | "isfulltextinstalled" => .Int(0)
+        _ => .Null
+    }
+}
+
+fn text(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.clone(), kind: .Text, named: .NVarChar(128) } }
+
+fn number(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.clone(), kind: .Int, named: .Int } }
+
+fn flag(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.clone(), kind: .Int, named: .Bit } }
+
+/// The columns of one of these tables, or `.None` when it is another.
+pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
+    match table {
+        "sys.assemblies" => .Some([text("name"), number("assembly_id"), text("clr_name")])
+        "sys.assembly_types" => .Some([text("name"), number("assembly_id"), text("assembly_class"), flag("is_nullable"), flag("is_fixed_length"), number("max_length")])
+        "sys.types" => .Some([text("name"), number("system_type_id"), number("user_type_id"), number("schema_id"), number("max_length"), number("precision"), number("scale"), flag("is_nullable"), flag("is_user_defined"), flag("is_table_type")])
+        _ => .None
+    }
+}
+
+/// The types as SQL Server numbers them, with the bytes, digits and scale of each.
+const TYPES: [(str, i64, i64, i64, i64); 19] = [
+    ("uniqueidentifier", 36, 16, 0, 0), ("date", 40, 3, 10, 0), ("datetime2", 42, 8, 27, 7), ("tinyint", 48, 1, 3, 0), ("smallint", 52, 2, 5, 0),
+    ("int", 56, 4, 10, 0), ("smalldatetime", 58, 4, 16, 0), ("money", 60, 8, 19, 4), ("datetime", 61, 8, 23, 3), ("bit", 104, 1, 1, 0),
+    ("decimal", 106, 17, 38, 38), ("numeric", 108, 17, 38, 38), ("bigint", 127, 8, 19, 0), ("varbinary", 165, 8000, 0, 0), ("varchar", 167, 8000, 0, 0),
+    ("binary", 173, 8000, 0, 0), ("char", 175, 8000, 0, 0), ("nvarchar", 231, 8000, 0, 0), ("nchar", 239, 8000, 0, 0),
+]
+
+/// Its rows, as `firecrest.row.encode` writes them.
+pub fn rows(table: str) -> Vec<Vec<u8>> {
+    if table != "sys.types" { return [] }
+    [firecrest.row.encode([.Text(t.0.clone()), .Int(t.1), .Int(t.1), .Int(4), .Int(t.2), .Int(t.3), .Int(t.4), .Int(1), .Int(0), .Int(0)]) for t in TYPES]
+}

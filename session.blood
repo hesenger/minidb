@@ -163,6 +163,7 @@ fn told_of(e: firecrest.store.Error) -> Told {
     let (number, severity, msg): (u32, u8, str) = match e {
         .Sql(msg) => (OTHER, 16u8, msg.clone())
         .Missing { msg, column } => (if column { NO_COLUMN } else { NO_TABLE }, 16, msg.clone())
+        .Numbered { number, msg, .. } => (number, 16, msg.clone())
         .Duplicate { msg, primary } => (if primary { DUPLICATE_KEY } else { DUPLICATE }, 14, msg.clone())
         .Deadlock => (DEADLOCK, 13, "two transactions wait for each other, and this one was undone; run it again")
         .LockTimeout => (LOCK_TIMEOUT, 16, "another transaction kept the row or key locked for longer than LOCK_TIMEOUT")
@@ -311,7 +312,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
     let count: Option<u64> = .None
     match stmt {
         .Select { .. } | .CheckIndexes | .Explain { .. } => {
-            firecrest.store.begin(mut db)
+            firecrest.begin_reading(mut db, stmt, s.open > 0)?
             defer firecrest.store.end(mut db)
             // What was true when it began stays a good answer, however long it takes.
             if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
@@ -580,7 +581,7 @@ pub fn attend(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecres
         firecrest.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
         std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
         firecrest.store.Error.Sql(msg) | firecrest.store.Error.Corrupt(msg) => .Some(Told { number: OTHER, severity: 16, msg: move msg })
-        firecrest.store.Error.Duplicate { .. } | firecrest.store.Error.Missing { .. } | firecrest.store.Error.Deadlock | firecrest.store.Error.LockTimeout | firecrest.store.Error.Cancelled | firecrest.store.Error.Poisoned | firecrest.store.Error.Unanswered { .. } => .Some(Told { number: OTHER, severity: 16, msg: "a write failed" })
+        firecrest.store.Error.Duplicate { .. } | firecrest.store.Error.Numbered { .. } | firecrest.store.Error.Missing { .. } | firecrest.store.Error.Deadlock | firecrest.store.Error.LockTimeout | firecrest.store.Error.Cancelled | firecrest.store.Error.Poisoned | firecrest.store.Error.Unanswered { .. } => .Some(Told { number: OTHER, severity: 16, msg: "a write failed" })
     }
     if last is .Some(t) {
         push_error(mut s.output, t.number, t.severity, t.msg)

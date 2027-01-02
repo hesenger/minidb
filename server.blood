@@ -182,7 +182,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
     let tag = match stmt {
         .Select { .. } | .CheckIndexes | .Explain { .. } => {
             let count: u64 = 0
-            firecrest.store.begin(mut db)
+            firecrest.begin_reading(mut db, stmt, c.state == 'T')?
             defer firecrest.store.end(mut db)
             // What was true when it began stays a good answer, however long it takes.
             if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
@@ -341,6 +341,7 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecre
         } catch {
             firecrest.store.Error.Sql(msg) => .Some(("42000", move msg))
             firecrest.store.Error.Duplicate { msg, .. } => .Some(("23505", move msg))
+            firecrest.store.Error.Numbered { code, msg, .. } => .Some((move code, move msg))
             firecrest.store.Error.Missing { msg, .. } => .Some(("42000", move msg))
             firecrest.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
             firecrest.store.Error.Deadlock => .Some(("40P01", "two transactions wait for each other, and this one was undone"))
@@ -413,7 +414,7 @@ fn attend(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.da
         firecrest.databases.Refused { code, msg } => .Some((move code, move msg))
         firecrest.store.Error.Corrupt(msg) => .Some(("XX001", move msg))
         firecrest.store.Error.Sql(msg) => .Some(("58030", move msg))
-        firecrest.store.Error.Duplicate { msg, .. } => .Some(("58030", move msg))
+        firecrest.store.Error.Duplicate { msg, .. } | firecrest.store.Error.Numbered { msg, .. } => .Some(("58030", move msg))
         firecrest.store.Error.Missing { msg, .. } => .Some(("58030", move msg))
         firecrest.store.Error.Deadlock | firecrest.store.Error.LockTimeout | firecrest.store.Error.Cancelled | firecrest.store.Error.Poisoned | firecrest.store.Error.Unanswered { .. } => .Some(("58030", "a write failed"))
         firecrest.wire.Fault.Protocol(msg) => .Some(("08P01", move msg))

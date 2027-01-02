@@ -215,10 +215,19 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     if p.take("select") { fail bad("a subquery goes between parentheses") }
     if p.take("exists") { return expr(.Subquery { how: .Exists, of: [p.subquery()? ?? fail p.fail_at("(SELECT")] }, []) }
     if is_reserved(word) && !(p.tokens[p.at + 1] == .Symbol("(") && firecrest.calls.named(std.text.ascii_lower_str(word)) is .Some(_)) { fail p.fail_at("an expression") }
+    if std.text.eq_ignore_ascii_case(word, "current_timestamp") { p.at += 1; return expr(.Value(.DateTime(p.now)), []) }
     if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
     let name = p.name()?
     p.expect("(")?
     match name {
+        "serverproperty" => {
+            let about = p.expr()?
+            p.expect(")")?
+            if about.what is .Value(.Text(s)) | .Param { v: .Text(s), .. } { return expr(.Value(firecrest.system.property(s)), []) }
+            fail bad("SERVERPROPERTY takes the name of a property")
+        }
+        // There are no assemblies to have one.
+        "assemblyproperty" => { let _ = p.exprs()?; p.expect(")")?; return expr(.Value(.Null), []) }
         "cast" => {
             let of = p.before_conversion()?
             p.expect("as")?
@@ -255,7 +264,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         }
         _ => {}
     }
-    if name == "getdate" || name == "getutcdate" {
+    if is_clock(name) {
         p.expect(")")?
         return expr(.Value(.DateTime(p.now)), [])
     }
@@ -291,6 +300,9 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     if p.take("over") { fail bad("OVER is not supported") }
     expr(.Total(total), [move of])
 }
+
+/// The functions that give the time of the statement, all of them in UTC.
+fn is_clock(name: str) -> bool { match name { "getdate" | "getutcdate" | "sysdatetime" | "sysutcdatetime" | "now" => true, _ => false } }
 
 /// What follows `CASE`.
 fn Parser.cases(mut p: Parser) -> Expr fails { firecrest.store.Error } {

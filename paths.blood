@@ -280,3 +280,15 @@ pub fn entries(db: firecrest.store.Db, paths: Vec<Path>) -> u64 needs { std.sys.
     if paths.is_empty() { return 0 }
     firecrest.tree.guess(db, paths[0].index.root, [], [])?.entries.to_u64()
 }
+
+/// The key of a unique index, when the conditions give one value to each of its columns.
+pub fn whole_key(x: firecrest.indexes.Index, conds: Vec<firecrest.sql.Expr>) -> Option<Vec<u8>> {
+    let key = std.bytes.Bytes.new()
+    for c in x.columns {
+        let value: Option<firecrest.entries.Part> = .None
+        for e in conds { if fact(e, c.0) is .Some(f) { if f.op == .Eq && f.parts.len() == 1 { value = .Some(f.parts[0].clone()) } } }
+        let .Some(v) = value else { return .None }
+        firecrest.entries.push(v, c.1, mut key)
+    }
+    .Some(firecrest.entries.closed(key))
+}

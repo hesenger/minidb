@@ -1,0 +1,74 @@
+/// Hints: what a statement says about how to read a table. The ones that only make it faster are
+/// read and ignored. The ones that lock do what they promise, or are refused.
+namespace firecrest.sql
+
+/// What stays locked until the transaction ends.
+@derive(Copy, Eq)
+pub enum Lock {
+    None
+    /// The rows that are read: nobody else changes them.
+    Rows
+    /// And nobody else adds one where the conditions looked.
+    Keys
+}
+
+/// `WITH (hint, ..)`. `written` is for the table that the statement changes, whose rows are locked
+/// without asking.
+fn Parser.hints(mut p: Parser, written: bool) -> Lock fails { firecrest.store.Error } {
+    if !p.take("with") { return .None }
+    p.expect("(")?
+    let lock: Lock = .None
+    while true {
+        let name = p.name()?
+        match name {
+            "nolock" | "readuncommitted" | "readcommitted" | "readcommittedlock" | "rowlock" | "paglock" | "forcescan" => {}
+            "updlock" | "xlock" | "repeatableread" => if lock == .None { lock = .Rows }
+            "holdlock" | "serializable" => lock = .Keys
+            "tablock" if written => {}
+            "index" => { if !p.take("=") || p.peek() == .Symbol("(") { p.expect("(")?; p.skip_group()? } else { p.at += 1 } }
+            "forceseek" => if p.take("(") { p.skip_group()? }
+            _ => fail bad("the hint $name is not supported")
+        }
+        // The commas between them are not needed.
+        if p.take(")") { return lock }
+        let _ = p.take(",")
+    }
+    lock
+}
+
+/// What is left of something between parentheses, which was just opened.
+fn Parser.skip_group(mut p: Parser) fails { firecrest.store.Error } {
+    let open: u64 = 1
+    while open > 0 {
+        if p.peek() is .End { fail p.fail_at(")") }
+        if p.peek() == .Symbol("(") { open += 1 } else if p.peek() == .Symbol(")") { open -= 1 }
+        p.at += 1
+    }
+}
+
+/// The `LOOP` of `INNER LOOP JOIN`.
+fn Parser.how_to_join(mut p: Parser) { if p.take("loop") || p.take("hash") || p.take("merge") {} }
+
+/// `OPTION (..)`, with what does not change the answer.
+fn Parser.options(mut p: Parser) fails { firecrest.store.Error } {
+    if !p.take("option") { return }
+    p.expect("(")?
+    while true {
+        if p.take("maxdop") || p.take("fast") { let _ = p.size()? }
+        else if p.take("force") { p.expect("order")? }
+        else if p.take("loop") || p.take("hash") || p.take("merge") { if !p.take("group") { p.expect("join")? } }
+        else if p.take("order") { p.expect("group")? }
+        else if p.take("keep") || p.take("keepfixed") { p.expect("plan")? }
+        else if p.take("optimize") { p.expect("for")?; if !p.take("unknown") { p.expect("(")?; p.skip_group()? } }
+        else if !p.take("recompile") { fail p.fail_at("RECOMPILE or another hint that changes no answer") }
+        if !p.take(",") { break }
+    }
+    p.expect(")")?
+}
+
+/// Locking what a query reads is only for the one table of a `SELECT` that answers the client.
+fn Parser.check_locks(p: Parser, stmt: Stmt) fails { firecrest.store.Error } {
+    if p.locks == 0 { return }
+    if stmt is .Select(q) { if q.from.lock != .None && !q.from.table.is_empty() && q.joins.is_empty() && p.locks == 1 { return } }
+    fail bad("rows stay locked (UPDLOCK, HOLDLOCK or FOR UPDATE) only in a SELECT of one table")
+}

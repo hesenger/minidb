@@ -72,6 +72,7 @@ pub fn parse_batch(text: str, batch: Batch, now: i64) -> Vec<Step> fails { firec
         if p.peek() == .End { return out }
         p.reads = []
         p.named = []
+        p.locks = 0
         let first = p.at
         let step = p.step()?
         if step is .Run { stmt, .. } {
@@ -109,6 +110,7 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
     if p.take("set") { return p.setting()? }
     for word in ["save", "alter", "truncate", "merge", "while", "print", "return", "waitfor", "raiserror"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     let stmt = p.statement()?
+    p.check_locks(stmt)?
     let titles = if stmt is .Select(q) { titles_of(q) } else { [] }
     .Run { stmt: move stmt, titles: move titles }
 }

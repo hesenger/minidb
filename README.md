@@ -97,7 +97,7 @@ There is no encryption. In SqlClient `Encrypt=false` and `Encrypt=Optional` work
 
 These have 100 clients of their own, as many as a pool of SqlClient, apart from the 60 of Postgres. A node that follows passes them to the one that leads, which also needs `--tds`.
 
-**What works**: batches with several statements, parameters with names and declared types, prepared statements, cancel and `CommandTimeout`, transactions from the driver or in the text, `@@TRANCOUNT`, `@@ROWCOUNT`, `@@SPID` and a few more, and the reset of the connections of a pool. Each column arrives as it was declared, except that `VARCHAR` arrives as `nvarchar` and `CHAR` as `nchar`, which have room for every character, `TEXT` as `nvarchar(max)`, and `TIMESTAMP` as `datetime2`.
+**What works**: batches with several statements, parameters with names and declared types, prepared statements, cancel and `CommandTimeout`, transactions from the driver or in the text, `@@TRANCOUNT`, `@@ROWCOUNT`, `@@SPID` and a few more, the reset of the connections of a pool, and what programs ask when they start: `SERVERPROPERTY`, `sys.types` and `sys.assemblies`. Each column arrives as it was declared, except that `VARCHAR` arrives as `nvarchar` and `CHAR` as `nchar`, which have room for every character, `TEXT` as `nvarchar(max)`, and `TIMESTAMP` as `datetime2`.
 
 **What is different**:
 
@@ -112,7 +112,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 
 **`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how Firecrest always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
 
-**Errors** have the numbers of SQL Server when a program looks for them: 102 for what cannot be read or is not supported, 207 and 208 for a column and a table that do not exist, 1205 for a deadlock, 1222 for a lock that took too long, 2627 and 2601 for a repeated key, 2812 for a procedure, 3902, 3903 and 3930 for transactions, 4060 for a database, 8178 for a parameter that lacks, 17809 for too many clients and 40613 when no node leads. Any other is 50000.
+**Errors** have the numbers of SQL Server when a program looks for them: 102 for what cannot be read or is not supported, 207 and 208 for a column and a table that do not exist, 515 for a `NULL` in a key, 1205 for a deadlock, 2714 and 1913 for a table and an index that already exist, 1222 for a lock that took too long, 2627 and 2601 for a repeated key, 2812 for a procedure, 3902, 3903 and 3930 for transactions, 4060 for a database, 8178 for a parameter that lacks, 17809 for too many clients and 40613 when no node leads. Any other is 50000.
 
 ## What the server says
 
@@ -217,12 +217,13 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `INSERT` and `SET` there are only plain values
 - `CASE`, `IIF`, `COALESCE`, `ISNULL`, `NULLIF`, `CAST`, `CONVERT` with the styles 103, 108 and 112, `ABS`
 - Texts: `+`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LEN`, `REPLACE`, `TRIM`, `LTRIM`, `RTRIM`, `UPPER`, `LOWER`, `CHARINDEX`, `CHAR`, `REPLICATE`, `TRANSLATE`
-- Dates: `DATEADD`, `DATEDIFF` and `DATEPART` of years, months, days, hours, minutes and seconds, `YEAR`, `MONTH`, `DAY`, `DATEFROMPARTS`, and `GETDATE` and `GETUTCDATE`, which both give UTC
+- Dates: `DATEADD`, `DATEDIFF` and `DATEPART` of years, months, days, hours, minutes and seconds, `YEAR`, `MONTH`, `DAY`, `DATEFROMPARTS`, and the time of the statement, always in UTC: `GETDATE`, `GETUTCDATE`, `SYSDATETIME`, `SYSUTCDATETIME`, `NOW()` and `CURRENT_TIMESTAMP`
 - `FORMAT` with the cultures `en-US` and `pt-BR`, and only these patterns: `dd`, `MM`, `MMMM`, `yyyy`, `HH`, `mm` and `ss` in a date, and `000`, `N0`, `N2` and, in `pt-BR`, `C` for a number
 - The types below, and `PRIMARY KEY` on one or several columns
 - Parameters `?`, `$1` and `@P0`, which is the first. One that the client sends without a type is of the type it is used with, so with a text it is a text: to compare a date there, the client says that it is one, or the statement does, with `CAST(@P0 AS DATE)`
 - Values of different types are compared as in SQL Server: a text with a date or a number becomes one, and it is an error when it cannot. An index serves when its column is the one that stays as it is. Dates with numbers are always an error
-- Names can be in `[brackets]`. A database has no schemas: in `shop.sale`, `shop` is ignored. The hints that only say how to read a table, such as `WITH (NOLOCK)` and `OPTION (RECOMPILE)`, are ignored too
+- Names can be in `[brackets]`. A database has no schemas: in `shop.sale`, `shop` is ignored. The hints that only say how to go faster, such as `WITH (NOLOCK)`, `INNER LOOP JOIN` and `OPTION (RECOMPILE)`, are ignored too
+- `SELECT .. FOR UPDATE`, or `WITH (UPDLOCK)`, of one table in a transaction keeps the rows that it read locked until the end: nobody else changes them, and who reads another way does not wait. `WITH (HOLDLOCK)`, alone or with `UPDLOCK`, and also in `UPDATE` and `DELETE`, keeps others from adding the key too, so its conditions have to give every column of a unique key; without that it is an error. `READPAST` and `TABLOCKX` are refused
 
 What is not supported is an error that says its name, and is never ignored. Where the meaning follows SQL Server, these differ:
 
