@@ -189,7 +189,7 @@ pub fn open_in(path: str, name: str, log: firecrest.wal.Log, status: firecrest.s
     let index = index_fd(path, owner != COPYING) catch { e => { std.sys.Fs.close_quiet(move data); fail e } }
     let gate = pool.memory.gate.enter() catch { e => { std.sys.Fs.close_quiet(move data); match move index { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }; fail e } }
     let common = Shared.new_mutex(Common { catalog: firecrest.indexes.new(), before: [], counters: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
-    let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), Shared.new(firecrest.queue.new()), firecrest.locks.new(move gate))
+    let db = handle(path, name, move data, move index, log.share(), status.share(), pool.open(owner, name), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), Shared.new(firecrest.queue.new()), firecrest.locks.new(move gate))
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
     if db.index is .Some(fd) { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
@@ -560,6 +560,9 @@ pub fn count(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     db.tx.put_away(0, db.memory.little() / 2, db.memory)?
     if db.tx.size() + locks > db.memory.little() { db.memory.keep(.Transaction, db.tx.size() + locks)? } else { db.memory.keep_anyway(.Transaction, db.tx.size() + locks) }
 }
+
+/// The rows of `sys_cache`.
+pub fn Db.cache_state(db: Db) -> Vec<Vec<u8>> { db.pool.state() }
 
 /// The same when they take less.
 pub fn count_less(db: Db) { db.memory.keep(.Transaction, db.tx.size() + db.locks.count() * LOCK) catch { _ => {} } }

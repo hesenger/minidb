@@ -228,6 +228,7 @@ What goes to temporary files, and what has to fit:
 - And these in the memory of the request: the different rows of a recursive `WITH` that uses `UNION`, and the text of one group of `STRING_AGG`
 - What does not fit ends with error 701, or `53200` in Postgres. The transaction that needed it is undone, and the others go on
 - The temporary files may have 16 times the memory. Past that, or without room in the disk, the statement ends with error 1105. They have no names, so nothing of them stays, whatever ends the process
+- The pages in memory are for all databases together. Pages that were read only once use at most a tenth of them, so one scan of a large table does not put out the ones that everyone uses. A table that fits is all there after it was read three or four times
 - `SELECT * FROM sys_memory` has the bytes in use, the most there were, the limits, and how many requests were refused
 
 ## Clients of SQL Server
@@ -317,6 +318,7 @@ Every database has two more tables to read:
 
 - `sys_events`: what the server decided or noticed, when, and why. It is the file `events.txt` in the folder
 - `sys_requests` and `sys_memory`: what [runs and waits](#memory) now, and the memory in use
+- `sys_cache`: for each database, its pages in memory, their bytes, the ones that are not in its file yet, how many times a page was read since it opened, and how many of these came from the disk. When `disk_reads` goes on growing with the usual work, more `--memory` helps
 - `sys_alerts`: what is wrong or missing now. The server also writes each alert to its error output, when it begins and when it ends
 
 Without a backup, there is always one alert that says so.
