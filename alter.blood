@@ -18,6 +18,7 @@ fn hold_tables(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, target: str
         .Create { design, .. } => if !is_temp(target) { hold_referred(mut db, design.rules)? }
         .Reshape { .. } | .Rename { .. } => {
             if is_temp(target) { fail .Sql("ALTER TABLE is not supported for a temporary table") }
+            if stmt is .Reshape { act, .. } { if act is .Switch(to) { hold_switched(mut db, target, to)?; return } }
             let _ = db.locks.take(table_lock(target))?
             if stmt is .Reshape { act, .. } { if act is .Turn { .. } { hold_referred(mut db, firecrest.store.rules_now(db, target))? } }
             // The rules of the tables that refer to it have its name and the ones of its columns.
@@ -159,6 +160,7 @@ fn reshape(mut db: firecrest.store.Db, name: str, act: firecrest.sql.Reshape) ->
     let t = open_writable(db, name)?
     match act {
         .Turn { rules, on, verify } => turn(mut db, t, rules, on, verify)?
+        .Switch(to) => switch_to(mut db, t, to)?
         .Change(c) => change_column(mut db, t, c)?
         .Drop { columns, rules, lenient } => drop_parts(mut db, t, columns, rules, lenient)?
     }

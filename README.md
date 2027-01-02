@@ -106,6 +106,7 @@ ALTER TABLE sale DROP CONSTRAINT ck_qty, COLUMN note;
 - `DROP COLUMN` also changes only the definition, and the room of the old values comes back when their rows change. What uses the column has to go first, also its default: the error 5074 says its name
 - `ALTER COLUMN` writes only the rows whose value changes, and none to give a text more room. A value that the new type cannot have whole is an error, and nothing changes. A column in an index keeps its type, but can get a larger size
 - `EXEC sp_rename 'sale', 'sold'`, `'sale.qty', 'units', 'COLUMN'` and `'sale.by_day', 'by_date', 'INDEX'`. The foreign keys of other tables follow the new name. A view or a procedure does not, and a column that a `CHECK`, another column or the condition of an index uses keeps its name
+- `ALTER TABLE sale_new SWITCH TO sale` gives all the rows of one table to another that has none, however many they are: the two change pages, and no row moves. Each keeps its own constraints, defaults and names of indexes, so the columns, the primary key and the indexes have to be the same, and the rows must have passed the same constraints. An `IDENTITY` goes on after the numbers of both. No other table can refer to them, and there are no partitions. `OBJECT_ID` goes with the rows
 - `DROP TABLE [IF EXISTS] sale` gives its pages back for other tables. One that a foreign key of another table refers to is the error 3726
 - All of these wait for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
 - A batch that creates or changes many tables through the protocol of SQL Server waits for the disk once, before it answers, and not at each statement. No client gets an answer that a crash could undo; a batch cut by a crash leaves its first statements done and the others not
@@ -392,7 +393,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `phrase.blood`, `expr.blood`: expressions, as they are read and as they are worked out. What is known before the first row is worked out once
 - `calls.blood`, `texts.blood`, `like.blood`: the functions
 - `listed.blood`, `json.blood`, `xml.blood`, `for_json.blood`: the functions that answer rows, JSON and XML as they are written, and rows as JSON
-- `rules.blood`, `constraints.blood`, `references.blood`, `cascade.blood`, `identity.blood`, `alter.blood`: defaults, checks, foreign keys and numbers of a table, and how it changes
+- `rules.blood`, `constraints.blood`, `references.blood`, `cascade.blood`, `identity.blood`, `alter.blood`, `switch.blood`: defaults, checks, foreign keys and numbers of a table, and how it changes
 - `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another
 - `zones.blood`, `zone_names.blood`: the time zones, from the files of the system, and the names that Windows has for them
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read

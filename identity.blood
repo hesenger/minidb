@@ -46,6 +46,26 @@ pub fn start_again(mut db: Db, table: u64, c: firecrest.sql.Counter) needs { std
     db.tx.start_again(table, c.from, was)
 }
 
+/// For two tables that change places, of which `b` has no rows: each goes on with its own numbers in the pages of
+/// the other, and `b` also after the ones of the rows that it gets.
+pub fn exchange_numbers(mut db: Db, a: firecrest.indexes.Table, b: firecrest.indexes.Table) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let (of_a, of_b) = (counter_of(a), counter_of(b))
+    let plain = firecrest.sql.Counter { from: 1, by: 1, open: false }
+    know_next(mut db, a.first, of_a ?? plain)?
+    know_next(mut db, b.first, of_b ?? plain)?
+    let (was_a, was_b) = (next_known(db, a.first) ?? 1, next_known(db, b.first) ?? 1)
+    if of_a is .Some(_) { db.tx.start_again(b.first, was_a, was_b) }
+    if of_b is .Some(c) {
+        let after = of_a is .Some(_) && if c.by > 0 { was_a > was_b } else { was_a < was_b }
+        db.tx.start_again(a.first, if after { was_a } else { was_b }, was_a)
+    }
+}
+
+fn counter_of(t: firecrest.indexes.Table) -> Option<firecrest.sql.Counter> {
+    for c in t.columns { if c.counter is .Some(n) { return .Some(n) } }
+    .None
+}
+
 fn next_known(db: Db, table: u64) -> Option<i64> { Shared.with_mutex(db.common) { mut s => (try s.counters.get(table)).ok() } }
 
 /// Tells the others where the numbers of a truncated table go on, when `from` is where they are. When

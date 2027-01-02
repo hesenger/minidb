@@ -1,0 +1,105 @@
+/// `ALTER TABLE a SWITCH TO b`: all the rows of `a` go to `b`, which has none. No row moves. The two tables change
+/// pages, and each one keeps its name, its constraints, its defaults and the names of its indexes. So they
+/// have to be the same, and no other table may refer to them.
+/// https://learn.microsoft.com/sql/t-sql/statements/alter-table-transact-sql#switch
+namespace firecrest
+
+/// Has both tables alone, always in the same order, and the ones that they refer to.
+fn hold_switched(mut db: firecrest.store.Db, from: str, to: str) fails { firecrest.store.Error } {
+    if is_temp(to) { fail .Sql("ALTER TABLE is not supported for a temporary table") }
+    let names = [from.clone(), to.clone()]
+    names.sort()
+    for name in names { let _ = db.locks.take(table_lock(name))? }
+    for name in names { hold_referred(mut db, firecrest.store.rules_now(db, name))? }
+}
+
+fn switch_to(mut db: firecrest.store.Db, a: firecrest.indexes.Table, to: str) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if to.starts_with("sys_") { fail .Sql("$to is read-only") }
+    let b = open_writable(db, to)?
+    if a.first == b.first { fail refused(4981, "$to cannot be switched to itself") }
+    for t in [a.clone(), b.clone()] { for r in referring_to(db, t)? { if r.table.name != t.name { fail refused(4967, "${r.rule} of ${r.table.name} refers to ${t.name}") } } }
+    let pairs = same_tables(a, b)?
+    let scan = start_scan(db, b, everything(), Vec.filled(b.columns.len(), false))?
+    if next_match(db, mut scan)? is .Some(_) { fail refused(4905, "$to has rows, and has to be empty") }
+    firecrest.store.exchange_numbers(mut db, a, b)?
+    if db.numbers.given == a.first { db.numbers.given = b.first } else if db.numbers.given == b.first { db.numbers.given = a.first }
+    // First all get names that nobody has, as the ones of both may be the same.
+    let (one, two) = ([a.indexes[p.0].clone() for p in pairs], [b.indexes[p.1].clone() for p in pairs])
+    db.tx.altered.push(leaving_names(a, one, "sys_switch 1"))
+    db.tx.altered.push(leaving_names(b, two, "sys_switch 2"))
+    let (first, second) = (in_place_of(db, a, b, two, "sys_switch 1")?, in_place_of(db, b, a, one, "sys_switch 2")?)
+    db.tx.altered.push(move first)
+    db.tx.altered.push(move second)
+}
+
+fn refused(number: u32, why: str) -> firecrest.store.Error { .Numbered { number, code: "42809", msg: "ALTER TABLE SWITCH: $why" } }
+
+/// The table and its indexes with the names of nothing.
+fn leaving_names(t: firecrest.indexes.Table, indexes: Vec<firecrest.indexes.Index>, name: str) -> firecrest.tx.Altered {
+    let renamed: Vec<(str, str, Vec<u8>)> = []
+    for i in 0..indexes.len() {
+        let x = indexes[i].said(t)
+        x.name = "sys_switch $i"
+        x.table = name.clone()
+        renamed.push((t.name.clone(), indexes[i].name.clone(), firecrest.indexes.list_row(x)))
+    }
+    firecrest.tx.Altered { table: t.first, name: name.clone(), columns: firecrest.sql.show_table(t.columns, t.rules), renamed: move renamed }
+}
+
+/// The rows of `pages`, which is called `name` now, with what `t` is: its name, constraints and indexes.
+fn in_place_of(db: firecrest.store.Db, pages: firecrest.indexes.Table, t: firecrest.indexes.Table, indexes: Vec<firecrest.indexes.Index>, name: str) -> firecrest.tx.Altered needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    // The rows still have the values of the columns that were dropped.
+    let live = [c.clone() for c in t.columns if !c.gone]
+    let columns: Vec<firecrest.sql.Column> = []
+    let at: u64 = 0
+    for c in pages.columns { if c.gone { columns.push(c.clone()) } else { columns.push(live[at].clone()); at += 1 } }
+    let renamed: Vec<(str, str, Vec<u8>)> = []
+    for i in 0..indexes.len() {
+        let x = indexes[i].said(t)
+        x.included = included_in(db, t.name, x.name)?
+        renamed.push((name.clone(), "sys_switch $i", firecrest.indexes.list_row(x)))
+    }
+    firecrest.tx.Altered { table: pages.first, name: t.name.clone(), columns: firecrest.sql.show_table(columns, t.rules), renamed: move renamed }
+}
+
+/// Fails unless the rows of `a` can be the ones of `b`. Answers the indexes with a name that are the same, by
+/// their places in each.
+fn same_tables(a: firecrest.indexes.Table, b: firecrest.indexes.Table) -> Vec<(u64, u64)> fails { firecrest.store.Error } {
+    let (mine, theirs) = ([c.clone() for c in a.columns if !c.gone], [c.clone() for c in b.columns if !c.gone])
+    if mine.len() != theirs.len() { fail refused(4943, "${a.name} has ${mine.len()} columns, and ${b.name} has ${theirs.len()}") }
+    for i in 0..mine.len() {
+        let (c, o) = (mine[i].clone(), theirs[i].clone())
+        if c.name != o.name { fail refused(4957, "the column ${i + 1} is ${c.name} in ${a.name}, and ${o.name} in ${b.name}") }
+        if c.kind != o.kind || c.named != o.named || c.worked != o.worked || (c.required || c.key > 0) != (o.required || o.key > 0) { fail refused(4944, "${c.name} is not the same in ${a.name} and ${b.name}: its type, whether it can be NULL or what it is worked out from") }
+        if c.key != o.key { fail refused(4947, "${a.name} and ${b.name} do not have the same primary key") }
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..b.indexes.len() {
+        if b.indexes[i].name.is_empty() { continue }
+        let at = a.indexes.find_index { x => !x.name.is_empty() && is_like(a, x, b, b.indexes[i]) && (pairs.find_index { p => a.indexes[p.0].name == x.name }) is .None }
+        pairs.push((at ?? fail refused(4947, "${a.name} has no index as ${b.indexes[i].name} of ${b.name}"), i))
+    }
+    for i in 0..a.indexes.len() { if !a.indexes[i].name.is_empty() && (pairs.find_index { p => p.0 == i }) is .None { fail refused(4947, "${b.name} has no index as ${a.indexes[i].name} of ${a.name}") } }
+    for r in b.rules {
+        if r is .Key(_) { continue }
+        if (a.rules.find_index { o => says_as_much(a, o, b, r) }) is .None { fail refused(if r is .Check { .. } { 4970 } else { 4968 }, "${a.name} has no constraint as ${r.name()} of ${b.name} that all of its rows passed") }
+    }
+    pairs
+}
+
+/// Whether two indexes are of the same columns and rows.
+fn is_like(a: firecrest.indexes.Table, x: firecrest.indexes.Index, b: firecrest.indexes.Table, y: firecrest.indexes.Index) -> bool {
+    if x.unique != y.unique || x.only != y.only || x.columns.len() != y.columns.len() { return false }
+    for i in 0..x.columns.len() { if x.columns[i].1 != y.columns[i].1 || a.columns[x.columns[i].0].name != b.columns[y.columns[i].0].name { return false } }
+    true
+}
+
+/// Whether what the constraint `r` of `a` says of its rows is also what `o` has to say of the ones of `b`.
+fn says_as_much(a: firecrest.indexes.Table, r: firecrest.sql.Rule, b: firecrest.indexes.Table, o: firecrest.sql.Rule) -> bool {
+    if r.trust() != .Always && o.trust() == .Always { return false }
+    match (r, o) {
+        (.Check { text, .. }, .Check { text: other, .. }) => text == other
+        (.Reference { columns, table, to, .. }, .Reference { columns: others, table: there, to: them, .. }) => columns == others && to == them && (if there == b.name { table == a.name } else { table == there })
+        _ => false
+    }
+}

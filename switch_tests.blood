@@ -1,0 +1,84 @@
+/// `ALTER TABLE .. SWITCH`.
+namespace firecrest.constraint_tests
+
+test "the rows of a table go to another that is the same" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            let long = "x".repeat(3000)
+            for text in [
+                "CREATE TABLE shop (id INT PRIMARY KEY)", "INSERT INTO shop VALUES (1), (2)",
+                "CREATE TABLE sale (id INT IDENTITY CONSTRAINT pk_sale PRIMARY KEY, shop INT CONSTRAINT fk_sale REFERENCES shop (id), qty INT NOT NULL CONSTRAINT df_qty DEFAULT 1, note TEXT, above INT CONSTRAINT fk_above REFERENCES sale (id), twice AS (qty * 2), CONSTRAINT ck_sale CHECK (qty > 0), CONSTRAINT uq_sale UNIQUE (shop, qty DESC))",
+                "CREATE INDEX by_qty ON sale (qty) INCLUDE (shop)", "CREATE INDEX few ON sale (qty) WHERE shop IS NOT NULL",
+                // Made in another way, with a column in the middle that is there no more, and names that cross.
+                "CREATE TABLE made (id INT IDENTITY(100, 1) CONSTRAINT pk_made PRIMARY KEY, old VARCHAR(20), shop INT CONSTRAINT fk_made REFERENCES shop (id), qty INT NOT NULL, note TEXT, above INT CONSTRAINT fk_made_above REFERENCES made (id))",
+                "INSERT INTO made (old, shop, qty, note) VALUES ('a', 1, 5, '$long'), ('b', 2, 6, 'short'), ('c', NULL, 7, NULL)", "UPDATE made SET above = 100 WHERE id = 101", "ALTER TABLE made DROP COLUMN old",
+                "ALTER TABLE made ADD twice AS (qty * 2)", "ALTER TABLE made ADD CONSTRAINT ck_made CHECK (qty > 0)", "CREATE UNIQUE INDEX by_qty ON made (shop, qty DESC)", "CREATE INDEX few ON made (qty)", "CREATE INDEX uq_sale ON made (qty) WHERE shop IS NOT NULL",
+                "INSERT INTO sale (shop) VALUES (1), (2)", "DELETE FROM sale",
+            ] { let got = said(mut db, text); assert "$text: $got" == "$text: ok" }
+            let (sale, made) = (all(db, "SELECT columns FROM sys_tables WHERE name = 'sale'"), all(db, "SELECT columns FROM sys_tables WHERE name = 'made'"))
+            let list = all(db, "SELECT name, table_name, columns, included FROM sys_indexes ORDER BY table_name, name")
+            run(mut db, "ALTER TABLE made SWITCH TO sale")?
+            assert all(db, "SELECT id, shop, qty, LEN(note), above, twice FROM sale ORDER BY id") == "100,1,5,3000,NULL,10;101,2,6,5,100,12;102,NULL,7,NULL,NULL,14"
+            assert all(db, "SELECT COUNT(*) FROM made") == "0"
+            assert all(db, "SELECT note FROM sale WHERE shop = 1 AND qty = 5") == long
+            assert all(db, "SELECT name, table_name, columns, included FROM sys_indexes ORDER BY table_name, name") == list
+            assert all(db, "SELECT name FROM sys_tables WHERE name LIKE 'sys_switch%'") == ""
+            for c in firecrest.store.check_indexes(db)? { assert "${c.table} ${c.index} ${c.problem}" == "${c.table} ${c.index} " }
+            // Each has its own constraints, and the numbers go on after the rows that came.
+            run(mut db, "INSERT INTO sale (shop) VALUES (2)")?
+            run(mut db, "INSERT INTO made (qty) VALUES (9)")?
+            assert all(db, "SELECT id, qty FROM sale WHERE id > 102") == "103,1"
+            assert all(db, "SELECT id, twice FROM made") == "103,18"
+            for c in [
+                ("INSERT INTO sale (qty) VALUES (0)", "547: the CHECK constraint ck_sale of sale does not allow this row"), ("UPDATE sale SET shop = 7", "547: fk_sale: shop 7 of sale is not in shop"),
+                ("DELETE FROM sale WHERE id = 100", "547: fk_above: sale has rows of id 100 of sale"), ("INSERT INTO sale (shop, qty) VALUES (1, 5)", "2601: shop, qty (1, 5) already exists in sale"),
+                ("DELETE FROM shop WHERE id = 1", "547: fk_sale: sale has rows of id 1 of shop"), ("INSERT INTO made (shop, qty) VALUES (7, 1)", "547: fk_made: shop 7 of made is not in shop"),
+                ("ALTER TABLE made SWITCH TO sale", "4905: ALTER TABLE SWITCH: sale has rows, and has to be empty"),
+            ] { assert "${c.0}: ${said(mut db, c.0)}" == "${c.0}: ${c.1}" }
+            // And back, which leaves all as it was.
+            run(mut db, "DELETE FROM made")?
+            run(mut db, "ALTER TABLE sale SWITCH TO made")?
+            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'sale'") == sale
+            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'made'") == made
+            run(mut db, "ALTER TABLE made SWITCH TO sale")?
+        }
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        assert all(db, "SELECT id, shop, qty, above FROM sale ORDER BY id") == "100,1,5,NULL;101,2,6,100;102,NULL,7,NULL;103,2,1,NULL"
+        for c in firecrest.store.check_indexes(db)? { assert "${c.table} ${c.index} ${c.problem}" == "${c.table} ${c.index} " }
+    }
+}
+
+test "rows do not go to a table that is another" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL, price DECIMAL(9,2))")?
+        run(mut db, "INSERT INTO item VALUES (1, 'cup', 2)")?
+        for c in [
+            ("id INT PRIMARY KEY, name VARCHAR(20) NOT NULL", "4943: ALTER TABLE SWITCH: item has 3 columns, and other has 2"),
+            ("id INT PRIMARY KEY, price DECIMAL(9,2), name VARCHAR(20) NOT NULL", "4957: ALTER TABLE SWITCH: the column 2 is name in item, and price in other"),
+            ("id INT PRIMARY KEY, name VARCHAR(30) NOT NULL, price DECIMAL(9,2)", "4944: ALTER TABLE SWITCH: name is not the same in item and other: its type, whether it can be NULL or what it is worked out from"),
+            ("id INT PRIMARY KEY, name VARCHAR(20), price DECIMAL(9,2)", "4944: ALTER TABLE SWITCH: name is not the same in item and other: its type, whether it can be NULL or what it is worked out from"),
+            ("id INT NOT NULL, name VARCHAR(20) NOT NULL, price DECIMAL(9,2)", "4947: ALTER TABLE SWITCH: item and other do not have the same primary key"),
+            ("id INT PRIMARY KEY, name VARCHAR(20) NOT NULL CONSTRAINT uq UNIQUE, price DECIMAL(9,2)", "4947: ALTER TABLE SWITCH: item has no index as uq of other"),
+            ("id INT PRIMARY KEY, name VARCHAR(20) NOT NULL, price DECIMAL(9,2) CONSTRAINT ck CHECK (price > 5)", "4970: ALTER TABLE SWITCH: item has no constraint as ck of other that all of its rows passed"),
+            ("id INT PRIMARY KEY CONSTRAINT fk REFERENCES item (id), name VARCHAR(20) NOT NULL, price DECIMAL(9,2)", "4967: ALTER TABLE SWITCH: fk of other refers to item"),
+        ] {
+            run(mut db, "CREATE TABLE other (${c.0})")?
+            assert "${c.0}: ${said(mut db, "ALTER TABLE item SWITCH TO other")}" == "${c.0}: ${c.1}"
+            run(mut db, "DROP TABLE other")?
+        }
+        run(mut db, "CREATE TABLE other (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL, price DECIMAL(9,2) CONSTRAINT ck CHECK (price > 5))")?
+        run(mut db, "ALTER TABLE item WITH NOCHECK ADD CONSTRAINT mine CHECK (price > 5)")?
+        for c in [
+            ("ALTER TABLE item SWITCH TO other", "4970: ALTER TABLE SWITCH: item has no constraint as ck of other that all of its rows passed"),
+            ("ALTER TABLE item SWITCH TO item", "4981: ALTER TABLE SWITCH: item cannot be switched to itself"), ("ALTER TABLE item SWITCH TO none", "missing: no table none"),
+            ("ALTER TABLE item SWITCH PARTITION 1 TO other", "error: a table has no partitions: SWITCH moves all of its rows"), ("ALTER TABLE item SWITCH TO other PARTITION 1", "error: a table has no partitions: SWITCH moves all of its rows"),
+            ("ALTER TABLE item SWITCH TO sys_tables", "error: sys_tables is read-only"),
+        ] { assert "${c.0}: ${said(mut db, c.0)}" == "${c.0}: ${c.1}" }
+        assert all(db, "SELECT id, name, price FROM item") == "1,cup,2.00"
+    }
+}

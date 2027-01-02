@@ -83,6 +83,8 @@ pub enum Reshape {
     /// Turns constraints on or off, all of them when it names none. With `verify` the rows that are there have
     /// to pass them.
     Turn { rules: Vec<str>, on: bool, verify: bool }
+    /// Gives its rows to this table, which has none.
+    Switch { to: str }
 }
 
 fn Parser.drop_parts(mut p: Parser) -> Reshape fails { firecrest.store.Error } {
@@ -114,6 +116,12 @@ fn Parser.alter_table(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     let table = p.table()?
     if p.take("drop") { return .Reshape { table: move table, act: p.drop_parts()? } }
     if p.pair("alter", "column") { return .Reshape { table: move table, act: p.change_column()? } }
+    if p.take("switch") {
+        let whole = !p.take("partition")
+        let to = if whole { p.expect("to")?; p.table()? } else { "" }
+        if !whole || p.take("partition") { fail bad("a table has no partitions: SWITCH moves all of its rows") }
+        return .Reshape { table: move table, act: .Switch(move to) }
+    }
     // Whether the rows that are there have to pass the constraints. The new ones they do unless it says no, and
     // the ones that are turned on only when it says so.
     let trust = p.pair("with", "nocheck")
