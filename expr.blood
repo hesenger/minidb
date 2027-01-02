@@ -816,6 +816,7 @@ pub fn replaced(e: firecrest.sql.Expr, outer: Vec<firecrest.sql.Expr>, columns: 
             return folded(make(.In, move args))
         }
         .Compare(op) => {
+            if is_null(args[0]) || is_null(args[1]) { return make(.Known(.None), []) }
             let back = args[0].what is .Value(_) && !(args[1].what is .Value(_))
             return folded(if back { against(mirrored(op), args[1].clone(), args[0].clone()) } else { against(op, args[0].clone(), args[1].clone()) })
         }

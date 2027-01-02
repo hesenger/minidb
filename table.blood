@@ -918,6 +918,7 @@ fn read_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let first: Option<Table> = .None
     if first_alone(p)? is .Some(one) { first = .Some(read_first(db, subs, mut memo, one, outer)?); p.conds.parts = [] }
     let source = join_tables(db, subs, mut memo, p, outer, p.reads(), first)?
+    if p.never() && first is .None { source.plans[0] = "${p.scope[0].alias}: nothing"; source.read_whole = false; return source }
     let order: Vec<(u64, bool)> = []
     for o in p.order { if o.0.what is .Column(c) { order.push((c, o.1)) } }
     if p.limit is .Some(_) && !order.is_empty() && order.len() == p.order.len() && !p.grouped && !p.distinct && p.windows.is_empty() && p.from.len() == 1 && source.first.parts.is_empty() && source.rest.parts.is_empty() && source.scan.own is .None {
@@ -1025,11 +1026,9 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
         sides.push(move side)
     }
 
-    // No row passes, so none is read.
     let marked: Vec<u64> = []
     for e in picked { if e.what is .Place(t) { marked.push(t) } }
-    let never = false
-    for e in p.conds.parts { if e.what is .Known(t) { if t != .Some(true) { never = true } } }
+    let never = p.never()
     // `read_tables` says the first one.
     let plans: Vec<str> = [""]
     let read_whole = false

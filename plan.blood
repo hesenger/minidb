@@ -74,6 +74,20 @@ pub struct Loop { pub name: str, pub columns: Vec<firecrest.sql.Column>, pub tit
 /// values, and then the same as before. `by` is what they are equal to, over the row outside.
 pub struct Tied { pub all: Plan, pub by: Vec<firecrest.sql.Expr> }
 
+/// Whether no row can have the values of this row outside: one is `NULL`, which is equal to nothing.
+/// If not, `key` gets them.
+pub fn Tied.misses(t: Tied, outer: Vec<firecrest.row.Value>, mut key: std.bytes.Bytes) -> bool fails { firecrest.store.Error } {
+    let row = firecrest.cells.new([], [])
+    row.outer = outer.clone()
+    key.clear()
+    for e in t.by {
+        let v = firecrest.expr.value(e, row)?
+        if v is .Null { return true }
+        firecrest.row.push_key(mut key, v)
+    }
+    false
+}
+
 /// Gives a query its meaning. `outer` is what the parts before it, in a `UNION`, read of the row
 /// outside, and is answered with what this one adds.
 pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<firecrest.sql.Expr>) -> (Plan, Vec<firecrest.sql.Expr>) fails { firecrest.store.Error } {
@@ -518,6 +532,12 @@ pub fn Plan.with(p: Plan, values: Vec<firecrest.sql.Expr>) -> Plan {
     out.carried = [firecrest.expr.replaced(e, values, none) for e in p.carried]
     out.wholes = [firecrest.expr.replaced(e, values, none) for e in p.wholes]
     out
+}
+
+/// Whether a condition is never true, so that no row has to be read.
+pub fn Plan.never(p: Plan) -> bool {
+    for e in p.conds.parts { if e.what is .Known(t) { if t != .Some(true) { return true } } }
+    false
 }
 
 /// Adds to the query of a table a condition on the rows that it answers, or says that it would not

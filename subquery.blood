@@ -93,26 +93,19 @@ fn answer(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
     let how = subs[n].how
     let outer = args.slice(0, args.len() - if how == .In { 1 } else { 0 })
     let key = std.bytes.Bytes.new()
+    if subs[n].tied is .Some(t) { if t.misses(outer, mut key)? { return without_rows(db, subs, mut memo, n)? } }
     if !memo.seen[n].whole {
+        key.clear()
         for v in outer { firecrest.row.push_key(mut key, v) }
         if memo.seen[n].keys.index_of_slice_opt(key.view_of()) is .None {
             if memo.seen[n].held > db.memory.part() / 8 || !memo.seen[n].filed.is_empty() { memo.seen[n].forget(db.memory) }
-            if subs[n].tied is .Some(t) && memo.seen[n].left == .Some(0) { if !work_out_all(db, subs, mut memo, n, t)? { file_all(db, subs, mut memo, n, t)? } } else { work_out(db, subs, mut memo, n, outer, key.view_of())? }
+            if subs[n].tied is .Some(t) && memo.seen[n].left == .Some(0) {
+                if !work_out_all(db, subs, mut memo, n, t)? { file_all(db, subs, mut memo, n, t)? }
+                let _ = t.misses(outer, mut key)?
+            } else { work_out(db, subs, mut memo, n, outer, key.view_of())? }
         }
     }
     if memo.seen[n].whole {
-        key.clear()
-        let equal = true
-        if subs[n].tied is .Some(t) {
-            let row = firecrest.cells.new([], [])
-            row.outer = outer.clone()
-            for e in t.by {
-                let v = firecrest.expr.value(e, row)?
-                if v is .Null { equal = false }
-                firecrest.row.push_key(mut key, v)
-            }
-        }
-        if !equal { return without_rows(db, subs, mut memo, n)? }
         if !memo.seen[n].filed.is_empty() {
             let rows = memo.seen[n].filed[0].find(key.view_of(), db.memory)?
             if rows.is_empty() { return without_rows(db, subs, mut memo, n)? }

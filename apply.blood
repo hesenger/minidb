@@ -44,7 +44,9 @@ fn apply(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, 
     let outer: Vec<firecrest.row.Value> = []
     for e in r.sides[t - 1].applied[0].args { outer.push(firecrest.expr.value(e, r.scan.row)?) }
     let key = std.bytes.Bytes.new()
+    if subs[n].tied is .Some(tied) { if tied.misses(outer, mut key)? { return without_any(db, subs, mut memo, mut r, t)? } }
     if !r.sides[t - 1].applied[0].whole {
+        key.clear()
         for v in outer { firecrest.row.push_key(mut key, v) }
         if r.sides[t - 1].applied[0].find(key.view_of()) is .Some(at) { return at }
         if r.scan.row.count(t) > KEPT || r.scan.row.size(t) + r.sides[t - 1].applied[0].keys > db.memory.part() / 8 { r.forget(t) }
@@ -52,30 +54,24 @@ fn apply(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, 
         if r.sides[t - 1].applied[0].left != .Some(0) { return work_out_rows(db, subs, mut memo, mut r, t, outer, key.view_of())? }
         r.forget(t)
         if !work_out_every(db, subs, mut memo, mut r, t, tied)? { r.forget(t); file_every(db, subs, mut memo, mut r, t, tied)? }
+        let _ = tied.misses(outer, mut key)?
     }
-    let .Some(tied) = subs[n].tied else { return firecrest.cells.NONE }
-    key.clear()
-    let equal = true
-    let row = firecrest.cells.new([], [])
-    row.outer = outer.clone()
-    for e in tied.by {
-        let v = firecrest.expr.value(e, row)?
-        if v is .Null { equal = false }
-        firecrest.row.push_key(mut key, v)
-    }
-    if equal {
-        if r.sides[t - 1].applied[0].filed.is_empty() { if r.sides[t - 1].applied[0].find(key.view_of()) is .Some(at) { return at } } else {
-            let rows = r.sides[t - 1].applied[0].filed[0].find(key.view_of(), db.memory)?
-            r.forget(t)
-            r.sides[t - 1].applied[0].nothing = .None
-            let (first, last) = (firecrest.cells.NONE, firecrest.cells.NONE)
-            for values in rows {
-                last = r.push_row(t, values, last, db.memory)?
-                if first == firecrest.cells.NONE { first = last }
-            }
-            if !rows.is_empty() { return first }
+    if r.sides[t - 1].applied[0].filed.is_empty() { if r.sides[t - 1].applied[0].find(key.view_of()) is .Some(at) { return at } } else {
+        let rows = r.sides[t - 1].applied[0].filed[0].find(key.view_of(), db.memory)?
+        r.forget(t)
+        let (first, last) = (firecrest.cells.NONE, firecrest.cells.NONE)
+        for values in rows {
+            last = r.push_row(t, values, last, db.memory)?
+            if first == firecrest.cells.NONE { first = last }
         }
+        if !rows.is_empty() { return first }
     }
+    without_any(db, subs, mut memo, mut r, t)?
+}
+
+/// The first row of what the subquery gives when no row has the values that it compares with.
+fn without_any(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let n = r.sides[t - 1].applied[0].n
     if r.sides[t - 1].applied[0].nothing is .Some(at) { return at }
     // A total over nothing is a row too.
     let none = subs[n].parts[0].clone()
@@ -92,6 +88,7 @@ fn apply(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, 
 fn Joined.forget(mut r: Joined, t: u64) {
     r.scan.row.clear(t)
     r.sides[t - 1].after.clear()
+    r.sides[t - 1].applied[0].nothing = .None
     r.sides[t - 1].applied[0].places = Map.new()
     r.sides[t - 1].applied[0].first = []
     r.sides[t - 1].applied[0].keys = 0
