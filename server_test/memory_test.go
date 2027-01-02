@@ -176,3 +176,21 @@ func TestMemoryOfSortedRows(t *testing.T) {
 	tdsDo(t, db, "CREATE TABLE best (twice DECIMAL(12,2), name VARCHAR(20)); INSERT INTO best "+query)
 	tdsIs(t, ask(t, db, query+"; SELECT * FROM best; SELECT * INTO #top FROM ("+query+") q; SELECT * FROM #top"), strings.Repeat("18.00|C\n2.50|B\n--\n", 1)+"18.00|C\n2.50|B\n--\n18.00|C\n2.50|B")
 }
+
+// A cursor whose rows are in a file goes back to the ones before.
+func TestMemoryOfACursor(t *testing.T) {
+	_, db := freshTDS(t, "--memory", "16")
+	tdsDo(t, db, "CREATE TABLE sale (id INT, name VARCHAR(40))")
+	for i := range 20 {
+		var rows []string
+		for k := range 500 {
+			rows = append(rows, fmt.Sprintf("(%d, 'sale number %d')", i*500+k, i*500+k))
+		}
+		tdsDo(t, db, "INSERT INTO sale VALUES "+strings.Join(rows, ", "))
+	}
+	tdsIs(t, ask(t, db, `SET NOCOUNT ON
+		DECLARE c CURSOR STATIC SCROLL FOR SELECT id FROM sale ORDER BY id; OPEN c
+		DECLARE @a INT, @b INT, @c INT, @d INT, @e INT
+		FETCH LAST FROM c INTO @a; FETCH ABSOLUTE 9000 FROM c INTO @b; FETCH FIRST FROM c INTO @c; FETCH ABSOLUTE 5000 FROM c INTO @d; FETCH PRIOR FROM c INTO @e
+		CLOSE c; DEALLOCATE c; SELECT @a, @b, @c, @d, @e`), "9999|8999|0|4999|4998")
+}

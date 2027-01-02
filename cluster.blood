@@ -808,8 +808,7 @@ fn Cluster.take_client(c: Cluster, dbs: firecrest.databases.Databases, mut l: fi
     // It must not be passed on again.
     if c.role() != .Leads || c.is_deposed() || !dbs.are_ready() { l.refuse("it does not take clients now"); return }
     let port = c.state.with { mut s =>
-        // The one for clients of SQL Server is after `--tds`.
-        let at: u64 = if tds { 5 } else { 1 }
+        let at = if tds { (s.args.find_index { a => a == "--tds" } ?? s.args.len()) + 1 } else { 1 }
         if s.passed >= PASSED || s.args.len() <= at { return 0 }
         s.passed += 1
         std.num.parse_u64(s.args[at]) catch { _ => 0 }
