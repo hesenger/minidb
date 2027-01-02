@@ -256,6 +256,8 @@ struct Parser {
     fills: bool = false
     /// What an `INSERT .. EXEC` runs.
     fill: Option<Run> = .None
+    /// The variables that are columns of the row of a call.
+    called: Vec<u64> = []
     draws: Vec<str> = []
 }
 
@@ -882,7 +884,9 @@ fn Parser.source(mut p: Parser, applied: bool = false) -> Source fails { firecre
     if p.take("(") {
         let of = if name is "string_split" | "openjson" { p.listed(name)? } else { p.own_call(table)? }
         let _ = p.take("as")
-        return Source { table: "", alias: if p.at_name() { p.name()? } else { name.clone() }, titles: p.titles()?, listed: .Some(move of) }
+        let of = Source { table: "", alias: if p.at_name() { p.name()? } else { name.clone() }, titles: p.titles()?, listed: .Some(move of) }
+        // With APPLY it can read the row before it, as a subquery does.
+        return if applied { Source { table: "", alias: of.alias.clone(), parts: [Part { q: everything_of(move of), all: true }], lateral: true } } else { of }
     }
     let alias = if p.take("as") || p.at_name() { p.name()? } else { name.clone() }
     let lock = p.hints(false)?

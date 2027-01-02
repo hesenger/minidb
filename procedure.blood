@@ -171,6 +171,28 @@ pub fn Module.fill(mut m: Module, args: Vec<firecrest.row.Value>, level: u64) fa
     for i in 0..m.params.len() { m.program.assign(m.params[i].n, args[i])? }
 }
 
+/// The name that the arguments of a function have in its query, which no one can write.
+const CALL: str = "call here"
+
+/// The query of a function that gives rows, over a row with its arguments, which change with the row outside.
+pub fn Module.rows_for(m: Module, args: Vec<Expr>, level: u64, alias: str) -> Source fails { firecrest.store.Error } {
+    let given: Vec<Expr> = []
+    for i in 0..args.len() {
+        let p = m.params[i]
+        let a = if args[i].what is .Missing { constant(p.default ?? .Null) } else { args[i].clone() }
+        given.push(if p.kind is .Some(kind) { Expr { what: .Convert { to: p.named }, args: [move a], kind } } else { a })
+    }
+    let own = m.clone()
+    own.fill([.Null for _ in args], level)?
+    own.program.p.called = [p.n for p in m.params]
+    own.program.code[0].step = .None
+    let .Run { stmt: .Select(q) } = own.program.read(0, m.now)? else { fail bad("${m.name} does not give rows") }
+    let out = everything_of(Source { table: "", alias: CALL.clone(), parts: [Part { q: one_row(given), all: true }], titles: ["p$i" for i in 0..args.len()] })
+    out.joins = [Join { source: Source { table: "", alias: alias.clone(), parts: [Part { q: q.clone(), all: true }], lateral: true }, left: false, on: always() }]
+    out.outputs = [Output { item: expr(.Name(ColumnRef { table: alias.clone(), name: STAR.clone() }), []), name: STAR.clone() }]
+    Source { table: "", alias: alias.clone(), parts: [Part { q: move out, all: true }] }
+}
+
 /// The query of a function that gives rows, with these arguments in it.
 pub fn Module.rows(m: Module, args: Vec<firecrest.row.Value>, level: u64, alias: str) -> Source fails { firecrest.store.Error } {
     let own = m.clone()

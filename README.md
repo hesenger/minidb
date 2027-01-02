@@ -166,7 +166,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - What a procedure sets with `SET`, and its temporary tables and cursors, go when it ends. One that leaves more or less transactions open than it found is error 266
 - Cursors have a copy of their rows from `OPEN` on, and go both ways. They go with the program that declared them, also with `GLOBAL`, and `WHERE CURRENT OF` is refused
 
-**Functions**: `CREATE FUNCTION name(@a INT, @b INT = 0) RETURNS type AS BEGIN .. RETURN value END`, with variables, `IF` and `WHILE`, or `RETURNS TABLE AS RETURN (SELECT ..)` to go in `FROM`. Both protocols can make and use them, with the name of a schema before or without it.
+**Functions**: `CREATE FUNCTION name(@a INT, @b INT = 0) RETURNS type AS BEGIN .. RETURN value END`, with variables, `IF` and `WHILE`, or `RETURNS TABLE AS RETURN (SELECT ..)` to go in `FROM`, where after `APPLY` it can have columns of the row before it, as `STRING_SPLIT` and `OPENJSON` can. Both protocols can make and use them, with the name of a schema before or without it.
 
 - One that gives a value is for a statement as a subquery is: it sees the same rows, and for the same arguments it runs once. It changes nothing, and can call itself up to 32 deep
 - One that gives rows goes in the place of its query, as a view, so its conditions use indexes. Its arguments are values and not columns

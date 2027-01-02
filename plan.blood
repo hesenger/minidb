@@ -226,11 +226,12 @@ fn table_of(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -
             let m = b.function(name)?
             if m.gives != .Listed { fail .Sql("the function $name gives a value; it does not go in FROM") }
             let (none, values): (firecrest.cells.Row, Vec<firecrest.row.Value>) = (firecrest.cells.new([], []), [])
+            let known = true
             for a in b.arguments(m, e.args)? {
-                if firecrest.expr.has(a, { w => w is .Answer { .. } | .Column(_) | .Outer(_) }) { fail .Sql("the arguments of a function in FROM are values, and not columns or subqueries") }
+                if firecrest.expr.has(a, { w => w is .Answer { .. } | .Column(_) | .Outer(_) }) { known = false; break }
                 values.push(firecrest.expr.value(a, none)?)
             }
-            let of = m.rows(values, b.inside, s.alias)?
+            let of = if known { m.rows(values, b.inside, s.alias)? } else { m.rows_for(e.args, b.inside, s.alias)? }
             if !s.titles.is_empty() { of.titles = s.titles.clone() }
             return derived(mut b, of, left)?
         }

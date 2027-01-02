@@ -59,3 +59,23 @@ END`)
 	}
 	tdsRefused(t, db, 4121, "SELECT dbo.up(3)")
 }
+
+// Functions in FROM whose arguments come from the row before them.
+func TestFunctionsApplied(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, n INT, tags NVARCHAR(99)); INSERT INTO item VALUES (1, 7, 'a,b'), (2, 8, NULL), (3, 9, 'c')")
+	tdsDo(t, db, "CREATE FUNCTION over_of (@a INT, @most INT = 99) RETURNS TABLE AS RETURN (SELECT i.id, n, @a AS from_n FROM item i WHERE n > @a AND n < (SELECT MAX(n) + @most FROM item))")
+	for q, want := range map[string]string{
+		"SELECT i.id, s.value FROM item i CROSS APPLY STRING_SPLIT(i.tags, ',') s ORDER BY 1, 2":                                            "1|a\n1|b\n3|c",
+		"SELECT i.id, s.part FROM item i OUTER APPLY STRING_SPLIT(i.tags, ',') AS s (part) ORDER BY 1, 2":                                   "1|a\n1|b\n2|<nil>\n3|c",
+		"SELECT i.id, o.id, o.from_n FROM item i CROSS APPLY dbo.over_of(i.n, DEFAULT) o ORDER BY 1, 2":                                     "1|2|7\n1|3|7\n2|3|8",
+		"SELECT i.id, o.id FROM item i OUTER APPLY dbo.over_of(i.n + 1, DEFAULT) o ORDER BY 1, 2":                                           "1|3\n2|<nil>\n3|<nil>",
+		"SELECT id FROM dbo.over_of((SELECT MAX(n) - 1 FROM item), 5)":                                                                      "3",
+		"SELECT i.id, j.x FROM item i CROSS APPLY OPENJSON('{\"x\":' + CAST(i.id AS VARCHAR(9)) + '}') WITH (x INT '$.x') j ORDER BY 1":     "1|1\n2|2\n3|3",
+		"SELECT j.[key], k.a FROM OPENJSON('[{\"a\":1},{\"a\":2}]') j CROSS APPLY OPENJSON(j.value) WITH (a INT) k":                         "0|1\n1|2",
+		"SELECT i.id, (SELECT COUNT(*) FROM dbo.over_of(i.n, 99)) FROM item i WHERE EXISTS (SELECT 1 FROM dbo.over_of(i.n, 99)) ORDER BY 1": "1|2\n2|1",
+	} {
+		tdsIs(t, ask(t, db, q), want)
+	}
+	tdsRefused(t, db, 207, "SELECT 1 FROM item i JOIN STRING_SPLIT(i.tags, ',') s ON 1 = 1")
+}

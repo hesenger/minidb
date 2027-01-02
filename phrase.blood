@@ -297,6 +297,7 @@ fn Parser.signed(mut p: Parser) -> Expr fails { firecrest.store.Error } {
         if !std.text.eq_ignore_ascii_case(s, "null") { return p.named(s)? }
     }
     if p.parameter()? is .Some(n) {
+        if (p.called.find_index { c => c == n }) is .Some(i) { return expr(.Name(ColumnRef { table: CALL.clone(), name: "p$i" }), []) }
         if p.batch is .Some(b) { return b.typed(n)? }
         return expr(.Param { n, v: if p.preparing { p.params.get_cloned(n - 1) ?? .Null } else { p.given(n)? } }, [])
     }
