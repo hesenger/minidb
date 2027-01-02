@@ -200,9 +200,9 @@ pub fn Pool.lose(p: Pool, n: u64) {
     Shared.with_mutex(p.shards[n % SHARDS]) { mut s => if (try s.places.get(p.key(n))).ok() is .Some(at) { s.remove(at) } }
 }
 
-/// Notes that the data file has the newest version of page `n`.
-pub fn Pool.saved(p: Pool, n: u64) {
+/// Notes that the data file has page `n` as commit `at` left it.
+pub fn Pool.saved(p: Pool, n: u64, at: u64) {
     Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
-        if (try s.places.get(p.key(n))).ok() is .Some(place) { s.frames[place].unsaved = false }
+        if (try s.places.get(p.key(n))).ok() is .Some(place) { if s.frames[place].since <= at { s.frames[place].unsaved = false } }
     }
 }

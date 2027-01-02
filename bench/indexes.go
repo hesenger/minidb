@@ -97,6 +97,23 @@ func measureIndexes(driver string, db *sql.DB, folder string, count int) {
 	anywhere := func(c client, turn int) error { return set(c, c.n+16*rand.IntN(count/16), turn) }
 	show("UPDATE by primary key, 1 client", run(db, driver, group{1, anywhere})[0])
 	show("UPDATE by primary key, 16 clients", run(db, driver, group{16, anywhere})[0])
+	// So much that there are checkpoints meanwhile.
+	check(exec("CREATE TABLE wide (id INT PRIMARY KEY, filler TEXT)"))
+	for i := range 4000 {
+		if i%100 == 0 {
+			rows := make([]string, 100)
+			for j := range rows {
+				rows[j] = fmt.Sprintf("(%d, '%s')", i+j, strings.Repeat("x", 3000))
+			}
+			check(exec("INSERT INTO wide VALUES " + strings.Join(rows, ",")))
+		}
+	}
+	wide := func(c client, turn int) error {
+		_, err := c.ExecContext(ctx, "UPDATE wide SET filler = ? WHERE id = ?", strings.Repeat(string(rune('a'+turn%26)), 3000), c.n+16*rand.IntN(4000/16))
+		return err
+	}
+	show("UPDATE of rows of 3 KB, 1 client", run(db, driver, group{1, wide})[0])
+	show("UPDATE of rows of 3 KB, 16 clients", run(db, driver, group{16, wide})[0])
 
 	for _, extra := range []int{0, 1, 3} {
 		if extra > 0 && !has {

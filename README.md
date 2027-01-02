@@ -316,7 +316,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 
 - `page.blood`, `row.blood`: 4 KB pages with a checksum, and how a row is laid out in them
 - `long_values.blood`, `free_pages.blood`: the values that have pages of their own, and the pages to use again
-- `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent
+- `store.blood`: the data file. A commit is durable once the rows it changed are in the log, and reaches the data file later, at a checkpoint, so a crash leaves each transaction whole or absent. Who waits to commit is served in order of arrival, and a checkpoint stops no one: it only chooses its pages between two commits
 - `wal.blood`: the log of the server, in `FOLDER/log/`, for all its databases. Clients that commit at the same time share one sync, also in different databases
 - `decide.blood`, `sim.blood`: who leads and whose disk counts, as code without network, disk or clock, and the simulator that tries it against everything that fails. `cluster.blood` does what they say
 - `cluster.blood`, `link.blood`, `arbiter.blood`: the nodes that keep the same databases, the encrypted connection between them, and the questions to the arbiter

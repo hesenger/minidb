@@ -51,7 +51,7 @@ fn open_index(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoErr
 /// again, and so it does not even have to reach the disk when there is nothing in it.
 fn write_index(db: Db, saved: u64, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let .Some(fd) = db.index else { return }
-    let numbers = Shared.with_mutex(db.common) { mut c => c.unsaved.keys() }
+    let numbers = Shared.with_mutex(db.common) { mut c => c.take_unsaved() }
     for n in numbers { if n != INDEX { let p = view(db, n) { p => p.clone() }?; seal(mut p); let _ = std.sys.Fs.write_at(fd, (n - INDEX) * firecrest.page.SIZE, p.view_of())? } }
     if sync { std.sys.Fs.sync(fd, .Stable)? }
     // The first page goes last, because it says that the others are there.
@@ -61,8 +61,7 @@ fn write_index(db: Db, saved: u64, sync: bool) needs { std.sys.Fs } fails { std.
     seal(mut head)
     let _ = std.sys.Fs.write_at(fd, 0, head.view_of())?
     if sync { std.sys.Fs.sync(fd, .Stable)? }
-    for n in numbers { db.pool.saved(n) }
-    Shared.with_mutex(db.common) { mut c => c.unsaved = Map.new(); c.logged = 0 }
+    for n in numbers { db.pool.saved(n, firecrest.pool.NEWEST) }
 }
 
 /// What is wrong with the index file, or empty. Reads all of it.

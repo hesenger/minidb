@@ -13,6 +13,8 @@ namespace firecrest.store
 const MAGIC: u64 = 0x3152_4346
 /// What triggers a checkpoint after a commit: the size of the log, or of the pages not saved.
 const LOG_LIMIT: u64 = 16_777_216
+/// The most bytes of a data file that one call writes.
+const TOGETHER: u64 = 1_048_576
 /// Memory for the pages of a database opened alone.
 const ALONE: u64 = 4_194_304
 /// The first page of the catalog, the table that lists the others.
@@ -83,6 +85,15 @@ struct Common {
     broken: bool
 }
 
+/// The pages that a checkpoint has to write, which begins now. What is committed from here on is for the
+/// next one.
+fn Common.take_unsaved(mut c: Common) -> Vec<u64> {
+    let out = c.unsaved.keys()
+    c.unsaved = Map.new()
+    c.logged = 0
+    out
+}
+
 /// A handle, for one thread. Each has its own transaction.
 pub linear struct Db {
     /// Where the database is; temporary files go beside it.
@@ -102,8 +113,11 @@ pub linear struct Db {
     priv pool: firecrest.pool.Pool
     priv snaps: firecrest.snaps.Snaps
     priv common: Shared<Mutex<Common>>
-    /// For whoever changes pages: one commit or checkpoint at a time.
+    /// For whoever changes pages: one commit at a time.
     priv turn: Shared<firecrest.queue.Queue>
+    /// For whoever writes the data file, or begins to copy it. Who needs both takes this one first, and
+    /// a commit never waits for it while it has its turn.
+    priv disk: Shared<firecrest.queue.Queue>
     pub locks: firecrest.locks.Locks
     pub tx: firecrest.tx.Tx
     pub numbers: Numbers
@@ -166,7 +180,7 @@ pub fn open_in(path: str, name: str, log: firecrest.wal.Log, status: firecrest.s
     let data = std.sys.Fs.open(path, .ReadWrite)?
     let index = index_fd(path, owner != COPYING) catch { e => { std.sys.Fs.close_quiet(move data); fail e } }
     let common = Shared.new_mutex(Common { catalog: firecrest.indexes.new(), counters: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
-    let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), firecrest.locks.new())
+    let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), Shared.new(firecrest.queue.new()), firecrest.locks.new())
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
     if db.index is .Some(fd) { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
@@ -221,15 +235,16 @@ pub fn copy(source: str, to: str, saved: u64, used: firecrest.wal.Log, status: f
         repeat(mut db, theirs)?
     }
     Shared.with_mutex(db.common) { mut c => c.last = saved }
-    write_pages(mut db)?
+    let numbers = Shared.with_mutex(db.common) { mut c => c.take_unsaved() }
+    write_pages(mut db, saved, numbers)?
 }
 
 fn handle(
     path: str, name: str, move data: std.os.Fd, move index: Option<std.os.Fd>, move log: firecrest.wal.Log, move status: firecrest.status.Status, move pool: firecrest.pool.Pool, move snaps: firecrest.snaps.Snaps,
-    move common: Shared<Mutex<Common>>, move turn: Shared<firecrest.queue.Queue>, move locks: firecrest.locks.Locks,
+    move common: Shared<Mutex<Common>>, move turn: Shared<firecrest.queue.Queue>, move disk: Shared<firecrest.queue.Queue>, move locks: firecrest.locks.Locks,
 ) -> Db {
     Db {
-        path: path.clone(), name: name.clone(), data: move data, index: move index, rebuilt: "", rebuilt_in: 0, log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
+        path: path.clone(), name: name.clone(), data: move data, index: move index, rebuilt: "", rebuilt_in: 0, log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, disk: move disk, locks: move locks,
         tx: firecrest.tx.new(), numbers: Numbers { last: .None, scope: .None, given: 0 }, now: 0, at: firecrest.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None,
     }
 }
@@ -354,7 +369,7 @@ pub fn share(db: Db) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error }
     let locks = db.locks.share()?
     let data = std.sys.Fs.open(db.path, .ReadWrite) catch { e => { locks.close(); fail e } }
     let index = index_fd(db.path, db.index is .Some(_)) catch { e => { locks.close(); std.sys.Fs.close_quiet(move data); fail e } }
-    handle(db.path, db.name, move data, move index, db.log.share(), db.status.share(), db.pool.again(), db.snaps.share(), db.common.share(), db.turn.share(), move locks)
+    handle(db.path, db.name, move data, move index, db.log.share(), db.status.share(), db.pool.again(), db.snaps.share(), db.common.share(), db.turn.share(), db.disk.share(), move locks)
 }
 
 /// Until `end`, the handle sees the database as it is now, whatever others commit meanwhile.
@@ -370,13 +385,14 @@ pub fn end(mut db: Db) {
 /// stay in the log for the next `open`.
 pub fn close(move db: Db) needs { std.sys.Fs } {
     end(mut db)
-    let Db { data, index, log, status, pool, snaps, common, turn, locks, .. } = move db
+    let Db { data, index, log, status, pool, snaps, common, turn, disk, locks, .. } = move db
     locks.close()
     status.close()
     pool.close()
     snaps.close()
     Shared.release_mutex(move common)
     Shared.release(move turn)
+    Shared.release(move disk)
     std.sys.Fs.close_quiet(move data)
     match move index { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
     log.close()
@@ -568,7 +584,8 @@ fn break_off(db: Db) { Shared.with_mutex(db.common) { mut c => c.broken = true }
 /// Makes the changes of the transaction permanent, all or none, and gives back its locks.
 ///
 /// Only putting them in the pages needs the turn. Waiting for the disk does not, so one sync serves
-/// the commits that arrived during the last.
+/// the commits that arrived during the last. Nor does a checkpoint, and who makes one gives back its
+/// locks before.
 pub fn commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
     defer rollback(mut db)
     if db.tx.is_empty() { db.tx.settle(); return }
@@ -576,6 +593,7 @@ pub fn commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.Io
     db.log.flush(lsn)?
     db.log.settle(lsn)?
     reveal(db, lsn)
+    rollback(mut db)
     if is_trim_due(db) { trim(mut db)? }
 }
 
@@ -655,20 +673,26 @@ fn is_trim_due(db: Db) -> bool {
 }
 
 fn trim(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let ticket = Shared.with(db.turn) { q => q.enter() }
-    defer Shared.with(db.turn) { q => q.leave(ticket) }
+    let ticket = Shared.with(db.disk) { q => q.enter() }
+    defer Shared.with(db.disk) { q => q.leave(ticket) }
     // Someone else may have done it while this one waited.
     if is_trim_due(db) { save_all(mut db)? }
 }
 
-/// Copies pages, each after its number, over the data file and the index file.
+/// Copies pages, each after its number and in order, over the data file and the index file. Neighbours go
+/// together: each write that makes a file longer can wait for everything else that the disk is doing.
 fn save(data: std.os.Fd, index: Option<std.os.Fd>, pages: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let at: u64 = 0
     while at < pages.len {
         let n = std.bytes.load_u32_le(pages, at).to_u64()
-        let page = pages[at + 4..at + 4 + firecrest.page.SIZE]
-        if n < INDEX { let _ = std.sys.Fs.write_at(data, n * firecrest.page.SIZE, page)? } else if index is .Some(fd) { let _ = std.sys.Fs.write_at(fd, (n - INDEX) * firecrest.page.SIZE, page)? }
-        at += 4 + firecrest.page.SIZE
+        let some = std.bytes.Bytes.with_capacity(firecrest.page.SIZE)
+        let next = n
+        while at < pages.len && some.len() < TOGETHER && std.bytes.load_u32_le(pages, at).to_u64() == next {
+            some.push_bytes(pages[at + 4..at + 4 + firecrest.page.SIZE])
+            at += 4 + firecrest.page.SIZE
+            next += 1
+        }
+        if n < INDEX { let _ = std.sys.Fs.write_at(data, n * firecrest.page.SIZE, some.view_of())? } else if index is .Some(fd) { let _ = std.sys.Fs.write_at(fd, (n - INDEX) * firecrest.page.SIZE, some.view_of())? }
     }
     std.sys.Fs.sync(data, .Stable)?
     if index is .Some(fd) { std.sys.Fs.sync(fd, .Stable)? }
@@ -676,8 +700,8 @@ fn save(data: std.os.Fd, index: Option<std.os.Fd>, pages: [u8]) needs { std.sys.
 
 /// The data file, for `reader` to read from the shelf as it is now.
 pub fn freeze(db: Db, reader: u64) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let ticket = Shared.with(db.turn) { q => q.enter() }
-    defer Shared.with(db.turn) { q => q.leave(ticket) }
+    let ticket = Shared.with(db.disk) { q => q.enter() }
+    defer Shared.with(db.disk) { q => q.leave(ticket) }
     // After a checkpoint that failed the file may be half of each.
     check_usable(db)?
     let file = std.sys.Fs.open(db.path, .Read)?
@@ -686,40 +710,48 @@ pub fn freeze(db: Db, reader: u64) -> std.os.Fd needs { std.sys.Fs } fails { std
     file
 }
 
-/// Brings the data file up to date, after which this database needs nothing from the log. Reads
-/// go on: they find these pages in memory.
+/// Brings the data file up to date with the commits made by now, after which this database needs nothing
+/// from the log before them. Reads and commits go on: they find these pages in memory.
 pub fn checkpoint(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let ticket = Shared.with(db.turn) { q => q.enter() }
-    defer Shared.with(db.turn) { q => q.leave(ticket) }
+    let ticket = Shared.with(db.disk) { q => q.enter() }
+    defer Shared.with(db.disk) { q => q.leave(ticket) }
     save_all(mut db)?
 }
 
-/// A checkpoint. The caller has the turn.
+/// A checkpoint. The caller has the turn of the disk. The one of the commits is only taken to choose the
+/// pages, and the versions chosen stay in memory as if a statement read them.
 fn save_all(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     check_usable(db)?
-    let (last, unsaved) = Shared.with_mutex(db.common) { mut c => (c.last, c.unsaved.len()) }
-    if unsaved > 0 {
+    let before = db.at
+    let (last, numbers) = {
+        let ticket = Shared.with(db.turn) { q => q.enter() }
+        defer Shared.with(db.turn) { q => q.leave(ticket) }
+        let chosen = Shared.with_mutex(db.common) { mut c => (c.last, c.take_unsaved()) }
+        db.snaps.hold(chosen.0)
+        db.at = chosen.0
+        chosen
+    }
+    defer { end(mut db); db.at = before }
+    if !numbers.is_empty() {
+        errdefer break_off(db)
         // The data file never has what the log could still lose.
         db.log.flush(last)?
         db.log.settle(last)?
         reveal(db, last)
-        write_pages(mut db)?
+        write_pages(mut db, last, numbers)?
     }
     db.log.saved(db.name, last)
     db.log.trim()?
 }
 
-/// Writes the changed pages over the data file. First they go to a file beside it, so that a crash
-/// in the middle can be repaired.
-fn write_pages(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    errdefer break_off(db)
-    let (last, numbers) = Shared.with_mutex(db.common) { mut c => (c.last, c.unsaved.keys()) }
+/// Writes pages over the data file, as the handle sees them, which is after commit `last`. First they go
+/// to a file beside it, so that a crash in the middle can be repaired.
+fn write_pages(mut db: Db, last: u64, changed: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let numbers = changed.clone()
     // The first page says which commit the file has.
     if !numbers.contains(0) { numbers.push(0) }
     if db.index is .Some(_) && !numbers.contains(INDEX) { numbers.push(INDEX) }
     numbers.sort()
-    let at = std.mem.replace(mut db.at, firecrest.pool.NEWEST)
-    defer db.at = at
     let pages = std.bytes.Bytes.with_capacity(numbers.len() * (firecrest.page.SIZE + 4) + 12)
     pages.push_u32_le(0)
     pages.push_u64_le(numbers.len() * (firecrest.page.SIZE + 4))
@@ -752,8 +784,7 @@ fn write_pages(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error }
     save(db.data, db.index, pages.view_range(12, pages.len()))?
     // Left there, it would only be written again.
     std.sys.Fs.truncate(beside, 0)?
-    for n in numbers { db.pool.saved(n) }
-    Shared.with_mutex(db.common) { mut c => c.unsaved = Map.new(); c.logged = 0 }
+    for n in numbers { db.pool.saved(n, db.at) }
 }
 
 /// The file beside the data has to be found after a crash.

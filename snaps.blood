@@ -37,6 +37,9 @@ pub fn Snaps.begin(s: Snaps) -> u64 {
     Shared.with_mutex(s.table) { mut t => t.running.push(t.last); t.last }
 }
 
+/// Keeps what commit `at` left, which no one may see yet, until `end`.
+pub fn Snaps.hold(s: Snaps, at: u64) { Shared.with_mutex(s.table) { mut t => t.running.push(at) } }
+
 /// Ends a statement that saw commit `at`. The versions answered are of no use to anyone.
 pub fn Snaps.end(s: Snaps, at: u64) -> Vec<Old> {
     Shared.with_mutex(s.table) { mut t =>

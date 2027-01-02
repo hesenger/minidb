@@ -516,6 +516,44 @@ test "a statement keeps seeing the pages as they were, in any amount of memory" 
     }
 }
 
+test "clients commit while others make checkpoints, and nothing is lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        {
+            // So little memory that a page leaves it as soon as it is taken for saved.
+            let pool = firecrest.pool.new(0)
+            defer pool.close()
+            let log = firecrest.wal.open("/log")?
+            defer log.close()
+            log.begin(1)?
+            let status = firecrest.status.new("")
+            defer status.close()
+            let db = firecrest.store.open_in("/t.db", "t", log, status, pool, 7)?
+            defer firecrest.store.retire(move db)
+            run(mut db, "CREATE TABLE t (id INT, v INT, filler TEXT)")?
+            let rows: Vec<str> = []
+            for i in 0..600u64 { rows.push("($i, 0, '${"x".repeat(firecrest.page.SIZE / 3)}')") }
+            run(mut db, "INSERT INTO t VALUES ${std.text.join(rows, ", ")}")?
+            let failed = std.sync.Atomic.new(0u64)
+            std.tasks.for_n_unordered(4, 4) { k =>
+                try {
+                    let mine = firecrest.store.share(db)?
+                    defer firecrest.store.close(move mine)
+                    for turn in 1..21u64 {
+                        if k == 3 { firecrest.store.checkpoint(mut mine)?; continue }
+                        run(mut mine, "UPDATE t SET v = $turn WHERE id >= ${k * 200 + turn * 5} AND id < ${k * 200 + turn * 5 + 100}")?
+                        run(mut mine, "INSERT INTO t VALUES (0, 0, 'new')")?
+                    }
+                } catch { _ => failed.store(1, .Release) }
+            }
+            assert failed.load(.Acquire) == 0
+            assert all(db, "SELECT COUNT(*), SUM(v), MAX(id) FROM t")? == "660|8850|599"
+        }
+        let again = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move again)
+        assert all(again, "SELECT COUNT(*), SUM(v), MAX(id) FROM t")? == "660|8850|599"
+    }
+}
+
 test "a file put in the place of another is refused" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
