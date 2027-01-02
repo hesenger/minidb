@@ -179,7 +179,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
             }
         }
         "sys.procedures" => { let all = schemas(db)?; for m in modules(db, .None)? { let name = m.0.clone(); if m.1 != "P" { continue }; let (schema, short) = firecrest.sql.split_key(name); rows.push([.Text(short), .Int(number_by_name(name)), .Int(schema_number(all, schema)), .Int(0), .Text("P"), .Text(kind_name("P")), .Int(0)]) } }
-        "sys.sql_modules" => for t in things(db, .None)? {
+        "sys.sql_modules" | "sys.known_modules" => for t in things(db, .None)? {
             let text = match t.kind { "V" => view_text(db, t.key)?, "P" | "FN" | "IF" => module_text(db, t.key)?, _ => "" }
             if !text.is_empty() { rows.push([.Int(t.id), .Text(firecrest.sql.as_created(text))]) }
         }
@@ -202,7 +202,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                     let nullable = c.key == 0 && !c.required
                     let place = i.to_i64() + 1
                     rows.push(match table {
-                        "sys.known_columns" => [.Text(t.key.clone()), .Text(c.name.clone()), .Int(bytes)]
+                        "sys.known_columns" => [.Text(t.key.clone()), .Text(c.name.clone()), .Int(bytes), .Int(t.id), yes_no(nullable), yes_no(c.counter is .Some(_)), yes_no(!c.worked.is_empty()), .Int(place)]
                         "information_schema.columns" => {
                             let size: firecrest.row.Value = if !(c.kind is .Text) || kind == "uniqueidentifier" { .Null } else if c.named.size() == 0 { .Int(-1) } else { .Int(c.named.size().to_i64()) }
                             let counts = c.kind is .Int | .Decimal { .. } && kind != "bit"
@@ -216,6 +216,33 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
         "sys.foreign_keys" | "sys.foreign_key_columns" | "sys.check_constraints" => {
             let all = schemas(db)?
             for t in firecrest.store.all_tables(db) { for r in t.rules { for row in rule_rows(db, table, all, t, r)? { rows.push(row.clone()) } } }
+        }
+        "sys.default_constraints" => {
+            let all = schemas(db)?
+            for t in firecrest.store.all_tables(db) {
+                let (schema, _) = firecrest.sql.split_key(t.name)
+                for i in 0..t.columns.len() {
+                    if t.columns[i].gone { continue }
+                    let .Some(d) = t.columns[i].preset else { continue }
+                    rows.push([.Text(d.name.clone()), .Int(number_by_name(firecrest.sql.key_named(schema, d.name))), .Int(schema_number(all, schema)), .Int(t.first.to_i64()), .Text("D"), .Text(kind_name("D")), .Int(0), .Int(i.to_i64() + 1), .Text(d.text.clone())])
+                }
+            }
+        }
+        // As SQL Server, which has the ones of each index; there are no others.
+        "sys.stats" | "sys.stats_columns" | "sys.known_indexes" => {
+            for t in firecrest.store.all_tables(db) {
+                let id = firecrest.row.Value.Int(t.first.to_i64())
+                for i in 0..t.indexes.len() {
+                    let x = t.indexes[i].clone()
+                    let place = firecrest.row.Value.Int(i.to_i64() + 2)
+                    let name = if x.name.is_empty() { key_name(t) } else { x.name.clone() }
+                    match table {
+                        "sys.stats" => rows.push([id.clone(), .Text(move name), place, .Int(0), .Int(0), yes_no(!x.only.is_empty()), if x.only.is_empty() { .Null } else { .Text(x.only.clone()) }])
+                        "sys.known_indexes" => rows.push([id.clone(), .Text(std.text.ascii_lower_str(name)), yes_no(x.unique), place, .Int(0)])
+                        _ => for k in 0..x.columns.len() { rows.push([id.clone(), place.clone(), .Int(k.to_i64() + 1), .Int(x.columns[k].0.to_i64() + 1)]) }
+                    }
+                }
+            }
         }
         "sys.indexes" | "sys.index_columns" => {
             for t in firecrest.store.all_tables(db) {

@@ -91,3 +91,35 @@ func TestSignAndSpaces(t *testing.T) {
 	})
 	tdsRefused(t, db, 50000, "SELECT SIGN(CAST(0.1 AS DECIMAL(18,18)))")
 }
+
+func TestPropertiesInCatalog(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, name NVARCHAR(50), price DECIMAL(9,2), ok BIT CONSTRAINT df_ok DEFAULT 1, n INT IDENTITY(1,1), twice AS price * 2)")
+	tdsDo(t, db, "INSERT INTO item (id, name, price) VALUES (1, N'Cup', -2.5), (2, N'Plate', 0), (3, N'Fork', 3)")
+	tdsDo(t, db, "CREATE INDEX by_name ON item (name, id); CREATE UNIQUE INDEX by_price ON item (price) WHERE price > 1")
+	tdsDo(t, db, "CREATE PROCEDURE one AS SELECT 1")
+	tdsDo(t, db, "CREATE PROCEDURE two AS SELECT 2")
+	tdsDo(t, db, "CREATE SCHEMA shop")
+	tdsDo(t, db, "CREATE TYPE shop.ids AS TABLE (id INT)")
+	askAll(t, db, []asked{
+		{"SELECT COLUMNPROPERTY(OBJECT_ID(N'dbo.item'), N'id', 'AllowsNull'), COLUMNPROPERTY(OBJECT_ID(N'dbo.item'), N'NAME', 'allowsnull'), COLUMNPROPERTY(OBJECT_ID('item'), 'n', 'IsIdentity'), COLUMNPROPERTY(OBJECT_ID('item'), 'twice', 'IsComputed'), COLUMNPROPERTY(OBJECT_ID('item'), 'price', 'ColumnId'), COLUMNPROPERTY(OBJECT_ID('item'), 'nothing', 'AllowsNull')", "0|1|1|1|3|<nil>"},
+		{"SELECT name FROM sys.columns WHERE COLUMNPROPERTY(object_id, name, 'IsIdentity') = 1", "n"},
+		{"SELECT name, INDEXPROPERTY(object_id, name, 'IsUnique'), INDEXPROPERTY(object_id, name, 'IsStatistics'), INDEXPROPERTY(object_id, name, 'IndexID') - index_id FROM sys.indexes WHERE object_id = OBJECT_ID('item') AND INDEXPROPERTY(object_id, name, 'IsClustered') = 0 ORDER BY name", "by_name|0|0|0\nby_price|1|0|0\npk_item|1|0|0"},
+		{"SELECT FILEGROUP_NAME(1), FILEGROUP_NAME(2)", "PRIMARY|<nil>"},
+		{"SELECT TYPE_NAME(user_type_id) FROM sys.columns WHERE object_id = OBJECT_ID('item') ORDER BY column_id", "bigint\nnvarchar\ndecimal\nbit\nint\ndecimal"},
+		{"SELECT TYPE_NAME(TYPE_ID('shop.ids')), TYPE_NAME(TYPE_ID('int')), TYPE_NAME(-3)", "ids|int|<nil>"},
+		// The name of a column outside is not taken for one of the catalog.
+		{"SELECT name, OBJECT_DEFINITION(object_id) FROM sys.procedures ORDER BY name", "one|CREATE PROCEDURE one AS SELECT 1\ntwo|CREATE PROCEDURE two AS SELECT 2"},
+
+		{"SELECT d.name, d.definition, OBJECT_NAME(d.parent_object_id), d.object_id - OBJECT_ID('df_ok', 'D') FROM sys.default_constraints d JOIN sys.columns c ON c.object_id = d.parent_object_id AND c.column_id = d.parent_column_id WHERE c.name = 'ok'", "df_ok|( 1 )|item|0"},
+		{"SELECT COUNT(*) FROM sys.stats s WHERE s.user_created = 1 AND EXISTS (SELECT 1 FROM sys.stats_columns c WHERE c.object_id = s.object_id AND c.stats_id = s.stats_id)", "0"},
+		{"SELECT s.name, c.stats_column_id, k.name FROM sys.stats s JOIN sys.stats_columns c ON c.object_id = s.object_id AND c.stats_id = s.stats_id JOIN sys.columns k ON k.object_id = c.object_id AND k.column_id = c.column_id WHERE s.name = 'by_name' ORDER BY 2", "by_name|1|name\nby_name|2|id"},
+	})
+	for _, q := range []string{"SELECT COLUMNPROPERTY(OBJECT_ID('item'), 'id', 'Precision')", "SELECT INDEXPROPERTY(OBJECT_ID('item'), 'by_name', 'IndexDepth')"} {
+		if got, err := tryAsk(db, q); err == nil {
+			t.Errorf("%s: %q", q, got)
+		}
+	}
+	tdsDo(t, db, "DECLARE @s NVARCHAR(MAX) = (SELECT 'ALTER TABLE item DROP CONSTRAINT ' + QUOTENAME(name) FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID('item')); EXEC (@s); ALTER TABLE item DROP COLUMN ok")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sys.default_constraints"), "0")
+}

@@ -149,14 +149,14 @@ fn Parser.storage_options(mut p: Parser) fails { firecrest.store.Error } {
 
 /// The functions that look something up in the catalog.
 fn asks_catalog(name: str) -> bool {
-    match name { "schema_id" | "schema_name" | "object_id" | "object_name" | "object_schema_name" | "col_length" | "db_name" | "object_definition" | "type_id" => true, _ => false }
+    match name { "schema_id" | "schema_name" | "object_id" | "object_name" | "object_schema_name" | "col_length" | "db_name" | "object_definition" | "type_id" | "type_name" | "columnproperty" | "indexproperty" | "filegroup_name" => true, _ => false }
 }
 
 /// One of them, after its parenthesis, as a subquery over the tables that `firecrest.system` has for
 /// this. The names of their columns have spaces, so that no column of the query outside is hidden.
 fn Parser.catalog_call(mut p: Parser, name: str) -> Expr fails { firecrest.store.Error } {
     let args: Vec<Expr> = if p.take(")") { [] } else { let a = p.exprs()?; p.expect(")")?; a }
-    let (least, most): (u64, u64) = match name { "schema_id" | "schema_name" => (0, 1), "db_name" => (0, 0), "object_id" => (1, 2), "col_length" => (2, 2), _ => (1, 1) }
+    let (least, most): (u64, u64) = match name { "schema_id" | "schema_name" => (0, 1), "db_name" => (0, 0), "object_id" => (1, 2), "col_length" => (2, 2), "columnproperty" | "indexproperty" => (3, 3), _ => (1, 1) }
     if args.len() < least || args.len() > most { fail bad("$name with ${args.len()} arguments") }
     if args.is_empty() && name != "db_name" { return expr(.Value(if name == "schema_id" { .Int(1) } else { .Text(DEFAULT) }), []) }
     match name {
@@ -165,7 +165,12 @@ fn Parser.catalog_call(mut p: Parser, name: str) -> Expr fails { firecrest.store
         "schema_name" => p.lookup("sys.known_schemas", "known name", [("known id", args[0].clone())])
         "object_name" => p.lookup("sys.known_objects", "known name", [("known id", args[0].clone())])
         "object_schema_name" => p.lookup("sys.known_objects", "known schema", [("known id", args[0].clone())])
-        "object_definition" => p.lookup("sys.sql_modules", "definition", [("object_id", args[0].clone())])
+        "object_definition" => p.lookup("sys.known_modules", "known text", [("known id", args[0].clone())])
+        "type_name" => p.lookup("sys.known_types", "known name", [("known id", args[0].clone())])
+        "columnproperty" => p.lookup("sys.known_columns", property(name, args[2], [("allowsnull", "known nullable"), ("isidentity", "known identity"), ("iscomputed", "known computed"), ("columnid", "known place")])?, [("known table", args[0].clone()), ("known name", expr(.Call(.Lower), [args[1].clone()]))])
+        "indexproperty" => p.lookup("sys.known_indexes", property(name, args[2], [("isunique", "known unique"), ("indexid", "known place"), ("isclustered", "known never"), ("isstatistics", "known never"), ("isautostatistics", "known never"), ("isdisabled", "known never"), ("ishypothetical", "known never")])?, [("known table", args[0].clone()), ("known name", expr(.Call(.Lower), [args[1].clone()]))])
+        // There is only one.
+        "filegroup_name" => expr(.Case, [expr(.Compare(.Eq), [args[0].clone(), constant(.Int(1))]), constant(.Text("PRIMARY"))])
         "type_id" => p.lookup("sys.known_types", "known id", [("known key", expr(.Call(.TableKey), [args[0].clone()]))])
         "col_length" => p.lookup("sys.known_columns", "known length", [("known key", expr(.Call(.TableKey), [args[0].clone()])), ("known name", expr(.Call(.Lower), [args[1].clone()]))])
         _ => {
@@ -174,6 +179,14 @@ fn Parser.catalog_call(mut p: Parser, name: str) -> Expr fails { firecrest.store
             p.lookup("sys.known_objects", "known id", conds)
         }
     }
+}
+
+/// The column that has the property that a function asks for. One that is not here is an error: SQL
+/// Server gives `NULL` for a name that it does not know, and it knows more than these.
+fn property(function: str, asked: Expr, all: Vec<(str, str)>) -> str fails { firecrest.store.Error } {
+    let .Value(.Text(name)) = asked.what else { fail bad("$function needs the name of the property written in the statement") }
+    for a in all { if std.text.eq_ignore_ascii_case(a.0, name) { return a.1.clone() } }
+    fail bad("$function does not support the property $name")
 }
 
 fn known(name: str) -> Expr { expr(.Name(ColumnRef { table: "known here", name: name.clone() }), []) }

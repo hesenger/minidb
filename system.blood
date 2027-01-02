@@ -46,6 +46,9 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
         "sys.foreign_keys" => .Some([text("name"), number("object_id"), number("schema_id"), number("parent_object_id"), text("type"), text("type_desc"), flag("is_ms_shipped"), number("referenced_object_id"), number("key_index_id"), flag("is_disabled"), flag("is_not_trusted"), number("delete_referential_action"), text("delete_referential_action_desc"), number("update_referential_action"), text("update_referential_action_desc")])
         "sys.foreign_key_columns" => .Some([number("constraint_object_id"), number("constraint_column_id"), number("parent_object_id"), number("parent_column_id"), number("referenced_object_id"), number("referenced_column_id")])
         "sys.check_constraints" => .Some([text("name"), number("object_id"), number("schema_id"), number("parent_object_id"), text("type"), text("type_desc"), flag("is_ms_shipped"), number("parent_column_id"), firecrest.sql.Column { name: "definition", kind: .Text, named: .NVarChar(0) }, flag("is_disabled"), flag("is_not_trusted")])
+        "sys.default_constraints" => .Some([text("name"), number("object_id"), number("schema_id"), number("parent_object_id"), text("type"), text("type_desc"), flag("is_ms_shipped"), number("parent_column_id"), firecrest.sql.Column { name: "definition", kind: .Text, named: .NVarChar(0) }])
+        "sys.stats" => .Some([number("object_id"), text("name"), number("stats_id"), flag("auto_created"), flag("user_created"), flag("has_filter"), text("filter_definition")])
+        "sys.stats_columns" => .Some([number("object_id"), number("stats_id"), number("stats_column_id"), number("column_id")])
         "sys.sequences" => .Some([text("name"), number("object_id"), number("schema_id"), big("start_value"), big("increment"), big("minimum_value"), big("maximum_value"), big("current_value"), flag("is_cycling")])
         "sys.indexes" => .Some([number("object_id"), text("name"), number("index_id"), number("type"), text("type_desc"), flag("is_unique"), flag("is_primary_key"), flag("has_filter"), text("filter_definition")])
         "sys.index_columns" => .Some([number("object_id"), number("index_id"), number("index_column_id"), number("column_id"), number("key_ordinal"), flag("is_descending_key")])
@@ -55,10 +58,12 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
         "information_schema.columns" => .Some([text("table_catalog"), text("table_schema"), text("table_name"), text("column_name"), number("ordinal_position"), text("is_nullable"), text("data_type"), number("character_maximum_length"), number("numeric_precision"), number("numeric_scale")])
         // For the functions that look something up. The first column is the one that is looked for.
         "sys.known_database" => .Some([key("known name")])
-        "sys.known_types" => .Some([key("known key"), number("known id")])
+        "sys.known_types" => .Some([key("known key"), number("known id"), key("known name")])
+        "sys.known_modules" => .Some([number("known id"), firecrest.sql.Column { name: "known text", kind: .Text, named: .NVarChar(0) }])
+        "sys.known_indexes" => .Some([number("known table"), key("known name"), number("known unique"), number("known place"), number("known never")])
         "sys.known_schemas" => .Some([key("known name"), number("known id")])
         "sys.known_objects" => .Some([key("known key"), number("known id"), key("known schema"), key("known name"), key("known type")])
-        "sys.known_columns" => .Some([key("known key"), key("known name"), number("known length")])
+        "sys.known_columns" => .Some([key("known key"), key("known name"), number("known length"), number("known table"), number("known nullable"), number("known identity"), number("known computed"), number("known place")])
         _ => .None
     }
 }
