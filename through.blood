@@ -1,0 +1,96 @@
+/// `UPDATE` and `DELETE` of a query with a name, as `UPDATE q SET .. FROM (SELECT TOP 1 ..) q` and
+/// `WITH q AS (..) DELETE FROM q`. What the query says goes to the statement itself, over its table.
+namespace firecrest.sql
+
+/// What the names of a query are in the statement that takes its place. A name of `from` is the output
+/// of `seen` with that name, or else a column of the table, which is called `to`.
+struct Sight { from: str, to: str, seen: Vec<Output>, all: bool, alone: bool }
+
+/// The query `s` without what is around its table.
+struct Opened { source: Source, sight: Sight, conds: Option<Expr>, order: Vec<Order>, limit: Option<Expr> }
+
+fn opened(s: Source) -> Opened fails { firecrest.store.Error } {
+    let q = s.parts[0].q.clone()
+    let apart = (q.outputs.find_index { o => firecrest.expr.has(o.item, { w => w is .Total(_) | .Average | .Window { .. } }) }) is .Some(_)
+    if apart || q.distinct || !q.group.is_empty() || q.having is .Some(_) || q.offset is .Some(_) || !q.joins.is_empty() || q.from.table.is_empty() {
+        fail bad("${s.alias} can only change when it is a SELECT of one table, without DISTINCT, GROUP BY, OVER or OFFSET")
+    }
+    // Inside, a name without a table is of the only one there.
+    let inside = Sight { from: q.from.alias.clone(), to: s.alias.clone(), seen: [], all: true, alone: true }
+    let seen: Vec<Output> = []
+    let all = false
+    for i in 0..q.outputs.len() {
+        let o = q.outputs[i].clone()
+        if star(o.item) is .Some(_) { all = true; continue }
+        inside.turn(mut o.item, false)?
+        if !s.titles.is_empty() { o.name = s.titles.get_cloned(i) ?? "" }
+        seen.push(move o)
+    }
+    if all && !s.titles.is_empty() { fail bad("the columns of ${s.alias} have names of their own, and its SELECT has *") }
+    if q.conds is .Some(c) { let c = c.clone(); inside.turn(mut c, false)?; q.conds = .Some(move c) }
+    for i in 0..q.order.len() { inside.turn(mut q.order[i].by, false)? }
+    let source = Source { table: q.from.table.clone(), alias: s.alias.clone(), lock: q.from.lock }
+    Opened { source: move source, sight: Sight { from: s.alias.clone(), to: s.alias.clone(), seen: move seen, all, alone: false }, conds: q.conds.clone(), order: q.order.clone(), limit: q.limit.clone() }
+}
+
+/// What a name is now, or `.None` when it is of something else. `deep` is inside of a subquery, where a
+/// name without a table may be of one of its own.
+fn Sight.of(s: Sight, c: ColumnRef, deep: bool) -> Option<Expr> fails { firecrest.store.Error } {
+    if c.name == STAR || c.table != s.from && !(c.table.is_empty() && !deep) { return .None }
+    for o in s.seen { if o.name == c.name { return .Some(o.item.clone()) } }
+    if c.table.is_empty() && !s.alone { return .None }
+    if !s.all { fail .Missing { msg: "no column ${c.name} in ${s.from}", column: true } }
+    .Some(expr(.Name(ColumnRef { table: s.to.clone(), name: c.name.clone() }), []))
+}
+
+fn Sight.turn(s: Sight, mut e: Expr, deep: bool) fails { firecrest.store.Error } {
+    if e.what is .Name(c) { if s.of(c, deep)? is .Some(now) { e = now.clone() }; return }
+    for i in 0..e.args.len() { s.turn(mut e.args[i], deep)? }
+    let .Subquery { how, of } = e.what else { return }
+    let parts: Vec<Query> = []
+    for q in of { let q = q.clone(); s.turn_query(mut q)?; parts.push(move q) }
+    e.what = .Subquery { how, of: move parts }
+}
+
+fn Sight.turn_some(s: Sight, mut e: Option<Expr>) fails { firecrest.store.Error } {
+    if e is .Some(x) { let x = x.clone(); s.turn(mut x, true)?; e = .Some(move x) }
+}
+
+fn Sight.turn_source(s: Sight, mut of: Source) fails { firecrest.store.Error } {
+    // The same name would be two things.
+    if of.alias == s.from { fail bad("${s.from} is the name of two tables") }
+    for i in 0..of.parts.len() { s.turn_query(mut of.parts[i].q)? }
+    s.turn_some(mut of.listed)?
+}
+
+fn Sight.turn_query(s: Sight, mut q: Query) fails { firecrest.store.Error } {
+    s.turn_source(mut q.from)?
+    for i in 0..q.joins.len() { s.turn_source(mut q.joins[i].source)?; s.turn(mut q.joins[i].on, true)? }
+    for i in 0..q.outputs.len() { s.turn(mut q.outputs[i].item, true)? }
+    for i in 0..q.group.len() { s.turn(mut q.group[i], true)? }
+    for i in 0..q.order.len() { s.turn(mut q.order[i].by, true)? }
+    s.turn_some(mut q.conds)?
+    s.turn_some(mut q.having)?
+    s.turn_some(mut q.limit)?
+    s.turn_some(mut q.offset)?
+}
+
+/// Makes a statement that changes the query of its place `w.at` one that changes its table.
+fn through(mut w: Write, o: Opened) fails { firecrest.store.Error } {
+    if o.limit is .Some(_) && (w.q.limit is .Some(_) || w.q.conds is .Some(_) || !w.q.joins.is_empty()) { fail bad("TOP inside of ${w.alias} only goes when nothing outside chooses among its rows") }
+    for i in 0..w.sets.len() {
+        let name = w.sets[i].column.clone()
+        let .Some(now) = o.sight.of(ColumnRef { table: w.alias.clone(), name: name.clone() }, false)? else { continue }
+        let .Name(c) = now.what else { fail bad("$name of ${w.alias} is worked out, and only columns of a table can change") }
+        w.sets[i].column = c.name.clone()
+        o.sight.turn(mut w.sets[i].value, false)?
+    }
+    for i in 0..w.gives.len() { if w.gives[i].1 is .Value(e) { let e = e.clone(); o.sight.turn(mut e, false)?; w.gives[i].1 = .Value(move e) } }
+    for i in 0..w.q.joins.len() {
+        if i + 1 != w.at { o.sight.turn_source(mut w.q.joins[i].source)? }
+        o.sight.turn(mut w.q.joins[i].on, false)?
+    }
+    if w.at > 0 { o.sight.turn_source(mut w.q.from)? }
+    if w.q.conds is .Some(c) { let c = c.clone(); o.sight.turn(mut c, false)?; w.q.conds = .Some(if o.conds is .Some(i) { expr(.And, [i.clone(), move c]) } else { move c }) } else { w.q.conds = o.conds.clone() }
+    if o.limit is .Some(_) { w.q.limit = o.limit.clone(); w.q.order = o.order.clone() }
+}

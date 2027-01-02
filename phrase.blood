@@ -636,9 +636,17 @@ fn Parser.calls_xml(p: Parser, at: u64, name: str) -> bool {
     at + 3 < p.tokens.len() && p.tokens[at] == .Symbol(".") && p.tokens[at + 1] is .Word(s) && std.text.eq_ignore_ascii_case(s, name) && p.tokens[at + 2] == .Symbol("(") && p.tokens[at + 3] is .Text(_)
 }
 
-/// `@x.nodes('/ids/id')`
+/// Whether `.nodes()` of a column comes, as in `t.about.nodes('/ids/id')`.
+fn Parser.at_nodes(p: Parser) -> bool { p.at_name() && (p.calls_xml(p.at + 1, "nodes") || p.calls_xml(p.at + 3, "nodes") && p.tokens[p.at + 1] == .Symbol(".")) }
+
+/// `@x.nodes('/ids/id')`, or the same of a column.
 fn Parser.nodes(mut p: Parser) -> Expr fails { firecrest.store.Error } {
-    let of = p.variable()?
+    let of = if p.peek() is .Param(_) { p.variable()? } else {
+        let first = p.name()?
+        let alone = p.calls_xml(p.at, "nodes")
+        if !alone { p.at += 1 }
+        expr(.Name(if alone { ColumnRef { table: "", name: move first } } else { ColumnRef { table: move first, name: p.name()? } }), [])
+    }
     let path = firecrest.xml.path(p.xml_path()?)?
     p.expect(")")?
     if !(path.what is .Whole) || path.names.is_empty() { fail bad("the path of .nodes() leads to elements") }

@@ -1345,12 +1345,25 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         }
         .Reindex(table) => { db.tx.index = .Some(.Again(open_table(db, table)?.first)); touched(0) }
         .Insert { table, alias, columns, rows, source, answer } => insert(mut db, table, alias, columns, rows, source, answer)?
-        .Update(w) => update(mut db, w)?
-        .Delete(w) => delete(mut db, w)?
+        .Update(_) | .Delete(_) => {
+            let out = update_or_delete(mut db, stmt)?
+            // Others take the rows that it chose: it chooses again, among what there is now.
+            while out.lost {
+                db.tx.back_to(mark)
+                firecrest.store.end(mut db)
+                firecrest.store.begin(mut db)
+                out = update_or_delete(mut db, stmt)?
+            }
+            out
+        }
         .Merge(m) => merge(mut db, m)?
         .Truncate(table) => truncate(mut db, table)?
         _ => fail firecrest.store.Error.Sql("this statement does not change rows")
     }
+}
+
+fn update_or_delete(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    match stmt { .Update(w) => update(mut db, w)?, .Delete(w) => delete(mut db, w)?, _ => touched(0) }
 }
 
 fn create(mut db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {

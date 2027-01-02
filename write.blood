@@ -9,6 +9,8 @@ namespace firecrest
 pub struct Changed { pub count: u64, pub columns: Vec<firecrest.sql.Column>, pub titles: Vec<str>, rows: firecrest.memory.Pile
     /// The variables that it gives a value to, by their numbers.
     pub given: Vec<(u64, firecrest.row.Value)> = []
+    /// Whether one of the rows that a `TOP` chose is not for it any more, as someone else changed it.
+    lost: bool = false
 }
 
 pub fn touched(count: u64) -> Changed { Changed { count, columns: [], titles: [], rows: firecrest.memory.pile(.Answer) } }
@@ -237,7 +239,7 @@ fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     let keep = upkeep(db, t, f.targets)?
     let held: u64 = 0
     while at.move_on(rows, db.memory)? {
-        let .Some(c) = f.claim(mut db, at.row(rows), kinds)? else { continue }
+        let .Some(c) = f.claim(mut db, at.row(rows), kinds)? else { out.lost = w.q.limit is .Some(_); if out.lost { return out }; continue }
         let was = c.values.slice(0, t.columns.len())
         let values = was.clone()
         for i in 0..f.targets.len() { values[f.targets[i]] = stored(t.columns[f.targets[i]], c.values[t.columns.len() + i])? }
@@ -343,7 +345,7 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     let at = firecrest.memory.reader()
     let held: u64 = 0
     while at.move_on(rows, db.memory)? {
-        let .Some(c) = f.claim(mut db, at.row(rows), kinds)? else { continue }
+        let .Some(c) = f.claim(mut db, at.row(rows), kinds)? else { out.lost = w.q.limit is .Some(_); if out.lost { return out }; continue }
         keep.remove(mut db, t, c)?
         db.memory.reach(mut held, keep.size())?
         tell.add(mut out, c.values, [], db.memory)?

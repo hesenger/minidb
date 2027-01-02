@@ -274,3 +274,65 @@ func TestXMLList(t *testing.T) {
 	tdsRefused(t, db, 102, "DECLARE @x XML = '<a/>'; SELECT t.c.value('/a', 'INT') FROM @x.nodes('/a') t(c)")
 	tdsRefused(t, db, 102, "CREATE TABLE kept (a XML)")
 }
+
+func TestDataLength(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (a VARCHAR(20), b NVARCHAR(20), c VARCHAR(MAX), d UNIQUEIDENTIFIER); INSERT INTO item VALUES ('x', N'yy', 'zzz', NEWID())")
+	for _, c := range []struct{ q, want string }{
+		{"DECLARE @d NVARCHAR(MAX) = N'ab--ab'; SELECT (DATALENGTH(@d) - DATALENGTH(REPLACE(@d, N'ab', N''))) / DATALENGTH(N'ab')", "2"},
+		{"DECLARE @d VARCHAR(MAX) = 'ab--ab'; SELECT DATALENGTH(@d), DATALENGTH(REPLACE(@d, 'ab', '')), DATALENGTH(REPLACE(@d, N'ab', N''))", "6|2|4"},
+		{"SELECT DATALENGTH('ab'), DATALENGTH(N'ab'), DATALENGTH(N''), DATALENGTH(UPPER(N'ab') + 'c')", "2|4|0|6"},
+		{"SELECT DATALENGTH(a), DATALENGTH(b), DATALENGTH(c), DATALENGTH(d), DATALENGTH(a + b), DATALENGTH(a + 'x'), DATALENGTH(LEFT(c, 2)) FROM item", "1|4|3|16|6|2|2"},
+		{"SELECT DATALENGTH(CASE WHEN 1 = 1 THEN a ELSE b END), DATALENGTH(ISNULL(a, N'x')), DATALENGTH(COALESCE(a, N'x')), DATALENGTH(QUOTENAME(a)) FROM item", "2|1|2|6"},
+		{"SELECT UNICODE(N'A'), UNICODE(N'é'), UNICODE(N'😀x'), UNICODE(''), UNICODE(NULL)", "65|233|128512|<nil>|<nil>"},
+		// The bytes of a text with N are others.
+		{"SELECT CASE WHEN HASHBYTES('MD5', N'ab') = HASHBYTES('MD5', CAST('ab' AS NVARCHAR(9))) THEN 1 END, CASE WHEN HASHBYTES('MD5', 'ab') = HASHBYTES('MD5', CAST('ab' AS VARCHAR(9))) THEN 1 END", "1|1"},
+		{"SELECT FORMAT(CAST(1234.5 AS DECIMAL(9,2)), 'N2', 'pd-BR'), FORMAT(CAST('2026-03-05' AS DATE), 'dd MMMM yyyy', 'pd-BR')", "1,234.50|05 March 2026"},
+	} {
+		if got := ask(t, db, c.q); got != c.want {
+			t.Errorf("%s: %q", c.q, got)
+		}
+	}
+	for _, culture := range []string{"de-DE", "pt-PT", "pd", "what is it", ""} {
+		tdsRefused(t, db, 50000, "SELECT FORMAT(CAST(1234.5 AS DECIMAL(9,2)), 'N2', '"+culture+"')")
+	}
+}
+
+// What scripts ask before they make something.
+func TestWhatIsThere(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, name NVARCHAR(50) CONSTRAINT df_name DEFAULT 'x', price DECIMAL(9,2) CONSTRAINT ck_price CHECK (price > 0), code INT CONSTRAINT uq_code UNIQUE)")
+	tdsDo(t, db, "CREATE SCHEMA shop")
+	tdsDo(t, db, "CREATE TABLE shop.sale (id BIGINT, item_id BIGINT CONSTRAINT fk_item REFERENCES item (id), CONSTRAINT pk_s PRIMARY KEY (id))")
+	tdsDo(t, db, "INSERT INTO item (id, price, code) VALUES (1, 1, 1), (2, 1, 2), (3, 1, 3)")
+	tdsDo(t, db, "IF OBJECT_ID('dbo.ck_price', 'C') IS NULL ALTER TABLE item ADD CONSTRAINT ck_price CHECK (price > 0)")
+	tdsIs(t, ask(t, db, "SELECT name, type, type_desc, OBJECT_NAME(parent_object_id), object_id - OBJECT_ID(CONCAT(SCHEMA_NAME(schema_id), '.', name), type) FROM sys.objects WHERE parent_object_id <> 0 ORDER BY name"),
+		"ck_price|C|CHECK_CONSTRAINT|item|0\ndf_name|D|DEFAULT_CONSTRAINT|item|0\nfk_item|F|FOREIGN_KEY_CONSTRAINT|sale|0\npk_item|PK|PRIMARY_KEY_CONSTRAINT|item|0\npk_s|PK|PRIMARY_KEY_CONSTRAINT|sale|0\nuq_code|UQ|UNIQUE_CONSTRAINT|item|0")
+	tdsIs(t, ask(t, db, "SELECT OBJECT_ID('ck_price', 'D'), OBJECT_ID('fk_item'), OBJECT_ID('nope', 'C'), OBJECT_NAME(OBJECT_ID('shop.fk_item'))"), "<nil>|<nil>|<nil>|fk_item")
+	tdsIs(t, ask(t, db, "SELECT name, OBJECT_NAME(default_object_id) FROM sys.columns WHERE object_id = OBJECT_ID(N'item') ORDER BY column_id"), "id|<nil>\nname|df_name\nprice|<nil>\ncode|<nil>")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'item') AND default_object_id = 0"), "3")
+
+	rows := "SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(N'item') AND p.index_id IN (0, 1)"
+	tdsIs(t, ask(t, db, rows), "3")
+	tdsDo(t, db, "WITH n AS (SELECT 4 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 40000) INSERT INTO item (id, price, code) SELECT i, 1, i FROM n OPTION (MAXRECURSION 0)")
+	if got, _ := strconv.Atoi(ask(t, db, rows)); got < 20000 || got > 80000 {
+		t.Errorf("sys.partitions says %d rows, and there are 40000", got)
+	}
+
+	// The text of a module begins with CREATE, so that a script can put OR ALTER there again.
+	again := "DECLARE @d NVARCHAR(MAX) = OBJECT_DEFINITION(OBJECT_ID(N'one')); SET @d = REPLACE(STUFF(@d, CHARINDEX(N'CREATE', @d), 6, N'CREATE OR ALTER'), N'SELECT 1', N'SELECT 2'); EXEC sp_executesql @d; EXEC one"
+	for _, q := range []string{"CREATE OR ALTER PROCEDURE dbo.one AS SELECT 1", "-- first\nalter PROCEDURE dbo.one AS SELECT 1"} {
+		tdsDo(t, db, q)
+		tdsIs(t, ask(t, db, again), "2")
+	}
+	tdsDo(t, db, "ALTER PROCEDURE one AS SELECT 3")
+	tdsIs(t, ask(t, db, "SELECT OBJECT_DEFINITION(OBJECT_ID('one'))"), "CREATE PROCEDURE one AS SELECT 3")
+}
+
+func TestXMLListOfColumn(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, name NVARCHAR(50), about NVARCHAR(MAX)); INSERT INTO item VALUES (1, N'Cup', N'<l><v i=\"1\"/><v i=\"3\"/></l>'), (2, N'Plate', NULL), (3, N'Fork', N'<l/>')")
+	tdsIs(t, ask(t, db, `DECLARE @g NVARCHAR(MAX) = N'<l><v i="1" g="7"/><v i="3" g="8"/></l>'; SELECT i.name, c.g FROM item i JOIN (SELECT x.v.value('@i', 'bigint') AS id, x.v.value('@g', 'int') AS g FROM (SELECT CAST(@g AS XML) AS d) s CROSS APPLY s.d.nodes('/l/v') x(v)) c ON c.id = i.id ORDER BY i.id`), "Cup|7\nFork|8")
+	tdsIs(t, ask(t, db, "SELECT i.id, x.v.value('@i', 'int') FROM item i CROSS APPLY i.about.nodes('/l/v') AS x(v) ORDER BY 1, 2"), "1|1\n1|3")
+	tdsIs(t, ask(t, db, "SELECT i.id, x.v.value('@i', 'int') FROM item i OUTER APPLY about.nodes('/l/v') x(v) ORDER BY 1, 2"), "1|1\n1|3\n2|<nil>\n3|<nil>")
+}

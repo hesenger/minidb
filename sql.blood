@@ -892,35 +892,41 @@ fn Parser.source(mut p: Parser, applied: bool = false) -> Source fails { firecre
     }
     if p.peek() == .Symbol("(") { if p.tokens[p.at + 1] is .Word(s) { if std.text.eq_ignore_ascii_case(s, "values") { return p.listed_rows(lateral)? } } }
     if lateral && !applied { fail p.fail_at("(SELECT") }
-    if p.peek() is .Param(_) { if p.calls_xml(p.at + 1, "nodes") {
+    if p.peek() is .Param(_) && p.calls_xml(p.at + 1, "nodes") || applied && p.at_nodes() {
         let of = p.nodes()?
         let _ = p.take("as")
         let alias = p.name()?
         let titles = p.titles()?
         if titles.len() != 1 { fail p.fail_at("the name of the column of $alias, as in $alias (node)") }
-        return Source { table: "", alias: move alias, titles: move titles, listed: .Some(move of) }
-    } }
+        return rows_of(Source { table: "", alias: move alias, titles: move titles, listed: .Some(move of) }, applied)
+    }
     let plain = p.peek() == .End || p.tokens[p.at + 1] != .Symbol(".")
     let (table, name) = p.table_and_name()?
     if p.take("(") {
         let of = if name is "string_split" | "openjson" { p.listed(name)? } else { p.own_call(table)? }
         let _ = p.take("as")
         let of = Source { table: "", alias: if p.at_name() { p.name()? } else { name.clone() }, titles: p.titles()?, listed: .Some(move of) }
-        // With APPLY it can read the row before it, as a subquery does.
-        return if applied { Source { table: "", alias: of.alias.clone(), parts: [Part { q: everything_of(move of), all: true }], lateral: true } } else { of }
+        return rows_of(move of, applied)
     }
     let alias = if p.take("as") || p.at_name() { p.name()? } else { name.clone() }
     let lock = p.hints(false)?
     if lock != .None { p.locks += 1 }
     if plain {
-        // The last one with that name.
-        let found: Option<u64> = .None
-        for i in 0..p.named.len() { if p.named[i].name == name { found = .Some(i) } }
-        if found is .Some(i) { return Source { table: "", alias: move alias, parts: [Part { q: p.named[i].q.clone(), all: true }], titles: p.named[i].titles.clone() } }
+        if p.common(name, alias) is .Some(s) { return s.clone() }
         if name == p.naming { p.selves += 1; return Source { table: "", alias: move alias, again: move name } }
     }
     if !p.reads.contains(table) { p.reads.push(table.clone()) }
     Source { table: move table, alias: move alias, lock }
+}
+
+/// The rows of a function. With `APPLY` it can read the row before it, as a subquery does.
+fn rows_of(move of: Source, applied: bool) -> Source { if applied { Source { table: "", alias: of.alias.clone(), parts: [Part { q: everything_of(move of), all: true }], lateral: true } } else { of } }
+
+/// The last query of `WITH` that has this name.
+fn Parser.common(p: Parser, name: str, alias: str) -> Option<Source> {
+    let found: Option<Source> = .None
+    for n in p.named { if n.name == name { found = .Some(Source { table: "", alias: alias.clone(), parts: [Part { q: n.q.clone(), all: true }], titles: n.titles.clone() }) } }
+    found
 }
 
 /// `(VALUES (..), (..)) [AS] alias (names)`.

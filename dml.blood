@@ -185,6 +185,7 @@ fn always() -> Expr { expr(.Compare(.Eq), [constant(.Int(1)), constant(.Int(1))]
 fn Parser.write(mut p: Parser, t: Target, move sets: Vec<Assign>, move sources: Vec<Join>, limit: Option<Expr>, move answer: Answer, move gives: Vec<(u64, Gift)> = []) -> Write fails { firecrest.store.Error } {
     // Without a schema, what goes after UPDATE may be an alias.
     let bare = split_key(t.table).1 == t.table
+    if sources.is_empty() && bare { if p.common(t.table, t.alias) is .Some(s) { sources = [Join { source: s.clone(), left: false, on: always() }] } }
     let at = sources.find_index { s => s.source.alias == t.alias && (bare || s.source.table == t.table) }
     if at is .None && !t.aliased {
         for i in 0..sources.len() {
@@ -205,6 +206,11 @@ fn Parser.write(mut p: Parser, t: Target, move sets: Vec<Assign>, move sources: 
         sources = move all
     }
     let k = at ?? 0
+    let inside: Option<Opened> = if sources[k].source.parts.len() == 1 && sources[k].source.again.is_empty() { .Some(opened(sources[k].source)?) } else { .None }
+    if inside is .Some(o) {
+        sources[k].source = o.source.clone()
+        if o.source.lock != .None { p.locks -= 1; lock = o.source.lock; sources[k].source.lock = .None }
+    }
     if sources[k].source.table.is_empty() { fail bad("${t.alias} is not a table, and only the rows of a table can change") }
     let q = everything_of(sources[0].source.clone())
     q.joins = sources.slice(1, sources.len())
@@ -213,7 +219,9 @@ fn Parser.write(mut p: Parser, t: Target, move sets: Vec<Assign>, move sources: 
     p.options()?
     p.answer(mut answer, "returning")?
     p.finish(mut q)
-    Write { table: sources[k].source.table.clone(), alias: sources[k].source.alias.clone(), at: k, sets: move sets, q: move q, lock, answer: move answer, gives: move gives }
+    let w = Write { table: sources[k].source.table.clone(), alias: sources[k].source.alias.clone(), at: k, sets: move sets, q: move q, lock, answer: move answer, gives: move gives }
+    if inside is .Some(o) { through(mut w, o)? }
+    w
 }
 
 /// `UPDATE [TOP (n)] table SET a = .., b = .. [OUTPUT ..] [FROM ..] [WHERE ..] [RETURNING ..]`.

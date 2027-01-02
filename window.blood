@@ -96,10 +96,10 @@ pub fn settle(mut p: firecrest.plan.Plan) {
     p.windows = move all
 }
 
-/// The columns that it reads outside of any window, each once.
+/// The columns that it reads outside of any window, each once, and where a row is stored.
 pub fn columns_of(e: firecrest.sql.Expr, mut out: Vec<firecrest.sql.Expr>) {
     if e.what is .Window { .. } { return }
-    if e.what is .Column(_) { if !out.contains(e) { out.push(e.clone()) } }
+    if e.what is .Column(_) | .Place(_) { if !out.contains(e) { out.push(e.clone()) } }
     for a in e.args { columns_of(a, mut out) }
 }
 
@@ -138,7 +138,7 @@ pub fn wish(p: firecrest.plan.Plan) -> Option<Wish> fails { firecrest.store.Erro
 
 /// What is answered, over a row with the columns `kept`, the number of the row and then the totals.
 pub fn over_last(e: firecrest.sql.Expr, kept: Vec<firecrest.sql.Expr>) -> firecrest.sql.Expr {
-    let at: Option<u64> = if e.what is .Last(i) { .Some(kept.len() + i) } else if e.what is .Column(_) { kept.find_index { k => k == e } } else { .None }
+    let at: Option<u64> = if e.what is .Last(i) { .Some(kept.len() + i) } else if e.what is .Column(_) | .Place(_) { kept.find_index { k => k == e } } else { .None }
     if at is .Some(i) { return firecrest.sql.Expr { what: .Column(i), args: [], kind: e.kind, named: e.named } }
     let out = e.clone()
     for i in 0..out.args.len() { out.args[i] = over_last(e.args[i], kept) }
