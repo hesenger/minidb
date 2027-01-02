@@ -392,10 +392,7 @@ fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecr
 fn truncate(mut db: firecrest.store.Db, name: str) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, name)?
     for r in referring_to(db, t)? { if r.table.name != t.name { fail .Numbered { number: 4712, code: "0A000", msg: "the table $name cannot be truncated: ${r.rule} of ${r.table.name} refers to it" } } }
-    if is_temp(name) { db.tx.empty_temp(t.first) } else {
-        let .Delete(all) = firecrest.sql.everything_in(name) else { fail firecrest.store.Error.Sql("$name cannot be truncated") }
-        let _ = delete(mut db, all)?
-    }
+    if is_temp(name) { db.tx.empty_temp(t.first) } else { db.tx.empty(t.first) }
     for c in t.columns { if c.counter is .Some(counter) { firecrest.store.start_again(mut db, t.first, counter)? } }
     touched(0)
 }

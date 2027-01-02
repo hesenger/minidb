@@ -14,6 +14,8 @@ enum Before {
     Made
     Dropped
     Emptied
+    /// A table of the database that lost all of its rows at once.
+    Cleared
     /// What `again` had of the table, or for a temporary one the next number of its `IDENTITY`.
     Again { was: Option<Again> }
     Next { was: Option<i64> }
@@ -113,10 +115,12 @@ fn Strike.takes(mut s: Strike, u: Undo) -> bool {
     if s.all { return true }
     match u.was {
         .Dropped => { s.ends = true; false }
+        // The rows in the pages come back with it. The one that made what is looked at stays too.
+        .Cleared => { if u.turn > s.from { s.ends = true }; false }
         .Emptied => { if u.turn > s.from { s.ends = true; true } else { false } }
         .Made => false
         // The first one says what it was.
-        .Next { .. } => std.mem.replace(mut s.numbered, true)
+        .Next { .. } | .Again { .. } => std.mem.replace(mut s.numbered, true)
         _ => true
     }
 }
@@ -172,6 +176,7 @@ fn write(mut out: std.bytes.Bytes, u: Undo) {
         .Next { was: .None } => (12, 0, 0, move none)
         .Next { was: .Some(n) } => (13, n.to_u64(), 0, move none)
         .Switched { tables, changes } => (14, tables, changes, move none)
+        .Cleared => (15, 0, 0, move none)
     }
     out.push_byte(kind)
     out.push_u64_le(u.turn)
@@ -201,6 +206,7 @@ fn read(text: [u8], from: u64) -> (Undo, u64) {
         11 => .Again { was: .Some(Again { table, next: std.bytes.load_i64_le(text, from + 17), was: std.bytes.load_i64_le(text, from + 25) }) }
         12 => .Next { was: .None }
         14 => .Switched { tables: a, changes: b }
+        15 => .Cleared
         _ => .Next { was: .Some(std.bytes.load_i64_le(text, from + 17)) }
     }
     (Undo { turn: std.bytes.load_u64_le(text, from + 1), table, was: move was }, end)

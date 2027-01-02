@@ -70,7 +70,7 @@ fn check_asked(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<
                 match (try db.tx.tables[i].keys.get(own_key(a.index, key.view_of()))).ok() {
                     .Some(true) => continue
                     .Some(false) => fail missing_row(t, a, key)
-                    .None => {}
+                    .None => if db.tx.tables[i].emptied { fail missing_row(t, a, key) }
                 }
             }
             db.locks.share_in(firecrest.locks.key(a.index.id(a.table.first), firecrest.locks.hash(key.view_of())))?

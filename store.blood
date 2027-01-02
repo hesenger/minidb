@@ -710,6 +710,21 @@ fn free_table(mut db: Db, table: u64) needs { std.sys.Fs } fails { std.sys.IoErr
     Shared.with_mutex(db.common) { mut c => let _ = c.counters.remove(table) }
 }
 
+/// Deletes all the rows of a table.
+fn empty_table(mut db: Db, table: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let n = table
+    while n != 0 {
+        let slots: Vec<u64> = []
+        let next = view(db, n) { p =>
+            let b = p.view_of()
+            for slot in 0..firecrest.page.nslots(b) { if firecrest.page.row(b, slot) is .Some(_) { slots.push(slot) } }
+            firecrest.page.next(b)
+        }?
+        for slot in slots { delete(mut db, table, n, slot)? }
+        n = next
+    }
+}
+
 /// Changes the row of a table in the catalog.
 fn alter_listed(mut db: Db, a: firecrest.tx.Altered) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let (page, slot) = place_in_catalog(db, a.table)?
@@ -740,6 +755,7 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
     let memory = db.memory.share()
     defer memory.close()
     for w in tx.tables {
+        if w.emptied { empty_table(mut db, w.table)? }
         for c in w.changes {
             if c.row is .Some(row) { update(mut db, w.table, c.page, c.slot, row.view_of())? } else { delete(mut db, w.table, c.page, c.slot)? }
         }

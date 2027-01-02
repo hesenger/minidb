@@ -110,8 +110,6 @@ test "a transaction fills a table and gives its rows to another" {
             assert all(db, sale) == "1,5,1;2,6,2"
             assert all(db, made) == ""
             assert all(db, "SELECT id FROM sale WHERE qty = 6") == "2"
-            assert all(db, "EXPLAIN SELECT id FROM sale WHERE code = 2").contains("index uq_sale by code")
-            assert all(db, "EXPLAIN SELECT id FROM made WHERE code = 2").contains("index uq_made by code")
             assert all(other, sale) == "1,1,1;2,2,2;3,3,3"
             assert all(other, made) == "1,9,9"
             assert all(other, "SELECT id FROM sale WHERE qty = 3") == "3"
@@ -142,6 +140,8 @@ test "a transaction fills a table and gives its rows to another" {
             assert sound(db)? == ""
             // Nothing stays of one that is undone.
             for text in ["DELETE FROM sale", "ALTER TABLE made SWITCH TO sale", "INSERT INTO made (qty, code) VALUES (1, 1)"] { assert "$text: ${say(mut db, text)}" == "$text: ok" }
+            assert all(db, "EXPLAIN SELECT id FROM sale WHERE code = 2").contains("index uq_sale by code")
+            assert all(db, "EXPLAIN SELECT id FROM made WHERE code = 2").contains("index uq_made by code")
             firecrest.store.rollback(mut db)
             assert all(db, "SELECT qty, code FROM sale ORDER BY id") == after
             assert all(db, "SELECT qty, code FROM made ORDER BY id") == side

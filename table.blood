@@ -348,13 +348,15 @@ fn start_scan(db: firecrest.store.Db, t: firecrest.indexes.Table, move conds: fi
     let filter = move conds
     // Without a name it is the one row of a SELECT without FROM.
     let rows: Vec<Vec<u8>> = if t.name.is_empty() { [firecrest.row.encode([])] } else if t.first != STATUS { [] } else if firecrest.system.columns(t.name) is .Some(_) { system_rows(db, t.name, filter.parts)? } else if t.name == firecrest.status.MEMORY { db.memory.state() } else { db.status.rows(t.name)? }
-    let path: Vec<firecrest.paths.Path> = if t.first >= firecrest.tx.TEMP { [] } else if firecrest.paths.choose(db, t, filter.parts, wanted)? is .Some(p) { [p.clone()] } else { [] }
-    let gates = filter.take_gates(t.columns)?
     let own = db.tx.find(t.first)
+    // Only what the transaction added is there.
+    let only_own = t.first >= firecrest.tx.TEMP || own is .Some(i) && db.tx.tables[i].emptied
+    let path: Vec<firecrest.paths.Path> = if only_own { [] } else if firecrest.paths.choose(db, t, filter.parts, wanted)? is .Some(p) { [p.clone()] } else { [] }
+    let gates = filter.take_gates(t.columns)?
     let added = if own is .Some(i) { db.tx.tables[i].added.count } else { 0 }
     Scan {
         gates: move gates, filter: move filter, keep: false, marks: false, row: firecrest.cells.new(t.columns, needed), needed: needed.clone(), long: false,
-        page_no: 0, found: [], at: 0, next: if !path.is_empty() { FOUND } else if t.first < firecrest.tx.TEMP { t.first } else if added > 0 { firecrest.tx.OWN } else { 0 }, own, added, passed_own: 0,
+        page_no: 0, found: [], at: 0, next: if !path.is_empty() { FOUND } else if !only_own { t.first } else if added > 0 { firecrest.tx.OWN } else { 0 }, own, added, passed_own: 0,
         path: move path, change: 0, changes: if own is .Some(i) { db.tx.tables[i].changes.len() } else { 0 },
         rows: firecrest.memory.pile_of(rows, db.memory)?, reader: firecrest.memory.reader(), passed: 0,
     }
@@ -1651,6 +1653,7 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
         }
         fresh.push(move some)
     }
+    if db.tx.tables[own].emptied { return }
     // Over what is committed now: whoever had these locks may have added the keys after this
     // statement began.
     let before = firecrest.store.look_now(mut db)

@@ -114,6 +114,18 @@ func TestTruncate(t *testing.T) {
 	tdsDo(t, db, "TRUNCATE TABLE dbo.item")
 	tdsIs(t, ask(t, db, "INSERT INTO item (name) VALUES ('cup'); SELECT id FROM item; CREATE TABLE #a (id INT IDENTITY, n INT); INSERT INTO #a (n) VALUES (1), (2); TRUNCATE TABLE #a; INSERT INTO #a (n) VALUES (3); SELECT id, n FROM #a"), "10\n--\n1|3")
 
+	// More than once, with changes in between and as far as each savepoint.
+	tdsDo(t, db, "CREATE TABLE part (id INT IDENTITY PRIMARY KEY, name VARCHAR(20) UNIQUE, above INT REFERENCES part (id)); INSERT INTO part (name) VALUES ('a'), ('b'), ('c')")
+	all := "; SELECT STRING_AGG(CONCAT(id, name), ' ') WITHIN GROUP (ORDER BY id) FROM part; "
+	tdsDo(t, c, "BEGIN TRAN; SAVE TRAN one; INSERT INTO part (name) VALUES ('d'); UPDATE part SET name = 'z' WHERE id = 2; DELETE FROM part WHERE id = 1")
+	tdsIs(t, ask(t, c, "TRUNCATE TABLE part; INSERT INTO part (name) VALUES ('b'), ('e')"+all+"SAVE TRAN two; UPDATE part SET name = 'f' WHERE id = 1; TRUNCATE TABLE part; TRUNCATE TABLE part; INSERT INTO part (name, above) VALUES ('b', NULL), ('a', 1)"+all), "1b 2e\n--\n1b 2a")
+	// The rows that were there are of no use to a foreign key or to a unique one.
+	tdsRefused(t, c, 2601, "INSERT INTO part (name) VALUES ('a')")
+	tdsRefused(t, c, 547, "INSERT INTO part (name, above) VALUES ('g', 3)")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM part"), "3")
+	tdsIs(t, ask(t, c, "ROLLBACK TRAN two"+all+"INSERT INTO part (name) VALUES ('h')"+all), "1b 2e\n--\n1b 2e 3h")
+	tdsIs(t, ask(t, c, "ROLLBACK TRAN one"+all+"COMMIT; INSERT INTO part (name) VALUES ('i')"+all), "1a 2b 3c\n--\n1a 2b 3c 5i")
+
 	tdsDo(t, db, "CREATE TABLE sale (id INT PRIMARY KEY, item INT CONSTRAINT fk_item REFERENCES item (id))")
 	tdsRefused(t, db, 4712, "TRUNCATE TABLE item")
 	tdsDo(t, db, "TRUNCATE TABLE sale")
