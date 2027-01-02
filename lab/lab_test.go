@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func testLab(t *testing.T) *Lab {
@@ -84,13 +82,15 @@ func TestChecksCatch(t *testing.T) {
 			if err := l.Run("start A\nload 4\nexpect commits within 5s\nwait 300ms\nload 0"); err != nil {
 				t.Fatal(err)
 			}
-			c, err := pgx.Connect(context.Background(), l.dsn(0))
+			c, err := connect(context.Background(), l.dsn(0))
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer c.Close(context.Background())
-			if tag, err := c.Exec(context.Background(), q); err != nil || tag.RowsAffected() != 1 {
-				t.Fatal(tag, err)
+			defer c.Close()
+			if r, err := c.ExecContext(context.Background(), q); err != nil {
+				t.Fatal(err)
+			} else if n, _ := r.RowsAffected(); n != 1 {
+				t.Fatal(n, "rows")
 			}
 			if err := l.Do("check"); err == nil {
 				t.Error("the check passed")

@@ -82,7 +82,9 @@ func (n *Node) install(program string) error {
 
 func (n *Node) addr() string { return "127.0.0.1:" + strconv.Itoa(n.port) }
 
-func (n *Node) dsn() string { return "postgres://lab@" + n.addr() + "/main?sslmode=disable" }
+func (n *Node) dsn() string {
+	return "sqlserver://lab:lab@" + n.addr() + "?database=main&encrypt=disable"
+}
 
 // leadAlone makes the files of a node those of a cluster with no one else.
 func (n *Node) leadAlone() error {
@@ -169,7 +171,7 @@ func (n *Node) Start(token string) error {
 	if n.cmd != nil {
 		return fmt.Errorf("%s is already running", n.Name)
 	}
-	cmd := exec.Command(n.program, n.folder, strconv.Itoa(n.port))
+	cmd := exec.Command(n.program, n.folder, "0", "--tds", strconv.Itoa(n.port))
 	if token != "" {
 		cmd.Env = append(os.Environ(), "FIRECREST_JOIN="+token)
 	}
@@ -190,6 +192,9 @@ func (n *Node) Start(token string) error {
 		up := false
 		for lines.Scan() {
 			if !up && strings.HasPrefix(lines.Text(), "listening on ") {
+				continue
+			}
+			if !up && strings.HasPrefix(lines.Text(), "listening for clients of SQL Server on ") {
 				up = true
 				ready <- nil
 				continue

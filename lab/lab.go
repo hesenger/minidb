@@ -13,8 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // Event is something that happened, for the timeline.
@@ -230,13 +228,13 @@ func (l *Lab) backups(ctx context.Context) BackupView {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
-	c, err := pgx.Connect(ctx, leader.dsn())
+	c, err := connect(ctx, leader.dsn())
 	if err != nil {
 		return v
 	}
-	defer c.Close(ctx)
+	defer c.Close()
 	var full, until, problem *string
-	if c.QueryRow(ctx, "SELECT full_at, entry_at, behind, problem FROM sys_backups").Scan(&full, &until, &v.Behind, &problem) != nil {
+	if c.QueryRowContext(ctx, "SELECT full_at, entry_at, behind, problem FROM sys_backups").Scan(&full, &until, &v.Behind, &problem) != nil {
 		return v
 	}
 	if until != nil {
@@ -331,21 +329,17 @@ func (l *Lab) members(ctx context.Context) map[int]member {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
-	c, err := pgx.Connect(ctx, leader.dsn())
+	c, err := connect(ctx, leader.dsn())
 	if err != nil {
 		return out
 	}
-	defer c.Close(ctx)
-	rows, err := c.Query(ctx, "SELECT node, role, state, behind FROM sys_nodes")
-	if err != nil {
-		return out
-	}
-	all, err := pgx.CollectRows(rows, pgx.RowToStructByPos[member])
-	if err != nil {
-		return map[int]member{}
-	}
-	for _, m := range all {
+	defer c.Close()
+	var m member
+	if err := each(ctx, c, "SELECT node, role, state, behind FROM sys_nodes", []any{&m.Node, &m.Role, &m.State, &m.Behind}, func() error {
 		out[m.Node] = m
+		return nil
+	}); err != nil {
+		return map[int]member{}
 	}
 	return out
 }
@@ -442,21 +436,21 @@ func (l *Lab) putAway(n *Node) error {
 func (l *Lab) fill(megabytes int) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	c, err := pgx.Connect(ctx, l.leader().dsn())
+	c, err := connect(ctx, l.leader().dsn())
 	if err != nil {
 		return err
 	}
-	defer c.Close(ctx)
+	defer c.Close()
 	name := fmt.Sprintf("filler%d", time.Now().UnixNano())
-	if _, err := c.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+	if _, err := c.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
 		return err
 	}
-	d, err := pgx.Connect(ctx, strings.Replace(l.leader().dsn(), "/main?", "/"+name+"?", 1))
+	d, err := connect(ctx, strings.Replace(l.leader().dsn(), "database=main", "database="+name, 1))
 	if err != nil {
 		return err
 	}
-	defer d.Close(ctx)
-	if _, err := d.Exec(ctx, "CREATE TABLE filler (id INT PRIMARY KEY, x TEXT)"); err != nil {
+	defer d.Close()
+	if _, err := d.ExecContext(ctx, "CREATE TABLE filler (id INT PRIMARY KEY, x TEXT)"); err != nil {
 		return err
 	}
 	for m := range megabytes {
@@ -464,7 +458,7 @@ func (l *Lab) fill(megabytes int) error {
 		for i := range rows {
 			rows[i] = fmt.Sprintf("(%d, '%s')", m*len(rows)+i, strings.Repeat("x", 3000))
 		}
-		if _, err := d.Exec(ctx, "INSERT INTO filler VALUES "+strings.Join(rows, ", ")); err != nil {
+		if _, err := d.ExecContext(ctx, "INSERT INTO filler VALUES "+strings.Join(rows, ", ")); err != nil {
 			return err
 		}
 	}
