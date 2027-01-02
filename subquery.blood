@@ -115,6 +115,13 @@ fn without_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo:
 fn work_out(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, n: u64, outer: Vec<firecrest.row.Value>, key: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let how = subs[n].how
     memo.depth += 1
+    if subs[n].own is .Some(f) {
+        let value = run_function(db, f.0, outer, f.1)?
+        memo.seen[n].keys.insert(key.to_vec(), memo.seen[n].given.len())
+        memo.seen[n].given.push(Given { value: move value, many: false, null: false })
+        memo.depth -= 1
+        return
+    }
     let r = begin_query(db, subs, mut memo, subs[n].parts[0], outer, firecrest.sort.MEMORY)?
     defer r.close()
     let g = Given { value: if how == .Value { .Null } else { .Int(0) }, many: false, null: false }

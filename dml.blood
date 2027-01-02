@@ -93,7 +93,7 @@ fn Parser.insert(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
 }
 
 /// What only the query of a statement has.
-fn Parser.finish(p: Parser, mut q: Query) { q.reads = p.reads.clone(); q.now = p.now }
+fn Parser.finish(p: Parser, mut q: Query) { q.reads = p.reads.clone(); q.now = p.now; q.level = p.level }
 
 fn Parser.at_word(p: Parser, word: str) -> bool { if p.peek() is .Word(s) { std.text.eq_ignore_ascii_case(s, word) } else { false } }
 

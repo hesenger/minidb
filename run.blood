@@ -151,13 +151,6 @@ fn values_of(mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, q: 
     firecrest.evaluate(mut db, q)?
 }
 
-/// Gives a variable a value of any type, which becomes the one of the variable.
-fn assign(mut g: firecrest.sql.Program, to: u64, v: firecrest.row.Value) fails { firecrest.store.Error } {
-    let of = g.variable(to)
-    let .Some(kind) = of.kind else { g.set(to, v); return }
-    g.set(to, firecrest.convert.cast(v, kind, of.named)?)
-}
-
 /// Runs the step `at`, and answers where the program goes.
 fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, mut g: firecrest.sql.Program, at: u64, states: Vec<(u64, str)>, token: u8, more: u64) -> Next
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
@@ -176,7 +169,7 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
     }
     let next: Next = .At(at + 1)
     match g.code[at].act {
-        .Set(to) => { if step is .Value(q) { assign(mut g, to, values_of(mut db, dbs, q)?[0])? }; s.rows = 1 }
+        .Set(to) => { if step is .Value(q) { g.assign(to, values_of(mut db, dbs, q)?[0])? }; s.rows = 1 }
         .Unless(to) => { if step is .Value(q) { if values_of(mut db, dbs, q)?[0] != .Int(1) { next = .At(to) } }; s.rows = 0 }
         .Return => {
             let n: i64 = 0
@@ -205,13 +198,13 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
             .Cursor(act) => { run_cursor(mut s, mut db, dbs, mut g, act)?; s.rows = 0 }
             .Module(m) => {
                 if s.open > 0 { fail outside() }
-                firecrest.keep_module(mut db, m.name, m.act, m.text)?
+                firecrest.keep_module(mut db, m.name, m.act, m.gives.code(), m.text)?
                 dbs.tidy()?
                 s.done(token, more, 0, 0)
             }
-            .DropModules { names, lenient } => {
+            .DropModules { names, function, lenient } => {
                 if s.open > 0 { fail outside() }
-                firecrest.drop_modules(mut db, names, lenient)?
+                firecrest.drop_modules(mut db, names, function, lenient)?
                 s.done(token, more, 0, 0)
             }
             .Exec(call) => run_exec(sock, mut s, mut db, dbs, place, mut g, call, more)?
@@ -279,7 +272,7 @@ fn run_assign(mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, mu
     }
     // With more rows each one would have to see what the one before left.
     if n > 1 && g.reads_itself(q, to) { fail .Sql("a SELECT that changes a variable with its own value needs to have one row; use STRING_AGG or SUM") }
-    if n > 0 { for i in 0..to.len() { assign(mut g, to[i], last[i])? } }
+    if n > 0 { for i in 0..to.len() { g.assign(to[i], last[i])? } }
     n
 }
 
@@ -349,8 +342,8 @@ fn run_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
     let (status, outs) = execute(sock, mut s, mut db, dbs, place, call.name, sent)?
     push_returned(mut s.output, (status & 0xFFFF_FFFF).to_u32())
     s.done(0xFE, more, 0, 0)
-    for k in 0..call.args.len() { if call.args[k].back is .Some(to) { if outs[k] is .Some(o) { assign(mut g, to, o.value)? } } }
-    if call.into is .Some(to) { assign(mut g, to, .Int(status))? }
+    for k in 0..call.args.len() { if call.args[k].back is .Some(to) { if outs[k] is .Some(o) { g.assign(to, o.value)? } } }
+    if call.into is .Some(to) { g.assign(to, .Int(status))? }
 }
 
 /// Runs a procedure, and answers what it returns and what it leaves in each parameter that was sent.

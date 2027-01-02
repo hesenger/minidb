@@ -52,6 +52,10 @@ pub enum What {
     /// A query between parentheses. With `.In` its argument is the value to look for.
     Subquery { how: How, of: Vec<Query> }
 
+    /// A function that the program made. `firecrest.expr` turns it into a subquery.
+    Own { name: str }
+    /// `DEFAULT` as an argument of one.
+    Missing
     /// The rows of a function in `FROM`.
     Listed { of: firecrest.listed.Listed }
 
@@ -213,7 +217,11 @@ fn Parser.signed(mut p: Parser) -> Expr fails { firecrest.store.Error } {
         p.expect(")")?
         return a
     }
-    if p.peek() is .Name(_) { return expr(.Name(p.column_ref()?), []) }
+    if p.peek() is .Name(s) {
+        if p.tokens[p.at + 1] == .Symbol("(") { return p.named(s)? }
+        if p.at + 3 < p.tokens.len() && p.tokens[p.at + 1] == .Symbol(".") && p.tokens[p.at + 3] == .Symbol("(") { return p.own_function()? }
+        return expr(.Name(p.column_ref()?), [])
+    }
     if p.peek() is .Word(s) {
         if !std.text.eq_ignore_ascii_case(s, "null") { return p.named(s)? }
     }
@@ -233,6 +241,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     if is_reserved(word) && !(p.tokens[p.at + 1] == .Symbol("(") && firecrest.calls.named(std.text.ascii_lower_str(word)) is .Some(_)) { fail p.fail_at("an expression") }
     if std.text.eq_ignore_ascii_case(word, "current_timestamp") { p.at += 1; return p.time() }
     if std.text.eq_ignore_ascii_case(word, "next") && p.tokens[p.at + 1] is .Word(w) { if std.text.eq_ignore_ascii_case(w, "value") { p.at += 1; return p.next_value()? } }
+    if p.at + 3 < p.tokens.len() && p.tokens[p.at + 1] == .Symbol(".") && p.tokens[p.at + 3] == .Symbol("(") { return p.own_function()? }
     if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
     let name = p.name()?
     p.expect("(")?
@@ -337,7 +346,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         p.at = start
         return expr(.Average, [move sum, p.total(.Count, [move of])?])
     }
-    let total = total_named(name) ?? fail bad("no function $name")
+    let total = total_named(name) ?? return p.own_call(key_named("", name))?
     if total == .Count && p.take("*") {
         p.expect(")")?
         return p.total(total, [])?
@@ -346,6 +355,31 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     p.expect(")")?
     p.total(total, [move of])?
 }
+
+/// `schema.name(a, b)`
+fn Parser.own_function(mut p: Parser) -> Expr fails { firecrest.store.Error } {
+    let key = p.table()?
+    p.expect("(")?
+    p.own_call(key)?
+}
+
+/// The arguments of a function that the program made. Which one it is, the catalog says later.
+fn Parser.own_call(mut p: Parser, key: str) -> Expr fails { firecrest.store.Error } {
+    let asked = function_key(key)
+    if !p.reads.contains(asked) { p.reads.push(move asked) }
+    let args: Vec<Expr> = []
+    if !p.take(")") {
+        while true {
+            args.push(if p.take("default") { expr(.Missing, []) } else { p.expr()? })
+            if !p.take(",") { break }
+        }
+        p.expect(")")?
+    }
+    expr(.Own(key.clone()), move args)
+}
+
+/// How a function is among the names that a query reads, where the others are tables.
+pub fn function_key(name: str) -> str { "$name()" }
 
 /// A total of a group, or with `OVER` one of some rows.
 fn Parser.total(mut p: Parser, total: Total, move args: Vec<Expr>) -> Expr fails { firecrest.store.Error } {

@@ -40,12 +40,15 @@ pub struct From { pub table: firecrest.indexes.Table, pub left: bool, pub derive
     pub titles: Vec<str> = []
 }
 
-/// A table that the statement names, or the query of a view.
-pub struct Known { pub name: str, pub table: Vec<firecrest.indexes.Table>, pub view: Vec<firecrest.sql.Source> }
+/// A table that the statement names, or the query of a view, or a function of the program.
+pub struct Known { pub name: str, pub table: Vec<firecrest.indexes.Table>, pub view: Vec<firecrest.sql.Source>, pub module: Vec<firecrest.sql.Module> = [] }
 
 /// A subquery. Only the rows of a table have more than one part, with `UNION` between them, and
 /// `all` is whether each one keeps the rows that the ones before have.
-pub struct Sub { pub how: firecrest.sql.How, pub parts: Vec<Plan>, pub all: Vec<bool>, pub tied: Option<Tied> }
+pub struct Sub { pub how: firecrest.sql.How, pub parts: Vec<Plan>, pub all: Vec<bool>, pub tied: Option<Tied>
+    /// A function instead, and how many others it is inside of.
+    pub own: Option<(firecrest.sql.Module, u64)> = .None
+}
 
 /// A subquery that only reads the row outside to say that some of its own values are equal to
 /// others. `all` is the query without that, for every row outside at once: first it answers those
@@ -188,6 +191,18 @@ fn link(from: Vec<From>, scope: Vec<firecrest.filter.Source>, mut on: Vec<Vec<fi
 fn table_of(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -> From fails { firecrest.store.Error } {
     if !s.parts.is_empty() { return derived(mut b, s, left)? }
     if s.listed is .Some(e) {
+        if e.what is .Own(name) {
+            let m = b.function(name)?
+            if m.gives != .Listed { fail .Sql("the function $name gives a value; it does not go in FROM") }
+            let (none, values): (firecrest.cells.Row, Vec<firecrest.row.Value>) = (firecrest.cells.new([], []), [])
+            for a in b.arguments(m, e.args)? {
+                if firecrest.expr.has(a, { w => w is .Answer { .. } | .Column(_) | .Outer(_) }) { fail .Sql("the arguments of a function in FROM are values, and not columns or subqueries") }
+                values.push(firecrest.expr.value(a, none)?)
+            }
+            let of = m.rows(values, b.inside, s.alias)?
+            if !s.titles.is_empty() { of.titles = s.titles.clone() }
+            return derived(mut b, of, left)?
+        }
         let .Listed(of) = e.what else { fail .Sql("a function was not prepared") }
         let args: Vec<firecrest.sql.Expr> = []
         for a in e.args { args.push(firecrest.expr.converted(b.param(a, .Text)?, .Text)) }

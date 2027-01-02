@@ -112,7 +112,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - A `DATETIME` has whole seconds: the fraction of a parameter is cut. One before 1753 cannot be answered
 - Numbers have up to 18 digits
 
-**What is refused**, with an error that says so: functions of the program, triggers, tables as parameters, tables `##a` for every connection, `SELECT INTO` a table that stays, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+**What is refused**, with an error that says so: triggers, functions that fill a table, tables as parameters, tables `##a` for every connection, `SELECT INTO` a table that stays, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
 
 **Batches** have `DECLARE`, `SET @a = ..` and `+=`, `SELECT @a = ..`, `IF` and `ELSE`, `BEGIN` and `END`, `WHILE` with `BREAK` and `CONTINUE`, `RETURN`, `PRINT`, `EXEC ('text')`, `sp_executesql` with `OUTPUT`, `@@ROWCOUNT`, `@@ERROR`, `TRY` and `CATCH` with `ERROR_NUMBER()` and the others, `THROW`, `RAISERROR`, `XACT_STATE()`, `SAVE TRAN` and `ROLLBACK TRAN name`, and the locks with a name, `sp_getapplock` and `sp_releaseapplock`, only in the mode `Exclusive`.
 
@@ -127,6 +127,11 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - A driver calls them by name, a batch with `EXEC`, and a client of Postgres with `CALL name(1, 'a', NULL)`, which has a value in the place of each `OUTPUT` parameter and answers them as one row. There, a procedure that answers rows is an error, because `CALL` has no place for them, and one that ends the transaction of its client too
 - What a procedure sets with `SET`, and its temporary tables and cursors, go when it ends. One that leaves more or less transactions open than it found is error 266
 - Cursors have a copy of their rows from `OPEN` on, and go both ways. They go with the program that declared them, also with `GLOBAL`, and `WHERE CURRENT OF` is refused
+
+**Functions**: `CREATE FUNCTION name(@a INT, @b INT = 0) RETURNS type AS BEGIN .. RETURN value END`, with variables, `IF` and `WHILE`, or `RETURNS TABLE AS RETURN (SELECT ..)` to go in `FROM`. Both protocols can make and use them, with the name of a schema before or without it.
+
+- One that gives a value is for a statement as a subquery is: it sees the same rows, and for the same arguments it runs once. It changes nothing, and can call itself up to 32 deep
+- One that gives rows goes in the place of its query, as a view, so its conditions use indexes. Its arguments are values and not columns
 
 **`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how Firecrest always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
 
@@ -300,7 +305,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever
 - `tds.blood`, `session.blood`: the protocol of SQL Server and its connections
 - `batch.blood`, `program.blood`, `run.blood`: what a batch says, as steps that jump to each other, and what runs them
-- `procedure.blood`, `modules.blood`, `cursor.blood`, `outside.blood`: what `CREATE PROCEDURE` says, where it is kept, its cursors, and `CALL`
+- `procedure.blood`, `modules.blood`, `functions.blood`, `cursor.blood`, `outside.blood`: what `CREATE PROCEDURE` and `CREATE FUNCTION` say, where they are kept, running a function, cursors, and `CALL`
 - `stops.blood`: ending a statement that runs, when its client asks for it, as drivers do for a timeout: from another connection with Postgres, and in the same one with SQL Server. Who reads or waits for a lock ends at once; a commit that began, or the making of an index, does not
 - `dml.blood`, `write.blood`: reading and running the statements that write
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins, also when `ON` is an `OR` of equalities

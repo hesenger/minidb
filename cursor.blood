@@ -53,7 +53,7 @@ fn run_cursor(mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databas
             if to < 1 || to > count { return }
             let row = rows[(to - 1).to_u64()].clone()
             if row.len() != into.len() { fail Fault.Refused { number: 16_924, msg: "the cursor $name has ${row.len()} columns and INTO has ${into.len()} variables" } }
-            for k in 0..row.len() { assign(mut g, into[k], row[k])? }
+            for k in 0..row.len() { g.assign(into[k], row[k])? }
             s.fetched = 0
         }
         .Close(name) => {

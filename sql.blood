@@ -76,6 +76,8 @@ pub struct Query {
     /// Only in the query of a statement: the tables that it names anywhere, and what `GETDATE()` gives.
     pub reads: Vec<str> = []
     pub now: i64 = 0
+    /// How many functions it is inside of.
+    pub level: u64 = 0
 }
 
 /// A query with a name, from `WITH`.
@@ -99,8 +101,8 @@ pub enum Stmt {
     /// `CALL` of a procedure, with its parameters in order.
     Call { name: str, args: Vec<firecrest.row.Value> }
     /// `CREATE PROCEDURE`, as a client of Postgres sends it.
-    Keep { name: str, act: ModuleAct, text: str }
-    DropModule { name: str, lenient: bool }
+    Keep { name: str, act: ModuleAct, kind: str, text: str }
+    DropModule { name: str, function: bool, lenient: bool }
     /// Makes the indexes of a table again.
     Reindex { table: str }
     /// Compares every index with its table, and answers a row for each.
@@ -167,6 +169,7 @@ struct Parser {
     slots: Vec<Slot>
     /// What `GETDATE()` gives, the same in all of the statement.
     now: i64
+    level: u64
     /// The secret that `NEWID()` begins from, or empty where it cannot be used.
     seed: Vec<u8>
     /// Levels of the expression being read, and queries inside queries.
@@ -205,7 +208,7 @@ struct Parser {
 }
 
 fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None, seed: Vec<u8> = []) -> Parser fails { firecrest.store.Error } {
-    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, seed: seed.clone(), depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
+    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, level: 0, seed: seed.clone(), depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
     let places: Vec<u64> = []
     p.tokens = scan(text, batch is .Some(_), mut places)?
     if batch is .Some(b) { p.hold(b, text, places) }
@@ -773,7 +776,7 @@ fn Parser.source(mut p: Parser) -> Source fails { firecrest.store.Error } {
     let plain = p.peek() == .End || p.tokens[p.at + 1] != .Symbol(".")
     let (table, name) = p.table_and_name()?
     if p.take("(") {
-        let of = p.listed(name)?
+        let of = if name is "string_split" | "openjson" { p.listed(name)? } else { p.own_call(table)? }
         let _ = p.take("as")
         return Source { table: "", alias: if p.at_name() { p.name()? } else { name.clone() }, titles: p.titles()?, listed: .Some(move of) }
     }
@@ -804,7 +807,6 @@ fn Parser.listed(mut p: Parser, name: str) -> Expr fails { firecrest.store.Error
         if args.len() != 2 { fail bad("STRING_SPLIT has a text, a separator, and 1 when the places are wanted") }
         return expr(.Listed(.Split { placed }), move args)
     }
-    if name != "openjson" { fail bad("the function $name in FROM is not supported") }
     if args.is_empty() || args.len() > 2 { fail bad("OPENJSON has a text and a path") }
     let shape: Vec<firecrest.listed.Piece> = []
     // A hint can also come next.
@@ -906,10 +908,11 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         if p.take("view") { return .DropView(p.table()?) }
         if p.take("schema") { return p.old_schema()? }
         if p.take("sequence") { return p.sequence(.Drop)? }
-        if p.take("procedure") {
+        let function = p.take("function")
+        if function || p.take("procedure") {
             let lenient = p.take("if")
             if lenient { p.expect("exists")? }
-            return .DropModule { name: p.table()?, lenient }
+            return .DropModule { name: p.table()?, function, lenient }
         }
         p.expect("database")?
         return .DropDatabase(p.name()?)
@@ -942,7 +945,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
 
 /// `now` is in seconds since 1970, for `GETDATE()`, and `seed` is for `NEWID()`.
 pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0, seed: Vec<u8> = []) -> Stmt fails { firecrest.store.Error } {
-    if makes_module(text) { let m = module(text, now, seed)?; return .Keep { name: m.name.clone(), act: m.act, text: text.clone() } }
+    if makes_module(text) { let m = module(text, now, seed)?; return .Keep { name: m.name.clone(), act: m.act, kind: m.gives.code(), text: text.clone() } }
     let p = Parser.new(text, params, false, now, .None, seed)?
     let stmt = p.whole()?
     if p.highest < p.params.len() { fail bad("too many parameters") }

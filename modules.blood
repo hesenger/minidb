@@ -1,12 +1,12 @@
-/// The procedures of a database, kept as the text that made them.
+/// The procedures and functions of a database, kept as the text that made them.
 namespace firecrest
 
 const MODULES: str = "sys_modules"
 
 /// What says whether a procedure is still the one that was read before.
-pub fn module_stamp(db: firecrest.store.Db, name: str) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+pub fn module_stamp(db: firecrest.store.Db, name: str, kind: str = "P") -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if find_table(db, MODULES)? is .None { return .None }
-    let rows = select(db, firecrest.sql.parse("SELECT stamp FROM $MODULES WHERE name = ?", [.Text(name.clone())])?)?
+    let rows = select(db, firecrest.sql.parse("SELECT stamp FROM $MODULES WHERE name = ? AND kind = ?", [.Text(name.clone()), .Text(kind.clone())])?)?
     defer rows.close()
     let .Some(v) = rows.next(db)? else { return .None }
     .Some(int_of(v[0]))
@@ -21,7 +21,7 @@ pub fn module_text(db: firecrest.store.Db, name: str) -> str needs { std.sys.Fs 
 
 /// The parameters of a procedure.
 pub fn module_params(db: firecrest.store.Db, name: str) -> Vec<firecrest.sql.Formal> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if module_stamp(db, name)? is .None { fail no_module(name) }
+    if module_stamp(db, name)? is .None { fail no_module(name, "P") }
     firecrest.sql.module(module_text(db, name)?, 0, [0])?.params.clone()
 }
 
@@ -30,39 +30,45 @@ fn called_columns(db: firecrest.store.Db, name: str) -> Vec<firecrest.sql.Column
     [firecrest.sql.Column { name: p.name.clone(), kind: p.kind ?? .Text, named: p.named } for p in module_params(db, name)? if p.output]
 }
 
-/// Keeps a procedure that was read already.
-pub fn keep_module(mut db: firecrest.store.Db, name: str, act: firecrest.sql.ModuleAct, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
-    have_table(mut db, MODULES, "name TEXT PRIMARY KEY, stamp BIGINT, text TEXT")?
+/// A function, or the error of a statement that names one that is not there.
+fn function_named(db: firecrest.store.Db, name: str, now: i64) -> firecrest.sql.Module needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    for m in modules(db, .Some(name.clone()))? { if m.1 != "P" { return firecrest.sql.module(module_text(db, name)?, now, [])? } }
+    fail .Numbered { number: 4121, code: "42883", msg: "no function $name" }
+}
+
+/// Keeps one that was read already.
+pub fn keep_module(mut db: firecrest.store.Db, name: str, act: firecrest.sql.ModuleAct, kind: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    have_table(mut db, MODULES, "name TEXT PRIMARY KEY, kind TEXT, stamp BIGINT, text TEXT")?
     let there = {
         firecrest.store.begin(mut db)
         defer firecrest.store.end(mut db)
         check_schema(db, name)?
-        let there = module_stamp(db, name)? is .Some(_)
+        let there = module_stamp(db, name, kind)? is .Some(_)
         if !there && is_taken(db, name)? { fail firecrest.store.exists("$name already exists") }
         there
     }
     if there && act == .New { fail firecrest.store.exists("$name already exists") }
-    if !there && act == .Change { fail no_module(name) }
+    if !there && act == .Change { fail no_module(name, kind) }
     let stamp = firecrest.row.Value.Int((firecrest.locks.hash(std.bytes.of_str(text).view_of()) >> 1).to_i64())
-    let _ = exec(mut db, if there { firecrest.sql.parse("UPDATE $MODULES SET stamp = ?, text = ? WHERE name = ?", [stamp, .Text(text.clone()), .Text(name.clone())])? } else { firecrest.sql.parse("INSERT INTO $MODULES VALUES (?, ?, ?)", [.Text(name.clone()), stamp, .Text(text.clone())])? }, true)?
+    let _ = exec(mut db, if there { firecrest.sql.parse("UPDATE $MODULES SET stamp = ?, text = ? WHERE name = ?", [stamp, .Text(text.clone()), .Text(name.clone())])? } else { firecrest.sql.parse("INSERT INTO $MODULES VALUES (?, ?, ?, ?)", [.Text(name.clone()), .Text(kind.clone()), stamp, .Text(text.clone())])? }, true)?
 }
 
-fn no_module(name: str) -> firecrest.store.Error { .Numbered { number: 2812, code: "42883", msg: "there is no procedure $name" } }
+fn no_module(name: str, kind: str) -> firecrest.store.Error { if kind == "P" { .Numbered { number: 2812, code: "42883", msg: "there is no procedure $name" } } else { .Numbered { number: 208, code: "42883", msg: "there is no function $name like this one" } } }
 
-fn drop_modules(mut db: firecrest.store.Db, names: Vec<str>, lenient: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+fn drop_modules(mut db: firecrest.store.Db, names: Vec<str>, function: bool, lenient: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     for name in names {
-        let gone = has_table(db, MODULES)? && exec(mut db, firecrest.sql.parse("DELETE FROM $MODULES WHERE name = ?", [.Text(name.clone())])?, true)? == 1
-        if !gone && !lenient { fail .Numbered { number: 3701, code: "42883", msg: "there is no procedure $name to drop" } }
+        let gone = has_table(db, MODULES)? && exec(mut db, firecrest.sql.parse("DELETE FROM $MODULES WHERE name = ? AND kind ${if function { "<>" } else { "=" }} 'P'", [.Text(name.clone())])?, true)? == 1
+        if !gone && !lenient { fail .Numbered { number: 3701, code: "42883", msg: "there is no ${if function { "function" } else { "procedure" }} $name to drop" } }
     }
 }
 
-/// The names of the procedures, or only this one when it is there.
-fn modules(db: firecrest.store.Db, asked: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let out: Vec<str> = []
+/// The names of all of them and what each one is, or only this one when it is there.
+fn modules(db: firecrest.store.Db, asked: Option<str>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let out: Vec<(str, str)> = []
     if find_table(db, MODULES)? is .None { return out }
     let params: Vec<firecrest.row.Value> = if asked is .Some(name) { [.Text(name.clone())] } else { [] }
-    let rows = select(db, firecrest.sql.parse("SELECT name FROM $MODULES${if params.is_empty() { "" } else { " WHERE name = ?" }}", params)?)?
+    let rows = select(db, firecrest.sql.parse("SELECT name, kind FROM $MODULES${if params.is_empty() { "" } else { " WHERE name = ?" }}", params)?)?
     defer rows.close()
-    while rows.next(db)? is .Some(v) { if v[0] is .Text(name) { out.push(name.clone()) } }
+    while rows.next(db)? is .Some(v) { out.push((firecrest.row.show(v[0]), firecrest.row.show(v[1]))) }
     out
 }

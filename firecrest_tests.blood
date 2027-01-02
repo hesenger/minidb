@@ -237,7 +237,7 @@ test "totals, groups, order and limit" {
         assert all(db, "SELECT id FROM f LIMIT 0")? == ""
         let failures = ["SELECT id, SUM(price) FROM f", "SELECT SUM(team) FROM f", "SELECT STDEV(id) FROM f"]
         let messages: Vec<str> = []
-        for q in failures { messages.push(try { all(db, q)? } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m.clone(), _ => "other" }) }
+        for q in failures { messages.push(try { all(db, q)? } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } | firecrest.store.Error.Numbered { msg: m, .. } => m.clone(), _ => "other" }) }
         assert std.text.join(messages, ";") == "column id must be in GROUP BY;cannot SUM TEXT;no function stdev"
         run(mut db, "CREATE TABLE big (n BIGINT)")?
         run(mut db, "INSERT INTO big VALUES (9223372036854775807), (1)")?

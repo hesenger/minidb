@@ -1,4 +1,4 @@
-/// Procedures, as `CREATE PROCEDURE` says them: parameters and a program.
+/// Procedures and functions, as `CREATE` says them: parameters and a program.
 namespace firecrest.sql
 
 pub struct Formal {
@@ -14,7 +14,18 @@ pub struct Formal {
 
 /// The text of one, and what it says. `New` fails when there is one already, `Change` when there is
 /// none, and `Put` is `CREATE OR ALTER`.
-pub struct Module { pub name: str, pub act: ModuleAct, pub params: Vec<Formal>, pub program: Program, pub text: str }
+pub struct Module {
+    pub name: str, pub gives: ModuleKind, pub act: ModuleAct, pub params: Vec<Formal>, pub program: Program, pub text: str
+    /// The time that it was read with.
+    pub now: i64
+}
+
+/// A function gives a value, or the rows of one query.
+@derive(Copy, Eq)
+pub enum ModuleKind { Procedure, Scalar { kind: Type, named: Alias }, Listed }
+
+/// As `sys.objects` calls it.
+pub fn ModuleKind.code(k: ModuleKind) -> str { match k { .Procedure => "P", .Scalar { .. } => "FN", .Listed => "IF" } }
 
 @derive(Copy, Eq)
 pub enum ModuleAct { New, Change, Put }
@@ -23,12 +34,12 @@ pub enum ModuleAct { New, Change, Put }
 fn Parser.module_act(mut p: Parser) -> Option<ModuleAct> {
     let start = p.at
     let act: Option<ModuleAct> = if p.take("alter") { .Some(.Change) } else if p.take("create") { if p.take("or") { if p.take("alter") || p.take("replace") { .Some(.Put) } else { .None } } else { .Some(.New) } } else { .None }
-    if act is .Some(_) && (p.take("procedure") || p.take("proc")) { return act }
+    if act is .Some(_) && (p.take("procedure") || p.take("proc") || p.take("function")) { return act }
     p.at = start
     .None
 }
 
-/// Whether the text makes or changes a procedure, which goes alone.
+/// Whether the text makes or changes one, which goes alone.
 fn Parser.is_module(mut p: Parser) -> bool {
     let start = p.at
     let is_one = p.module_act() is .Some(_)
@@ -51,10 +62,12 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
     let p = Parser.new(text, [], false, now, .Some(batch_of([])), seed)?
     while p.take(";") {}
     let act = p.module_act() ?? fail p.fail_at("CREATE PROCEDURE")
+    let function = p.tokens[p.at - 1] is .Word(s) && std.text.eq_ignore_ascii_case(s, "function")
     let name = p.table()?
     if name.starts_with("#") { fail bad("temporary procedures are not supported") }
     let params: Vec<Formal> = []
     let wrapped = p.take("(")
+    if function && !wrapped { fail p.fail_at("(") }
     while p.peek() is .Param(n) {
         p.at += 1
         let _ = p.take("as")
@@ -63,24 +76,63 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
         let default: Option<firecrest.row.Value> = .None
         if p.take("=") { let v = p.literal()?; default = .Some(if kind is .Some(k) { firecrest.convert.cast(v, k, named)? } else { move v }) }
         let output = p.take("output") || p.take("out")
+        if function && output { fail bad("a parameter of a function cannot be OUTPUT") }
         if p.take("readonly") { fail bad("READONLY is for parameters that are tables") }
         p.declare(n, kind, named)
         params.push(Formal { name: p.variable_name(n), kind, named, default: move default, output, n })
         if !p.take(",") { break }
     }
     if wrapped { p.expect(")")? }
+    let gives: ModuleKind = .Procedure
+    if function {
+        p.expect("returns")?
+        gives = .Listed
+        if p.peek() is .Param(_) { fail bad("a function that fills a table is not supported; write RETURNS TABLE AS RETURN (SELECT ..)") }
+        if !p.take("table") { let (kind, named) = p.named_type(false, false)?; gives = .Scalar { kind, named } }
+    }
     if p.take("with") {
         // There are no users to run it as, and it is read again when it changes.
         while true {
-            if p.take("execute") || p.take("exec") { p.expect("as")?; if p.peek() is .Text(_) { p.at += 1 } else { let _ = p.name()? } } else { p.expect("recompile")? }
+            if function {
+                // Nothing of it changes when its tables do.
+                if p.take("returns") { p.expect("null")?; p.expect("on")?; p.expect("null")?; p.expect("input")?; fail bad("RETURNS NULL ON NULL INPUT is not supported") }
+                p.expect("schemabinding")?
+            } else if p.take("execute") || p.take("exec") { p.expect("as")?; if p.peek() is .Text(_) { p.at += 1 } else { let _ = p.name()? } } else { p.expect("recompile")? }
             if !p.take(",") { break }
         }
     }
-    p.expect("as")?
+    if function { let _ = p.take("as") } else { p.expect("as")? }
     let code: Vec<Instr> = []
+    if gives == .Listed {
+        p.expect("return")?
+        let inside = p.take("(")
+        p.start_statement()
+        let at = p.at
+        let step = p.step()?
+        if !(step is .Run { stmt: .Select(_) }) { fail bad("a function with RETURNS TABLE has one SELECT") }
+        code.push(p.instr(.Do, at, .Some(move step)))
+        if inside { p.expect(")")? }
+        if p.more()? { fail p.fail_at("the end of the function") }
+        return Module { name: move name, gives, act, params: move params, program: Program { p: move p, code: move code, changes: 0 }, text: text.clone(), now }
+    }
+    if function && p.peek() is .Word(s) && !std.text.eq_ignore_ascii_case(s, "begin") { fail p.fail_at("BEGIN") }
     while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? }
     if code.is_empty() { fail p.fail_at("what the procedure does") }
-    Module { name: move name, act, params: move params, program: Program { p: move p, code: move code, changes: 0 }, text: text.clone() }
+    if function {
+        for c in code {
+            match c.act {
+                .Do => if !(c.step is .Some(.Assign { .. })) { fail bad("a function only has DECLARE, SET, SELECT @a = .., IF, WHILE and RETURN") }
+                .Try(_) => fail bad("a function cannot have TRY")
+                .Return => if c.step is .None { fail bad("RETURN of a function needs a value") }
+                _ => {}
+            }
+        }
+        if !(code[code.len() - 1].act is .Return) { fail .Numbered { number: 455, code: "2F005", msg: "the last statement of a function is RETURN" } }
+        if !p.tables.is_empty() { fail bad("a function cannot have variables that are tables") }
+    }
+    let m = Module { name: move name, gives, act, params: move params, program: Program { p: move p, code: move code, changes: 0 }, text: text.clone(), now }
+    if function && !m.program.states().is_empty() { fail bad("a function cannot use what belongs to the connection") }
+    m
 }
 
 /// Leaves the variables as they are before a program runs: without values.
@@ -93,4 +145,20 @@ pub fn Program.reset(mut g: Program) {
         b.given[i].changed = g.changes
     }
     g.p.batch = .Some(move b)
+}
+
+/// Gives the parameters these values, in order, for a function that runs inside `level` others.
+pub fn Module.fill(mut m: Module, args: Vec<firecrest.row.Value>, level: u64) fails { firecrest.store.Error } {
+    m.program.reset()
+    m.program.p.level = level
+    for i in 0..m.params.len() { m.program.assign(m.params[i].n, args[i])? }
+}
+
+/// The query of a function that gives rows, with these arguments in it.
+pub fn Module.rows(m: Module, args: Vec<firecrest.row.Value>, level: u64, alias: str) -> Source fails { firecrest.store.Error } {
+    let own = m.clone()
+    own.fill(args, level)?
+    let step = own.program.read(0, m.now)?
+    let .Run { stmt: .Select(q) } = step else { fail bad("${m.name} does not give rows") }
+    Source { table: "", alias: alias.clone(), parts: [Part { q: q.clone(), all: true }] }
 }

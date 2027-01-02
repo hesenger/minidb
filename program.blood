@@ -307,8 +307,7 @@ fn Parser.one_condition(mut p: Parser) -> Query fails { firecrest.store.Error } 
 fn Parser.asked(p: Parser, move e: Expr) -> Query {
     let q = everything_of(Source { table: "", alias: "" })
     q.outputs = [Output { item: move e, name: "" }]
-    q.reads = p.reads.clone()
-    q.now = p.now
+    p.finish(mut q)
     q
 }
 
@@ -382,6 +381,12 @@ pub fn Program.set(mut g: Program, n: u64, v: firecrest.row.Value) {
     b.given[n - 1].local = v.clone()
     b.given[n - 1].changed = g.changes
     g.p.batch = .Some(move b)
+}
+
+/// Gives it one of any type, which becomes the one of the variable.
+pub fn Program.assign(mut g: Program, n: u64, v: firecrest.row.Value) fails { firecrest.store.Error } {
+    let of = g.variable(n)
+    g.set(n, if of.kind is .Some(kind) { firecrest.convert.cast(v, kind, of.named)? } else { v.clone() })
 }
 
 /// Whether the query reads some of these variables.
@@ -478,3 +483,6 @@ fn Parser.raise(mut p: Parser) -> Step fails { firecrest.store.Error } {
     if p.take("with") { while true { let _ = p.name()?; if !p.take(",") { break } } }
     .Raise(p.asked_all(move what))
 }
+
+/// The tables and functions of a program that is one query.
+pub fn Program.reads(g: Program) -> Vec<str> { if g.code[0].step is .Some(.Run { stmt: .Select(q) }) { q.reads.clone() } else { [] } }

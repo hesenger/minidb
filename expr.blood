@@ -16,6 +16,8 @@ pub struct Binder {
     pub subs: Vec<firecrest.plan.Sub>
     /// The columns that the next query is for, when what it answers is stored.
     pub targets: Vec<Option<firecrest.sql.Column>>
+    /// How many functions the statement is inside of.
+    pub inside: u64 = 0
 }
 
 pub struct Level {
@@ -129,6 +131,8 @@ pub fn Binder.condition(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.E
 fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let out = match e.what {
         .Name(c) => b.name(c, b.levels.len() - 1)?
+        .Own(name) => b.own(name, e.args)?
+        .Missing => fail .Sql("DEFAULT only goes as an argument")
         .Subquery { how, of } => firecrest.plan.subquery(mut b, how, of[0], e.args)?
         .Value(v) => {
             let c = constant(v.clone(), type_of(v))
@@ -321,6 +325,41 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
 }
 
 /// A date, with or without time. A text is one with time.
+/// A function that the program made, as a subquery that reads its arguments of the row.
+fn Binder.own(mut b: Binder, name: str, args: Vec<firecrest.sql.Expr>) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let m = b.function(name)?
+    let .Scalar { kind, named } = m.gives else { fail .Sql("the function $name gives rows; it goes in FROM") }
+    let given = b.arguments(m, args)?
+    b.subs.push(firecrest.plan.Sub { how: .Value, parts: [], all: [], tied: .None, own: .Some((move m, b.inside)) })
+    firecrest.sql.Expr { what: .Answer { n: b.subs.len() - 1, how: .Value }, args: move given, kind, named }
+}
+
+/// A function that the statement names.
+pub fn Binder.function(b: Binder, name: str) -> firecrest.sql.Module fails { firecrest.store.Error } {
+    let .Some(tables) = b.tables else { fail .Sql("functions of the program are not supported in OUTPUT and RETURNING") }
+    let key = firecrest.sql.function_key(name)
+    for t in tables { if t.name == key { for m in t.module { return m.clone() } } }
+    fail .Numbered { number: 4121, code: "42883", msg: "no function $name" }
+}
+
+/// The arguments for its parameters.
+pub fn Binder.arguments(mut b: Binder, m: firecrest.sql.Module, args: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
+    if args.len() != m.params.len() { fail .Numbered { number: if args.len() < m.params.len() { 313 } else { 8144 }, code: "42883", msg: "the function ${m.name} has ${m.params.len()} parameters, and ${args.len()} came" } }
+    let out: Vec<firecrest.sql.Expr> = []
+    for i in 0..args.len() {
+        let p = m.params[i]
+        let kind = p.kind ?? .Text
+        if args[i].what is .Missing {
+            let .Some(v) = p.default else { fail .Numbered { number: 201, code: "42883", msg: "the parameter @${p.name} of ${m.name} has no value of its own" } }
+            out.push(constant(v.clone(), kind))
+            continue
+        }
+        let e = b.param(args[i], kind)?
+        out.push(if p.kind is .Some(_) { converted(move e, kind) } else { e })
+    }
+    out
+}
+
 fn Binder.moment(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let a = b.param(e, .DateTime)?
     if a.kind is .Date | .DateTime { return a }

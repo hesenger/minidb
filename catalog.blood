@@ -76,7 +76,7 @@ fn things(db: firecrest.store.Db, asked: Option<str>) -> Vec<Thing> needs { std.
     let tables: Vec<firecrest.indexes.Table> = if asked is .Some(key) { if firecrest.store.table_named(db, key) is .Some(t) { if key.starts_with("sys_") { [] } else { [t.clone()] } } else { [] } } else { firecrest.store.all_tables(db) }
     for t in tables { out.push(Thing { key: t.name.clone(), id: t.first.to_i64(), kind: "U" }) }
     for s in sequences(db, asked)? { out.push(Thing { key: s.name.clone(), id: s.id, kind: "SO" }) }
-    for name in modules(db, asked)? { out.push(Thing { key: name.clone(), id: number_by_name(name), kind: "P" }) }
+    for m in modules(db, asked)? { out.push(Thing { key: m.0.clone(), id: number_by_name(m.0), kind: m.1.clone() }) }
     if find_table(db, VIEWS)? is .None { return out }
     let params: Vec<firecrest.row.Value> = if asked is .Some(key) { [.Text(key.clone())] } else { [] }
     let rows = select(db, firecrest.sql.parse("SELECT name FROM $VIEWS WHERE piece = 1${if params.is_empty() { "" } else { " AND name = ?" }}", params)?)?
@@ -85,7 +85,7 @@ fn things(db: firecrest.store.Db, asked: Option<str>) -> Vec<Thing> needs { std.
     out
 }
 
-fn kind_name(kind: str) -> str { match kind { "V" => "VIEW", "SO" => "SEQUENCE_OBJECT", "P" => "SQL_STORED_PROCEDURE", _ => "USER_TABLE" } }
+fn kind_name(kind: str) -> str { match kind { "V" => "VIEW", "SO" => "SEQUENCE_OBJECT", "P" => "SQL_STORED_PROCEDURE", "FN" => "SQL_SCALAR_FUNCTION", "IF" => "SQL_INLINE_TABLE_VALUED_FUNCTION", _ => "USER_TABLE" } }
 
 /// The columns of a table or a view. One whose tables are gone has none.
 fn columns_of_thing(db: firecrest.store.Db, t: Thing) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -126,7 +126,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
         "sys.objects" | "sys.all_objects" | "sys.tables" | "sys.views" | "sys.known_objects" | "information_schema.tables" => {
             let all = schemas(db)?
             for t in things(db, asked)? {
-                if table == "information_schema.tables" && t.kind is "SO" | "P" { continue }
+                if table == "information_schema.tables" && t.kind is "SO" | "P" | "FN" | "IF" { continue }
                 if table == "sys.tables" && t.kind != "U" || table == "sys.views" && t.kind != "V" { continue }
                 let (schema, name) = firecrest.sql.split_key(t.key)
                 rows.push(match table {
@@ -136,8 +136,8 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                 })
             }
         }
-        "sys.procedures" => { let all = schemas(db)?; for name in modules(db, .None)? { let (schema, short) = firecrest.sql.split_key(name); rows.push([.Text(short), .Int(number_by_name(name)), .Int(schema_number(all, schema)), .Int(0), .Text("P"), .Text(kind_name("P")), .Int(0)]) } }
-        "sys.sql_modules" => for name in modules(db, .None)? { rows.push([.Int(number_by_name(name)), .Text(module_text(db, name)?)]) }
+        "sys.procedures" => { let all = schemas(db)?; for m in modules(db, .None)? { let name = m.0.clone(); if m.1 != "P" { continue }; let (schema, short) = firecrest.sql.split_key(name); rows.push([.Text(short), .Int(number_by_name(name)), .Int(schema_number(all, schema)), .Int(0), .Text("P"), .Text(kind_name("P")), .Int(0)]) } }
+        "sys.sql_modules" => for m in modules(db, .None)? { rows.push([.Int(number_by_name(m.0)), .Text(module_text(db, m.0)?)]) }
         "sys.sequences" => {
             let all = schemas(db)?
             for s in sequences(db, .None)? {
@@ -147,7 +147,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
         }
         "sys.columns" | "sys.all_columns" | "sys.known_columns" | "information_schema.columns" => {
             for t in things(db, asked)? {
-                if t.kind is "SO" | "P" { continue }
+                if t.kind is "SO" | "P" | "FN" | "IF" { continue }
                 let (schema, table_name) = firecrest.sql.split_key(t.key)
                 let columns = columns_of_thing(db, t)?
                 for i in 0..columns.len() {

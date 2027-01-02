@@ -3,20 +3,23 @@ namespace firecrest
 
 /// The values of a query that gives one row.
 pub fn evaluate(mut db: firecrest.store.Db, q: firecrest.sql.Query) -> Vec<firecrest.row.Value> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let plain = q.reads.is_empty()
-    for o in q.outputs { if needs_query(o.item) { plain = false } }
-    if plain {
-        let b = firecrest.expr.binder([], "")
-        let none = firecrest.cells.new([], [])
-        let out: Vec<firecrest.row.Value> = []
-        for o in q.outputs { out.push(firecrest.expr.value(b.value(o.item)?, none)?) }
-        return out
-    }
+    if plain_values(q)? is .Some(values) { return values.clone() }
     firecrest.store.begin(mut db)
     defer firecrest.store.end(mut db)
     let rows = select(db, .Select(q.clone()))?
     defer rows.close()
     rows.next(db)? ?? Vec.filled(q.outputs.len(), .Null)
+}
+
+/// The same when nothing has to be read for it.
+fn plain_values(q: firecrest.sql.Query) -> Option<Vec<firecrest.row.Value>> fails { firecrest.store.Error } {
+    if !q.reads.is_empty() { return .None }
+    for o in q.outputs { if needs_query(o.item) { return .None } }
+    let b = firecrest.expr.binder([], "")
+    let none = firecrest.cells.new([], [])
+    let out: Vec<firecrest.row.Value> = []
+    for o in q.outputs { out.push(firecrest.expr.value(b.value(o.item)?, none)?) }
+    .Some(move out)
 }
 
 fn needs_query(e: firecrest.sql.Expr) -> bool {

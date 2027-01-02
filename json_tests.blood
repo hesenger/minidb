@@ -15,7 +15,7 @@ test "the rows of a list in a text" {
             ("SELECT * FROM OPENJSON('{\"id\": 7, \"Name\": \"lamp\", \"ok\": true, \"price\": \"2.50\", \"tags\": [1,2], \"day\": \"2024-02-29\"}') WITH (id BIGINT, Name VARCHAR(3), ok BIT, price DECIMAL(9,2), tags NVARCHAR(MAX) AS JSON, first INT '$$.tags[0]', day DATE, tag INT '$$.tags')", "7|lam|1|2.50|[1,2]|1|2024-02-29|NULL")
             ("SELECT value FROM OPENJSON('[\"\\u00e9\\ud83d\\ude00\\n\\/\\\"\\\\\"]')", "é😀\n/\"\\"), ("SELECT id FROM OPENJSON('[1, 2]') WITH (id INT '$$')", "1;2")
             ("SELECT * FROM OPENJSON('[1,]')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('[01]')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('{\"a\" 1}')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('[1] 2')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('')", "error: the text is not JSON")
-            ("SELECT * FROM OPENJSON('[1]', 'a')", "error: a is not a path of JSON, as $$.name[0]"), ("SELECT * FROM nothing('a')", "error: the function nothing in FROM is not supported")
+            ("SELECT * FROM OPENJSON('[1]', 'a')", "error: a is not a path of JSON, as $$.name[0]"), ("SELECT * FROM nothing('a')", "error: no function nothing")
         ]) == ""
         assert firecrest.expr_tests.all(db, "SELECT value FROM STRING_SPLIT($1, $2)", [.Text("a;b"), .Text(";")]) == "a;b"
     }

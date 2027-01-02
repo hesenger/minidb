@@ -439,6 +439,12 @@ fn prepared(db: firecrest.store.Db, q: firecrest.sql.Query, targets: Vec<Option<
     while at < names.len() {
         let name = names[at].clone()
         at += 1
+        if name.ends_with("()") {
+            let m = function_named(db, name[0..name.len() - 2].clone(), q.now)?
+            for r in m.program.reads() { if !names.contains(r) { names.push(r.clone()) } }
+            tables.push(firecrest.plan.Known { name: move name, table: [], view: [], module: [move m] })
+            continue
+        }
         if find_table(db, name)? is .Some(t) { tables.push(firecrest.plan.Known { name: move name, table: [t.clone()], view: [] }); continue }
         let view = view_named(db, name, q.now)? ?? fail firecrest.store.Error.Missing { msg: "no table $name", column: false }
         for r in view.parts[0].q.reads { if !names.contains(r) { names.push(r.clone()) } }
@@ -446,6 +452,7 @@ fn prepared(db: firecrest.store.Db, q: firecrest.sql.Query, targets: Vec<Option<
     }
     let b = firecrest.expr.binder([], "")
     b.levels = []
+    b.inside = q.level
     b.tables = .Some(move tables)
     b.targets = targets.clone()
     let (p, _) = firecrest.plan.of(mut b, q, [])?

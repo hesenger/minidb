@@ -1,0 +1,48 @@
+/// The functions that a program makes: `CREATE FUNCTION`.
+///
+/// One that gives a value is a program without the outside: it has variables and control of flow,
+/// reads tables, and changes nothing. A statement treats it as a subquery, so for the same arguments
+/// it runs once. One that gives rows is a query, and goes in its place as a view does.
+namespace firecrest
+
+/// How many functions can be running one inside another.
+const MAX_CALLS: u64 = 32
+
+/// Runs a function for these arguments, over what the statement sees.
+fn run_function(db: firecrest.store.Db, of: firecrest.sql.Module, args: Vec<firecrest.row.Value>, level: u64) -> firecrest.row.Value needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if level >= MAX_CALLS { fail .Numbered { number: 217, code: "54001", msg: "more than $MAX_CALLS calls one inside another" } }
+    let firecrest.sql.ModuleKind.Scalar { kind, named } = of.gives else { fail .Sql("${of.name} does not give a value") }
+    let m = of.clone()
+    m.fill(args, level + 1)?
+    let at: u64 = 0
+    while at < m.program.code.len() {
+        firecrest.store.go_on(db)?
+        let step = m.program.read(at, m.now)?
+        let next = at + 1
+        match m.program.code[at].act {
+            .Jump(to) => next = to
+            .Unless(to) => if step is .Value(q) { if one_row(db, q)?[0] != .Int(1) { next = to } }
+            .Set(to) => if step is .Value(q) { m.program.assign(to, one_row(db, q)?[0])? }
+            .Return => if step is .Value(q) { return firecrest.convert.cast(one_row(db, q)?[0], kind, named)? }
+            _ => if step is .Assign { q, to } {
+                let rows = select(db, .Select(q.clone()))?
+                defer rows.close()
+                let (count, last): (u64, Vec<firecrest.row.Value>) = (0, [])
+                while rows.next(db)? is .Some(values) { last = values.clone(); count += 1 }
+                if count > 1 && m.program.reads_itself(q, to) { fail .Sql("a SELECT that changes a variable with its own value needs to have one row; use STRING_AGG or SUM") }
+                if count > 0 { for i in 0..to.len() { m.program.assign(to[i], last[i])? } }
+            }
+        }
+        m.program.keep(at, move step)
+        at = next
+    }
+    fail .Numbered { number: 455, code: "2F005", msg: "the function ${of.name} ended without RETURN" }
+}
+
+/// The values of a query that gives one row, inside a statement that is running.
+fn one_row(db: firecrest.store.Db, q: firecrest.sql.Query) -> Vec<firecrest.row.Value> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if plain_values(q)? is .Some(values) { return values.clone() }
+    let rows = select(db, .Select(q.clone()))?
+    defer rows.close()
+    rows.next(db)? ?? Vec.filled(q.outputs.len(), .Null)
+}

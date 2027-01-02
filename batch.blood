@@ -92,7 +92,7 @@ pub enum Step {
     /// A whole procedure.
     Module { of: Module }
     /// `DROP PROCEDURE`, which is lenient with `IF EXISTS`.
-    DropModules { names: Vec<str>, lenient: bool }
+    DropModules { names: Vec<str>, function: bool, lenient: bool }
     /// `SAVE TRAN`, and the `ROLLBACK` to it.
     Save { name: str }
     Back { name: str }
@@ -158,12 +158,13 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
         return .DropTables { names: move names, lenient }
     }
     p.at = here
-    if p.take("drop") && (p.take("procedure") || p.take("proc")) {
+    if p.take("drop") && (p.take("procedure") || p.take("proc") || p.take("function")) {
+        let function = p.tokens[p.at - 1] is .Word(s) && std.text.eq_ignore_ascii_case(s, "function")
         let lenient = p.take("if")
         if lenient { p.expect("exists")? }
         let names: Vec<str> = [p.table()?]
         while p.take(",") { names.push(p.table()?) }
-        return .DropModules { names: move names, lenient }
+        return .DropModules { names: move names, function, lenient }
     }
     p.at = here
     if p.cursor_act()? is .Some(act) { return .Cursor(act.clone()) }
