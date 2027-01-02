@@ -170,9 +170,7 @@ fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -> 
     for i in 0..d.uniques.len() {
         d.uniques[i].table = name.clone()
         if d.uniques[i].name.is_empty() { d.uniques[i].name = fresh_name(mut used, "uq_${called}_${std.text.join([c.0.clone() for c in d.uniques[i].columns], "_")}") }
-        let by: Vec<(u64, bool)> = []
-        for c in d.uniques[i].columns { by.push((column_index(t, c.0)?, c.1)) }
-        t.indexes.push(firecrest.indexes.Index { name: d.uniques[i].name.clone(), columns: move by, unique: true, root: 0, since: 0, until: firecrest.indexes.ALWAYS })
+        t.indexes.push(firecrest.indexes.of_table(t, d.uniques[i])?)
     }
     let key = firecrest.sql.key_of(t.columns)
     if !key.is_empty() { t.indexes.push(firecrest.indexes.Index { name: "", columns: [(c, false) for c in key], unique: true, root: 0, since: 0, until: firecrest.indexes.ALWAYS }) }

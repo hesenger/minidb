@@ -88,7 +88,7 @@ fn build(mut db: Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, str
             for slot in 0..firecrest.page.nslots(b) {
                 let .Some(row) = firecrest.page.row(b, slot) else { continue }
                 let place = firecrest.locks.row(n, slot)
-                if firecrest.row.has_list(row) { apart.push((place, row.to_vec())) } else { keys.push(entry_of(t, x, row, place)) }
+                if firecrest.row.has_list(row) { if x.has(row) { apart.push((place, row.to_vec())) } } else if x.has(row) { keys.push(entry_of(t, x, row, place)) }
             }
             firecrest.page.next(b)
         }?
@@ -251,13 +251,18 @@ fn note_entries(mut db: Db, table: u64, was: [u8], from: u64, now: [u8], to: u64
         return
     }
     if t.indexes.is_empty() { return }
-    if was.len > 0 && firecrest.row.has_list(was) { let all = with_keys(db, t, was)?; note_entries(mut db, table, all.view_of(), from, now, to)?; return }
-    if now.len > 0 && firecrest.row.has_list(now) { let all = with_keys(db, t, now)?; note_entries(mut db, table, was, from, all.view_of(), to)?; return }
+    // The ones with a condition that the row passes, before and after.
+    let had: Vec<bool> = [was.len > 0 && x.has(was) for x in t.indexes]
+    let has: Vec<bool> = [now.len > 0 && x.has(now) for x in t.indexes]
+    let (old, new): (Vec<u8>, Vec<u8>) = ([], [])
+    let was = if was.len > 0 && firecrest.row.has_list(was) { old = with_keys(db, t, was)?; old.view_of() } else { was }
+    let now = if now.len > 0 && firecrest.row.has_list(now) { new = with_keys(db, t, now)?; new.view_of() } else { now }
     let before = if was.len > 0 { firecrest.entries.starts(was, t.columns) } else { [] }
     let after = if now.len > 0 { firecrest.entries.starts(now, t.columns) } else { [] }
-    for x in t.indexes {
-        let a = if was.len > 0 { firecrest.entries.entry(firecrest.entries.key(was, before, t.columns, x.columns).view_of(), from) } else { [] }
-        let b = if now.len > 0 { firecrest.entries.entry(firecrest.entries.key(now, after, t.columns, x.columns).view_of(), to) } else { [] }
+    for i in 0..t.indexes.len() {
+        let x = t.indexes[i].clone()
+        let a = if had[i] { firecrest.entries.entry(firecrest.entries.key(was, before, t.columns, x.columns).view_of(), from) } else { [] }
+        let b = if has[i] { firecrest.entries.entry(firecrest.entries.key(now, after, t.columns, x.columns).view_of(), to) } else { [] }
         if a == b { continue }
         if !a.is_empty() { db.leaving.push(Entry { root: x.root, bytes: move a }) }
         if !b.is_empty() { db.entering.push(Entry { root: x.root, bytes: move b }) }
@@ -325,7 +330,7 @@ fn check_index(db: Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index) -
             for slot in 0..firecrest.page.nslots(b) {
                 let .Some(row) = firecrest.page.row(b, slot) else { continue }
                 let place = firecrest.locks.row(n, slot)
-                if firecrest.row.has_list(row) { apart.push((place, row.to_vec())) } else { wanted.push(entry_of(t, x, row, place)) }
+                if firecrest.row.has_list(row) { if x.has(row) { apart.push((place, row.to_vec())) } } else if x.has(row) { wanted.push(entry_of(t, x, row, place)) }
             }
             firecrest.page.next(b)
         }?

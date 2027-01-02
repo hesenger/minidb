@@ -35,7 +35,7 @@ fn reached(other: firecrest.indexes.Table, mine: Vec<u64>, to: Vec<str>) -> Opti
     let theirs: Vec<u64> = []
     for c in to { theirs.push(column_index(other, c)?) }
     for x in other.indexes {
-        if !x.unique || x.columns.len() != theirs.len() { continue }
+        if !x.unique || !x.only.is_empty() || x.columns.len() != theirs.len() { continue }
         let by: Vec<(u64, bool)> = []
         for c in x.columns { if theirs.find_index({ o => o == c.0 }) is .Some(i) { by.push((mine[i], c.1)) } }
         if by.len() == theirs.len() { return .Some((x.clone(), move by)) }
@@ -155,7 +155,7 @@ fn check_gone(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<R
 
 /// Whether an index begins with these columns, in any order.
 fn leads_with(x: firecrest.indexes.Index, columns: Vec<u64>) -> bool {
-    if x.columns.len() < columns.len() { return false }
+    if !x.only.is_empty() || x.columns.len() < columns.len() { return false }
     for i in 0..columns.len() { if !columns.contains(x.columns[i].0) { return false } }
     true
 }

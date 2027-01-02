@@ -20,7 +20,7 @@ pub fn list_table() -> firecrest.tx.NewTable { firecrest.tx.NewTable { name: LIS
 /// The row of an index in the list.
 pub fn list_row(x: firecrest.sql.IndexOf) -> Vec<u8> {
     let included = std.text.join([firecrest.sql.show_name(c) for c in x.included], ", ")
-    firecrest.row.encode([.Text(x.name.clone()), .Text(x.table.clone()), .Text(firecrest.sql.show_key(x.columns)), .Int(if x.unique { 1 } else { 0 }), if x.included.is_empty() { .Null } else { .Text(move included) }])
+    firecrest.row.encode([.Text(x.name.clone()), .Text(x.table.clone()), .Text("${firecrest.sql.show_key(x.columns)}${if x.only.is_empty() { "" } else { " WHERE ${x.only}" }}"), .Int(if x.unique { 1 } else { 0 }), if x.included.is_empty() { .Null } else { .Text(move included) }])
 }
 
 /// Adds the index of a row of the list to its table, without a tree, and answers where it is.
@@ -29,12 +29,10 @@ pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails {
     match (values[0], values[1], values[2], values[3]) {
         (.Text(name), .Text(table), .Text(columns), .Int(unique)) => {
             let t = c.named(table) ?? fail firecrest.store.Error.Corrupt("$LIST has one of $table, which is not there")
-            let by: Vec<(u64, bool)> = []
-            for k in firecrest.sql.parse_key(columns)? {
-                let at = c.tables[t].columns.find_index { x => x.name == k.0 } ?? fail firecrest.store.Error.Corrupt("$LIST has one of the column ${k.0} of $table, which is not there")
-                by.push((at, k.1))
-            }
-            c.tables[t].indexes.push(Index { name: name.clone(), columns: move by, unique: unique == 1, root: 0, since, until: ALWAYS })
+            let (by, only) = firecrest.sql.parse_key(columns)?
+            let x = of_table(c.tables[t], firecrest.sql.IndexOf { name: name.clone(), table: table.clone(), columns: move by, unique: unique == 1, included: [], only: move only })?
+            x.since = since
+            c.tables[t].indexes.push(move x)
             (t, c.tables[t].indexes.len() - 1)
         }
         _ => fail .Corrupt("bad row in $LIST")
@@ -76,6 +74,65 @@ pub struct Index {
     /// The commit that made this tree, and the one that ended it.
     pub since: u64
     pub until: u64
+    /// With a `WHERE`, its text, and what it says of a row of the table: as conditions, and to test them
+    /// on a stored row.
+    pub only: str = ""
+    conds: Vec<firecrest.sql.Expr> = []
+    gates: Vec<firecrest.gates.Gates> = []
+}
+
+/// An index of this table, without a tree.
+pub fn of_table(t: Table, x: firecrest.sql.IndexOf) -> Index fails { firecrest.store.Error } {
+    let by: Vec<(u64, bool)> = []
+    for c in x.columns { by.push((t.column(c.0)?, c.1)) }
+    let out = Index { name: x.name.clone(), columns: move by, unique: x.unique, root: 0, since: 0, until: ALWAYS, only: x.only.clone() }
+    if x.only.is_empty() { return out }
+    let scope: Vec<firecrest.filter.Source> = [firecrest.filter.Source { alias: firecrest.sql.split_key(t.name).1, columns: t.columns.clone(), offset: 0, key: t.name.clone() }]
+    let filter = firecrest.filter.bind(scope, .Some(firecrest.sql.parse_kept(x.only, 0, [])?))?
+    out.conds = filter.parts.clone()
+    out.gates = [filter.take_gates(t.columns)?]
+    if !filter.parts.is_empty() { fail .Sql("the WHERE of an index only has comparisons of numbers and dates with a value, IN, IS NULL, AND, OR and NOT") }
+    out
+}
+
+/// Whether the index has an entry for this stored row.
+@inline
+pub fn Index.has(x: Index, row: [u8]) -> bool { x.gates.is_empty() || x.gates[0].pass(row) }
+
+/// Whether it has one for a row with these values.
+pub fn Index.has_values(x: Index, values: Vec<firecrest.row.Value>) -> bool { x.gates.is_empty() || x.gates[0].pass(firecrest.row.encode(values).view_of()) }
+
+/// Whether every row that passes these conditions is in the index: each of its own is one of them, or asks
+/// for a value where they already compare the column with one.
+pub fn Index.serves(x: Index, conds: Vec<firecrest.sql.Expr>) -> bool {
+    for own in x.conds {
+        if conds.contains(own) { continue }
+        let .Not = own.what else { return false }
+        if !(own.args[0].what is .IsNull) { return false }
+        let column = own.args[0].args[0].clone()
+        if (conds.find_index { e => e.what is .Cell { .. } | .Among { .. } | .Compare(_) | .In && e.args[0] == column }) is .None { return false }
+    }
+    true
+}
+
+/// Whether a change of this column can change its entry of a row.
+pub fn Index.reads(x: Index, column: u64) -> bool {
+    for c in x.columns { if c.0 == column { return true } }
+    for e in x.conds { if is_in(column, e) { return true } }
+    false
+}
+
+fn is_in(column: u64, e: firecrest.sql.Expr) -> bool {
+    if e.what is .Column(c) { return c == column }
+    for a in e.args { if is_in(column, a) { return true } }
+    false
+}
+
+/// Whether its rows are only the ones of this condition, or of more.
+pub fn Index.says(x: Index, e: firecrest.sql.Expr) -> bool { x.conds.contains(e) }
+
+pub fn Table.column(t: Table, name: str) -> u64 fails { firecrest.store.Error } {
+    t.columns.find_index { c => c.name == name } ?? fail .Missing { msg: "no column $name in ${t.name}", column: true }
 }
 
 pub struct Table {
@@ -171,5 +228,6 @@ pub fn Index.describe(x: Index, table: u64) -> Vec<u8> {
     out.push_str("${x.name}\0${if x.unique { "unique" } else { "" }}")
     for c in x.columns { out.push_str("\0${c.0}${if c.1 { "-" } else { "" }}") }
     out.push_str("\0")
+    if !x.only.is_empty() { out.push_str("${x.only}\0") }
     out.into_vec()
 }

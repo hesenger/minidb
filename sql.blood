@@ -108,7 +108,7 @@ struct Named { name: str, q: Query, titles: Vec<str> }
 
 /// What `CREATE INDEX` says: each column and whether it descends. The ones of `INCLUDE` are kept
 /// as they were written and have no use.
-pub struct IndexOf { pub name: str, pub table: str, pub columns: Vec<(str, bool)>, pub unique: bool, pub included: Vec<str> }
+pub struct IndexOf { pub name: str, pub table: str, pub columns: Vec<(str, bool)>, pub unique: bool, pub included: Vec<str>, pub only: str = "" }
 
 pub enum Stmt {
     Create { table: str, design: Design }
@@ -514,9 +514,9 @@ fn Parser.index(mut p: Parser) -> IndexOf fails { firecrest.store.Error } {
         included = p.names()?
         p.expect(")")?
     }
-    if p.take("where") { fail bad("an index of only some rows (CREATE INDEX .. WHERE) is not supported") }
+    let only = if p.take("where") { p.kept_condition()? } else { "" }
     p.storage_options()?
-    IndexOf { name: move name, table: move table, columns: move columns, unique, included: move included }
+    IndexOf { name: move name, table: move table, columns: move columns, unique, included: move included, only: move only }
 }
 
 /// `a, b DESC`.
@@ -535,9 +535,11 @@ fn Parser.key_columns(mut p: Parser) -> Vec<(str, bool)> fails { firecrest.store
 
 pub fn show_key(columns: Vec<(str, bool)>) -> str { std.text.join([if c.1 { "${show_name(c.0)} DESC" } else { show_name(c.0) } for c in columns], ", ") }
 
-pub fn parse_key(text: str) -> Vec<(str, bool)> fails { firecrest.store.Error } {
+/// The columns of an index from the list of them, and the condition of its rows, or empty.
+pub fn parse_key(text: str) -> (Vec<(str, bool)>, str) fails { firecrest.store.Error } {
     let p = Parser.new(text, [], false)?
-    p.key_columns()?
+    let columns = p.key_columns()?
+    (move columns, if p.take("where") { p.kept_condition()? } else { "" })
 }
 
 fn Parser.column_ref(mut p: Parser) -> ColumnRef fails { firecrest.store.Error } {

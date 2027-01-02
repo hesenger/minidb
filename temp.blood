@@ -10,11 +10,7 @@ pub fn create_temp(mut db: firecrest.store.Db, name: str, design: firecrest.sql.
     if db.tx.temp(name) is .Some(i) { if db.tx.temps[i].depth == depth { fail firecrest.store.exists("table $name already exists") } }
     let d = designed(db, name, design)?
     let t = firecrest.indexes.table(name, firecrest.sql.show_table(d.columns, d.rules), 0, 0)?
-    for x in d.uniques {
-        let by: Vec<(u64, bool)> = []
-        for c in x.columns { by.push((column_index(t, c.0)?, c.1)) }
-        t.indexes.push(firecrest.indexes.Index { name: x.name.clone(), columns: move by, unique: true, root: 0, since: 0, until: firecrest.indexes.ALWAYS })
-    }
+    for x in d.uniques { t.indexes.push(firecrest.indexes.of_table(t, x)?) }
     db.tx.add_temp(move t, depth)
 }
 
@@ -32,9 +28,7 @@ fn index_temp(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 needs
     let t = db.tx.temps[i].table.clone()
     let same = t.indexes.find_index { o => o.name == x.name }
     if same is .Some(_) { fail .Numbered { number: 1913, code: "42P07", msg: "index ${x.name} already exists on ${x.table}" } }
-    let columns: Vec<(u64, bool)> = []
-    for c in x.columns { columns.push((column_index(t, c.0)?, c.1)) }
-    let new = firecrest.indexes.Index { name: x.name.clone(), columns: move columns, unique: x.unique, root: 0, since: 0, until: firecrest.indexes.ALWAYS }
+    let new = firecrest.indexes.of_table(t, x)?
     if x.unique {
         // The keys of the rows that are there.
         let keys: Vec<NewKeys> = [NewKeys { index: new.clone(), keys: [], shown: [] }]

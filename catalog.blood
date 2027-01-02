@@ -170,13 +170,13 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
         "sys.indexes" | "sys.index_columns" => {
             for t in firecrest.store.all_tables(db) {
                 let id = t.first.to_i64()
-                if table == "sys.indexes" { rows.push([.Int(id), .Null, .Int(0), .Int(0), .Text("HEAP"), .Int(0), .Int(0)]) }
+                if table == "sys.indexes" { rows.push([.Int(id), .Null, .Int(0), .Int(0), .Text("HEAP"), .Int(0), .Int(0), .Int(0), .Null]) }
                 for i in 0..t.indexes.len() {
                     let x = t.indexes[i].clone()
                     // 1 is for a table kept in the order of an index, and none is.
                     let place = i.to_i64() + 2
                     if table == "sys.indexes" {
-                        rows.push([.Int(id), .Text(if x.name.is_empty() { "pk_${firecrest.sql.split_key(t.name).1}" } else { x.name.clone() }), .Int(place), .Int(2), .Text("NONCLUSTERED"), yes_no(x.unique), yes_no(x.name.is_empty())])
+                        rows.push([.Int(id), .Text(if x.name.is_empty() { "pk_${firecrest.sql.split_key(t.name).1}" } else { x.name.clone() }), .Int(place), .Int(2), .Text("NONCLUSTERED"), yes_no(x.unique), yes_no(x.name.is_empty()), yes_no(!x.only.is_empty()), if x.only.is_empty() { .Null } else { .Text(x.only.clone()) }])
                         continue
                     }
                     for k in 0..x.columns.len() { rows.push([.Int(id), .Int(place), .Int(k.to_i64() + 1), .Int(x.columns[k].0.to_i64() + 1), .Int(k.to_i64() + 1), yes_no(x.columns[k].1)]) }

@@ -40,7 +40,7 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
         "sys.columns" | "sys.all_columns" => .Some([number("object_id"), text("name"), number("column_id"), number("system_type_id"), number("user_type_id"), number("max_length"), number("precision"), number("scale"), flag("is_nullable"), flag("is_computed"), flag("is_identity")])
         "sys.sql_modules" => .Some([number("object_id"), firecrest.sql.Column { name: "definition", kind: .Text, named: .NVarChar(0) }])
         "sys.sequences" => .Some([text("name"), number("object_id"), number("schema_id"), big("start_value"), big("increment"), big("minimum_value"), big("maximum_value"), big("current_value"), flag("is_cycling")])
-        "sys.indexes" => .Some([number("object_id"), text("name"), number("index_id"), number("type"), text("type_desc"), flag("is_unique"), flag("is_primary_key")])
+        "sys.indexes" => .Some([number("object_id"), text("name"), number("index_id"), number("type"), text("type_desc"), flag("is_unique"), flag("is_primary_key"), flag("has_filter"), text("filter_definition")])
         "sys.index_columns" => .Some([number("object_id"), number("index_id"), number("index_column_id"), number("column_id"), number("key_ordinal"), flag("is_descending_key")])
         "information_schema.schemata" => .Some([text("catalog_name"), text("schema_name")])
         "information_schema.tables" => .Some([text("table_catalog"), text("table_schema"), text("table_name"), text("table_type")])

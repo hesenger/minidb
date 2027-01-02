@@ -201,6 +201,18 @@ fn Parser.kept_expression(mut p: Parser) -> str fails { firecrest.store.Error } 
     // Not a condition unless it is between parentheses: what follows can be `NOT NULL`.
     // In the catalog it always is, and was understood when it was written.
     if p.stored { p.at = p.closes(start) + 1 } else { let _ = p.sum()? }
+    p.kept_text(start)?
+}
+
+/// The condition of the rows that an index has.
+fn Parser.kept_condition(mut p: Parser) -> str fails { firecrest.store.Error } {
+    let start = p.at
+    let _ = p.expr()?
+    p.kept_text(start)?
+}
+
+/// What was read since `start`.
+fn Parser.kept_text(p: Parser, start: u64) -> str fails { firecrest.store.Error } {
     let words: Vec<str> = []
     for t in p.tokens.slice(start, p.at) {
         words.push(match t {

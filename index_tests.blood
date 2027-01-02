@@ -172,7 +172,6 @@ test "indexes are created, listed and dropped" {
         assert outcome(mut db, "CREATE INDEX by_words ON a (d)") == "index by_words already exists on a"
         assert outcome(mut db, "CREATE UNIQUE INDEX u ON a (d)") == "a has rows that are equal for index u"
         assert outcome(mut db, "CREATE INDEX u ON a (nothing)") == "no column nothing in a"
-        assert outcome(mut db, "CREATE INDEX u ON a (d) WHERE d IS NULL") == "an index of only some rows (CREATE INDEX .. WHERE) is not supported"
         assert outcome(mut db, "CREATE INDEX u ON sys_events (what)") == "sys_events is read-only"
         assert outcome(mut db, "DROP INDEX u ON a") == "no index u on a"
         run(mut db, "CREATE UNIQUE INDEX u ON a ([two words], d)")?

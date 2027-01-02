@@ -192,3 +192,46 @@ test "a foreign key keeps what it refers to" {
         ] { assert said(mut db, "CREATE TABLE x (${c.0})") == c.1 }
     }
 }
+
+test "an index of some rows has only them, and answers as a scan" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            db.status.set_seed([1])
+            for name in ["item", "plain"] { run(mut db, "CREATE TABLE $name (id INT PRIMARY KEY, shop INT, ok BIT, day DATE, note VARCHAR(MAX))")? }
+            run(mut db, "CREATE UNIQUE INDEX ux_ok ON item (shop) WHERE ok = 1")?
+            run(mut db, "CREATE INDEX some_days ON item (day, note) WHERE ([day] IS NOT NULL AND shop IN (1, 2, 3)) WITH (FILLFACTOR = 90)")?
+            assert all(db, "SELECT columns FROM sys_indexes ORDER BY name") == "day, note WHERE ( [day] IS NOT NULL AND shop IN ( 1 , 2 , 3 ) );shop WHERE ( ok = 1 )"
+            run(mut db, "INSERT INTO item (id, shop, ok) VALUES (1, 5, 1), (2, 5, 0), (3, 5, 0), (4, 6, NULL)")?
+            for c in [
+                ("INSERT INTO item (id, shop, ok) VALUES (5, 5, 1)", "2601: shop 5 already exists in item"), ("UPDATE item SET ok = 1 WHERE id = 2", "2601: shop 5 already exists in item"), ("UPDATE item SET ok = 1 WHERE id = 4", "ok"),
+                ("UPDATE item SET shop = 5 WHERE id = 4", "2601: shop 5 already exists in item"), ("UPDATE item SET ok = 0 WHERE id = 1", "ok"), ("UPDATE item SET ok = 1 WHERE id = 3", "ok"), ("DELETE FROM item WHERE id = 3", "ok"), ("INSERT INTO item (id, shop, ok) VALUES (3, 5, 1)", "ok"),
+                ("CREATE INDEX x ON item (shop) WHERE note = 'a'", "error: the WHERE of an index only has comparisons of numbers and dates with a value, IN, IS NULL, AND, OR and NOT"), ("CREATE INDEX x ON item (shop) WHERE nothing = 1", "missing: no column nothing"),
+            ] { assert "${c.0}: ${said(mut db, c.0)}" == "${c.0}: ${c.1}" }
+            run(mut db, "DELETE FROM item")?
+            for step in 0u64..1500 {
+                let n = std.hash.mix64(step)
+                let (id, shop, ok, day) = (n % 400, (n >> 10) % 900, if (n >> 20) % 12 == 0 { "1" } else { "0" }, if (n >> 30) % 3 == 0 { "NULL" } else { "'2026-01-${10 + (n >> 34) % 15}'" })
+                let long = if (n >> 40) % 9 == 0 { "REPLICATE('a', 1500)" } else { "'b'" }
+                let text = match (n >> 50) % 4 { 0 => "DELETE FROM #a WHERE id = $id", 1 => "UPDATE #a SET ok = $ok, day = $day, note = $long WHERE id = $id", _ => "INSERT INTO #a VALUES ($id, ${if step % 3 == 0 { shop } else { shop % 5 }}, $ok, $day, $long)" }
+                // A key that is only refused in one of them is taken out of both.
+                if said(mut db, text.replace("#a ", "item ").replace("REPLICATE('a', 1500)", "'${"a".repeat(1500)}'")) == "ok" { run(mut db, text.replace("#a ", "plain ").replace("REPLICATE('a', 1500)", "'${"a".repeat(1500)}'"))? }
+            }
+            for c in firecrest.store.check_indexes(db)? { assert "${c.index} ${c.problem}" == "${c.index} " }
+            for where in ["ok = 1", "ok = 1 AND shop = 3", "ok = 1 AND shop > 100", "ok = 0 AND shop = 3", "shop = 3", "shop = 3 AND day = '2026-01-12'", "shop IN (1, 2, 3) AND day = '2026-01-12'", "shop IN (1, 2, 3) AND day IS NULL", "shop IN (1, 2, 3, 4) AND day > '2026-01-20'"] {
+                let q = "SELECT id, shop, ok, day FROM #a WHERE $where ORDER BY id"
+                assert "$where ${all(db, q.replace("#a ", "item "))}" == "$where ${all(db, q.replace("#a ", "plain "))}"
+            }
+            assert all(db, "EXPLAIN SELECT id FROM item WHERE ok = 1 AND shop = 3").contains("index ux_ok by shop")
+            assert all(db, "EXPLAIN SELECT id FROM item WHERE ok = 1").contains("index ux_ok, about")
+            assert !all(db, "EXPLAIN SELECT id FROM item WHERE ok = 0 AND shop = 3").contains("ux_ok")
+            assert all(db, "EXPLAIN SELECT id FROM item WHERE shop IN (1, 2, 3) AND day = '2026-01-12'").contains("index some_days by day")
+            firecrest.store.checkpoint(mut db)?
+        }
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        for c in firecrest.store.check_indexes(db)? { assert "${c.index} ${c.problem}" == "${c.index} " }
+        assert all(db, "EXPLAIN SELECT id FROM item WHERE ok = 1 AND shop = 3").contains("index ux_ok by shop")
+    }
+}

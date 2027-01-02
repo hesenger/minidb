@@ -982,7 +982,7 @@ fn can_seek(f: firecrest.plan.From, start: u64, s: Side) -> bool {
     // The rows without a match are needed too.
     if s.right { return false }
     if !f.derived.is_empty() { return !s.own.is_empty() }
-    for x in f.table.indexes { if s.own.contains(start + x.columns[0].0) { return true } }
+    for x in f.table.indexes { if x.only.is_empty() && s.own.contains(start + x.columns[0].0) { return true } }
     false
 }
 
@@ -1270,7 +1270,7 @@ fn create_index(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 nee
     let t = open_writable(db, x.table)?
     let same = t.indexes.find_index { i => i.name == x.name }
     if same is .Some(_) { fail .Numbered { number: 1913, code: "42P07", msg: "index ${x.name} already exists on ${x.table}" } }
-    for c in x.columns { let _ = column_index(t, c.0)? }
+    let _ = firecrest.indexes.of_table(t, x)?
     for c in x.included { let _ = column_index(t, c)? }
     db.tx.index = .Some(.New { row: firecrest.indexes.list_row(x), list: firecrest.indexes.list_table() })
     0
@@ -1340,6 +1340,7 @@ fn new_keys(t: firecrest.indexes.Table) -> Vec<NewKeys> { [NewKeys { index: x.cl
 
 fn NewKeys.add(mut k: NewKeys, t: firecrest.indexes.Table, values: Vec<firecrest.row.Value>) fails { firecrest.store.Error } {
     if k.index.name.is_empty() { for c in k.index.columns { if values[c.0] is .Null { fail firecrest.store.needs_value("the primary key ${t.columns[c.0].name} cannot be null") } } }
+    if !k.index.has_values(values) { return }
     k.keys.push(firecrest.entries.key_of_values(values, k.index.columns))
     k.shown.push(shown(t, k.index, values))
 }

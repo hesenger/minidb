@@ -224,7 +224,7 @@ fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     for c in rules.worked { targets.push(c.0) }
     // The unique indexes that the statement may change.
     let keys = new_keys(t)
-    keys.retain { k => k.index.columns.find_index { c => targets.contains(c.0) } is .Some(_) }
+    keys.retain { k => targets.find_index { c => k.index.reads(c) } is .Some(_) }
     let asked = asked_by(db, t, targets)?
     let referring = if keys.is_empty() { [] } else { referring_to(db, t)? }
     for r in 0..places.len() {
@@ -236,8 +236,9 @@ fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
         rules.check(t, values)?
         for k in 0..keys.len() {
             let before = firecrest.entries.key_of_values(was, keys[k].index.columns)
-            if before == firecrest.entries.key_of_values(values, keys[k].index.columns) { continue }
-            remove_key(mut db, t, keys[k].index, before.view_of())?
+            let had = keys[k].index.has_values(was)
+            if had == keys[k].index.has_values(values) && before == firecrest.entries.key_of_values(values, keys[k].index.columns) { continue }
+            if had { remove_key(mut db, t, keys[k].index, before.view_of())? }
             keys[k].add(t, values)?
             for o in 0..referring.len() { if referring[o].index.name == keys[k].index.name { referring[o].lose(was) } }
         }
@@ -268,7 +269,7 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     let keys = new_keys(t)
     // Only the keys are needed of each row, unless it is answered.
     for i in 0..t.columns.len() {
-        let in_key = keys.find_index { k => k.index.columns.find_index { c => c.0 == i } is .Some(_) } is .Some(_)
+        let in_key = keys.find_index { k => k.index.reads(i) } is .Some(_)
         if !in_key && tell.columns.is_empty() { f.plan.outputs[1 + i] = firecrest.expr.constant(.Null, t.columns[i].kind) }
     }
     let kinds = columns_of(f.plan).slice(1, f.plan.outputs.len())
@@ -276,7 +277,7 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     let referring = if keys.is_empty() { [] } else { referring_to(db, t)? }
     for r in 0..places.len() {
         let .Some(c) = f.claim(mut db, places[r], rows[r].clone(), kinds)? else { continue }
-        for k in keys { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? }
+        for k in keys { if k.index.has_values(c.values) { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? } }
         for o in 0..referring.len() { referring[o].lose(c.values) }
         db.tx.set(t.first, c.page, c.slot, .None)
         tell.add(mut out, c.values, [])?
