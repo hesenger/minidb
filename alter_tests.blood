@@ -298,3 +298,27 @@ test "a table, a column and an index get another name" {
         }
     }
 }
+
+test "a table refers to itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        for c in [
+            ("CREATE TABLE node (id BIGINT PRIMARY KEY, parent BIGINT, code VARCHAR(5), up VARCHAR(5))", "ok"), ("INSERT INTO node VALUES (1, NULL, 'a', NULL), (2, 1, 'b', 'a'), (3, 9, 'c', 'b')", "ok"),
+            ("ALTER TABLE node ADD CONSTRAINT fk_node FOREIGN KEY (parent) REFERENCES node (id)", "547: fk_node: parent 9 of node is not in node"), ("UPDATE node SET parent = 2 WHERE id = 3", "ok"),
+            ("ALTER TABLE node ADD CONSTRAINT fk_node FOREIGN KEY (parent) REFERENCES node (id)", "ok"),
+            // The index comes in the same statement, or the column.
+            ("ALTER TABLE node ADD CONSTRAINT one_code UNIQUE (code), CONSTRAINT fk_up FOREIGN KEY (up) REFERENCES node (code)", "ok"), ("ALTER TABLE node ADD other BIGINT CONSTRAINT fk_other REFERENCES node (id)", "ok"),
+            ("ALTER TABLE node ADD first BIGINT NOT NULL DEFAULT 1 CONSTRAINT fk_first REFERENCES node (id)", "ok"), ("ALTER TABLE node ADD none BIGINT NOT NULL DEFAULT 7 REFERENCES node (id)", "547: fk_node_none: none 7 of node is not in node"),
+            ("INSERT INTO node (id, parent, code) VALUES (5, 4, 'e'), (4, 5, 'd')", "ok"), ("INSERT INTO node (id, parent, code) VALUES (6, 6, 'f'), (7, 8, 'g')", "547: fk_node: parent 8 of node is not in node"),
+            ("DELETE FROM node WHERE id = 4", "547: fk_node: node has rows of id 4 of node"), ("DELETE FROM node WHERE id IN (1, 2)", "547: fk_node: node has rows of id 2 of node"), ("DELETE FROM node WHERE id IN (4, 5)", "ok"),
+            // All of its rows change at once, and then it is looked at.
+            ("ALTER TABLE node DROP CONSTRAINT fk_first", "ok"), ("UPDATE node SET id = id + 10, parent = parent + 10", "ok"), ("UPDATE node SET id = id + 10", "547: fk_node: node has rows of id 11 of node"),
+            ("UPDATE node SET code = code + 'x', up = up + 'x'", "ok"), ("UPDATE node SET code = 'z' WHERE id = 11", "547: fk_up: node has rows of code ax of node"), ("DELETE FROM node WHERE parent IS NULL", "547: fk_node: node has rows of id 11 of node"),
+            ("DROP TABLE node", "ok"),
+            ("CREATE TABLE node (id INT, parent INT REFERENCES node (id), PRIMARY KEY (id))", "ok"), ("INSERT INTO node VALUES (1, 1), (2, 1), (3, 2)", "ok"), ("DELETE FROM node WHERE id > 1", "ok"), ("DELETE FROM node", "ok"),
+            ("CREATE TABLE late (id INT NOT NULL, parent INT)", "ok"), ("INSERT INTO late VALUES (1, 2), (2, NULL)", "ok"), ("ALTER TABLE late ADD PRIMARY KEY (id), FOREIGN KEY (parent) REFERENCES late (id)", "ok"), ("DELETE FROM late WHERE id = 2", "547: fk_late_parent: late has rows of id 2 of late"),
+        ] { let got = said(mut db, c.0); assert "${c.0}: $got" == "${c.0}: ${c.1}" }
+        assert problems(db)? == ""
+    }
+}
