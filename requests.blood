@@ -167,28 +167,11 @@ pub fn Gate.why(g: Gate) -> firecrest.store.Error {
     } }
 }
 
-/// What it takes is `now` this much. It can wait for a slot here. Answers `false` when it may not have that
-/// much, unless it is for something that has to be: `always`.
+/// What it takes is `now` this much. It can wait for a slot here. Answers `false` when it had to stop meanwhile,
+/// unless it is for something that has to be: `always`.
 pub fn Gate.claim(g: Gate, now: u64, always: bool) -> bool {
     Shared.with(g.all) { a => a.seat(g.me) { s =>
-        let short = s.how.load(.Relaxed) == SHORT && now > s.memory.load(.Relaxed)
-        if short && now > a.small {
-            if !g.ask() && !always { return false }
-        } else if g.note(now, always) { return true } else if !short || !g.ask() { return false }
-        g.note(now, always)
-    } }
-}
-
-/// Counts that it takes `now`, if that fits or has to be.
-fn Gate.note(g: Gate, now: u64, always: bool) -> bool {
-    Shared.with(g.all) { a => a.seat(g.me) { s =>
-        let own = if s.how.load(.Relaxed) == SLOT { a.budget } else { 0 }
-        let (was, extra) = (s.extra.load(.Relaxed), if now > own { now - own } else { 0 })
-        if extra > was {
-            let all = a.extra.fetch_add(extra - was, .Relaxed) + extra - was
-            if all > a.spare && !always { let _ = a.extra.fetch_sub(extra - was, .Relaxed); return false }
-        } else if extra < was { let _ = a.extra.fetch_sub(was - extra, .Relaxed) }
-        s.extra.store(extra, .Relaxed)
+        if s.how.load(.Relaxed) == SHORT && now > a.small && now > s.memory.load(.Relaxed) && !g.ask() && !always { return false }
         s.memory.store(now, .Relaxed)
         true
     } }
@@ -196,9 +179,6 @@ fn Gate.note(g: Gate, now: u64, always: bool) -> bool {
 
 /// Since when what runs here does, and how long it waited for a slot, in milliseconds.
 pub fn Gate.times(g: Gate) -> (u64, u64) { Shared.with(g.all) { a => a.seat(g.me) { s => (s.since.load(.Relaxed), s.waited.load(.Relaxed)) } } }
-
-/// What the requests take beyond the slots.
-pub fn Gate.extra(g: Gate) -> u64 { Shared.with(g.all) { a => a.extra.load(.Relaxed) } }
 
 /// Notes what it has in files.
 pub fn Gate.has_files(g: Gate, more: u64, less: u64) { Shared.with(g.all) { a => a.seat(g.me) { s => let _ = s.files.fetch_add(more, .Relaxed); let _ = s.files.fetch_sub(less, .Relaxed) } } }

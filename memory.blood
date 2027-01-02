@@ -12,6 +12,9 @@
 ///
 /// Pages that cannot leave, because the disk does not have them yet or a statement still reads an
 /// old version, may pass their part. Then there is that much less for what stays.
+///
+/// What nobody counts would pass all of this. So who works looks now and then at what the process really has, at
+/// the points where it also looks whether it has to stop: see `Account.look`. Nothing looks by itself.
 namespace firecrest.memory
 
 /// Unless the server is told another size.
@@ -67,10 +70,10 @@ pub enum Kept { Transaction, Cursors, Rows, Statements, Message, Texts, Values, 
 
 /// How the memory is divided, and how long each request may take in milliseconds. The pages always have `cache`, and
 /// at most `pages`. `shared` is for the requests and for what stays. `asked` are the `requests`, the `budget` and the
-/// `cache` that someone asked for, or 0.
+/// `cache` that someone asked for, or 0. `real` is what the process may really have, or 0 when nobody looks.
 pub struct Limits {
     pub total: u64, pub cache: u64, pub pages: u64, pub shared: u64, pub requests: u64, pub budget: u64, pub stays: u64, pub alone: u64, pub files: u64
-    pub asked: (u64, u64, u64), pub time: u64
+    pub asked: (u64, u64, u64), pub time: u64, pub real: u64
 }
 
 /// How long a request may take in seconds, unless the server is told something else.
@@ -90,7 +93,7 @@ pub fn limits(total: u64, requests: u64 = 0, budget: u64 = 0, seconds: u64 = SEC
         fail .Sql("$many requests of ${size(each)} do not fit in --memory ${total / MEGABYTE}: ${size(PROGRAM)} are for the program and ${size(least)} for the pages, so there are ${size(shared)} for the requests and the transactions")
     }
     let stays = shared / STAYS * 3
-    Limits { total, cache: least, pages: rest, shared, requests: many, budget: each, stays, alone: std.num.min(total / ALONE * 3, stays), files: total * FILES, asked: (requests, budget, cache), time: seconds * 1000 }
+    Limits { total, cache: least, pages: rest, shared, requests: many, budget: each, stays, alone: std.num.min(total / ALONE * 3, stays), files: total * FILES, asked: (requests, budget, cache), time: seconds * 1000, real: total + std.num.max(total / OVER, SLACK) }
 }
 
 /// For who starts the server.
@@ -101,7 +104,7 @@ pub fn Limits.show(l: Limits) -> str {
 
 /// Only for the tests: each part apart.
 pub fn split(pages: u64, work: u64, files: u64) -> Limits {
-    Limits { total: pages + work, cache: pages, pages, shared: work, requests: AT_ONCE, budget: work / 4, stays: work, alone: work / 4, files, asked: (0, 0, 0), time: 0 }
+    Limits { total: pages + work, cache: pages, pages, shared: work, requests: AT_ONCE, budget: work / 4, stays: work, alone: work / 4, files, asked: (0, 0, 0), time: 0, real: 0 }
 }
 
 struct Total {
