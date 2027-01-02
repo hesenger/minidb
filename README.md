@@ -58,7 +58,7 @@ Inside there are five, and the other names are one of them with a limit. The nam
 - `FLOAT`, `REAL`, and the types with a time zone are refused, because they lose something without a word. There is no type for bytes yet
 - An `INT` of a table from before the names keeps its 64 bits and is told to clients as a `BIGINT`. In `sys_tables` that one is `INT`, and one of now is `INTEGER`
 
-**What an expression is**: a column, a `CAST`, and the `MIN`, `MAX` or subquery of one have its type. An integer worked out from others, with `+`, `SUM` or `ABS`, is an `INT`, or a `BIGINT` when one of them is; `COUNT`, `LEN`, `YEAR` and the like are an `INT`, and so is a number in the text that fits. In `CASE`, `COALESCE` and `UNION`, equal types stay, and different integers follow the same rule. Any other text is `NVARCHAR(MAX)`, any other decimal `DECIMAL(p,s)`, and any other date with time `DATETIME`. An `INT` that comes out with more than 32 bits is an error: `SUM(CAST(n AS BIGINT))`.
+**What an expression is**: a column, a `CAST`, and the `MIN`, `MAX` or subquery of one have its type. An integer worked out from others, with `+`, `SUM` or `ABS`, is an `INT`, or a `BIGINT` when one of them is; `COUNT`, `LEN`, `YEAR` and the like are an `INT`, and so is a number in the text that fits. A parameter is what the client declares, and a `BIGINT` when it does not, as in Postgres. In `CASE`, `COALESCE` and `UNION`, equal types stay, and different integers follow the same rule. Any other text is `NVARCHAR(MAX)`, any other decimal `DECIMAL(p,s)`, and any other date with time `DATETIME`. An `INT` that comes out with more than 32 bits is an error: `SUM(CAST(n AS BIGINT))`.
 
 ### One behaviour
 

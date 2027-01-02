@@ -111,6 +111,11 @@ test "an answer has the types that follow from the ones declared" {
             ("SELECT DISTINCT y FROM t ORDER BY y", "TINYINT"), ("WITH a AS (SELECT u, SUM(i) AS s FROM t GROUP BY u) SELECT * FROM a", "UNIQUEIDENTIFIER INTEGER"), ("SELECT g.v, t.q FROM g LEFT JOIN t ON t.i = g.i", "VARCHAR(5) SMALLDATETIME")
         ]
         for c in cases { assert "${c.0}: ${called(db, c.0)?}" == "${c.0}: ${c.1}" }
+        // A parameter says the same with a value as without one, as when a client asks before it gives it.
+        for v in [minidb.row.Value.Null, .Int(1), .Int(3000000000)] {
+            let p = minidb.sql.prepare("SELECT i + $$1, $$2 + 1, COALESCE($$3, i) FROM t", [v.clone(), v.clone(), v.clone()])?
+            assert std.text.join([minidb.sql.show_named(c.kind, c.named) for c in minidb.answer_columns(db, p.stmt)?], " ") == "BIGINT BIGINT BIGINT"
+        }
         // More than the type of the answer is an error, and never another number.
         run(mut db, "INSERT INTO g VALUES (2147483647, 1, 'a'), (1, 1, 'b')")?
         assert said(mut db, "SELECT SUM(i) FROM g")? == "error: 2147483648 does not fit INT; CAST what it comes from to BIGINT"

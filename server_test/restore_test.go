@@ -345,7 +345,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	h := histories(t, place)[0]
 	full := names(t, filepath.Join(place, h, "full"))[0]
 	w := strings.Split(full, "-")
-	if len(w) != 6 || w[4] != "2" {
+	if len(w) != 6 || w[4] != "3" {
 		t.Fatal(full)
 	}
 	as := func(at, format, program string) string {
@@ -356,7 +356,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 		}
 		return bad
 	}
-	for format, program := range map[string]string{"0": "0.1.0", "3": "9.8.7"} {
+	for format, program := range map[string]string{"0": "0.1.0", "4": "9.8.7"} {
 		folder := filepath.Join(t.TempDir(), "restored")
 		out, err := restoring(k, folder, as(w[3], format, program)).CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "was made by minidb "+program+", with format "+format+" of the backups") {
@@ -367,7 +367,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 		}
 	}
 	// One that a later version made after the moment asked does not matter.
-	later := as("99999999999999", "3", "9.8.7")
+	later := as("99999999999999", "4", "9.8.7")
 	b, _ := os.ReadFile(filepath.Join(place, h, "full", full))
 	os.WriteFile(filepath.Join(later, h, "full", full), b, 0o644)
 	refused(t, "was made by minidb 9.8.7", k, later)

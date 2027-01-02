@@ -63,9 +63,9 @@ pub fn name_of(e: minidb.sql.Expr) -> minidb.sql.Alias {
     }
 }
 
-/// The ones of some values, without the nulls, that are or become of the type `kind`.
+/// The ones of some values, without the nulls that say nothing of a type, that are or become of the type `kind`.
 pub fn names_of(es: Vec<minidb.sql.Expr>, kind: minidb.sql.Type) -> Vec<minidb.sql.Alias> {
-    [if e.kind == kind { name_of(e) } else { minidb.sql.Alias.Plain } for e in es if !is_null(e)]
+    [if e.kind == kind { name_of(e) } else { minidb.sql.Alias.Plain } for e in es if !is_null(e) || e.named != .Plain]
 }
 
 pub fn make(move what: minidb.sql.What, move args: Vec<minidb.sql.Expr>, kind: minidb.sql.Type = .Int) -> minidb.sql.Expr {
@@ -189,7 +189,8 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
 pub fn Binder.param(mut b: Binder, e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
     let .Param { n, v } = e.what else { return b.value(e)? }
     let out = b.given(n, v, kind)?
-    out.named = e.named
+    // The same with any value and with NULL, because a client is told of it before it gives one.
+    out.named = if e.named is .Plain && out.kind is .Int { .BigInt } else { e.named }
     out
 }
 
