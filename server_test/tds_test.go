@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,7 +18,6 @@ import (
 	"time"
 
 	"github.com/golang-sql/civil"
-	"github.com/jackc/pgx/v5"
 	mssql "github.com/microsoft/go-mssqldb"
 )
 
@@ -42,10 +42,10 @@ func freshTDS(t *testing.T, args ...string) (*server, *sql.DB) {
 	}
 	s := start(t, t.TempDir(), append([]string{"--tds", "0"}, args...)...)
 	c := s.on(t, "main")
-	if _, err := c.Exec(ctx, "CREATE DATABASE x"); err != nil {
+	if _, err := c.ExecContext(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)
 	}
-	c.Close(ctx)
+	c.Close()
 	return s, s.tdsDB(t, "")
 }
 
@@ -193,9 +193,9 @@ func TestTDSTypes(t *testing.T) {
 	tdsIs(t, ask(t, db, "SELECT name, @p2, 'end' FROM t WHERE name = @p1", long[:3600], mssql.NVarCharMax(long)), long[:3600]+"|"+long+"|end")
 }
 
-// Each column is announced as it was declared, in both protocols, and what each sends is kept.
+// Each column is announced as it was declared, and what each sends is kept.
 func TestDeclaredTypes(t *testing.T) {
-	s, db := freshTDS(t)
+	_, db := freshTDS(t)
 	tdsDo(t, db, "CREATE TABLE t (i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(4001), h CHAR(3), u UNIQUEIDENTIFIER, d DATETIME2, q SMALLDATETIME, z TIMESTAMP, p NUMERIC(6,1))")
 	id := "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
 	var guid mssql.UniqueIdentifier
@@ -204,14 +204,7 @@ func TestDeclaredTypes(t *testing.T) {
 	}
 	at := time.Date(2026, 12, 31, 10, 20, 0, 0, time.UTC)
 	tdsDo(t, db, "INSERT INTO t VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p11, @p11, @p12)", -5, int64(1)<<40, -300, 200, true, "-1.25", "ação", "é", "a", guid, at, "0.5")
-	c := s.on(t, "x")
-	pg := "INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $11, $12)"
-	if _, err := c.Exec(ctx, pg, -5, int64(1)<<40, -300, 200, true, "-1.25", "ação", "é", "a", id, at, "0.5"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Exec(ctx, "INSERT INTO t (i) VALUES (NULL)"); err != nil {
-		t.Fatal(err)
-	}
+	tdsDo(t, db, "INSERT INTO t (i) VALUES (NULL)")
 	row := "-5|1099511627776|-300|200|true|-1.2500|ação|é|a  |" + id + "|2026-12-31 10:20:00|2026-12-31 10:20:00|2026-12-31 10:20:00|0.5"
 	null := strings.Repeat("|<nil>", 14)[1:]
 
@@ -232,52 +225,12 @@ func TestDeclaredTypes(t *testing.T) {
 	tdsIs(t, strings.Join(got, " "), "INT BIGINT SMALLINT TINYINT BIT MONEY NVARCHAR5 NVARCHAR1073741822 NCHAR3 UNIQUEIDENTIFIER DATETIME2 SMALLDATETIME DATETIME2 DECIMAL")
 	r.Close()
 	// Its bytes come in the order of the protocol, so the identifier is read by its own type.
-	tdsIs(t, strings.ToLower(ask(t, db, "SELECT i, b, s, y, f, m, v, n, h, CAST(u AS VARCHAR(36)), d, q, z, p FROM t")), strings.Join([]string{row, row, null}, "\n"))
+	tdsIs(t, strings.ToLower(ask(t, db, "SELECT i, b, s, y, f, m, v, n, h, CAST(u AS VARCHAR(36)), d, q, z, p FROM t")), strings.Join([]string{row, null}, "\n"))
 	var back mssql.UniqueIdentifier
 	if err := db.QueryRow("SELECT u FROM t WHERE u = @p1", guid).Scan(&back); err != nil || back != guid {
 		t.Error(back, err)
 	}
-	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM t WHERE f = @p1 AND u = @p2", true, strings.ToUpper(id)), "2")
-
-	for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeExec} {
-		rows, err := c.Query(ctx, "SELECT i, b, s, y, f, m, v, n, h, u, d, q, z, p FROM t", mode)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got = got[:0]
-		for _, f := range rows.FieldDescriptions() {
-			got = append(got, fmt.Sprintf("%d:%d:%d", f.DataTypeOID, f.DataTypeSize, f.TypeModifier))
-		}
-		tdsIs(t, strings.Join(got, " "), "23:4:-1 20:8:-1 21:2:-1 21:2:-1 16:1:-1 1700:-1:1179656 1043:-1:9 1043:-1:4005 1042:-1:7 2950:16:-1 1114:8:-1 1114:8:-1 1114:8:-1 1700:-1:393221")
-		got = got[:0]
-		for rows.Next() {
-			var i *int32
-			var b *int64
-			var s, y *int16
-			var f *bool
-			var m, v, n, h, u, p *string
-			var d, q, z *time.Time
-			if err := rows.Scan(&i, &b, &s, &y, &f, &m, &v, &n, &h, &u, &d, &q, &z, &p); err != nil {
-				t.Fatal(err)
-			}
-			if i == nil {
-				if b != nil || s != nil || f != nil || u != nil || z != nil {
-					t.Error("not all are null")
-				}
-				continue
-			}
-			got = append(got, fmt.Sprintln(*i, *b, *s, *y, *f, *m, *v, *n, *h, *u, d.Equal(at), q.Equal(at), z.Equal(at), *p))
-		}
-		if err := rows.Err(); err != nil {
-			t.Fatal(err)
-		}
-		want := "-5 1099511627776 -300 200 true -1.2500 ação é a   " + id + " true true true 0.5"
-		tdsIs(t, strings.Join(got, ""), want+"\n"+want+"\n")
-		n := 0
-		if err := c.QueryRow(ctx, "SELECT COUNT(*) FROM t WHERE f = $1 AND u = $2", mode, true, strings.ToUpper(id)).Scan(&n); err != nil || n != 2 {
-			t.Error(n, err)
-		}
-	}
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM t WHERE f = @p1 AND u = @p2", true, strings.ToUpper(id)), "1")
 	tdsRefused(t, db, 50000, "INSERT INTO t (v) VALUES (@p1)", "abcdef")
 	tdsRefused(t, db, 50000, "INSERT INTO t (i) VALUES (@p1)", int64(1)<<31)
 	tdsRefused(t, db, 50000, "INSERT INTO t (y) VALUES (@p1)", -1)
@@ -650,8 +603,6 @@ func TestTDSManyConnections(t *testing.T) {
 	if number(err) != 17809 {
 		t.Error(err)
 	}
-	// The clients of Postgres are apart.
-	s.on(t, "x")
 	for _, c := range conns {
 		c.Close()
 	}
@@ -707,7 +658,7 @@ func TestTDSThroughFollower(t *testing.T) {
 	// One whose leader has no such port says so.
 	a.cmd.Process.Kill()
 	a.cmd.Wait()
-	start(t, a.folder)
+	startCommand(t, a.folder, exec.Command("../firecrest", a.folder, "0"))
 	c := b.tdsDB(t, "")
 	if err := c.Ping(); number(err) != 40613 || !strings.Contains(err.Error(), "--tds") {
 		t.Error(err)

@@ -88,7 +88,7 @@ func TestUpdateAfterKill(t *testing.T) {
 	go func() {
 		n := 0
 		for {
-			if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d, '%s')", n+1, strings.Repeat("x", 500))); err != nil {
+			if _, err := c.ExecContext(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d, '%s')", n+1, strings.Repeat("x", 500))); err != nil {
 				done <- n
 				return
 			}

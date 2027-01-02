@@ -272,7 +272,7 @@ func setting(t *testing.T, folder, name, value string) {
 func backedUp(t *testing.T, s *server) {
 	t.Helper()
 	m := s.on(t, "main")
-	defer m.Close(ctx)
+	defer m.Close()
 	// The server works it out a few times a second.
 	time.Sleep(500 * time.Millisecond)
 	got := ""
@@ -397,7 +397,7 @@ func transfers(t *testing.T, s *server, clients int) func() [][]sent {
 	for w := range clients {
 		c := s.on(t, "x")
 		n := 0
-		c.QueryRow(ctx, fmt.Sprintf("SELECT MAX(n) FROM w%d", w)).Scan(&n)
+		c.QueryRowContext(ctx, fmt.Sprintf("SELECT MAX(n) FROM w%d", w)).Scan(&n)
 		if n > 0 {
 			// The last one before a kill may be there without the answer, and now it is known.
 			confirmed[w] = append(confirmed[w], sent{n, time.Now(), time.Now()})
@@ -406,7 +406,7 @@ func transfers(t *testing.T, s *server, clients int) func() [][]sent {
 			for {
 				n++
 				from := time.Now()
-				if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO w%d VALUES (%d, '%s')", w, n, strings.Repeat("y", 200+n%2000))); err != nil {
+				if _, err := c.ExecContext(ctx, fmt.Sprintf("INSERT INTO w%d VALUES (%d, '%s')", w, n, strings.Repeat("y", 200+n%2000))); err != nil {
 					return
 				}
 				confirmed[w] = append(confirmed[w], sent{n, from, time.Now()})
@@ -562,7 +562,7 @@ func TestBackupHasOnlyWhatIsConfirmed(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	done("INSERT 0 1")
+	done("1 rows")
 	backedUp(t, a)
 	if has := k.logOf(t, place, h, 0); len(has) <= len(before) {
 		t.Error("the backup does not have it later")

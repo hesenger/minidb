@@ -229,7 +229,7 @@ func TestProtocolBetweenNodes(t *testing.T) {
 		t.Error("confirmed without this node")
 	}
 	p.numbers(kindHave, last)
-	done("CREATE TABLE")
+	done("")
 	if take() != last {
 		t.Error("not confirmed")
 	}

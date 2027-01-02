@@ -32,10 +32,10 @@ func TestSequenceMadeTogether(t *testing.T) {
 	dir := t.TempDir()
 	s := start(t, dir, "--tds", "0")
 	c := s.on(t, "main")
-	if _, err := c.Exec(ctx, "CREATE DATABASE x"); err != nil {
+	if _, err := c.ExecContext(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)
 	}
-	c.Close(ctx)
+	c.Close()
 	db := s.tdsDB(t, "")
 	tdsDo(t, db, "CREATE TABLE sale (id BIGINT PRIMARY KEY, code BIGINT UNIQUE)")
 	made := 0
@@ -105,7 +105,7 @@ func TestMadeTogether(t *testing.T) {
 	s, _ := freshTDS(t)
 	main := s.on(t, "main")
 	fresh := func(name string) *sql.DB {
-		if _, err := main.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		if _, err := main.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
 			t.Fatal(err)
 		}
 		db, err := sql.Open("sqlserver", "sqlserver://any:one@"+s.tds+"?encrypt=disable&database="+name)

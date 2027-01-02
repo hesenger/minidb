@@ -44,7 +44,7 @@ func TestTimeZones(t *testing.T) {
 	tdsDo(t, db, "CREATE FUNCTION dbo.here (@d DATETIME) RETURNS DATETIME AS BEGIN RETURN CAST(@d AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Tokyo' AS DATETIME) END")
 	one("2019-01-01 00:00:00|2019-01-01 08:30:00", "SELECT day, dbo.here('2018-12-31 23:30:00') FROM sale_here WHERE id = 1")
 	c := s.on(t, "x")
-	expect(t, c, "2018-12-31 21:30:00", "SELECT CAST(sold AT TIME ZONE 'UTC' AT TIME ZONE $1 AS DATETIME) FROM sale WHERE id = 1", "America/Sao_Paulo")
+	expect(t, c, "2018-12-31 21:30:00", "SELECT CAST(sold AT TIME ZONE 'UTC' AT TIME ZONE @p1 AS DATETIME) FROM sale WHERE id = 1", "America/Sao_Paulo")
 
 	for _, zone := range []string{"Nowhere Standard Time", "America/Nowhere", "../../../etc/passwd", "/etc/passwd", "America", "a b"} {
 		if _, err := tryAsk(db, "SELECT CAST(sold AT TIME ZONE @p1 AS DATETIME) FROM sale", zone); number(err) != 9820 || !strings.Contains(err.Error(), "'"+zone+"'") {

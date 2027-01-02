@@ -109,19 +109,19 @@ func TestProcedureCursors(t *testing.T) {
 	tdsRefused(t, db, 16924, "DECLARE @n INT; DECLARE c CURSOR FOR SELECT 1, 2; OPEN c; FETCH c INTO @n")
 }
 
-// The same procedures, for the clients of Postgres.
-func TestProceduresCall(t *testing.T) {
+// What a procedure gives back to a program, and what it does inside a transaction.
+func TestProceduresAndTransactions(t *testing.T) {
 	s, db := freshTDS(t)
 	c := s.on(t, "x")
 	do := func(q string, args ...any) {
 		t.Helper()
-		if _, err := c.Exec(ctx, q, args...); err != nil {
+		if _, err := c.ExecContext(ctx, q, args...); err != nil {
 			t.Fatal(q, err)
 		}
 	}
 	refused := func(want, q string, args ...any) {
 		t.Helper()
-		if _, err := c.Exec(ctx, q, args...); code(err) != want {
+		if _, err := c.ExecContext(ctx, q, args...); code(err) != want {
 			t.Errorf("%s: %v, and not %s", q, err, want)
 		}
 	}
@@ -129,35 +129,33 @@ func TestProceduresCall(t *testing.T) {
 	do("CREATE PROCEDURE add_sale @id INT, @qty INT = 1, @count INT OUTPUT, @name VARCHAR(20) OUTPUT AS BEGIN TRAN; INSERT INTO sale VALUES (@id, @qty); PRINT 'x'; COMMIT; SELECT @count = COUNT(*) FROM sale; SET @name = 'sale ' + CAST(@id AS VARCHAR(9))")
 	var n int
 	var name string
-	if err := c.QueryRow(ctx, "CALL add_sale($1, $2, NULL, NULL)", 7, 3).Scan(&n, &name); err != nil || n != 1 || name != "sale 7" {
+	if _, err := c.ExecContext(ctx, "add_sale", sql.Named("id", 7), sql.Named("qty", 3), sql.Named("count", sql.Out{Dest: &n}), sql.Named("name", sql.Out{Dest: &name})); err != nil || n != 1 || name != "sale 7" {
 		t.Errorf("%d %q %v", n, name, err)
 	}
-	refused("23505", "CALL add_sale(7, 1, NULL, NULL)")
-	refused("42883", "CALL add_sale(7)")
-	refused("42883", "CALL nothing(7)")
+	refused("2627", "EXEC add_sale 7, 1, NULL, NULL")
+	refused("201", "EXEC add_sale 7")
+	refused("2812", "EXEC nothing 7")
 	tdsIs(t, ask(t, db, "DECLARE @n INT, @s VARCHAR(9); EXEC add_sale 8, DEFAULT, @n OUTPUT, @s OUTPUT; SELECT @n, @s"), "2|sale 8")
 	// Inside a transaction it is part of it.
-	do("BEGIN")
-	do("CALL add_sale(9, 1, NULL, NULL)")
+	do("BEGIN TRANSACTION")
+	do("EXEC add_sale 9, 1, NULL, NULL")
 	do("ROLLBACK")
 	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sale"), "2")
-	do("CREATE OR REPLACE PROCEDURE ends AS ROLLBACK")
-	do("BEGIN")
+	do("CREATE OR ALTER PROCEDURE ends AS ROLLBACK")
+	do("BEGIN TRANSACTION")
 	do("INSERT INTO sale VALUES (10, 1)")
-	refused("42000", "CALL ends()")
-	refused("25P02", "SELECT 1")
-	do("ROLLBACK")
+	refused("266", "EXEC ends")
+	tdsIs(t, ask(t, c, "SELECT @@TRANCOUNT, COUNT(*) FROM sale"), "0|2")
 	do("CREATE PROCEDURE raises AS THROW 50007, 'no more', 1")
-	refused("P0001", "CALL raises()")
+	refused("50007", "EXEC raises")
 	do("CREATE PROCEDURE answers AS SELECT 1")
-	refused("P0001", "CALL answers()")
 	tdsIs(t, ask(t, db, "EXEC answers; SELECT COUNT(*) FROM sale"), "1\n--\n2")
-	do("BEGIN")
-	refused("25001", "CREATE PROCEDURE z AS SELECT 1")
+	do("BEGIN TRANSACTION")
+	refused("50000", "CREATE PROCEDURE z AS SELECT 1")
 	do("ROLLBACK")
 	do("DROP PROCEDURE ends")
 	do("DROP PROCEDURE IF EXISTS ends")
-	refused("42883", "DROP PROCEDURE ends")
+	refused("3701", "DROP PROCEDURE ends")
 }
 
 // The rows that a procedure answers, put in a table.

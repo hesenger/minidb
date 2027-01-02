@@ -6,7 +6,7 @@ import (
 )
 
 func TestMerge(t *testing.T) {
-	s, db := freshTDS(t)
+	_, db := freshTDS(t)
 	tdsDo(t, db, "CREATE TABLE counter (name VARCHAR(40) PRIMARY KEY, n BIGINT, note TEXT)")
 	tdsDo(t, db, "INSERT INTO counter VALUES ('a', 1, 'x'), ('b', 2, NULL), ('c', 3, NULL)")
 	tdsIs(t, ask(t, db, `DECLARE @r TABLE (name VARCHAR(40), n BIGINT);
@@ -63,10 +63,8 @@ OUTPUT $action, inserted.name, deleted.name, inserted.n;`), "UPDATE|aa|a|11\nDEL
 	wait.Wait()
 	tdsIs(t, ask(t, db, "SELECT n FROM counter WHERE name = 'many'"), "160")
 
-	c := s.on(t, "x")
-	tag, err := c.Exec(ctx, "MERGE INTO counter t USING (SELECT name FROM counter WHERE n > $1) s ON s.name = t.name WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED BY SOURCE THEN DELETE", 100)
-	if err != nil || tag.String() != "MERGE 4" {
-		t.Error(tag, err)
+	if n := tdsDo(t, db, "MERGE INTO counter t USING (SELECT name FROM counter WHERE n > @p1) s ON s.name = t.name WHEN NOT MATCHED BY SOURCE THEN DELETE;", 100); n != 4 {
+		t.Errorf("%d rows were deleted", n)
 	}
 }
 

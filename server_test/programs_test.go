@@ -11,7 +11,7 @@ import (
 
 // What a program asks before its first statement.
 func TestStartOfPrograms(t *testing.T) {
-	s, db := freshTDS(t)
+	_, db := freshTDS(t)
 	tdsIs(t, ask(t, db, "SELECT SERVERPROPERTY('EngineEdition')"), "3")
 	tdsIs(t, ask(t, db, "SELECT serverproperty(N'nothing'), SERVERPROPERTY('ProductMajorVersion')"), "<nil>|16")
 	rows, err := db.Query(`select assemblies.name, types.assembly_class, ASSEMBLYPROPERTY(assemblies.name, 'VersionMajor') as version_major,
@@ -35,20 +35,12 @@ func TestStartOfPrograms(t *testing.T) {
 	if d := time.Since(a); d < -2*time.Second || d > time.Minute || !a.Equal(b) {
 		t.Errorf("the clock says %v and %v", a, b)
 	}
-	c := s.on(t, "x")
-	if err := c.QueryRow(ctx, "SELECT now(), current_timestamp").Scan(&a, &b); err != nil || !a.Equal(b) {
-		t.Errorf("%v %v %v", a, b, err)
-	}
-
 	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20))")
 	tdsRefused(t, db, 2714, "CREATE TABLE item (id INT)")
 	tdsRefused(t, db, 515, "INSERT INTO item VALUES (NULL, 'a')")
 	tdsDo(t, db, "CREATE INDEX by_name ON item (name)")
 	tdsRefused(t, db, 1913, "CREATE INDEX by_name ON item (name)")
-	_, err = c.Exec(ctx, "CREATE TABLE item (id INT)")
-	tdsIs(t, code(err), "42P07")
-	_, err = c.Exec(ctx, "INSERT INTO item (name) VALUES ('a')")
-	tdsIs(t, code(err), "23502")
+	tdsRefused(t, db, 515, "INSERT INTO item (name) VALUES ('a')")
 }
 
 func TestHints(t *testing.T) {
@@ -74,9 +66,8 @@ func TestHints(t *testing.T) {
 // A value read with UPDLOCK stays as it was read until the commit, so none of the additions is lost,
 // and a key read with HOLDLOCK is not added by two.
 func TestReadToWrite(t *testing.T) {
-	s, db := freshTDS(t)
+	_, db := freshTDS(t)
 	tdsDo(t, db, "CREATE TABLE counter (name VARCHAR(20) PRIMARY KEY, n INT)")
-	pg := s.pool(t, 4)
 	var wait sync.WaitGroup
 	var added atomic.Int64
 	const each = 40
@@ -106,21 +97,21 @@ func TestReadToWrite(t *testing.T) {
 					}
 					continue
 				}
-				tx, err := pg.Begin(ctx)
+				tx, err := db.Begin()
 				if err != nil {
 					t.Error(err)
 					return
 				}
 				n := 0
-				if tx.QueryRow(ctx, "SELECT n FROM counter WHERE name = 'a' FOR UPDATE").Scan(&n) == nil {
-					if _, err := tx.Exec(ctx, "UPDATE counter SET n = $1 WHERE name = 'a'", n+1); err != nil {
+				if tx.QueryRowContext(ctx, "SELECT n FROM counter WITH (UPDLOCK) WHERE name = 'a'").Scan(&n) == nil {
+					if _, err := tx.ExecContext(ctx, "UPDATE counter SET n = @p1 WHERE name = 'a'", n+1); err != nil {
 						t.Error(err)
 					}
 					added.Add(1)
 				} else if _, err := db.Exec("UPDATE counter WITH (HOLDLOCK) SET n = 0 WHERE name = 'none'"); err != nil {
 					t.Error(err)
 				}
-				tx.Commit(ctx)
+				tx.Commit()
 			}
 		}()
 	}
@@ -139,7 +130,7 @@ func TestSchemas(t *testing.T) {
 	tdsRefused(t, db, 2714, "CREATE SCHEMA A")
 	c := s.on(t, "x")
 	for _, q := range []string{"CREATE SCHEMA IF NOT EXISTS a", "CREATE SCHEMA b AUTHORIZATION me", "DROP SCHEMA b", "DROP SCHEMA IF EXISTS b", "CREATE TABLE public.item (id INT PRIMARY KEY, name VARCHAR(20), price DECIMAL(9,2))"} {
-		if _, err := c.Exec(ctx, q); err != nil {
+		if _, err := c.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
@@ -172,13 +163,8 @@ func TestSchemas(t *testing.T) {
 	tdsIs(t, ask(t, db, q), "a|both|id|int|<nil>|0\na|both|shop|int|<nil>|0\na|both|name|varchar|20|<nil>\ndbo|item|id|int|<nil>|0\ndbo|item|name|varchar|20|<nil>\ndbo|item|price|decimal|<nil>|2")
 	tdsIs(t, ask(t, db, "SELECT table_type FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'a' ORDER BY 1"), "BASE TABLE\nVIEW")
 
-	// In the two protocols they are the same.
-	n := 0
-	if err := c.QueryRow(ctx, "SELECT shop FROM a.item WHERE id = $1", 1).Scan(&n); err != nil || n != 8 {
-		t.Error(n, err)
-	}
-	_, err := c.Exec(ctx, "CREATE TABLE c.item (id INT)")
-	tdsIs(t, code(err), "3F000")
+	tdsIs(t, ask(t, db, "SELECT shop FROM a.item WHERE id = @p1", 1), "8")
+	tdsRefused(t, db, 2760, "CREATE TABLE c.item (id INT)")
 }
 
 // What CHECKSUM gives is in the tables of programs: these numbers can never change.
@@ -199,7 +185,7 @@ func TestChecksum(t *testing.T) {
 
 // The names of what is in the catalog are not texts of whoever asks: capitals do not count in them.
 func TestNamesInTheCatalog(t *testing.T) {
-	s, db := freshTDS(t)
+	_, db := freshTDS(t)
 	tdsDo(t, db, "CREATE TABLE Item (Id BIGINT PRIMARY KEY, Name NVARCHAR(50))")
 	tdsDo(t, db, "INSERT INTO item VALUES (1, 'ITEM'), (2, 'item'); CREATE SEQUENCE dbo.ItemSeq08 START WITH 40")
 	for q, want := range map[string]string{
@@ -217,11 +203,7 @@ func TestNamesInTheCatalog(t *testing.T) {
 	} {
 		tdsIs(t, ask(t, db, q), want)
 	}
-	pg := s.on(t, "x")
-	var n int
-	if err := pg.QueryRow(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'ITEM'").Scan(&n); err != nil || n != 1 {
-		t.Error(n, err)
-	}
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'ITEM'"), "1")
 }
 
 // A column whose default is the next number of a sequence.
@@ -229,7 +211,7 @@ func TestDefaultOfSequence(t *testing.T) {
 	dir := t.TempDir()
 	s := start(t, dir, "--tds", "0")
 	c := s.on(t, "main")
-	if _, err := c.Exec(ctx, "CREATE DATABASE x"); err != nil {
+	if _, err := c.ExecContext(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)
 	}
 	db := s.tdsDB(t, "")
@@ -249,11 +231,7 @@ func TestDefaultOfSequence(t *testing.T) {
 	s = start(t, dir, "--tds", "0")
 	db = s.tdsDB(t, "")
 	tdsIs(t, ask(t, db, "INSERT INTO doc (name) VALUES ('same'); SELECT code, other FROM doc WHERE name = 'same'"), "15|15")
-	pg := s.on(t, "x")
-	var n int
-	if err := pg.QueryRow(ctx, "INSERT INTO doc (name) VALUES ('pg') RETURNING code").Scan(&n); err != nil || n != 16 {
-		t.Error(n, err)
-	}
+	tdsIs(t, ask(t, db, "INSERT INTO doc (name) OUTPUT inserted.code VALUES ('next')"), "16")
 	tdsDo(t, db, "DROP TABLE doc; DROP SEQUENCE code_seq")
 }
 

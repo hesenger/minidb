@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	mssql "github.com/microsoft/go-mssqldb"
 )
 
@@ -84,30 +83,26 @@ func TestIdentity(t *testing.T) {
 	tdsIs(t, ask(t, one, "SELECT COUNT(*) FROM sale WHERE at IS NULL"), "0")
 }
 
-// What a table gives and refuses is the same for both protocols, with the error of each.
+// What a table gives and refuses, with the error of each.
 func TestColumnRules(t *testing.T) {
 	s, db := freshTDS(t)
 	p := s.pool(t, 1)
-	must(t, p, "CREATE TABLE part (id SERIAL PRIMARY KEY, name VARCHAR(20) NOT NULL, qty INT NOT NULL DEFAULT 1, price DECIMAL(9,2), total AS (qty * price), CONSTRAINT ck_qty CHECK (qty IN (1, 2, 3)))")
-	must(t, p, "INSERT INTO part (name, price) VALUES ($1, $2)", "pen", 1.239)
+	tdsDo(t, p, "CREATE TABLE part (id INT IDENTITY PRIMARY KEY, name VARCHAR(20) NOT NULL, qty INT NOT NULL DEFAULT 1, price DECIMAL(9,2), total AS (qty * price), CONSTRAINT ck_qty CHECK (qty IN (1, 2, 3)))")
+	tdsDo(t, p, "INSERT INTO part (name, price) VALUES (@p1, @p2)", "pen", 1.239)
 	tdsDo(t, db, "INSERT INTO part (name, qty, price) VALUES (@p1, @p2, @p3)", "cup", 3, "2.005")
 	tdsIs(t, ask(t, db, "SELECT id, name, qty, price, total FROM part ORDER BY id"), "1|pen|1|1.24|1.24\n2|cup|3|2.01|6.03")
 	for _, c := range []struct {
 		number int32
-		code   string
 		q      string
 	}{
-		{515, "23502", "INSERT INTO part (price) VALUES (1)"},
-		{515, "23502", "UPDATE part SET qty = NULL"},
-		{547, "23514", "INSERT INTO part (name, qty) VALUES ('x', 4)"},
-		{547, "23514", "UPDATE part SET qty = 9 WHERE id = 1"},
-		{8115, "22003", "UPDATE part SET price = 12345678"},
-		{271, "428C9", "UPDATE part SET total = 1"},
+		{515, "INSERT INTO part (price) VALUES (1)"},
+		{515, "UPDATE part SET qty = NULL"},
+		{547, "INSERT INTO part (name, qty) VALUES ('x', 4)"},
+		{547, "UPDATE part SET qty = 9 WHERE id = 1"},
+		{8115, "UPDATE part SET price = 12345678"},
+		{271, "UPDATE part SET total = 1"},
 	} {
 		tdsRefused(t, db, c.number, c.q)
-		if _, err := p.Exec(ctx, c.q); code(err) != c.code {
-			t.Errorf("%s: %v", c.q, err)
-		}
 	}
 	var n sql.NullString
 	tdsDo(t, db, "INSERT INTO part (name) VALUES (N'São-João')")
@@ -126,7 +121,7 @@ func TestColumnRules(t *testing.T) {
 // Clients add rows that refer to others while more clients remove those. No row may be left without the
 // one it refers to, and every refusal has its reason.
 func TestForeignKeysBetweenClients(t *testing.T) {
-	s, db := freshTDS(t)
+	_, db := freshTDS(t)
 	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY)")
 	tdsDo(t, db, "CREATE TABLE sale (id BIGINT IDENTITY PRIMARY KEY, item INT NOT NULL REFERENCES item (id))")
 	tdsDo(t, db, "CREATE INDEX by_item ON sale (item)")
@@ -165,9 +160,6 @@ func TestForeignKeysBetweenClients(t *testing.T) {
 	}
 	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM sale WHERE item NOT IN (SELECT id FROM item)"), "0")
 	tdsRefused(t, db, 547, "INSERT INTO sale (item) VALUES (99)")
-	if _, err := s.pool(t, 1).Exec(ctx, "INSERT INTO sale (item) VALUES (99)"); code(err) != "23503" {
-		t.Error(err)
-	}
 }
 
 // What an update of a program sends: each column when it is not there, with the clients at work.
@@ -345,7 +337,7 @@ func TestTablesThatWereSeenStay(t *testing.T) {
 					if i == 0 {
 						err = db.QueryRow("SELECT COUNT(*) FROM sys.tables").Scan(&n)
 					} else {
-						err = p.QueryRow(ctx, "SELECT COUNT(*) FROM sys.tables").Scan(&n)
+						err = p.QueryRowContext(ctx, "SELECT COUNT(*) FROM sys.tables").Scan(&n)
 					}
 					if err != nil {
 						return
@@ -387,7 +379,7 @@ func TestFirstNumbersAtOnce(t *testing.T) {
 	for round := range 100 {
 		name := fmt.Sprintf("d%d", round)
 		answer(t, main, "CREATE DATABASE "+name)
-		var clients []*pgx.Conn
+		var clients []*sql.Conn
 		for i := range 8 {
 			clients = append(clients, s.on(t, name))
 			answer(t, clients[i], fmt.Sprintf("CREATE TABLE t%d (id INT IDENTITY PRIMARY KEY, n INT)", i))
@@ -395,8 +387,8 @@ func TestFirstNumbersAtOnce(t *testing.T) {
 		var all sync.WaitGroup
 		for i, c := range clients {
 			all.Go(func() {
-				defer c.Close(ctx)
-				if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO t%d (n) VALUES (1)", i)); err != nil {
+				defer c.Close()
+				if _, err := c.ExecContext(ctx, fmt.Sprintf("INSERT INTO t%d (n) VALUES (1)", i)); err != nil {
 					t.Error(err)
 				}
 			})

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -13,8 +15,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // worn is a server whose log does not go back to its first entry any more. Its database x has rows
@@ -59,13 +59,13 @@ func beginning(t *testing.T) *server {
 func fill(t *testing.T, s *server, from, megabytes int) {
 	t.Helper()
 	c := s.on(t, "x")
-	defer c.Close(ctx)
+	defer c.Close()
 	for m := from; m < from+megabytes; m++ {
 		rows := make([]string, 330)
 		for i := range rows {
 			rows[i] = fmt.Sprintf("(%d, '%s')", m*330+i, strings.Repeat(string(rune('a'+m%26)), 3000))
 		}
-		if _, err := c.Exec(ctx, "INSERT INTO big VALUES "+strings.Join(rows, ", ")); err != nil {
+		if _, err := c.ExecContext(ctx, "INSERT INTO big VALUES "+strings.Join(rows, ", ")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,10 +76,10 @@ func fill(t *testing.T, s *server, from, megabytes int) {
 func rewrite(t *testing.T, s *server, from, megabytes, round int) {
 	t.Helper()
 	c := s.on(t, "x")
-	defer c.Close(ctx)
+	defer c.Close()
 	for m := from; m < from+megabytes; m++ {
 		q := fmt.Sprintf("UPDATE big SET x = '%s' WHERE id >= %d AND id < %d", strings.Repeat(string(rune('a'+(m+round)%26)), 3000), m*330, (m+1)*330)
-		if _, err := c.Exec(ctx, q); err != nil {
+		if _, err := c.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -101,7 +101,7 @@ func first(t *testing.T, folder string) int {
 func sums(t *testing.T, s *server) string {
 	t.Helper()
 	x := s.on(t, "x")
-	defer x.Close(ctx)
+	defer x.Close()
 	return values(t, x, "SELECT COUNT(*), SUM(v) FROM t") + " " + values(t, x, "SELECT COUNT(*), MIN(id), MAX(id) FROM big") + " " + values(t, x, "SELECT COUNT(*) FROM t WHERE v = 100") +
 		" " + values(t, s.on(t, "quiet"), "SELECT id FROM q") + " " + values(t, s.on(t, "main"), "SELECT name FROM sys_databases ORDER BY name")
 }
@@ -144,10 +144,10 @@ func busy(t *testing.T, s *server) func() {
 	for w := range 4 {
 		all.Go(func() {
 			r := rand.New(rand.NewPCG(1, uint64(w)))
-			var c *pgx.Conn
+			var c *sql.Conn
 			defer func() {
 				if c != nil {
-					c.Close(ctx)
+					c.Close()
 				}
 			}()
 			for n := 0; ; n++ {
@@ -158,12 +158,13 @@ func busy(t *testing.T, s *server) func() {
 				}
 				if c == nil {
 					var err error
-					if c, err = pgx.Connect(ctx, s.dsnOf("x")); err != nil {
+					if c, err = s.connect(ctx, "x"); err != nil {
 						time.Sleep(20 * time.Millisecond)
 						continue
 					}
 				}
-				if err := move(c, r, 1_000_000*(w+1)+n); err != nil && c.IsClosed() {
+				if err := move(c, r, 1_000_000*(w+1)+n); err != nil && c.PingContext(ctx) != nil {
+					c.Close()
 					c = nil
 				}
 			}
@@ -175,37 +176,41 @@ func busy(t *testing.T, s *server) func() {
 	return end
 }
 
-func move(c *pgx.Conn, r *rand.Rand, id int) error {
+func move(c *sql.Conn, r *rand.Rand, id int) error {
 	limit, done := contextFor(10 * time.Second)
 	defer done()
-	tx, err := c.Begin(limit)
+	tx, err := c.BeginTx(limit, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback()
 	from, to := r.IntN(10), r.IntN(10)
 	if from == to {
 		to = (to + 1) % 10
 	}
 	var v, w int
 	// SET only takes plain values, so the rows are read first and must not have changed.
-	if err := tx.QueryRow(limit, "SELECT v FROM t WHERE id = $1", from).Scan(&v); err != nil {
+	if err := tx.QueryRowContext(limit, "SELECT v FROM t WHERE id = @p1", from).Scan(&v); err != nil {
 		return err
 	}
-	if err := tx.QueryRow(limit, "SELECT v FROM t WHERE id = $1", to).Scan(&w); err != nil {
+	if err := tx.QueryRowContext(limit, "SELECT v FROM t WHERE id = @p1", to).Scan(&w); err != nil {
 		return err
 	}
 	for _, q := range []string{
 		fmt.Sprintf("UPDATE t SET v = %d WHERE id = %d AND v = %d", v-1, from, v), fmt.Sprintf("UPDATE t SET v = %d WHERE id = %d AND v = %d", w+1, to, w),
 	} {
-		if tag, err := tx.Exec(limit, q); err != nil || tag.RowsAffected() != 1 {
-			return fmt.Errorf("changed meanwhile: %v", err)
+		r, err := tx.ExecContext(limit, q)
+		if err != nil {
+			return err
+		}
+		if n, _ := r.RowsAffected(); n != 1 {
+			return errors.New("changed meanwhile")
 		}
 	}
-	if _, err := tx.Exec(limit, fmt.Sprintf("INSERT INTO big VALUES (%d, '%s')", id, strings.Repeat("z", 3000))); err != nil {
+	if _, err := tx.ExecContext(limit, fmt.Sprintf("INSERT INTO big VALUES (%d, '%s')", id, strings.Repeat("z", 3000))); err != nil {
 		return err
 	}
-	return tx.Commit(limit)
+	return tx.Commit()
 }
 
 // A server that ran for long gets a second node while clients write, and databases come and go.
@@ -226,7 +231,7 @@ func TestJoiningByCopy(t *testing.T) {
 			default:
 			}
 			for _, q := range []string{"CREATE DATABASE comes", "DROP DATABASE comes"} {
-				if _, err := m.Exec(ctx, q); err != nil {
+				if _, err := m.ExecContext(ctx, q); err != nil {
 					t.Errorf("%s: %v", q, err)
 					return
 				}
@@ -384,10 +389,10 @@ func TestCopyThatIsCut(t *testing.T) {
 // restartAt starts a server at the same port, for the clients that it had.
 func restartAt(t *testing.T, s *server) *server {
 	t.Helper()
-	_, port, _ := strings.Cut(s.addr, ":")
-	again := startAt(t, s.folder, port)
-	if again.addr != s.addr {
-		t.Fatalf("it is at %s and not %s", again.addr, s.addr)
+	_, port, _ := strings.Cut(s.tds, ":")
+	again := start(t, s.folder, "--tds", port)
+	if again.tds != s.tds {
+		t.Fatalf("it is at %s and not %s", again.tds, s.tds)
 	}
 	return again
 }
@@ -518,7 +523,7 @@ func TestDatabaseFromAFileInACluster(t *testing.T) {
 	// With a node away it would not know of the file.
 	b.kill()
 	nodes(t, a, "1 leader in sync;2 follower away")
-	run(t, m, "CREATE DATABASE other FROM '"+file+"'", "0A000")
+	run(t, m, "CREATE DATABASE other FROM '"+file+"'", "every node is connected")
 	b = restart(t, b)
 	inSync(t, a)
 	same(t, a, b)
@@ -567,7 +572,7 @@ func TestLeavingOutAndRemoving(t *testing.T) {
 				t.Helper()
 				for i := from; i < to; i++ {
 					began := time.Now()
-					do(t, c, fmt.Sprintf("INSERT INTO t VALUES (%d)", i), "INSERT 0 1")
+					do(t, c, fmt.Sprintf("INSERT INTO t VALUES (%d)", i), "1 rows")
 					longest = max(longest, time.Since(began))
 				}
 			}
@@ -601,7 +606,7 @@ func TestLeavingOutAndRemoving(t *testing.T) {
 			nodes(t, a, "1 leader in sync")
 			insert(200, 210)
 			happened(t, b.folder, "node 2 is not in the cluster any more")
-			if _, err := pgx.Connect(ctx, b.dsnOf("main")); code(err) != "57P03" {
+			if _, err := b.connect(ctx, "main"); code(err) != "40613" {
 				t.Errorf("a client of the one that was removed: %v", err)
 			}
 			b.kill()
@@ -668,12 +673,12 @@ func TestLeaderChangesDuringACopy(t *testing.T) {
 	there := ""
 	for end := time.Now().Add(40 * time.Second); there != "3" && time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 		// It starts again to use the copy.
-		if m, err := pgx.Connect(ctx, c.dsnOf("main")); err == nil {
+		if m, err := c.connect(ctx, "main"); err == nil {
 			var n int
-			if m.QueryRow(ctx, "SELECT COUNT(*) FROM sys_nodes WHERE state = 'in sync'").Scan(&n) == nil {
+			if m.QueryRowContext(ctx, "SELECT COUNT(*) FROM sys_nodes WHERE state = 'in sync'").Scan(&n) == nil {
 				there = fmt.Sprint(n)
 			}
-			m.Close(ctx)
+			m.Close()
 		}
 	}
 	if there != "3" {
@@ -748,7 +753,7 @@ func TestHandingOverToOneThatJustStarted(t *testing.T) {
 	for w := range 32 {
 		all.Go(func() {
 			for i := range 500 {
-				if _, err := p.Exec(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d)", w*500+i)); err != nil {
+				if _, err := p.ExecContext(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d)", w*500+i)); err != nil {
 					t.Error(err)
 					return
 				}

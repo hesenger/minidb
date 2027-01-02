@@ -50,7 +50,7 @@ func inOrder(t *testing.T, s *server) {
 	sound(t, s, "main")
 	c := s.on(t, "main")
 	for _, of := range []string{
-		"id FROM %s ORDER BY name, id LIMIT 200", "id FROM %s ORDER BY name DESC, id DESC OFFSET 100 ROWS FETCH NEXT 50 ROWS ONLY", "id FROM %s WHERE qty = 8 ORDER BY name DESC, id LIMIT 90",
+		"id FROM %s ORDER BY name, id OFFSET 0 ROWS FETCH NEXT 200 ROWS ONLY", "id FROM %s ORDER BY name DESC, id DESC OFFSET 100 ROWS FETCH NEXT 50 ROWS ONLY", "id FROM %s WHERE qty = 8 ORDER BY name DESC, id OFFSET 0 ROWS FETCH NEXT 90 ROWS ONLY",
 		"id FROM %s WHERE name LIKE 'agueda e%%' ORDER BY id", "id FROM %s WHERE name > 'zelia' AND name <= 'Zélia José' ORDER BY id", "MIN(name), MAX(name), COUNT(*) FROM %s", "RTRIM(MIN(code)), RTRIM(MAX(code)) FROM %s WHERE code > 'c5'",
 		"id FROM %s WHERE name = '" + someName(77) + "' ORDER BY id", "COUNT(*) FROM %s WHERE code IN ('C17', 'c18', 'C19')",
 	} {
@@ -60,7 +60,7 @@ func inOrder(t *testing.T, s *server) {
 			t.Errorf("%s: %q and without indexes %q", of, with, without)
 		}
 	}
-	if plan := values(t, c, "EXPLAIN SELECT id FROM item ORDER BY name, id LIMIT 20"); !strings.Contains(plan, "by_name, about 20 rows, in order") {
+	if plan := values(t, c, "EXPLAIN SELECT TOP 20 id FROM item ORDER BY name, id"); !strings.Contains(plan, "by_name, about 20 rows, in order") {
 		t.Error(plan)
 	}
 }

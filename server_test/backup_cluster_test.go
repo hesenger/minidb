@@ -160,8 +160,8 @@ func TestBackupOfAClusterAfterKills(t *testing.T) {
 		for _, s := range []*server{a, b} {
 			if c := connected(s); c != nil {
 				var n int
-				err := c.QueryRow(ctx, "SELECT COUNT(*) FROM sys_nodes WHERE state = 'in sync'").Scan(&n)
-				c.Close(ctx)
+				err := c.QueryRowContext(ctx, "SELECT COUNT(*) FROM sys_nodes WHERE state = 'in sync'").Scan(&n)
+				c.Close()
 				if err == nil && n == 2 {
 					return true
 				}
@@ -180,7 +180,7 @@ func TestBackupOfAClusterAfterKills(t *testing.T) {
 		(*dies).kill()
 		time.Sleep(time.Duration(rand.IntN(2000)) * time.Millisecond)
 		// Where the clients look for it.
-		*dies = startAt(t, (*dies).folder, strings.TrimPrefix((*dies).addr, "127.0.0.1:"))
+		*dies = restartAt(t, *dies)
 	}
 	r.goesOn()
 	r.end()
@@ -193,7 +193,7 @@ func TestBackupOfAClusterAfterKills(t *testing.T) {
 	verify(t, k, place)
 	s := start(t, restore(t, k, place))
 	var n int64
-	if err := s.on(t, "main").QueryRow(ctx, "SELECT n FROM register").Scan(&n); err != nil || n < sure {
+	if err := s.on(t, "main").QueryRowContext(ctx, "SELECT n FROM register").Scan(&n); err != nil || n < sure {
 		t.Errorf("%d and not %d: %v", n, sure, err)
 	}
 }

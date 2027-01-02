@@ -1,44 +1,37 @@
 package server
 
 import (
+	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
-func list(t *testing.T, c *pgx.Conn) string {
+func list(t *testing.T, c *sql.Conn) string {
 	t.Helper()
-	rows, err := c.Query(ctx, "SELECT name FROM sys_databases ORDER BY name")
-	if err != nil {
-		t.Fatal(err)
-	}
-	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fmt.Sprint(names)
+	return "[" + strings.ReplaceAll(ask(t, c, "SELECT name FROM sys_databases ORDER BY name"), "\n", " ") + "]"
 }
 
-func run(t *testing.T, c *pgx.Conn, q string, want string) {
+// run wants an error with this number, or with this in its text, or none.
+func run(t *testing.T, c *sql.Conn, q string, want string) {
 	t.Helper()
-	_, err := c.Exec(ctx, q)
-	if (err == nil && want != "") || (err != nil && code(err) != want) {
+	_, err := c.ExecContext(ctx, q)
+	if (err == nil) != (want == "") || (err != nil && code(err) != want && !strings.Contains(err.Error(), want)) {
 		t.Errorf("%s: %v, want %q", q, err, want)
 	}
 }
 
 // eventually waits for the server to notice that a client left.
-func eventually(t *testing.T, c *pgx.Conn, q string) {
+func eventually(t *testing.T, c *sql.Conn, q string) {
 	t.Helper()
 	var err error
 	for range 100 {
-		if _, err = c.Exec(ctx, q); err == nil {
+		if _, err = c.ExecContext(ctx, q); err == nil {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -49,8 +42,8 @@ func eventually(t *testing.T, c *pgx.Conn, q string) {
 func value(t *testing.T, s *server, database string) (n int) {
 	t.Helper()
 	c := s.on(t, database)
-	defer c.Close(ctx)
-	if err := c.QueryRow(ctx, "SELECT n FROM t").Scan(&n); err != nil {
+	defer c.Close()
+	if err := c.QueryRowContext(ctx, "SELECT n FROM t").Scan(&n); err != nil {
 		t.Fatal(database, err)
 	}
 	return n
@@ -66,7 +59,7 @@ func TestDatabasesAreSeparate(t *testing.T) {
 		c := s.on(t, fmt.Sprintf("d%d", i))
 		run(t, c, "CREATE TABLE t (n INT)", "")
 		run(t, c, fmt.Sprintf("INSERT INTO t VALUES (%d)", i), "")
-		c.Close(ctx)
+		c.Close()
 	}
 	check := func(s *server) {
 		t.Helper()
@@ -83,7 +76,7 @@ func TestDatabasesAreSeparate(t *testing.T) {
 		wg.Wait()
 	}
 	check(s)
-	run(t, m, "SELECT * FROM t", "42000")
+	run(t, m, "SELECT * FROM t", "208")
 	s.cmd.Process.Kill()
 	s.cmd.Wait()
 	check(start(t, s.folder))
@@ -93,33 +86,31 @@ func TestCreateAndDrop(t *testing.T) {
 	s := start(t, t.TempDir())
 	m := s.on(t, "main")
 	run(t, m, "CREATE DATABASE Shop", "")
-	run(t, m, "CREATE DATABASE shop", "42P04")
-	run(t, m, "CREATE DATABASE main", "42P04")
-	run(t, m, "CREATE DATABASE "+strings.Repeat("a", 64), "42602")
-	run(t, m, "DROP DATABASE main", "0A000")
-	run(t, m, "DROP DATABASE nothing", "3D000")
-	run(t, m, "INSERT INTO sys_databases VALUES ('fake', NULL)", "42000")
-	run(t, m, "DELETE FROM sys_databases", "42000")
-	run(t, m, "CREATE TABLE sys_mine (id INT)", "42000")
+	run(t, m, "CREATE DATABASE shop", "already exists")
+	run(t, m, "CREATE DATABASE main", "already exists")
+	run(t, m, "CREATE DATABASE "+strings.Repeat("a", 64), "a database name has up to 63")
+	run(t, m, "DROP DATABASE main", "cannot be dropped")
+	run(t, m, "DROP DATABASE nothing", "4060")
+	run(t, m, "INSERT INTO sys_databases VALUES ('fake', NULL)", "read-only")
+	run(t, m, "DELETE FROM sys_databases", "read-only")
+	run(t, m, "CREATE TABLE sys_mine (id INT)", "read-only")
 	if got := list(t, m); got != "[shop]" {
 		t.Error(got)
 	}
 	for _, name := range []string{"nothing", "../x", "a/b", ""} {
-		cfg, _ := pgx.ParseConfig(s.dsn())
-		cfg.Database = name
-		c, err := pgx.ConnectConfig(ctx, cfg)
+		c, err := s.connect(ctx, url.QueryEscape(name))
 		if name == "" && err == nil {
-			c.Close(ctx)
-		} else if code(err) != "3D000" {
+			c.Close()
+		} else if code(err) != "4060" {
 			t.Errorf("%q: %v", name, err)
 		}
 	}
 	c := s.on(t, "shop")
-	run(t, c, "CREATE DATABASE other", "0A000")
+	run(t, c, "CREATE DATABASE other", "connect to the database main")
 	run(t, c, "CREATE TABLE t (n INT)", "")
 	run(t, c, "INSERT INTO t VALUES (1)", "")
-	run(t, m, "DROP DATABASE shop", "55006")
-	c.Close(ctx)
+	run(t, m, "DROP DATABASE shop", "clients connected")
+	c.Close()
 	eventually(t, m, "DROP DATABASE shop")
 	if left, _ := filepath.Glob(filepath.Join(s.folder, "shop*")); len(left) > 0 {
 		t.Error("left behind: ", left)
@@ -127,7 +118,7 @@ func TestCreateAndDrop(t *testing.T) {
 	// The new one must not show the old one's rows, from its log or from the cache.
 	run(t, m, "CREATE DATABASE shop", "")
 	c = s.on(t, "shop")
-	run(t, c, "SELECT * FROM t", "42000")
+	run(t, c, "SELECT * FROM t", "208")
 	run(t, c, "CREATE TABLE t (n INT)", "")
 	run(t, c, "INSERT INTO t VALUES (2)", "")
 	if n := value(t, s, "shop"); n != 2 {
@@ -151,9 +142,9 @@ func TestCopyAFile(t *testing.T) {
 	os.WriteFile(text, []byte("not a database"), 0o644)
 	s := start(t, filepath.Join(dir, "data"))
 	m := s.on(t, "main")
-	run(t, m, "CREATE DATABASE a FROM '"+text+"'", "58P01")
-	run(t, m, "CREATE DATABASE a FROM '"+file+"x'", "58P01")
-	run(t, m, "CREATE DATABASE a FROM '"+filepath.Join(s.folder, "main.db")+"'", "58030")
+	run(t, m, "CREATE DATABASE a FROM '"+text+"'", "is not a firecrest file")
+	run(t, m, "CREATE DATABASE a FROM '"+file+"x'", "is not a firecrest file")
+	run(t, m, "CREATE DATABASE a FROM '"+filepath.Join(s.folder, "main.db")+"'", "Resource temporarily unavailable")
 	if _, err := os.Stat(text + ".log"); err == nil {
 		t.Error("a log was left beside a file that is not a database")
 	}
@@ -190,12 +181,12 @@ func TestInterruptedCreateAndDrop(t *testing.T) {
 	run(t, s.on(t, "a"), "CREATE TABLE t (n INT)", "")
 	run(t, m, "CREATE DATABASE b", "")
 	run(t, s.on(t, "b"), "CREATE TABLE t (n INT)", "")
-	run(t, m, "CREATE DATABASE c", "58P02")
+	run(t, m, "CREATE DATABASE c", "is not in sys_databases")
 	if b, _ := os.ReadFile(at("c.db")); string(b) != "precious" {
 		t.Error("the file was changed")
 	}
 	// A missing file is said, not replaced by an empty database.
-	if _, err := pgx.Connect(ctx, s.dsnOf("lost")); code(err) != "XX001" {
+	if _, err := s.connect(ctx, "lost"); err == nil || !strings.Contains(err.Error(), "the file of database lost is missing") {
 		t.Error(err)
 	}
 	run(t, m, "DROP DATABASE lost", "")
@@ -219,7 +210,7 @@ func TestDamagedDatabase(t *testing.T) {
 	b[4096+30] ^= 1 // in the catalog
 	os.WriteFile(file, b, 0o644)
 	s = start(t, s.folder)
-	if _, err := pgx.Connect(ctx, s.dsnOf("bad")); code(err) != "XX001" {
+	if _, err := s.connect(ctx, "bad"); err == nil || !strings.Contains(err.Error(), "bad checksum in page") {
 		t.Error(err)
 	}
 	run(t, s.on(t, "good"), "CREATE TABLE t (n INT)", "")
@@ -240,16 +231,16 @@ func TestCreateAndDropUnderLoad(t *testing.T) {
 	var wg sync.WaitGroup
 	for w := range 8 {
 		wg.Go(func() {
-			m, err := pgx.Connect(ctx, s.dsnOf("main"))
+			m, err := s.connect(ctx, "main")
 			if err != nil {
 				t.Error(err)
 				return
 			}
-			defer m.Close(ctx)
+			defer m.Close()
 			for i := range 6 {
 				name := fmt.Sprintf("w%d", w)
 				run(t, m, "CREATE DATABASE "+name, "")
-				c, err := pgx.Connect(ctx, s.dsnOf(name))
+				c, err := s.connect(ctx, name)
 				if err != nil {
 					t.Error(err)
 					return
@@ -257,10 +248,10 @@ func TestCreateAndDropUnderLoad(t *testing.T) {
 				run(t, c, "CREATE TABLE t (n INT)", "")
 				run(t, c, fmt.Sprintf("INSERT INTO t VALUES (%d)", i), "")
 				var n int
-				if err := c.QueryRow(ctx, "SELECT SUM(n) FROM t").Scan(&n); err != nil || n != i {
+				if err := c.QueryRowContext(ctx, "SELECT SUM(n) FROM t").Scan(&n); err != nil || n != i {
 					t.Errorf("%s: %d, want %d, %v", name, n, i, err)
 				}
-				c.Close(ctx)
+				c.Close()
 				eventually(t, m, "DROP DATABASE "+name)
 			}
 		})

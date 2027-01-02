@@ -59,7 +59,7 @@ func TestEnding(t *testing.T) {
 						c := s.on(t, "main")
 						all.Go(func() {
 							for i := 0; round%2 == 0 || i < 5; i++ {
-								if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d)", next.Add(1))); err != nil {
+								if _, err := c.ExecContext(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d)", next.Add(1))); err != nil {
 									select {
 									case <-stop:
 									default:
@@ -69,7 +69,7 @@ func TestEnding(t *testing.T) {
 								}
 								confirmed.Add(1)
 							}
-							c.Close(ctx)
+							c.Close()
 						})
 					}
 					if round%2 == 0 {
@@ -82,7 +82,7 @@ func TestEnding(t *testing.T) {
 					all.Wait()
 					s = start(t, s.folder)
 					var rows int64
-					if err := s.on(t, "main").QueryRow(ctx, "SELECT COUNT(*) FROM t").Scan(&rows); err != nil {
+					if err := s.on(t, "main").QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&rows); err != nil {
 						t.Fatal(err)
 					}
 					if rows < confirmed.Load() {

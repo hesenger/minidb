@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -15,9 +16,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // freeAddress is where no one listens.
@@ -69,20 +67,16 @@ func inSync(t *testing.T, a *server) {
 // nodesOf is how a node sees them, or why it does not say: one that loses or takes the lead cuts its
 // clients off, in the middle of anything.
 func nodesOf(a *server) string {
-	c, err := pgx.Connect(ctx, a.dsnOf("main"))
+	c, err := a.connect(ctx, "main")
 	if err != nil {
 		return err.Error()
 	}
-	defer c.Close(ctx)
-	rows, _ := c.Query(ctx, "SELECT node, role, state FROM sys_nodes ORDER BY node")
-	all, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (string, error) {
-		v, err := r.Values()
-		return strings.Trim(fmt.Sprintln(v...), "\n"), err
-	})
+	defer c.Close()
+	all, err := tryAsk(c, "SELECT node, role, state FROM sys_nodes ORDER BY node")
 	if err != nil {
 		return err.Error()
 	}
-	return strings.Join(all, ";")
+	return strings.NewReplacer("|", " ", "\n", ";").Replace(all)
 }
 
 // patience is how many times, 50 milliseconds apart, something is looked for that has to happen: a
@@ -122,7 +116,7 @@ func alone(t *testing.T, folder string, args ...string) *server {
 	return s
 }
 
-func alerts(t *testing.T, c *pgx.Conn, want string) {
+func alerts(t *testing.T, c *sql.Conn, want string) {
 	t.Helper()
 	got := ""
 	for range 60 {
@@ -166,9 +160,9 @@ func happened(t *testing.T, folder, what string) {
 func exec1(t *testing.T, s *server, database string, qs ...string) {
 	t.Helper()
 	c := s.on(t, database)
-	defer c.Close(ctx)
+	defer c.Close()
 	for _, q := range qs {
-		if _, err := c.Exec(ctx, q); err != nil {
+		if _, err := c.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
@@ -200,8 +194,8 @@ func TestTwoNodes(t *testing.T) {
 	exec1(t, a, "y", "CREATE TABLE u (id INT PRIMARY KEY)", "INSERT INTO u VALUES (4)")
 
 	c := a.on(t, "main")
-	_, err := c.Exec(ctx, "CREATE DATABASE z FROM '/nowhere'")
-	if code(err) != "58P01" {
+	_, err := c.ExecContext(ctx, "CREATE DATABASE z FROM '/nowhere'")
+	if err == nil || !strings.Contains(err.Error(), "is not a firecrest file") {
 		t.Errorf("a database from a file that is not there: %v", err)
 	}
 	alerts(t, c, "arbiter;backup")
@@ -270,7 +264,7 @@ func TestFollowerThatStops(t *testing.T) {
 	}
 	// No one sees it yet.
 	wants(t, a.on(t, "main"), "SELECT COUNT(*) FROM t", 0)
-	done("INSERT 0 1")
+	done("1 rows")
 	took := time.Since(began)
 	if !strings.Contains(planOf(t, a.folder), "behind") || took < 1200*time.Millisecond || took > 5*time.Second {
 		t.Errorf("the commit took %v, and the plan is:\n%s", took, regexp.MustCompile(`key .*`).ReplaceAllString(planOf(t, a.folder), "key"))
@@ -326,7 +320,7 @@ func TestNodesThatDie(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				p, err := pgxpool.New(ctx, a.dsnOf("main"))
+				p, err := sql.Open("sqlserver", a.dsn("main"))
 				if err != nil {
 					return
 				}
@@ -338,7 +332,7 @@ func TestNodesThatDie(t *testing.T) {
 					default:
 					}
 					c, cancel := context.WithTimeout(ctx, 10*time.Second)
-					_, err := p.Exec(c, "UPDATE t SET n = $1 WHERE id = $2", done[i]+1, i)
+					_, err := p.ExecContext(c, "UPDATE t SET n = @p1 WHERE id = @p2", done[i]+1, i)
 					cancel()
 					if err != nil {
 						return
@@ -550,14 +544,14 @@ func churn(t *testing.T, s *server, database string, times int) {
 	c := s.on(t, database)
 	text := strings.Repeat("x", 3500)
 	for i := range times {
-		if _, err := c.Exec(ctx, "DELETE FROM t WHERE id >= 0"); err != nil {
+		if _, err := c.ExecContext(ctx, "DELETE FROM t WHERE id >= 0"); err != nil {
 			t.Fatal(err)
 		}
 		rows := make([]string, 120)
 		for j := range rows {
 			rows[j] = fmt.Sprintf("(%d, '%s%d')", j, text, i)
 		}
-		if _, err := c.Exec(ctx, "INSERT INTO t VALUES "+strings.Join(rows, ",")); err != nil {
+		if _, err := c.ExecContext(ctx, "INSERT INTO t VALUES "+strings.Join(rows, ",")); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -1,4 +1,4 @@
-// Package server tests the real Firecrest binary through pgx, the way an application uses it.
+// Package server tests the real Firecrest binary through a driver of SQL Server, the way an application uses it.
 //
 //	blood build -o firecrest && cd server_test && go test -race -count=1 ./...
 package server
@@ -7,11 +7,9 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"slices"
@@ -21,10 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/shopspring/decimal"
 )
 
 var ctx = context.Background()
@@ -37,6 +33,7 @@ type server struct {
 	said *said
 }
 
+// start answers clients of SQL Server at any port that is free, or where args say.
 func start(t *testing.T, folder string, args ...string) *server {
 	t.Helper()
 	return startWith(t, "../firecrest", folder, args...)
@@ -44,12 +41,10 @@ func start(t *testing.T, folder string, args ...string) *server {
 
 func startWith(t *testing.T, program, folder string, args ...string) *server {
 	t.Helper()
+	if !slices.Contains(args, "--tds") {
+		args = append(args, "--tds", "0")
+	}
 	return startCommand(t, folder, exec.Command(program, append([]string{folder, "0"}, args...)...))
-}
-
-func startAt(t *testing.T, folder, port string) *server {
-	t.Helper()
-	return startCommand(t, folder, exec.Command("../firecrest", folder, port))
 }
 
 func startCommand(t *testing.T, folder string, cmd *exec.Cmd) *server {
@@ -123,102 +118,114 @@ func fresh(t *testing.T) *server {
 		s = start(t, t.TempDir())
 	}
 	c := s.on(t, "main")
-	if _, err := c.Exec(ctx, "CREATE DATABASE x"); err != nil {
+	if _, err := c.ExecContext(ctx, "CREATE DATABASE x"); err != nil {
 		t.Fatal(err)
 	}
-	c.Close(ctx)
+	c.Close()
 	return s
 }
 
-func (s *server) dsn() string { return s.dsnOf("x") }
+func (s *server) dsn(database string) string {
+	if slices.Contains(s.cmd.Args, "--tls-only") {
+		cert := s.cmd.Args[slices.Index(s.cmd.Args, "--tls-cert")+1]
+		return "sqlserver://any:one@" + strings.Replace(s.tds, "127.0.0.1", "localhost", 1) + "?database=" + database + "&encrypt=strict&certificate=" + cert
+	}
+	return "sqlserver://any:one@" + s.tds + "?database=" + database + "&encrypt=disable"
+}
 
-func (s *server) dsnOf(database string) string {
-	return "postgres://x@" + s.addr + "/" + database + "?sslmode=prefer"
+// connect opens one connection, which ends when it is closed.
+func (s *server) connect(c context.Context, database string) (*sql.Conn, error) {
+	db, err := sql.Open("sqlserver", s.dsn(database))
+	if err != nil {
+		return nil, err
+	}
+	// The connection goes on without its pool, so it does not go back there.
+	defer db.Close()
+	return db.Conn(c)
 }
 
 // on is a connection to one database.
-func (s *server) on(t *testing.T, database string) *pgx.Conn {
+func (s *server) on(t *testing.T, database string) *sql.Conn {
 	t.Helper()
-	c, err := pgx.Connect(ctx, s.dsnOf(database))
+	c, err := s.connect(ctx, database)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { c.Close(ctx) })
+	// It may be waiting for a lock that another one of the test holds, and ends with the server.
+	t.Cleanup(func() { go c.Close() })
 	return c
 }
 
-func (s *server) pool(t *testing.T, n int) *pgxpool.Pool {
+// pool has up to n connections to the database x.
+func (s *server) pool(t *testing.T, n int) *sql.DB {
 	t.Helper()
-	p, err := pgxpool.New(ctx, fmt.Sprintf("%s&pool_max_conns=%d", s.dsn(), n))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Close)
-	return p
+	db := s.tdsDB(t, "")
+	db.SetMaxOpenConns(n)
+	db.SetMaxIdleConns(n)
+	return db
 }
 
-func must(t *testing.T, p *pgxpool.Pool, q string, args ...any) pgconn.CommandTag {
-	t.Helper()
-	tag, err := p.Exec(ctx, q, args...)
-	if err != nil {
-		t.Fatalf("%s: %v", q, err)
-	}
-	return tag
-}
-
+// code is the number of an error of SQL Server, or the text of any other.
 func code(err error) string {
-	var e *pgconn.PgError
+	var e mssql.Error
 	if errors.As(err, &e) {
-		return e.Code
+		return fmt.Sprint(e.Number)
 	}
 	return fmt.Sprint(err)
 }
 
-// Every value must come back the same in both formats and both protocols.
+// Every value must come back the same, with parameters and without.
 func TestTypes(t *testing.T) {
 	s := fresh(t)
 	p := s.pool(t, 2)
-	must(t, p, "CREATE TABLE t (id BIGINT, name TEXT, day DATE, amount DECIMAL(18,3))")
+	tdsDo(t, p, "CREATE TABLE t (id BIGINT, name TEXT, day DATE, amount DECIMAL(18,3))")
 	values := []string{"0.000", "12.500", "-0.001", "10000.000", "99999999.999", "-123456789012345.678", "0.100", "20000.050", "1.000"}
 	days := []string{"1970-01-01", "2000-01-01", "1999-12-31", "2026-12-31", "2000-02-29", "1950-06-15", "2100-03-01", "2026-01-01", "2024-02-29"}
 	for i, v := range values {
 		day, _ := time.Parse(time.DateOnly, days[i])
-		// The decimal goes in binary, as pgx prefers for a number, or in text.
+		// The decimal goes as a number or as a text.
 		var n any = v
 		if i%2 == 0 {
-			var num = new(pgNumeric)
-			if err := num.Scan(v); err != nil {
+			d, err := decimal.NewFromString(v)
+			if err != nil {
 				t.Fatal(err)
 			}
-			n = num
+			n = d
 		}
-		if tag := must(t, p, "INSERT INTO t VALUES ($1, $2, $3, $4)", -i, "çãé '"+v, day, n); tag.RowsAffected() != 1 {
-			t.Fatal(tag)
+		if n := tdsDo(t, p, "INSERT INTO t VALUES (@p1, @p2, @p3, @p4)", -i, "çãé '"+v, day, n); n != 1 {
+			t.Fatal(n)
 		}
 	}
-	must(t, p, "INSERT INTO t (id) VALUES ($1)", int64(-1<<63))
-	modes := []pgx.QueryExecMode{pgx.QueryExecModeCacheStatement, pgx.QueryExecModeDescribeExec, pgx.QueryExecModeExec, pgx.QueryExecModeSimpleProtocol}
-	for _, m := range modes {
+	tdsDo(t, p, "INSERT INTO t (id) VALUES (@p1)", int64(-1<<63))
+	const row = "SELECT id, name, day, amount FROM t WHERE id = "
+	for _, parameter := range []bool{true, false} {
+		ask := func(id int64) *sql.Row {
+			if parameter {
+				return p.QueryRowContext(ctx, row+"@p1", id)
+			}
+			return p.QueryRowContext(ctx, fmt.Sprint(row, id))
+		}
 		for i, v := range values {
 			var id int64
 			var name, text string
 			var day time.Time
-			if err := p.QueryRow(ctx, fmt.Sprintf("SELECT id, name, day, amount FROM t WHERE id = %d", -i), m).Scan(&id, &name, &day, &text); err != nil {
-				t.Fatalf("%v %s: %v", m, v, err)
+			if err := ask(int64(-i)).Scan(&id, &name, &day, &text); err != nil {
+				t.Fatalf("%v %s: %v", parameter, v, err)
 			}
-			if id != int64(-i) || name != "çãé '"+v || day.Format(time.DateOnly) != days[i] || !sameNumber(text, v) {
-				t.Errorf("%v: got %d %q %s %s, want %s %s", m, id, name, day, text, days[i], v)
+			if id != int64(-i) || name != "çãé '"+v || day.Format(time.DateOnly) != days[i] || text != v {
+				t.Errorf("%v: got %d %q %s %s, want %s %s", parameter, id, name, day, text, days[i], v)
 			}
 		}
+		var id int64
 		var name, amount *string
 		var day *time.Time
-		if err := p.QueryRow(ctx, "SELECT name, day, amount FROM t WHERE id = -9223372036854775808", m).Scan(&name, &day, &amount); err != nil || name != nil || day != nil || amount != nil {
-			t.Errorf("%v: NULLs came as %v %v %v, %v", m, name, day, amount, err)
+		if err := ask(-1<<63).Scan(&id, &name, &day, &amount); err != nil || name != nil || day != nil || amount != nil {
+			t.Errorf("%v: NULLs came as %v %v %v, %v", parameter, name, day, amount, err)
 		}
 	}
 	var n int64
 	day, _ := time.Parse(time.DateOnly, "2000-01-01")
-	if err := p.QueryRow(ctx, "SELECT COUNT(*) FROM t WHERE day >= $2 AND id IN ($1, -3, $3) AND day >= $2", -1, day, -4).Scan(&n); err != nil || n != 3 {
+	if err := p.QueryRowContext(ctx, "SELECT COUNT(*) FROM t WHERE day >= @p2 AND id IN (@p1, -3, @p3) AND day >= @p2", -1, day, -4).Scan(&n); err != nil || n != 3 {
 		t.Errorf("repeated parameter: %d %v", n, err)
 	}
 }
@@ -226,23 +233,24 @@ func TestTypes(t *testing.T) {
 func TestErrors(t *testing.T) {
 	s := fresh(t)
 	p := s.pool(t, 1)
-	must(t, p, "CREATE TABLE t (id INT, amount DECIMAL(5,2))")
+	tdsDo(t, p, "CREATE TABLE t (id INT, amount DECIMAL(5,2))")
 	for q, want := range map[string]string{
-		"SELECT x FROM t": "42000", "SELECT * FROM nothing": "42000", "SELEC": "42000",
-		"CREATE TABLE t (id INT)": "42P07", "INSERT INTO t VALUES (1, 100000000000000000)": "22003", "INSERT INTO t VALUES (1, 'a')": "42000",
+		"SELECT x FROM t": "207", "SELECT * FROM nothing": "208", "SELECT FROM": "102", "SELEC": "2812",
+		"CREATE TABLE t (id INT)": "2714", "INSERT INTO t VALUES (1, 100000000000000000)": "8115", "INSERT INTO t VALUES (1, 'a')": "50000",
 	} {
-		for _, m := range []pgx.QueryExecMode{pgx.QueryExecModeDescribeExec, pgx.QueryExecModeSimpleProtocol} {
-			if _, err := p.Exec(ctx, q, m); code(err) != want {
-				t.Errorf("%s: %v, want %s", q, err, want)
-			}
+		if _, err := p.ExecContext(ctx, q); code(err) != want {
+			t.Errorf("%s: %v, want %s", q, err, want)
+		}
+		if _, err := p.ExecContext(ctx, q+" -- @p1", 1); code(err) != want {
+			t.Errorf("%s with a parameter: %v, want %s", q, err, want)
 		}
 	}
 	// The connection goes on after an error, and nothing was written.
 	var n int
-	if err := p.QueryRow(ctx, "SELECT COUNT(*) FROM t").Scan(&n); err != nil || n != 0 {
+	if err := p.QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&n); err != nil || n != 0 {
 		t.Fatal(n, err)
 	}
-	if err := p.Ping(ctx); err != nil {
+	if err := p.PingContext(ctx); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -251,13 +259,13 @@ func TestErrors(t *testing.T) {
 func TestReadsNeverSeeHalf(t *testing.T) {
 	s := fresh(t)
 	p := s.pool(t, 24)
-	must(t, p, "CREATE TABLE t (id INT, v INT, filler TEXT)")
+	tdsDo(t, p, "CREATE TABLE t (id INT, v INT, filler TEXT)")
 	for i := range 20 {
 		rows := make([]string, 100)
 		for j := range rows {
 			rows[j] = fmt.Sprintf("(%d, 0, '%s')", i*100+j, strings.Repeat("x", 100))
 		}
-		must(t, p, "INSERT INTO t VALUES "+strings.Join(rows, ","))
+		tdsDo(t, p, "INSERT INTO t VALUES "+strings.Join(rows, ","))
 	}
 	var done atomic.Bool
 	var reads, writes atomic.Int64
@@ -267,7 +275,7 @@ func TestReadsNeverSeeHalf(t *testing.T) {
 			last := 0
 			for !done.Load() {
 				var a, b, n int
-				if err := p.QueryRow(ctx, "SELECT MIN(v), MAX(v), COUNT(*) FROM t").Scan(&a, &b, &n); err != nil {
+				if err := p.QueryRowContext(ctx, "SELECT MIN(v), MAX(v), COUNT(*) FROM t").Scan(&a, &b, &n); err != nil {
 					t.Error(err)
 					return
 				}
@@ -282,7 +290,7 @@ func TestReadsNeverSeeHalf(t *testing.T) {
 	}
 	wg.Go(func() {
 		for v := 1; !done.Load(); v++ {
-			if _, err := p.Exec(ctx, "UPDATE t SET v = $1", v); err != nil {
+			if _, err := p.ExecContext(ctx, "UPDATE t SET v = @p1", v); err != nil {
 				t.Error(err)
 				return
 			}
@@ -302,13 +310,13 @@ func TestReadsNeverSeeHalf(t *testing.T) {
 func TestConcurrentWritesAndCrash(t *testing.T) {
 	s := fresh(t)
 	p := s.pool(t, 20)
-	must(t, p, "CREATE TABLE t (who INT, n INT)")
+	tdsDo(t, p, "CREATE TABLE t (who INT, n INT)")
 	var confirmed [20]int
 	var wg sync.WaitGroup
 	for q := range confirmed {
 		wg.Go(func() {
 			for {
-				if _, err := p.Exec(ctx, "INSERT INTO t VALUES ($1, $2)", q, confirmed[q]+1); err != nil {
+				if _, err := p.ExecContext(ctx, "INSERT INTO t VALUES (@p1, @p2)", q, confirmed[q]+1); err != nil {
 					return
 				}
 				confirmed[q]++
@@ -324,7 +332,7 @@ func TestConcurrentWritesAndCrash(t *testing.T) {
 	for q, c := range confirmed {
 		var n int
 		var last *int
-		if err := p2.QueryRow(ctx, "SELECT COUNT(*), MAX(n) FROM t WHERE who = $1", q).Scan(&n, &last); err != nil {
+		if err := p2.QueryRowContext(ctx, "SELECT COUNT(*), MAX(n) FROM t WHERE who = @p1", q).Scan(&n, &last); err != nil {
 			t.Fatal(err)
 		}
 		highest := 0
@@ -345,21 +353,26 @@ func TestConcurrentWritesAndCrash(t *testing.T) {
 
 func TestClientLimit(t *testing.T) {
 	s := fresh(t)
-	var open []*pgx.Conn
-	for i := range 60 {
-		c, err := pgx.Connect(ctx, s.dsn())
+	limit, refused := 100, "17809"
+	if throughFollower {
+		// The node that leads takes fewer from another node.
+		limit, refused = 64, "40613"
+	}
+	var open []*sql.Conn
+	for i := range limit {
+		c, err := s.connect(ctx, "x")
 		if err != nil {
 			t.Fatalf("client %d: %v", i, err)
 		}
 		open = append(open, c)
 	}
-	if _, err := pgx.Connect(ctx, s.dsn()); code(err) != "53300" {
-		t.Fatalf("client 61: %v", err)
+	if _, err := s.connect(ctx, "x"); code(err) != refused {
+		t.Fatalf("client %d: %v", limit+1, err)
 	}
-	open[0].Close(ctx)
+	open[0].Close()
 	for i := 0; ; i++ {
-		if c, err := pgx.Connect(ctx, s.dsn()); err == nil {
-			c.Close(ctx)
+		if c, err := s.connect(ctx, "x"); err == nil {
+			c.Close()
 			break
 		} else if i == 50 {
 			t.Fatal("the place was not freed: ", err)
@@ -367,131 +380,7 @@ func TestClientLimit(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	for _, c := range open[1:] {
-		c.Close(ctx)
-	}
-}
-
-// database/sql is what most Go applications use.
-func TestDatabaseSQL(t *testing.T) {
-	s := fresh(t)
-	db, err := sql.Open("pgx", s.dsn())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := db.Ping(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec("CREATE TABLE t (id INT, amount DECIMAL(10,2))"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec("INSERT INTO t VALUES ($1, $2), (2, NULL)", 1, "10.50"); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := db.Query("SELECT * FROM t WHERE id > $1 ORDER BY id", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	types, _ := rows.ColumnTypes()
-	if types[0].DatabaseTypeName() != "INT4" || types[1].DatabaseTypeName() != "NUMERIC" {
-		t.Error(types[0].DatabaseTypeName(), types[1].DatabaseTypeName())
-	}
-	n := 0
-	for rows.Next() {
-		n++
-	}
-	if rows.Err() != nil || n != 2 {
-		t.Error(n, rows.Err())
-	}
-}
-
-// The rows come as the client was told when it prepared the statement, whatever the parameters are
-// and also when a view is another one, or it is an error.
-func TestPreparedTypes(t *testing.T) {
-	s := fresh(t)
-	c := s.on(t, "main")
-	for _, x := range []struct {
-		q    string
-		v    any
-		want string
-	}{
-		{"SELECT 1 UNION ALL SELECT $1", "7", "[1] [7]"}, {"SELECT $1 UNION ALL SELECT 1", "7", "[7] [1]"}, {"SELECT 1 UNION ALL SELECT $1", "3000000000", "42000"},
-		{"SELECT 1 + $1", int64(3000000000), "[3000000001]"}, {"SELECT COALESCE($1, 1)", nil, "[1]"}, {"SELECT NULL UNION ALL SELECT $1", "x", "42000"},
-	} {
-		got := []string{}
-		rows, err := c.Query(ctx, x.q, x.v)
-		if err == nil {
-			for rows.Next() {
-				v, err := rows.Values()
-				if err != nil {
-					t.Errorf("%s: %v", x.q, err)
-				}
-				got = append(got, fmt.Sprint(v))
-			}
-			err = rows.Err()
-		}
-		if err != nil {
-			got = []string{code(err)}
-		}
-		if strings.Join(got, " ") != x.want {
-			t.Errorf("%s with %v: %v", x.q, x.v, got)
-		}
-	}
-	run(t, c, "CREATE VIEW seen AS SELECT 1 AS v", "")
-	if _, err := c.Prepare(ctx, "p", "SELECT v FROM seen"); err != nil {
-		t.Fatal(err)
-	}
-	run(t, c, "DROP VIEW seen", "")
-	run(t, c, "CREATE VIEW seen AS SELECT 'abcd' AS v", "")
-	var v any
-	if err := c.QueryRow(ctx, "p").Scan(&v); code(err) != "42000" {
-		t.Errorf("%v %v", v, err)
-	}
-}
-
-// Broken or hostile bytes end that connection, never the server.
-func TestBrokenBytes(t *testing.T) {
-	s := fresh(t)
-	hello := binary.BigEndian.AppendUint32(nil, 9)
-	hello = append(binary.BigEndian.AppendUint32(hello, 196608), 0)
-	msg := func(kind byte, body string) []byte {
-		return append(binary.BigEndian.AppendUint32([]byte{kind}, uint32(len(body)+4)), body...)
-	}
-	with := func(parts ...[]byte) []byte {
-		out := append([]byte(nil), hello...)
-		for _, p := range parts {
-			out = append(out, p...)
-		}
-		return out
-	}
-	cases := map[string][]byte{
-		"http":           []byte("GET / HTTP/1.1\r\n\r\n"),
-		"tiny size":      {0, 0, 0, 3},
-		"huge message":   with([]byte{'Q', 0xff, 0xff, 0xff, 0xff}),
-		"size zero":      with([]byte{'Q', 0, 0, 0, 0}),
-		"no final zero":  with(msg('Q', "SELECT")),
-		"bad utf-8":      with(msg('Q', "\xff\xfe\x00")),
-		"unknown":        with(msg('z', "")),
-		"short parse":    with(msg('P', "\x00SELECT * FROM sys_tables\x00\x00\x05")),
-		"bad bind count": with(msg('P', "\x00SELECT * FROM sys_tables\x00\x00\x00"), msg('B', "\x00\x00\x00\x00\xff\xff")),
-		"bad numeric":    with(msg('P', "\x00SELECT * FROM sys_tables WHERE first_page = $1\x00\x00\x01\x00\x00\x06\xa4"), msg('B', "\x00\x00\x00\x01\x00\x01\x00\x01\x00\x00\x00\x08\xff\xff\x7f\xff\x00\x00\xff\xff\x00\x00")),
-		"bad formats":    with(msg('P', "\x00SELECT * FROM sys_tables\x00\x00\x00"), msg('B', "\x00\x00\x00\x00\x00\x00\x00\x07\x00\x01\x00\x01\x00\x01\x00\x01\x00\x01\x00\x01\x00\x01"), msg('E', "\x00\x00\x00\x00\x00")),
-	}
-	for name, bytes := range cases {
-		c, err := net.Dial("tcp", s.addr)
-		if err != nil {
-			t.Fatal(name, err)
-		}
-		c.SetDeadline(time.Now().Add(5 * time.Second))
-		c.Write(bytes)
-		c.(*net.TCPConn).CloseWrite()
-		if _, err := io.ReadAll(c); err != nil && !strings.Contains(err.Error(), "reset") {
-			t.Errorf("%s: %v", name, err)
-		}
 		c.Close()
-		if err := s.pool(t, 1).Ping(ctx); err != nil {
-			t.Fatalf("server gone after %q: %v", name, err)
-		}
 	}
 }
 
@@ -499,22 +388,22 @@ func TestBrokenBytes(t *testing.T) {
 func TestStalledClient(t *testing.T) {
 	s := fresh(t)
 	p := s.pool(t, 2)
-	must(t, p, "CREATE TABLE t (n INT, x TEXT)")
+	tdsDo(t, p, "CREATE TABLE t (n INT, x TEXT)")
 	for range 20 {
-		must(t, p, "INSERT INTO t VALUES "+strings.TrimSuffix(strings.Repeat("(1, '"+strings.Repeat("x", 1000)+"'),", 1000), ","))
+		tdsDo(t, p, "INSERT INTO t VALUES "+strings.TrimSuffix(strings.Repeat("(1, '"+strings.Repeat("x", 1000)+"'),", 1000), ","))
 	}
-	c, err := pgx.Connect(ctx, s.dsn())
+	c, err := s.connect(ctx, "x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := c.Query(ctx, "SELECT * FROM t")
+	rows, err := c.QueryContext(ctx, "SELECT * FROM t")
 	if err != nil {
 		t.Fatal(err)
 	}
 	rows.Next()
 	time.Sleep(300 * time.Millisecond)
 	began := time.Now()
-	must(t, p, "INSERT INTO t VALUES (2, 'a')")
+	tdsDo(t, p, "INSERT INTO t VALUES (2, 'a')")
 	if d := time.Since(began); d > 5*time.Second {
 		t.Errorf("the write waited %s", d)
 	}

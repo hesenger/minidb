@@ -27,26 +27,26 @@ func TestEventsAndAlerts(t *testing.T) {
 	// They are tables for every reader, in every database, but not for who writes.
 	shop := s.on(t, "shop")
 	for q, want := range map[string]string{
-		"SELECT COUNT(*) FROM sys_events":                                                      "5",
-		"SELECT COUNT(*) FROM sys_events WHERE what = 'database created'":                      "2",
-		"SELECT why FROM sys_events WHERE what = 'database created' ORDER BY why DESC LIMIT 1": "shop",
-		"SELECT what, COUNT(*) FROM sys_events GROUP BY what ORDER BY what LIMIT 1":            "alert 1",
-		"SELECT a.what FROM sys_alerts a JOIN sys_events e ON e.what = a.what":                 "",
-		"SELECT e.node FROM sys_events e WHERE node = 1 LIMIT 1":                               "1",
-		"SELECT COUNT(*) FROM sys_events WHERE at > '2020-01-01T00:00:00.000Z' AND epoch = 0":  "5",
+		"SELECT COUNT(*) FROM sys_events":                                                     "5",
+		"SELECT COUNT(*) FROM sys_events WHERE what = 'database created'":                     "2",
+		"SELECT TOP 1 why FROM sys_events WHERE what = 'database created' ORDER BY why DESC":  "shop",
+		"SELECT TOP 1 what, COUNT(*) FROM sys_events GROUP BY what ORDER BY what":             "alert 1",
+		"SELECT a.what FROM sys_alerts a JOIN sys_events e ON e.what = a.what":                "",
+		"SELECT TOP 1 e.node FROM sys_events e WHERE node = 1":                                "1",
+		"SELECT COUNT(*) FROM sys_events WHERE at > '2020-01-01T00:00:00.000Z' AND epoch = 0": "5",
 	} {
 		if got := values(t, shop, q); got != want {
 			t.Errorf("%s: %q, want %q", q, got, want)
 		}
 	}
 	var n int
-	if err := shop.QueryRow(ctx, "SELECT COUNT(*) FROM sys_events WHERE what = $1", "started").Scan(&n); err != nil || n != 1 {
+	if err := shop.QueryRowContext(ctx, "SELECT COUNT(*) FROM sys_events WHERE what = @p1", "started").Scan(&n); err != nil || n != 1 {
 		t.Error(n, err)
 	}
 	for _, q := range []string{"DELETE FROM sys_events", "INSERT INTO sys_alerts VALUES ('a', 'b', 'c')", "UPDATE sys_events SET why = ''", "CREATE TABLE sys_events (a INT)"} {
-		run(t, m, q, "42000")
+		run(t, m, q, "read-only")
 	}
-	at, err := time.Parse(time.RFC3339, values(t, m, "SELECT at FROM sys_events LIMIT 1"))
+	at, err := time.Parse(time.RFC3339, values(t, m, "SELECT TOP 1 at FROM sys_events"))
 	if err != nil || time.Since(at).Abs() > time.Minute {
 		t.Error(at, err)
 	}

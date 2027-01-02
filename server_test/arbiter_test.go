@@ -21,8 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"firecrest/arbiter/standin"
 )
 
@@ -155,7 +153,7 @@ func TestFollowerFailsWithArbiter(t *testing.T) {
 
 	b.kill()
 	done := later(t, c, "INSERT INTO t VALUES (1)")
-	done("INSERT 0 1")
+	done("1 rows")
 	if got := arbiter.State(""); strings.Count(got, "in-sync") != 1 {
 		t.Errorf("confirmed while the arbiter has:\n%s", got)
 	}
@@ -172,7 +170,7 @@ func TestFollowerFailsWithArbiter(t *testing.T) {
 	// For all it knows, another node may lead.
 	answersNot := func() {
 		t.Helper()
-		if _, err := a.on(t, "main").Exec(ctx, "SELECT COUNT(*) FROM t"); code(err) != "57P03" {
+		if _, err := a.on(t, "main").ExecContext(ctx, "SELECT COUNT(*) FROM t"); code(err) != "40613" {
 			t.Errorf("it answered: %v", err)
 		}
 	}
@@ -187,7 +185,7 @@ func TestFollowerFailsWithArbiter(t *testing.T) {
 	time.Sleep(2500 * time.Millisecond)
 	answersNot()
 	arbiter.Set(standin.Works)
-	done("INSERT 0 1")
+	done("1 rows")
 	alerts(t, c, "backup;copies;node 2")
 
 	// With it away a node can come back, and it only counts when the arbiter knows.
@@ -247,10 +245,10 @@ func TestLeaderRemembersWhoMayBeInSync(t *testing.T) {
 	arbiter.Set(standin.Away)
 	a = restart(t, a)
 	time.Sleep(3 * time.Second)
-	c, err := pgx.Connect(ctx, a.dsnOf("main"))
+	c, err := a.connect(ctx, "main")
 	if err == nil {
 		t.Error("it serves without knowing what is confirmed")
-		c.Close(ctx)
+		c.Close()
 	}
 	arbiter.Set(standin.Works)
 	nodes(t, a, "1 leader in sync;2 follower away")
@@ -268,7 +266,7 @@ func TestArbiterThatForgot(t *testing.T) {
 	done := later(t, c, "INSERT INTO t VALUES (1)")
 	a.says(t, "it has nothing and this node knows epoch")
 	restart(t, b)
-	done("INSERT 0 1")
+	done("1 rows")
 }
 
 // certificates makes an authority, and a certificate of it for this machine.

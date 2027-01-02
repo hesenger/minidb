@@ -26,9 +26,9 @@ func TestWritersTakeTurns(t *testing.T) {
 		for i := range n {
 			c := s.on(t, "main")
 			all.Go(func() {
-				defer c.Close(ctx)
+				defer c.Close()
 				for time.Now().Before(end) {
-					if _, err := c.Exec(ctx, "UPDATE t SET x = $1 WHERE id = $2", strings.Repeat("x", 3000), i); err != nil {
+					if _, err := c.ExecContext(ctx, "UPDATE t SET x = @p1 WHERE id = @p2", strings.Repeat("x", 3000), i); err != nil {
 						t.Error(err)
 						return
 					}

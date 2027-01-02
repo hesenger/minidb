@@ -56,12 +56,9 @@ func givenBack(t *testing.T, db *sql.DB, after string) {
 const tooMany = "SELECT LEN(STRING_AGG(name + name + name + name + name, ',')) FROM item"
 
 func TestMemoryOfAStatement(t *testing.T) {
-	s, db := small(t)
+	_, db := small(t)
 	tdsRefused(t, db, 701, tooMany)
 	givenBack(t, db, "an error")
-	if _, err := s.on(t, "x").Exec(ctx, tooMany); code(err) != "53200" {
-		t.Errorf("Postgres: %v", err)
-	}
 	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM item"), "30000")
 	// The ones that wait for each other with what they have do not take more than there is.
 	var wait sync.WaitGroup
@@ -108,7 +105,7 @@ func TestMemoryIsGivenBack(t *testing.T) {
 }
 
 func TestMemoryOfATransaction(t *testing.T) {
-	s, db := small(t)
+	_, db := small(t)
 	for _, q := range []string{"INSERT INTO item SELECT id, name FROM item", "UPDATE item SET name = name + '!'", "DELETE FROM item"} {
 		c, err := db.Conn(ctx)
 		if err != nil {
@@ -126,11 +123,8 @@ func TestMemoryOfATransaction(t *testing.T) {
 		BEGIN TRY DELETE FROM item; SELECT 'done' END TRY
 		BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE(); ROLLBACK END CATCH
 		SELECT COUNT(*), @@TRANCOUNT FROM item`), "701|-1\n--\n30000|0")
-	p := s.on(t, "x")
-	if _, err := p.Exec(ctx, "DELETE FROM item"); code(err) != "53200" {
-		t.Errorf("Postgres: %v", err)
-	}
-	givenBack(t, db, "Postgres")
+	tdsRefused(t, db, 701, "DELETE FROM item")
+	givenBack(t, db, "a statement without a transaction")
 	// In parts there is no limit.
 	tdsDo(t, db, "DECLARE @n INT = 0; WHILE @n < 30000 BEGIN DELETE FROM item WHERE id >= @n AND id < @n + 2000; SET @n = @n + 2000 END")
 	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM item"), "0")
@@ -144,10 +138,8 @@ func TestMemoryOfAText(t *testing.T) {
 	tdsRefused(t, db, 701, "SELECT LEN(@p1)", strings.Repeat("x", 4<<20))
 	tdsRefused(t, db, 701, "DECLARE @a VARCHAR(MAX) = 'x'; WHILE LEN(@a) < 100000000 SET @a = @a + @a")
 	p := s.on(t, "x")
-	if _, err := p.Exec(ctx, long); code(err) != "53200" {
-		t.Errorf("Postgres: %v", err)
-	}
-	if _, err := p.Exec(ctx, "SELECT 1"); err != nil {
+	tdsRefused(t, p, 701, long)
+	if _, err := p.ExecContext(ctx, "SELECT 1"); err != nil {
 		t.Errorf("after a long text: %v", err)
 	}
 	givenBack(t, db, "long texts")

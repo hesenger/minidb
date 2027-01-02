@@ -51,10 +51,10 @@ END`)
 	c := s.on(t, "x")
 	var n int
 	var total string
-	if err := c.QueryRow(ctx, "SELECT up($1), CAST(dbo.total_of($2, 0) AS TEXT)", 5, 2).Scan(&n, &total); err != nil || n != 5 || total != "27.0" {
+	if err := c.QueryRowContext(ctx, "SELECT up(@p1), CAST(dbo.total_of(@p2, 0) AS TEXT)", 5, 2).Scan(&n, &total); err != nil || n != 5 || total != "27.0" {
 		t.Errorf("%d %s %v", n, total, err)
 	}
-	if _, err := c.Exec(ctx, "DROP FUNCTION dbo.up"); err != nil {
+	if _, err := c.ExecContext(ctx, "DROP FUNCTION dbo.up"); err != nil {
 		t.Error(err)
 	}
 	tdsRefused(t, db, 4121, "SELECT dbo.up(3)")

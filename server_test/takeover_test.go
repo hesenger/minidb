@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"fmt"
 	"net"
 	"os"
@@ -12,8 +13,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 
 	"firecrest/arbiter/standin"
 )
@@ -60,10 +59,10 @@ func (r *register) end() {
 	r.all.Wait()
 }
 
-func connected(s *server) *pgx.Conn {
+func connected(s *server) *sql.Conn {
 	c, stop := contextFor(time.Second)
 	defer stop()
-	conn, err := pgx.Connect(c, s.dsnOf("main"))
+	conn, err := s.connect(c, "main")
 	if err != nil {
 		return nil
 	}
@@ -72,7 +71,7 @@ func connected(s *server) *pgx.Conn {
 
 func (r *register) write(nodes ...*server) {
 	defer r.all.Done()
-	var c *pgx.Conn
+	var c *sql.Conn
 	at := 0
 	for next := int64(1); !r.ended(); {
 		if c == nil {
@@ -84,10 +83,10 @@ func (r *register) write(nodes ...*server) {
 		}
 		// The one before may have happened, or may still do so.
 		limit, stop := contextFor(2 * time.Second)
-		_, err := c.Exec(limit, fmt.Sprintf("UPDATE register SET n = %d WHERE id = 1 AND n < %d", next, next))
+		_, err := c.ExecContext(limit, fmt.Sprintf("UPDATE register SET n = %d WHERE id = 1 AND n < %d", next, next))
 		stop()
 		if err != nil {
-			c.Close(ctx)
+			c.Close()
 			c = nil
 			next++
 			continue
@@ -100,13 +99,13 @@ func (r *register) write(nodes ...*server) {
 		r.lock.Unlock()
 	}
 	if c != nil {
-		c.Close(ctx)
+		c.Close()
 	}
 }
 
 func (r *register) read(s *server, count *atomic.Int64) {
 	defer r.all.Done()
-	var c *pgx.Conn
+	var c *sql.Conn
 	for !r.ended() {
 		if c == nil {
 			if c = connected(s); c == nil {
@@ -117,10 +116,10 @@ func (r *register) read(s *server, count *atomic.Int64) {
 		sure := r.sure.Load()
 		var n int64
 		limit, stop := contextFor(20 * time.Second)
-		err := c.QueryRow(limit, "SELECT n FROM register WHERE id = 1").Scan(&n)
+		err := c.QueryRowContext(limit, "SELECT n FROM register WHERE id = 1").Scan(&n)
 		stop()
 		if err != nil {
-			c.Close(ctx)
+			c.Close()
 			c = nil
 			continue
 		}
@@ -131,7 +130,7 @@ func (r *register) read(s *server, count *atomic.Int64) {
 		}
 	}
 	if c != nil {
-		c.Close(ctx)
+		c.Close()
 	}
 }
 
@@ -269,7 +268,7 @@ func TestLeaderThatFroze(t *testing.T) {
 	// Who was connected was cut off.
 	limit, stop := contextFor(5 * time.Second)
 	defer stop()
-	if _, err := open.Exec(limit, "SELECT n FROM register"); err == nil || limit.Err() != nil {
+	if _, err := open.ExecContext(limit, "SELECT n FROM register"); err == nil || limit.Err() != nil {
 		t.Errorf("a client of before: %v", err)
 	}
 	happened(t, a.folder, "starting again")
@@ -403,7 +402,7 @@ func TestFollowerThatIsFar(t *testing.T) {
 					return
 				default:
 				}
-				if _, err := p.Exec(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d)", n)); err != nil {
+				if _, err := p.ExecContext(ctx, fmt.Sprintf("INSERT INTO t VALUES (%d)", n)); err != nil {
 					t.Error(err)
 					return
 				}

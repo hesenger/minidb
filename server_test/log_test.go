@@ -11,8 +11,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func (s *server) kill() { s.cmd.Process.Kill(); s.cmd.Wait() }
@@ -33,26 +31,10 @@ func logged(t *testing.T, folder string) (size int64, segments int) {
 	return size, len(files)
 }
 
-// values answers a statement that gives one value, as text.
-func values(t *testing.T, c *pgx.Conn, q string) string {
+// values answers a statement that gives some values, as text.
+func values(t *testing.T, c querier, q string) string {
 	t.Helper()
-	rows, err := c.Query(ctx, q)
-	if err != nil {
-		t.Fatal(q, err)
-	}
-	defer rows.Close()
-	out := []string{}
-	for rows.Next() {
-		v, err := rows.Values()
-		if err != nil {
-			t.Fatal(q, err)
-		}
-		out = append(out, strings.Trim(fmt.Sprintln(v...), "\n"))
-	}
-	if rows.Err() != nil {
-		t.Fatal(q, rows.Err())
-	}
-	return strings.Join(out, ";")
+	return strings.NewReplacer("|", " ", "\n", ";").Replace(ask(t, c, q))
 }
 
 func TestFilesOfAnotherVersionAreRefused(t *testing.T) {
@@ -140,7 +122,7 @@ func TestDatabasesShareTheLog(t *testing.T) {
 	m = s.on(t, "main")
 	b := s.on(t, "b")
 	run(t, b, "INSERT INTO t VALUES (1000, 'b')", "")
-	b.Close(ctx)
+	b.Close()
 	eventually(t, m, "DROP DATABASE b")
 	run(t, m, "CREATE DATABASE b", "")
 	run(t, s.on(t, "b"), "CREATE TABLE other (id INT)", "")

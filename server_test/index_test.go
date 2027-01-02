@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -11,15 +12,13 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // sound compares every index of a database with its table, and answers how many there are,
 // besides the ones of the system.
 func sound(t *testing.T, s *server, database string) (n int) {
 	t.Helper()
-	rows, err := s.on(t, database).Query(ctx, "CHECK INDEXES")
+	rows, err := s.on(t, database).QueryContext(ctx, "CHECK INDEXES")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,25 +47,25 @@ func sound(t *testing.T, s *server, database string) (n int) {
 func TestUniqueIndexRace(t *testing.T) {
 	s := fresh(t)
 	p := s.pool(t, 16)
-	must(t, p, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)")
-	must(t, p, "CREATE UNIQUE INDEX u ON t (b, a DESC)")
-	must(t, p, "INSERT INTO t VALUES (0, 999, 'x')")
+	tdsDo(t, p, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)")
+	tdsDo(t, p, "CREATE UNIQUE INDEX u ON t (b, a DESC)")
+	tdsDo(t, p, "INSERT INTO t VALUES (0, 999, 'x')")
 	const keys = 60
 	var won [keys]atomic.Int32
 	var wg sync.WaitGroup
 	for n := range 16 {
 		wg.Go(func() {
 			for k := range keys {
-				q := "INSERT INTO t VALUES ($1, $2, 'x')"
+				q := "INSERT INTO t VALUES (@p1, @p2, 'x')"
 				if n%4 == 0 {
 					// The row comes from another key instead.
-					must(t, p, "INSERT INTO t VALUES ($1, $1, 'y')", 1000+n*keys+k)
-					q = "UPDATE t SET b = 'x', a = $2 WHERE id = $1"
+					tdsDo(t, p, "INSERT INTO t VALUES (@p1, @p1, 'y')", 1000+n*keys+k)
+					q = "UPDATE t SET b = 'x', a = @p2 WHERE id = @p1"
 				}
-				_, err := p.Exec(ctx, q, 1000+n*keys+k, k)
+				_, err := p.ExecContext(ctx, q, 1000+n*keys+k, k)
 				if err == nil {
 					won[k].Add(1)
-				} else if code(err) != "23505" {
+				} else if code(err) != "2601" {
 					t.Error(err)
 				}
 			}
@@ -88,21 +87,21 @@ func TestUniqueIndexRace(t *testing.T) {
 func TestReadDuringSplits(t *testing.T) {
 	s := fresh(t)
 	p := s.pool(t, 12)
-	must(t, p, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)")
-	must(t, p, "CREATE INDEX i ON t (a, b)")
+	tdsDo(t, p, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)")
+	tdsDo(t, p, "CREATE INDEX i ON t (a, b)")
 	for from := 0; from < 4000; from += 500 {
 		var v []string
 		for i := from; i < from+500; i++ {
 			v = append(v, fmt.Sprintf("(%d, %d, 'still')", i*100, i*100))
 		}
-		must(t, p, "INSERT INTO t VALUES "+strings.Join(v, ","))
+		tdsDo(t, p, "INSERT INTO t VALUES "+strings.Join(v, ","))
 	}
 	end := time.Now().Add(3 * time.Second)
 	var wg sync.WaitGroup
 	for n := range 4 {
 		wg.Go(func() {
 			for i := 0; time.Now().Before(end); i++ {
-				tx, err := p.Begin(ctx)
+				tx, err := p.BeginTx(ctx, nil)
 				if err != nil {
 					t.Error(err)
 					return
@@ -112,16 +111,16 @@ func TestReadDuringSplits(t *testing.T) {
 					id := rand.IntN(4000)*100 + 1 + n*20 + rand.IntN(20)
 					v = append(v, fmt.Sprintf("(%d, %d, 'moving %s')", id, id, strings.Repeat("z", rand.IntN(300))))
 				}
-				_, err = tx.Exec(ctx, "INSERT INTO t VALUES "+strings.Join(v, ","))
+				_, err = tx.ExecContext(ctx, "INSERT INTO t VALUES "+strings.Join(v, ","))
 				if err == nil && i%3 == 1 {
-					_, err = tx.Exec(ctx, "DELETE FROM t WHERE a BETWEEN $1 AND $1 + 5000 AND b LIKE 'moving%'", rand.IntN(400_000))
+					_, err = tx.ExecContext(ctx, "DELETE FROM t WHERE a BETWEEN @p1 AND @p1 + 5000 AND b LIKE 'moving%'", rand.IntN(400_000))
 				}
-				if err != nil && code(err) != "23505" && code(err) != "40P01" {
+				if err != nil && code(err) != "2627" && code(err) != "1205" {
 					t.Error(err)
 				}
 				if err != nil || i%4 == 0 {
-					tx.Rollback(ctx)
-				} else if err := tx.Commit(ctx); err != nil {
+					tx.Rollback()
+				} else if err := tx.Commit(); err != nil {
 					t.Error(err)
 				}
 			}
@@ -133,9 +132,9 @@ func TestReadDuringSplits(t *testing.T) {
 			for time.Now().Before(end) {
 				from := rand.IntN(3900)
 				var one, some int
-				err := p.QueryRow(ctx, "SELECT COUNT(*) FROM t WHERE id = $1", from*100).Scan(&one)
+				err := p.QueryRowContext(ctx, "SELECT COUNT(*) FROM t WHERE id = @p1", from*100).Scan(&one)
 				if err == nil {
-					err = p.QueryRow(ctx, "SELECT COUNT(*) FROM t WHERE a >= $1 AND a < $2 AND b = 'still'", from*100, (from+50)*100).Scan(&some)
+					err = p.QueryRowContext(ctx, "SELECT COUNT(*) FROM t WHERE a >= @p1 AND a < @p2 AND b = 'still'", from*100, (from+50)*100).Scan(&some)
 				}
 				if err != nil || one != 1 || some != 50 {
 					t.Errorf("from %d: %d and %d rows, %v", from, one, some, err)
@@ -151,27 +150,26 @@ func TestReadDuringSplits(t *testing.T) {
 }
 
 // work writes in a table with indexes until the server goes away, and makes and drops one.
-func work(c *pgx.Conn, seed int) {
+func work(c *sql.Conn, seed int) {
 	for i := 0; ; i++ {
 		id := rand.IntN(3000)
 		var err error
 		switch rand.IntN(12) {
 		case 0:
-			_, err = c.Exec(ctx, "DELETE FROM t WHERE id BETWEEN $1 AND $1 + 20", id)
+			_, err = c.ExecContext(ctx, "DELETE FROM t WHERE id BETWEEN @p1 AND @p1 + 20", id)
 		case 1, 2, 3:
-			_, err = c.Exec(ctx, "UPDATE t SET a = $2, b = $3 WHERE id = $1", id, rand.IntN(50), strings.Repeat("u", rand.IntN(1200)))
+			_, err = c.ExecContext(ctx, "UPDATE t SET a = @p2, b = @p3 WHERE id = @p1", id, rand.IntN(50), strings.Repeat("u", rand.IntN(1200)))
 		case 4:
 			if seed == 0 {
-				c.Exec(ctx, "DROP INDEX extra ON t")
-				_, err = c.Exec(ctx, "CREATE INDEX extra ON t (b, id DESC)")
+				c.ExecContext(ctx, "DROP INDEX extra ON t")
+				_, err = c.ExecContext(ctx, "CREATE INDEX extra ON t (b, id DESC)")
 			}
 		default:
-			_, err = c.Exec(ctx, "INSERT INTO t VALUES ($1, $2, $3)", id, rand.IntN(50), fmt.Sprint(rand.IntN(1000)))
+			_, err = c.ExecContext(ctx, "INSERT INTO t VALUES (@p1, @p2, @p3)", id, rand.IntN(50), fmt.Sprint(rand.IntN(1000)))
 		}
-		if c.IsClosed() {
+		if err != nil && c.PingContext(ctx) != nil {
 			return
 		}
-		_ = err
 	}
 }
 
@@ -266,7 +264,7 @@ func TestCopyWithIndexes(t *testing.T) {
 	if n := sound(t, s, "copy"); n != 2 {
 		t.Errorf("%d indexes", n)
 	}
-	if _, err := s.on(t, "copy").Exec(ctx, "INSERT INTO t VALUES (3, 20)"); code(err) != "23505" {
+	if _, err := s.on(t, "copy").ExecContext(ctx, "INSERT INTO t VALUES (3, 20)"); code(err) != "2601" {
 		t.Error(err)
 	}
 }
