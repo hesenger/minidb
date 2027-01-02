@@ -286,7 +286,9 @@ fn redo_page(mut db: Db, c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, 
     if kind != firecrest.page.ROWS && kind != firecrest.page.LONG { fail .Corrupt("the log has a page of kind $kind, which this version does not know") }
     if cut > c.len { fail .Corrupt("page $n in the log is not whole") }
     let page = firecrest.page.of_parts(kind, table, c[PAGE_HEADER..cut], c[cut..c.len]) ?? fail .Corrupt("page $n in the log makes no sense")
-    if n >= pages_in(db)? { if lengthen(mut db)? != n { fail .Corrupt("the log goes on in page $n, which is not the next one of the file") } } else if noted(db, n)?.kind != firecrest.page.EMPTY || db.places.contains(n) { fail .Corrupt("the log puts page $n where there is one in use") }
+    // The ones before it that the file does not have yet come later in the same commit.
+    while n >= pages_in(db)? { let _ = lengthen(mut db)? }
+    if noted(db, n)?.kind != firecrest.page.EMPTY || db.places.contains(n) { fail .Corrupt("the log puts page $n where there is one in use") }
     if n == table { firecrest.page.set_previous(mut page, n) }
     let rows: Vec<(u64, Vec<u8>)> = []
     if kind == firecrest.page.ROWS { for i in 0..firecrest.page.nslots(page.view_of()) { if firecrest.page.row(page.view_of(), i) is .Some(row) { rows.push((i, row.to_vec())) } } }
