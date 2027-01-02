@@ -271,7 +271,7 @@ fn check_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source,
     check_schema(db, name)?
     if was && reaches(db, view.parts[0].q, name)? { fail .Numbered { number: 4429, msg: "the view $name cannot read itself" } }
     let (p, _) = prepared(db, view.parts[0].q)?
-    let titles = if view.titles.is_empty() { p.names.clone() } else { view.titles.clone() }
+    let titles = if view.titles.is_empty() { p.names.clone() } else { firecrest.sql.names_of_titles(view.titles) }
     if titles.len() != p.names.len() { fail .Sql("${titles.len()} names for the ${p.names.len()} columns of $name") }
     for i in 0..titles.len() {
         if titles[i].is_empty() { fail .Sql("column ${i + 1} of $name has no name") }
@@ -583,7 +583,14 @@ fn kinds_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Type> { [p.outputs[i].k
 
 fn names_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Alias> { [firecrest.expr.name_of(p.outputs[i]) for i in 0..p.names.len()] }
 
-fn columns_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Column> { [firecrest.sql.Column { name: p.names[i].clone(), kind: p.outputs[i].kind, named: firecrest.expr.name_of(p.outputs[i]) } for i in 0..p.names.len()] }
+fn columns_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Column> {
+    let out: Vec<firecrest.sql.Column> = []
+    for i in 0..p.names.len() {
+        let title = p.titles.get_cloned(i) ?? ""
+        out.push(firecrest.sql.Column { name: p.names[i].clone(), title: if title == p.names[i] { "" } else { title }, kind: p.outputs[i].kind, named: firecrest.expr.name_of(p.outputs[i]) })
+    }
+    out
+}
 
 /// Starts a `SELECT`. Finish reading before the next `exec`, which would change the rows underneath.
 pub fn select(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {

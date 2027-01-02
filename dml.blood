@@ -50,7 +50,7 @@ fn Parser.answer(mut p: Parser, mut a: Answer) fails { firecrest.store.Error } {
     }
     if p.take("into") {
         a.into = p.table()?
-        if p.peek() == .Symbol("(") && !p.opens_query() { a.columns = p.titles()? }
+        if p.peek() == .Symbol("(") && !p.opens_query() { a.columns = names_of_titles(p.titles()?) }
         if p.take("output") { fail bad("only one OUTPUT is supported") }
     }
 }

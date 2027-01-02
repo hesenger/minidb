@@ -791,3 +791,39 @@ func TestTDSBrokenPackets(t *testing.T) {
 		t.Error(got, err, "seed", seed)
 	}
 }
+
+// The names that a program gave come back as it wrote them.
+func TestNamesAsWritten(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (Id INT PRIMARY KEY, FullName NVARCHAR(20))")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, 'Cup')")
+	tdsDo(t, db, "CREATE VIEW seen AS SELECT Id, FullName AS TheName FROM item")
+	tdsDo(t, db, "CREATE VIEW named (FirstOne, SecondOne) AS SELECT Id, FullName FROM item")
+	tdsDo(t, db, "SELECT Id AS NewId, FullName INTO copied FROM item")
+	for q, want := range map[string]string{
+		"SELECT * FROM item":                         "Id FullName",
+		"SELECT ID, fullname AS TotalName FROM item": "ID TotalName",
+		"WITH a (OneId, OneName) AS (SELECT Id, FullName FROM item) SELECT * FROM a WHERE oneid = 1": "OneId OneName",
+		"WITH a (N) AS (SELECT 1 UNION ALL SELECT N + 1 FROM a WHERE n < 3) SELECT * FROM a":         "N",
+		"SELECT * FROM (VALUES (1, 2)) v (FirstOne, [Second One])":                                   "FirstOne Second One",
+		"SELECT * FROM seen WHERE thename = 'Cup'":                                                   "Id TheName",
+		"SELECT * FROM named WHERE firstone = 1":                                                     "FirstOne SecondOne",
+		"SELECT * FROM copied WHERE newid = 1":                                                       "NewId FullName",
+		"SELECT Id AS NewId INTO #made FROM item; SELECT * FROM #made":                               "NewId",
+	} {
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Errorf("%s: %v", q, err)
+			continue
+		}
+		for got, _ := rows.Columns(); len(got) == 0 && rows.NextResultSet(); {
+			got, _ = rows.Columns()
+		}
+		got, _ := rows.Columns()
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s: %q", q, got)
+		}
+		rows.Close()
+	}
+	tdsIs(t, ask(t, db, "SELECT STRING_AGG(COLUMN_NAME, ' ') FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME IN ('seen', 'named', 'copied')"), "NewId FullName Id TheName FirstOne SecondOne")
+}

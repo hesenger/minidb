@@ -115,7 +115,7 @@ fn key_name(t: firecrest.indexes.Table) -> str {
 fn columns_of_thing(db: firecrest.store.Db, t: Thing) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if t.kind == "U" { return open_table(db, t.key)?.columns.clone() }
     let .Some(view) = view_named(db, t.key, 0)? else { return [] }
-    try { let columns = columns_of(prepared(db, view.parts[0].q)?.0); for i in 0..view.titles.len() { columns[i].name = view.titles[i].clone() }; columns } catch {
+    try { let columns = columns_of(prepared(db, view.parts[0].q)?.0); for i in 0..view.titles.len() { columns[i].name = std.text.ascii_lower_str(view.titles[i]); columns[i].title = view.titles[i].clone() }; columns } catch {
         firecrest.store.Error.Missing { .. } | firecrest.store.Error.Sql(_) => []
         e => fail e
     }

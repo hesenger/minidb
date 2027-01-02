@@ -772,13 +772,21 @@ fn Parser.subquery(mut p: Parser, value: bool = false) -> Option<Query> fails { 
     .Some(move q)
 }
 
-/// The names of columns between parentheses, or nothing.
+/// The names of columns between parentheses as they were written, or nothing.
 fn Parser.titles(mut p: Parser) -> Vec<str> fails { firecrest.store.Error } {
     if !p.take("(") { return [] }
-    let names = p.names()?
+    let out: Vec<str> = []
+    while true {
+        let _ = p.name()?
+        out.push(p.written.clone())
+        if !p.take(",") { break }
+    }
     p.expect(")")?
-    names
+    out
 }
+
+/// What those columns are found by.
+pub fn names_of_titles(titles: Vec<str>) -> Vec<str> { [std.text.ascii_lower_str(t) for t in titles] }
 
 /// `WITH a AS (SELECT ..), ..`, when it comes. The names are for what is left of the statement.
 fn Parser.commons(mut p: Parser) fails { firecrest.store.Error } {

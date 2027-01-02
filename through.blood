@@ -23,7 +23,7 @@ fn opened(s: Source) -> Opened fails { firecrest.store.Error } {
         let o = q.outputs[i].clone()
         if star(o.item) is .Some(_) { all = true; continue }
         inside.turn(mut o.item, false)?
-        if !s.titles.is_empty() { o.name = s.titles.get_cloned(i) ?? "" }
+        if !s.titles.is_empty() { o.title = s.titles.get_cloned(i) ?? ""; o.name = std.text.ascii_lower_str(o.title) }
         seen.push(move o)
     }
     if all && !s.titles.is_empty() { fail bad("the columns of ${s.alias} have names of their own, and its SELECT has *") }

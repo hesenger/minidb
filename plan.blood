@@ -243,7 +243,7 @@ fn table_of(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -
         let titles = [c.name.clone() for c in columns]
         if !s.titles.is_empty() {
             if s.titles.len() != columns.len() { fail .Sql("${s.titles.len()} names for ${columns.len()} columns") }
-            for i in 0..columns.len() { columns[i].name = s.titles[i].clone() }
+            for i in 0..columns.len() { columns[i].name = std.text.ascii_lower_str(s.titles[i]) }
             titles = s.titles.clone()
         }
         return From { table: listing(move columns), left, derived: [firecrest.expr.make(e.what.clone(), move args)], titles: move titles }
@@ -301,7 +301,7 @@ fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) ->
     }
     if !s.titles.is_empty() {
         if s.titles.len() != columns.len() { fail .Sql("${s.titles.len()} names for the ${columns.len()} columns of ${s.alias}") }
-        for i in 0..columns.len() { columns[i].name = s.titles[i].clone() }
+        for i in 0..columns.len() { columns[i].name = std.text.ascii_lower_str(s.titles[i]) }
     }
     let titles = if s.titles.is_empty() { sub.parts[0].titles.clone() } else { s.titles.clone() }
     if sub.loops is .Some(_) { b.loops.truncate(b.loops.len() - 1) }
@@ -330,9 +330,10 @@ fn loop_part(mut b: firecrest.expr.Binder, mut sub: Sub, s: firecrest.sql.Source
     let first = sub.parts[0].clone()
     let n = sub.loops ?? b.subs.len()
     if sub.loops is .None {
-        let titles = if s.titles.is_empty() { first.names.clone() } else { s.titles.clone() }
+        let titles = if s.titles.is_empty() { first.titles.clone() } else { s.titles.clone() }
+        let called = if s.titles.is_empty() { first.names.clone() } else { firecrest.sql.names_of_titles(s.titles) }
         if titles.len() != first.names.len() { fail .Sql("${titles.len()} names for the ${first.names.len()} columns of $name") }
-        let columns = [firecrest.sql.Column { name: titles[c].clone(), kind: first.outputs[c].kind, named: firecrest.expr.name_of(first.outputs[c]) } for c in 0..titles.len()]
+        let columns = [firecrest.sql.Column { name: called[c].clone(), kind: first.outputs[c].kind, named: firecrest.expr.name_of(first.outputs[c]) } for c in 0..titles.len()]
         b.subs.push(Sub { how: .Rows, parts: [], all: [], tied: .None })
         b.loops.push(Loop { name: name.clone(), columns: move columns, titles: move titles, n, level: b.levels.len() })
         sub.loops = .Some(n)
