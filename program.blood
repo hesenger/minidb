@@ -97,6 +97,9 @@ fn Parser.more(mut p: Parser) -> bool fails { firecrest.store.Error } {
 fn Parser.start_statement(mut p: Parser) {
     p.reads = []
     p.named = []
+    p.naming = ""
+    p.again = AGAIN
+    p.xml = .None
     p.locks = 0
     p.uses = []
     p.clocked = false

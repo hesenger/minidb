@@ -18,6 +18,9 @@ pub struct Binder {
     pub targets: Vec<Option<firecrest.sql.Column>>
     /// How many functions the statement is inside of.
     pub inside: u64 = 0
+    /// Each `WITH` that reads itself, where its name is being read, and how many times it may.
+    pub loops: Vec<firecrest.plan.Loop>
+    pub again: u64
 }
 
 pub struct Level {
@@ -27,7 +30,7 @@ pub struct Level {
 }
 
 pub fn binder(scope: Vec<firecrest.filter.Source>, place: str) -> Binder {
-    Binder { levels: [Level { scope: scope.clone(), outer: [] }], params: [], place: place.clone(), tables: .None, subs: [], targets: [] }
+    Binder { levels: [Level { scope: scope.clone(), outer: [] }], params: [], place: place.clone(), tables: .None, subs: [], targets: [], loops: [], again: 0 }
 }
 
 /// The column `c` as the query of this level sees it. The names of the query come before the ones outside.
@@ -175,6 +178,11 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
         }
         .Total(total) => b.total(e, total)?
         .Window { of, parts, down, rows } => b.window(e, of, parts, down, rows)?
+        .Grouping => {
+            let out = make(.Grouping, [b.value(e.args[0])?])
+            out.named = .TinyInt
+            out
+        }
         .Average => {
             let args: Vec<firecrest.sql.Expr> = [b.value(e.args[0])?, b.value(e.args[1])?]
             // https://learn.microsoft.com/sql/t-sql/functions/avg-transact-sql
@@ -696,6 +704,7 @@ pub fn value(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> firecrest.row.V
     match e.what {
         .Column(at) => row.value(at)?
         .Place(t) => row.place(t)
+        .Grouping => if e.args.is_empty() { .Int(0) } else { fail .Sql("GROUPING goes with GROUP BY") }
         .Value(v) => v.clone()
         .Outer(at) => row.outer[at].clone()
         .Answer { n, .. } => answered(e, n, row)?

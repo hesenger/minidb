@@ -44,6 +44,9 @@ pub enum What {
     Total { total: Total }
     /// The sum and the count of the same.
     Average
+    /// Whether what it is grouped by is `NULL` because the row is a total of `ROLLUP`, 1 or 0. Without
+    /// an argument it is how many of them are.
+    Grouping
     /// A value worked out from several rows, without putting them together. Its arguments are the one
     /// of the total, if it has one, then what parts the rows and what each part is sorted by. `down`
     /// is for each of these last. With `rows` a total goes up to this row, and not to its equals.
@@ -340,6 +343,11 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         p.expect(")")?
         // How many bytes, `firecrest.expr` knows.
         return expr(.Call(.DataLength { bytes: 0, each: false }), [move of])
+    }
+    if name == "grouping" {
+        let of = p.expr()?
+        p.expect(")")?
+        return expr(.Grouping, [move of])
     }
     if name == "string_agg" { return p.join_texts()? }
     let distinct = (name == "avg" || total_named(name) is .Some(_)) && p.take("distinct")

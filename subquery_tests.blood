@@ -102,7 +102,7 @@ test "subqueries in from, union and with" {
             ("SELECT TOP 1 x FROM (SELECT id AS x FROM city UNION ALL SELECT id + 10 FROM sale) t WHERE x > 3 ORDER BY x DESC", "15"), ("SELECT x, COUNT(*) FROM (SELECT city AS x FROM customer UNION ALL SELECT customer FROM sale) t GROUP BY x HAVING COUNT(*) > 1", "1|4;2|2")
 
             ("WITH t AS (SELECT customer, SUM(amount) AS sold FROM sale GROUP BY customer) SELECT c.id, t.sold FROM customer c JOIN t ON t.customer = c.id WHERE t.sold > 0", "1|30.55;4|0.01"), (";WITH a (x) AS (SELECT id FROM city), b AS (SELECT x + 1 AS y FROM a) SELECT a.x, b.y FROM a JOIN b ON b.y = a.x", "2|2;3|3")
-            ("WITH city AS (SELECT id FROM dbo.city WHERE id > 1) SELECT id FROM city", "2;3"), ("WITH a AS (SELECT id FROM city UNION ALL SELECT id FROM a) SELECT id FROM a", "error: WITH a, which reads itself, is not supported"), ("WITH a AS (SELECT 1 AS b) SELECT id FROM city WHERE id IN (SELECT b FROM a)", "1")
+            ("WITH city AS (SELECT id FROM dbo.city WHERE id > 1) SELECT id FROM city", "2;3"), ("WITH a AS (SELECT id FROM city UNION ALL SELECT id FROM a) SELECT id FROM a", "error: a WITH read itself more than 100 times; if it ends, OPTION (MAXRECURSION n) lets it go on, and 0 is without a limit"), ("WITH a AS (SELECT 1 AS b) SELECT id FROM city WHERE id IN (SELECT b FROM a)", "1")
         ]) == ""
         assert all(db, "WITH a AS (SELECT id FROM sale WHERE amount > @P1) SELECT id FROM a WHERE id < @P0", [.Int(5), .Int(5)]) == "1;2"
         let kinds = [firecrest.sql.show_type(k.kind) for k in firecrest.param_kinds(db, firecrest.sql.prepare("SELECT id FROM (SELECT id FROM sale WHERE amount > @P1) t WHERE id IN (SELECT units FROM sale WHERE at < @P0)")?)?]

@@ -23,6 +23,9 @@ pub struct Plan {
     pub grouped: bool
     /// These are always over the joined row.
     pub keys: Vec<firecrest.sql.Expr>
+    /// How many of the last ones are in `ROLLUP`. Then there is one more after them: how many are
+    /// `NULL` in the row because it adds all of their values.
+    pub rolled: u64 = 0
     pub totals: Vec<firecrest.sql.Expr>
     /// Windows that need the rows sorted for them, over the joined row or the one of a group. Then
     /// `outputs`, `order` and `wholes` are over `carried`, which are columns of that row, and the windows.
@@ -56,7 +59,15 @@ pub struct Sub { pub how: firecrest.sql.How, pub parts: Vec<Plan>, pub all: Vec<
     pub meets: Vec<firecrest.sql.Meets> = []
     /// Whether it is a table that reads the ones before it.
     pub lateral: bool = false
+    /// The one that has the last rows of this one, when its parts after the first read itself, and how
+    /// many times they may.
+    pub loops: Option<u64> = .None
+    pub again: u64 = 0
 }
+
+/// A `WITH` being read inside itself. `n` is the subquery that has its last rows, and `level` where
+/// its name can be.
+pub struct Loop { pub name: str, pub columns: Vec<firecrest.sql.Column>, pub titles: Vec<str>, pub n: u64, pub level: u64 }
 
 /// A subquery that only reads the row outside to say that some of its own values are equal to
 /// others. `all` is the query without that, for every row outside at once: first it answers those
@@ -107,6 +118,7 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     b.place = "GROUP BY"
     let keys: Vec<firecrest.sql.Expr> = []
     for e in q.group { keys.push(b.value(e)?) }
+    if q.rolled > 0 { keys.push(firecrest.expr.make(.Grouping, [])) }
     b.place = ""
     let (names, titles, outputs) = answers(mut b, q.outputs, scope, [f.titles.clone() for f in from], targets)?
     let having: Vec<firecrest.sql.Expr> = if q.having is .Some(e) { firecrest.expr.parts(b.condition(e)?) } else { [] }
@@ -134,7 +146,7 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     b.place = move place
     let out: Vec<firecrest.sql.Expr> = b.levels[level].outer.clone()
     b.levels.truncate(level)
-    let p = Plan { scope: move scope, from: move from, on: move on, conds: firecrest.filter.Filter { parts: move conds }, names: move names, titles: move titles, outputs: move outputs, order: move order, having: firecrest.filter.Filter { parts: move having }, distinct: q.distinct, limit: move limit, offset: move offset, grouped: !keys.is_empty() || q.having is .Some(_), keys: move keys, totals: [], windows: [], carried: [], numbered: false, wholes: [] }
+    let p = Plan { scope: move scope, from: move from, on: move on, conds: firecrest.filter.Filter { parts: move conds }, names: move names, titles: move titles, outputs: move outputs, order: move order, having: firecrest.filter.Filter { parts: move having }, distinct: q.distinct, limit: move limit, offset: move offset, grouped: !keys.is_empty() || q.having is .Some(_), keys: move keys, rolled: q.rolled, totals: [], windows: [], carried: [], numbered: false, wholes: [] }
     for e in p.outputs { if has_total(e) { p.grouped = true } }
     for o in p.order { if has_total(o.0) { p.grouped = true } }
     if p.grouped {
@@ -208,6 +220,7 @@ fn link(from: Vec<From>, scope: Vec<firecrest.filter.Source>, mut on: Vec<Vec<fi
 /// Where the rows of a source are.
 fn table_of(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -> From fails { firecrest.store.Error } {
     if !s.parts.is_empty() { return derived(mut b, s, left)? }
+    if !s.again.is_empty() { return last_rows(b, s, left)? }
     if s.listed is .Some(e) {
         if e.what is .Own(name) {
             let m = b.function(name)?
@@ -256,7 +269,12 @@ fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) ->
     let sub = Sub { how: .Rows, parts: [], all: [], tied: .None }
     let outer: Vec<firecrest.sql.Expr> = []
     let targets = std.mem.replace(mut b.targets, [])
-    for part in s.parts {
+    for i in 0..s.parts.len() {
+        if i > 0 && !s.again.is_empty() {
+            outer = loop_part(mut b, mut sub, s, i, move outer)?
+            continue
+        }
+        let part = s.parts[i].clone()
         b.targets = targets.clone()
         let (p, all) = of(mut b, part.q, move outer)?
         outer = move all
@@ -284,6 +302,7 @@ fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) ->
         for i in 0..columns.len() { columns[i].name = s.titles[i].clone() }
     }
     let titles = if s.titles.is_empty() { sub.parts[0].titles.clone() } else { s.titles.clone() }
+    if sub.loops is .Some(_) { b.loops.truncate(b.loops.len() - 1) }
     let used: Vec<u64> = []
     for e in outer { firecrest.expr.columns(e, mut used) }
     let lateral = !used.is_empty()
@@ -291,6 +310,65 @@ fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) ->
     if lateral && sub.parts.len() == 1 { sub.tied = tie(sub.parts[0], .Rows) }
     b.subs.push(move sub)
     From { table: listing(move columns), left, lateral, derived: [firecrest.expr.make(.Answer { n: b.subs.len() - 1, how: .Rows }, move outer)], titles: move titles }
+}
+
+/// The last rows of a `WITH` that reads itself, where it does.
+fn last_rows(b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -> From fails { firecrest.store.Error } {
+    for l in b.loops {
+        if l.name != s.again { continue }
+        if l.level != b.levels.len() - 1 { fail .Sql("WITH ${s.again} reads itself only in the FROM of its parts, and not in a subquery") }
+        return From { table: listing(l.columns.clone()), left, derived: [firecrest.expr.make(.Answer { n: l.n, how: .Rows }, [])], titles: l.titles.clone() }
+    }
+    fail .Missing { msg: "no table ${s.again}", column: false }
+}
+
+/// Adds a part that reads itself to a `WITH`, after the first one, which gives the columns their types.
+fn loop_part(mut b: firecrest.expr.Binder, mut sub: Sub, s: firecrest.sql.Source, i: u64, move outer: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
+    let name = s.again.clone()
+    let first = sub.parts[0].clone()
+    let n = sub.loops ?? b.subs.len()
+    if sub.loops is .None {
+        let titles = if s.titles.is_empty() { first.names.clone() } else { s.titles.clone() }
+        if titles.len() != first.names.len() { fail .Sql("${titles.len()} names for the ${first.names.len()} columns of $name") }
+        let columns = [firecrest.sql.Column { name: titles[c].clone(), kind: first.outputs[c].kind, named: firecrest.expr.name_of(first.outputs[c]) } for c in 0..titles.len()]
+        b.subs.push(Sub { how: .Rows, parts: [], all: [], tied: .None })
+        b.loops.push(Loop { name: name.clone(), columns: move columns, titles: move titles, n, level: b.levels.len() })
+        sub.loops = .Some(n)
+        sub.again = b.again
+    }
+    let (p, all) = of(mut b, itself_first(s.parts[i].q, name), move outer)?
+    if p.grouped || p.distinct || p.is_cut() || p.numbered || !p.windows.is_empty() || !p.wholes.is_empty() { fail .Sql("the part of WITH $name that reads itself cannot have GROUP BY, totals, DISTINCT, a limit or OVER") }
+    let times: u64 = 0
+    for t in 0..p.from.len() {
+        if !p.from[t].derived.is_empty() && p.from[t].derived[0].what == (.Answer { n, how: .Rows }) {
+            times += 1
+            if may_be_missing(p.from, t) { fail .Sql("WITH $name cannot read itself where a LEFT, RIGHT or FULL JOIN gives NULL") }
+        }
+    }
+    if times != 1 { fail .Sql("each part of WITH $name after the first reads itself once") }
+    if p.outputs.len() != first.outputs.len() { fail .Sql("UNION of ${first.outputs.len()} columns with ${p.outputs.len()}") }
+    for c in 0..p.outputs.len() {
+        let (kind, here) = (first.outputs[c].kind, p.outputs[c].kind)
+        let fits = match (kind, here) { (.Decimal { scale, .. }, .Decimal { scale: other, .. }) => other <= scale, _ => firecrest.expr.stronger(kind, here) == kind }
+        if !fits && !firecrest.expr.is_plain_null(p.outputs[c]) { fail .Sql("column ${c + 1} of WITH $name begins as ${firecrest.sql.show_type(kind)} and goes on as ${firecrest.sql.show_type(here)}; CAST one of them") }
+        p.outputs[c] = firecrest.expr.converted(p.outputs[c].clone(), kind)
+    }
+    p.order = []
+    sub.parts.push(move p)
+    sub.all.push(s.parts[i].all)
+    sub.meets.push(.Union)
+    all
+}
+
+/// The same query reading the last rows first, when the order of the tables says nothing, so that an
+/// index of the other table can find what goes with them.
+fn itself_first(q: firecrest.sql.Query, name: str) -> firecrest.sql.Query {
+    let out = q.clone()
+    if q.joins.is_empty() || q.joins[0].left || q.joins[0].right || q.joins[0].source.lateral || q.from.again == name || !q.joins[0].source.parts.is_empty() || q.joins[0].source.again != name { return out }
+    for o in q.outputs { if firecrest.sql.star(o.item) is .Some(_) { return out } }
+    out.from = q.joins[0].source.clone()
+    out.joins[0].source = q.from.clone()
+    out
 }
 
 /// A subquery in an expression. For `.In`, `of` has the value to look for.
@@ -330,7 +408,7 @@ fn of_one(mut b: firecrest.expr.Binder, q: firecrest.sql.Query) -> (Plan, Vec<fi
 /// Turns the query of a subquery into one for every row outside, when it can be done.
 fn tie(p: Plan, how: firecrest.sql.How) -> Option<Tied> {
     // The rows of one value are numbered and added up apart from the others.
-    if p.offset is .Some(_) || p.numbered || !p.windows.is_empty() || !p.wholes.is_empty() { return .None }
+    if p.offset is .Some(_) || p.numbered || p.rolled > 0 || !p.windows.is_empty() || !p.wholes.is_empty() { return .None }
     let all = p.clone()
     let keys: Vec<firecrest.sql.Expr> = []
     let by: Vec<firecrest.sql.Expr> = []
@@ -450,6 +528,8 @@ pub fn Plan.take(mut p: Plan, e: firecrest.sql.Expr) -> bool {
         for c in used { let .Some(v) = firecrest.window.before(p, c) else { return false }; values[c] = v.clone() }
         if used.is_empty() { return false }
     }
+    // A condition would leave rows out of the totals of ROLLUP.
+    if p.rolled > 0 { return false }
     if p.grouped {
         // Only on what it is grouped by, which is the same in every row of a group.
         for c in used {
@@ -516,6 +596,14 @@ fn has_total(e: firecrest.sql.Expr) -> bool {
 /// Turns an expression over the joined row into one over the columns of a group.
 fn Plan.over_groups(mut p: Plan, move e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let key = p.keys.find_index { k => k == e }
+    if e.what is .Grouping {
+        let at = p.keys.find_index { k => k == e.args[0] }
+        let .Some(i) = at else { fail .Sql("GROUPING needs something that is in GROUP BY") }
+        let last = p.keys.len() - 1
+        if p.rolled == 0 || i < last - p.rolled { return firecrest.expr.constant(.Int(0), .Int) }
+        let missing = firecrest.expr.make(.Compare(.Ge), [firecrest.sql.Expr { what: .Column(last), args: [], kind: .Int }, firecrest.expr.constant(.Int((last - i).to_i64()), .Int)])
+        return firecrest.sql.Expr { what: .Case, args: [move missing, firecrest.expr.constant(.Int(1), .Int), firecrest.expr.constant(.Int(0), .Int)], kind: .Int, named: .TinyInt }
+    }
     if key is .Some(i) { return firecrest.sql.Expr { what: .Column(i), args: [], kind: e.kind, named: firecrest.expr.name_of(e) } }
     if e.what is .Total(_) {
         let at = p.totals.find_index { t => t == e }

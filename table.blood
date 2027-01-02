@@ -469,6 +469,7 @@ fn prepared(db: firecrest.store.Db, q: firecrest.sql.Query, targets: Vec<Option<
     b.inside = q.level
     b.tables = .Some(move tables)
     b.targets = targets.clone()
+    b.again = q.again
     let (p, _) = firecrest.plan.of(mut b, q, [])?
     (move p, move b)
 }
@@ -603,7 +604,7 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let source = read_tables(db, subs, mut memo, p, outer)?
     source.scan.row.outer = outer.clone()
     let inputs = p.inputs()
-    let groups = firecrest.report.new(p.keys, p.totals)
+    let groups = firecrest.report.new(p.keys, p.totals, p.rolled)
     groups.row.outer = outer.clone()
     if p.grouped {
         if inputs.is_empty() && source.sides.is_empty() && source.scan.filter.parts.is_empty() && source.first.parts.is_empty() && source.scan.own is .None && source.scan.path.is_empty() && source.scan.next != STATUS {

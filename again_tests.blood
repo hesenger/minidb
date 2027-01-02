@@ -1,0 +1,50 @@
+/// `WITH` that reads itself.
+namespace firecrest.again_tests
+
+fn tree() -> firecrest.store.Db needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let db = firecrest.store.open("tree.db")?
+    errdefer firecrest.store.close(move db)
+    for s in ["CREATE TABLE part (id INT PRIMARY KEY, inside INT, name VARCHAR(20), weight DECIMAL(10,2))", "INSERT INTO part VALUES (1, NULL, 'car', 10.5), (2, 1, 'door', 2), (3, 1, 'wheel', 1.25), (4, 3, 'tire', 0.5), (5, 3, 'rim', 0.25), (6, 2, 'lock', 0.1), (7, 7, 'knot', 1)"] { let _ = firecrest.exec(mut db, firecrest.sql.parse(s)?)? }
+    db
+}
+
+fn wrong(db: firecrest.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs } { firecrest.subquery_tests.wrong(db, cases) }
+
+test "a query that reads what it gave" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = tree()?
+        defer firecrest.store.close(move db)
+        let down = "WITH t AS (SELECT id, 0 AS depth, CAST(name AS VARCHAR(99)) AS path FROM part WHERE id = 1 UNION ALL SELECT p.id, t.depth + 1, CAST(t.path + '/' + p.name AS VARCHAR(99)) FROM part p JOIN t ON p.inside = t.id)"
+        for _ in 0..2 {
+            assert wrong(db, [
+                ("WITH n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT i FROM n", "1;2;3;4;5"), ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT SUM(i) FROM n", "6"), ("WITH recursive AS (SELECT 1 AS i) SELECT i FROM recursive", "1")
+                ("$down SELECT id, depth, path FROM t ORDER BY path", "1|0|car;2|1|car/door;6|2|car/door/lock;3|1|car/wheel;5|2|car/wheel/rim;4|2|car/wheel/tire"), ("$down SELECT TOP 1 t.id, p.name FROM t JOIN part p ON p.id = t.id WHERE t.depth = 2 ORDER BY t.id DESC", "6|lock"), ("$down SELECT a.id, b.id FROM t a JOIN t b ON b.depth = a.depth AND b.id > a.id ORDER BY a.id, b.id", "2|3;4|5;4|6;5|6"), ("$down SELECT COUNT(*) FROM part WHERE id NOT IN (SELECT id FROM t)", "1")
+                // Up to the top, with two parts that do not read it, and two that do.
+                ("WITH t AS (SELECT id, inside FROM part WHERE id = 4 UNION ALL SELECT id, inside FROM part WHERE id = 6 UNION ALL SELECT p.id, p.inside FROM t, part p WHERE p.id = t.inside) SELECT id FROM t", "4;6;3;2;1;1"), ("WITH n AS (SELECT 1 AS i UNION ALL SELECT i * 2 FROM n WHERE i < 5 UNION ALL SELECT i * 3 FROM n WHERE i < 5) SELECT i FROM n ORDER BY i", "1;2;3;4;6;6;8;9;12"), ("SELECT id, (SELECT COUNT(*) FROM part x WHERE x.inside = part.id) AS n FROM part WHERE id = 3", "3|2")
+                // Without ALL, what comes again does not go on.
+                ("WITH RECURSIVE t AS (SELECT id, inside FROM part WHERE id = 7 UNION SELECT p.id, p.inside FROM part p JOIN t ON t.inside = p.id) SELECT id FROM t", "7"), ("WITH t AS (SELECT id, inside FROM part WHERE id = 7 UNION ALL SELECT p.id, p.inside FROM part p JOIN t ON t.inside = p.id) SELECT COUNT(*) FROM t", "error: a WITH read itself more than 100 times; if it ends, OPTION (MAXRECURSION n) lets it go on, and 0 is without a limit")
+                ("WITH n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 101) SELECT COUNT(*) FROM n", "101"), ("WITH n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT i FROM n OPTION (MAXRECURSION 3)", "error: a WITH read itself more than 3 times; if it ends, OPTION (MAXRECURSION n) lets it go on, and 0 is without a limit"), ("WITH n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 3000) SELECT COUNT(*) FROM n OPTION (MAXRECURSION 0)", "3000")
+            ]).replace(down, "WITH t ..") == ""
+            let _ = firecrest.exec(mut db, firecrest.sql.parse("CREATE INDEX by_inside ON part (inside)")?) catch { _ => 0 }
+        }
+        assert wrong(db, [
+            ("WITH t AS (SELECT id FROM t) SELECT id FROM t", "error: WITH t reads itself, so it is one SELECT that does not, UNION ALL, and the ones that do, without ORDER BY or a limit"), ("WITH t AS (SELECT 1 AS i EXCEPT SELECT i FROM t) SELECT i FROM t", "error: in WITH t, UNION ALL goes before what reads itself"), ("WITH t AS (SELECT 1 AS i UNION ALL SELECT MAX(i) FROM t) SELECT i FROM t", "error: the part of WITH t that reads itself cannot have GROUP BY, totals, DISTINCT, a limit or OVER"), ("WITH t AS (SELECT 1 AS i UNION ALL SELECT a.i FROM t a, t b) SELECT i FROM t", "error: each part of WITH t after the first reads itself once")
+            ("WITH t AS (SELECT 1 AS i UNION ALL SELECT p.id FROM part p LEFT JOIN t ON t.i = p.id) SELECT i FROM t", "error: WITH t cannot read itself where a LEFT, RIGHT or FULL JOIN gives NULL"), ("WITH t AS (SELECT 1 AS i UNION ALL SELECT id FROM part WHERE id IN (SELECT i FROM t)) SELECT i FROM t", "error: WITH t reads itself only in the FROM of its parts, and not in a subquery"), ("WITH t AS (SELECT 1 AS i UNION ALL SELECT i + 0.5 FROM t WHERE i < 3) SELECT i FROM t", "error: column 1 of WITH t begins as INT and goes on as DECIMAL(12,1); CAST one of them"), ("WITH t AS (SELECT 1 AS i UNION ALL SELECT i + 1, 2 FROM t) SELECT i FROM t", "error: UNION of 1 columns with 2")
+        ]) == ""
+        assert firecrest.exec(mut db, firecrest.sql.parse("WITH n AS (SELECT 100 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 250) INSERT INTO part (id) SELECT i FROM n OPTION (MAXRECURSION 200)")?)? == 151
+        assert firecrest.exec(mut db, firecrest.sql.parse("WITH t AS (SELECT id FROM part WHERE id = 3 UNION ALL SELECT p.id FROM part p JOIN t ON p.inside = t.id) DELETE FROM part WHERE id IN (SELECT id FROM t)")?)? == 3
+        assert wrong(db, [("SELECT id FROM part WHERE id < 100", "1;2;6;7")]) == ""
+    }
+}
+
+test "totals of totals with rollup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("SELECT city, COUNT(*) FROM customer GROUP BY ROLLUP(city) ORDER BY GROUPING(city), city", "NULL|1;1|2;2|1;NULL|4"), ("SELECT city, name, SUM(id) AS s, GROUPING(name) + GROUPING(city) AS g FROM customer WHERE city IS NOT NULL GROUP BY city, name WITH ROLLUP ORDER BY g, city, name", "1|Ann|1|0;1|Dora|4|0;2|Bob|2|0;1|NULL|5|1;2|NULL|2|1;NULL|NULL|7|2"), ("SELECT city, name, COUNT(*) FROM customer WHERE city = 1 GROUP BY city, ROLLUP(name) ORDER BY GROUPING(name), name", "1|Ann|1;1|Dora|1;1|NULL|2")
+            ("SELECT CASE WHEN GROUPING(city) = 1 THEN 'all' ELSE ISNULL(CAST(city AS VARCHAR(9)), 'none') END AS c, COUNT(DISTINCT name), STRING_AGG(name, '+') FROM customer GROUP BY ROLLUP(city) HAVING COUNT(*) > 1 ORDER BY 1", "1|2|Ann+Dora;all|4|Ann+Bob+Cid+Dora"), ("SELECT city, 0, COUNT(*) FROM customer WHERE id > 99 GROUP BY ROLLUP(city)", "NULL|0|0"), ("SELECT city, COUNT(*) FROM customer WHERE id > 99 GROUP BY city, ROLLUP(name)", "")
+            ("SELECT x.n FROM (SELECT city, COUNT(*) AS n FROM customer GROUP BY ROLLUP(city)) x WHERE x.city IS NULL ORDER BY 1", "1;4"), ("SELECT (SELECT TOP 1 COUNT(*) FROM customer c WHERE c.city = city.id GROUP BY ROLLUP(c.name) ORDER BY 1 DESC) FROM city", "2;1;0"), ("SELECT city, GROUPING(city) FROM customer GROUP BY city ORDER BY 1", "NULL|0;1|0;2|0"), ("SELECT GROUPING(name) FROM customer GROUP BY ROLLUP(city)", "error: GROUPING needs something that is in GROUP BY"), ("SELECT COUNT(*) FROM customer GROUP BY CUBE(city)", "error: GROUP BY with CUBE or GROUPING SETS is not supported"), ("SELECT GROUPING(id) FROM customer", "error: GROUPING goes with GROUP BY")
+        ]) == ""
+    }
+}

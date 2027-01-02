@@ -55,6 +55,7 @@ fn Parser.options(mut p: Parser) fails { firecrest.store.Error } {
     p.expect("(")?
     while true {
         if p.take("maxdop") || p.take("fast") { let _ = p.size()? }
+        else if p.take("maxrecursion") { p.again = p.size()? }
         else if p.take("force") { p.expect("order")? }
         else if p.take("loop") || p.take("hash") || p.take("merge") { if !p.take("group") { p.expect("join")? } }
         else if p.take("order") { p.expect("group")? }
