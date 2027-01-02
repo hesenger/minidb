@@ -84,7 +84,7 @@ func TestExpressions(t *testing.T) {
 	c := shop(t)
 	expect(t, c, "1|20.00|7;2|41.10|<nil>", "SELECT id, amount * 2, units + $1 FROM sale WHERE ($2 = 0 OR customer = $2) ORDER BY id", 4, 1)
 	expect(t, c, "1;2;3;4", "SELECT id FROM sale WHERE ($1 = 0 OR customer = $1)", 0)
-	expect(t, c, "1;3", "SELECT [s].id AS [The sale] FROM shop.sale s WITH (NOLOCK) WHERE (@P1 IS NULL OR units >= @P1) AND amount < @P0 OPTION (RECOMPILE)", 20, 2)
+	expect(t, c, "1;3", "SELECT [s].id AS [The sale] FROM dbo.sale s WITH (NOLOCK) WHERE (@P1 IS NULL OR units >= @P1) AND amount < @P0 OPTION (RECOMPILE)", 20, 2)
 	day := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 	expect(t, c, "1;2", "SELECT id FROM sale WHERE at BETWEEN $1 AND $2", day.AddDate(0, 0, -1), day)
 	expect(t, c, "1;2", "SELECT id FROM sale WHERE at < DATEADD(day, $1, $2)", 1, day)
@@ -113,7 +113,7 @@ func TestQueryNotSupported(t *testing.T) {
 	expect(t, c, "1|Ann|30.55|2026-02;2|Bob|-5.00|2026-02", `
 		SELECT TOP (@P2) c.id, c.name Customer, SUM(ISNULL(s.amount, 0)) AS [Sold],
 			CONCAT(YEAR(MAX(s.at)), '-', RIGHT('0' + CAST(MONTH(MAX(s.at)) AS VARCHAR(2)), 2))
-		FROM shop.customer c LEFT JOIN shop.sale s ON s.customer = c.id AND s.at >= @P0 AND s.at < DATEADD(dd, 1, @P1)
+		FROM dbo.customer c LEFT JOIN dbo.sale s ON s.customer = c.id AND s.at >= @P0 AND s.at < DATEADD(dd, 1, @P1)
 		GROUP BY c.id, c.name HAVING COUNT(s.id) > 0 ORDER BY SUM(s.amount) DESC`, "2026-01-01", "2026-02-28", 5)
 }
 
@@ -145,10 +145,10 @@ func TestQuerySubqueries(t *testing.T) {
 
 func TestQueryViews(t *testing.T) {
 	c := shop(t)
-	if _, err := c.Exec(ctx, "CREATE VIEW shop.sold AS SELECT customer, SUM(amount) AS total FROM sale GROUP BY customer"); err != nil {
+	if _, err := c.Exec(ctx, "CREATE VIEW dbo.sold AS SELECT customer, SUM(amount) AS total FROM sale GROUP BY customer"); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, c, "Ann|30.55", "SELECT c.name, s.total FROM customer c JOIN shop.sold s ON s.customer = c.id WHERE s.customer = @P0", 1)
+	expect(t, c, "Ann|30.55", "SELECT c.name, s.total FROM customer c JOIN dbo.sold s ON s.customer = c.id WHERE s.customer = @P0", 1)
 	for q, want := range map[string]string{
 		"CREATE VIEW x AS SELECT id FROM sale WHERE id = $1": "missing parameter 1",
 		"UPDATE sold SET total = 1":                          "sold is a view",
