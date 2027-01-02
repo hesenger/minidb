@@ -363,6 +363,7 @@ pub fn compare(a: Value, b: Value) -> Option<Ordering> {
 }
 
 /// Adds `v` to a join key. Equal values give equal bytes: `5`, `5.0` and `5.00` are the same.
+/// `CHECKSUM` is made of these bytes, and programs keep it, so they can never change.
 pub fn push_key(mut key: std.bytes.Bytes, v: Value) {
     match v {
         .Null => key.push_byte(0)

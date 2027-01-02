@@ -24,7 +24,7 @@ test "texts and how long they are" {
         assert wrong(db, [
             ("STUFF('abcdef', 2, 3, 'XY')", "aXYef"), ("STUFF(', a, b', 1, 2, '')", "a, b"), ("STUFF('abc', 2, 99, '-')", "a-"), ("STUFF('abc', 0, 1, 'x')", "NULL"), ("STUFF('abc', 4, 1, 'x')", "NULL"), ("STUFF('abc', 3, 1, NULL)", "ab"), ("STUFF('abc', 1, 0, 'x')", "xabc"), ("STUFF('abc', 1, -1, 'x')", "NULL"), ("STUFF('ação', 2, 2, 'zz')", "azzo")
             ("REVERSE('ação')", "oãça"), ("REVERSE('')", ""), ("PATINDEX('%[0-9]%', 'ab12')", "3"), ("PATINDEX('%b_d%', 'abcd')", "2"), ("PATINDEX('b%', 'abc')", "0"), ("PATINDEX('a%', 'abc')", "1"), ("PATINDEX('%c', 'abc')", "3"), ("PATINDEX('%[^0-9]%', '123')", "0")
-            ("DATALENGTH(CAST('ab ' AS VARCHAR(9)))", "3"), ("DATALENGTH(CAST('ab ' AS NVARCHAR(9)))", "6"), ("DATALENGTH(0x0102)", "2"), ("DATALENGTH(id)", "4"), ("DATALENGTH(CAST(1 AS BIGINT))", "8"), ("DATALENGTH(name)", "error: DATALENGTH needs a value whose type says how many bytes it has, as a column VARCHAR(50)"), ("CHECKSUM(1)", "error: CHECKSUM is not supported: what it gives may not be what SQL Server does")
+            ("DATALENGTH(CAST('ab ' AS VARCHAR(9)))", "3"), ("DATALENGTH(CAST('ab ' AS NVARCHAR(9)))", "6"), ("DATALENGTH(0x0102)", "2"), ("DATALENGTH(id)", "4"), ("DATALENGTH(CAST(1 AS BIGINT))", "8"), ("DATALENGTH(name)", "error: DATALENGTH needs a value whose type says how many bytes it has, as a column VARCHAR(50)"), ("CHECKSUM(-5)", "-1774954304")
         ]) == ""
     }
 }

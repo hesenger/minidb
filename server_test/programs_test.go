@@ -180,6 +180,22 @@ func TestSchemas(t *testing.T) {
 	tdsIs(t, code(err), "3F000")
 }
 
+// What CHECKSUM gives is in the tables of programs: these numbers can never change.
+func TestChecksum(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, name NVARCHAR(50), price DECIMAL(9,2), made DATETIME, day DATE, code VARBINARY(9), sum AS CHECKSUM(name, price))")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, N'Cup', 10.50, '2026-01-05 10:00:00', '2026-01-05', 0x01FF), (-2, NULL, NULL, NULL, NULL, NULL)")
+	for q, want := range map[string]string{
+		"SELECT CHECKSUM(id, name, price, made, day, code), BINARY_CHECKSUM(NULL), CHECKSUM(-5), CHECKSUM(N'São', 1.50) FROM item ORDER BY id DESC":                                                              "-203895231|842108706|-1774954304|963528450\n-153409386|842108706|-1774954304|963528450",
+		"SELECT COUNT(*) FROM item WHERE CHECKSUM(id, name, NULL) = CHECKSUM(id, name, NULL)":                                                                                                                    "2",
+		"SELECT COUNT(*) FROM item WHERE CHECKSUM(*) = CHECKSUM(id, name, price, made, day, code, sum) AND sum = CHECKSUM(name, price)":                                                                          "2",
+		"SELECT IIF(CHECKSUM('a', NULL) = CHECKSUM(NULL, 'a'), 1, 0), IIF(CHECKSUM('a', 'bc') = CHECKSUM('ab', 'c'), 1, 0), IIF(CHECKSUM('a') = CHECKSUM('A'), 1, 0), IIF(CHECKSUM(1.50) = CHECKSUM(1.5), 1, 0)": "0|0|0|1",
+		"DECLARE @n INT = CHECKSUM('a', 1); SELECT IIF(@n = CHECKSUM('a', 1), 1, 0)":                                                                                                                             "1",
+	} {
+		tdsIs(t, ask(t, db, q), want)
+	}
+}
+
 // The names of what is in the catalog are not texts of whoever asks: capitals do not count in them.
 func TestNamesInTheCatalog(t *testing.T) {
 	s, db := freshTDS(t)

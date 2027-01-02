@@ -41,6 +41,7 @@ pub enum Function {
     /// A text that is known to be JSON.
     JsonText
     JsonValue, JsonQuery, IsJson
+    Checksum
     /// Its argument is the secret that it begins from.
     NewId
 }
@@ -119,7 +120,7 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
 
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
 pub fn gives(f: Function) -> firecrest.sql.Type {
-    match f { .WholeSeconds | .Len | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
+    match f { .WholeSeconds | .Len | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) | .Checksum => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
 }
 
 fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
@@ -137,9 +138,20 @@ fn count(v: firecrest.row.Value) -> u64 fails { firecrest.store.Error } {
     int(v).to_u64()
 }
 
+/// `CHECKSUM`: 32 bits of the types and the values, where `NULL` counts too. Programs keep it in their
+/// tables to see later whether something changed, so what it gives can never change.
+fn checksum(values: Vec<firecrest.row.Value>) -> i64 {
+    let key = std.bytes.Bytes.new()
+    for v in values { firecrest.row.push_key(mut key, v) }
+    let h = std.hash.xxh64(key.view_of(), 0)
+    let half = ((h ^ (h >> 32)) & 0xFFFF_FFFF).to_i64()
+    if half > 0x7FFF_FFFF { half - 0x1_0000_0000 } else { half }
+}
+
 /// What `f` gives for these arguments, which have the types it wants.
 pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value fails { firecrest.store.Error } {
     if f is .Concat | .ConcatWs { return joined(f, args) }
+    if f is .Checksum { return .Int(checksum(args)) }
     if f is .JsonPair { raw, nulls, truth } {
         if args[1] is .Null && !nulls { return .Null }
         return .Text("${firecrest.json.quote(text(args[0]))}:${as_json(args[1], raw, truth)}")

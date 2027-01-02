@@ -427,7 +427,11 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         return p.over(match name { "lag" => .Lag, "lead" => .Lead, "first_value" => .First, _ => .Last { whole: false } }, move args)?
     }
     if name is "exp" | "log" | "log10" | "ln" | "sqrt" { fail bad("${std.text.ascii_upper_str(name)} is not supported: its result cannot be exact") }
-    if name == "checksum" { fail bad("CHECKSUM is not supported: what it gives may not be what SQL Server does") }
+    if name is "checksum" | "binary_checksum" {
+        let of: Vec<Expr> = if p.take("*") { [expr(.Name(ColumnRef { table: "", name: STAR.clone() }), [])] } else { p.exprs()? }
+        p.expect(")")?
+        return expr(.Call(.Checksum), move of)
+    }
     if name == "datalength" {
         let of = p.expr()?
         p.expect(")")?

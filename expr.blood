@@ -447,6 +447,15 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         for i in 0..names.len() { if names.slice(0, i).contains(names[i]) { fail .Numbered { number: 13601, code: "42601", msg: "the property ${names[i]} is twice in the JSON" } } }
         return make(.Call(f), move pairs, .Text)
     }
+    if f is .Checksum {
+        let args: Vec<firecrest.sql.Expr> = []
+        for a in e.args {
+            if firecrest.sql.star(a) is .Some(of) {
+                for c in b.columns_of(of)? { args.push(b.value(firecrest.sql.expr(.Name(firecrest.sql.ColumnRef { table: c.0.clone(), name: c.1.name.clone() }), []))?) }
+            } else { args.push(b.value(a)?) }
+        }
+        return make(.Call(f), move args, .Int)
+    }
     if f is .JsonPair { raw, nulls, .. } {
         let a = b.value(e.args[1])?
         let truth = name_of(a) is .Bit
