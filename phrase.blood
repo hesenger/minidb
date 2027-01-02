@@ -205,13 +205,26 @@ fn Parser.sum(mut p: Parser) -> Expr fails { firecrest.store.Error } {
 
 fn Parser.product(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let depth = p.depth
-    let a = p.signed()?
+    let a = p.zoned()?
     while true {
         let what: What = if p.take("*") { .Multiply } else if p.take("/") { .Divide } else if p.take("%") { .Modulo } else { break }
         p.deeper()?
-        a = expr(move what, [move a, p.signed()?])
+        a = expr(move what, [move a, p.zoned()?])
     }
     p.depth = depth
+    a
+}
+
+/// `a AT TIME ZONE 'UTC'` is `a`, because every date with time is in UTC.
+fn Parser.zoned(mut p: Parser) -> Expr fails { firecrest.store.Error } {
+    let a = p.signed()?
+    while p.at_word("at") && p.tokens[p.at + 1] is .Word(s) {
+        if !std.text.eq_ignore_ascii_case(s, "time") { break }
+        p.at += 2
+        p.expect("zone")?
+        if p.peek() is .Text(zone) { if !std.text.eq_ignore_ascii_case(zone, "utc") { fail bad("AT TIME ZONE only supports 'UTC', not '$zone'") } } else { fail p.fail_at("'UTC'") }
+        p.at += 1
+    }
     a
 }
 
@@ -315,13 +328,13 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         own.push((p.at >> 8 & 0xFF).to_u8())
         return Expr { what: .Call(.NewId), args: [expr(.Value(.Binary(move own)), [])], named: .Uuid }
     }
-    if name == "dateadd" || name == "datediff" || name == "datepart" {
+    if name == "dateadd" || name == "datediff" || name == "datediff_big" || name == "datepart" {
         let word = p.name()?
         let part = firecrest.dates.part_named(word) ?? fail bad("$name does not support $word")
         p.expect(",")?
         let args = p.exprs()?
         p.expect(")")?
-        let .Some(c) = firecrest.calls.named_with_part(name, part) else { fail bad("no function $name") }
+        let .Some(c) = firecrest.calls.named_with_part(name, part) else { fail bad("$name does not support $word") }
         if args.len() != c.1 { fail bad("$name with ${args.len() + 1} arguments") }
         return expr(.Call(c.0), move args)
     }
@@ -329,7 +342,9 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         let args = p.exprs()?
         p.expect(")")?
         if args.len() < c.1 || args.len() > c.2 { fail bad("$name with ${args.len()} arguments") }
-        return expr(.Call(c.0), move args)
+        let call = expr(.Call(c.0), move args)
+        // The only one of them that answers something for NULL.
+        return if c.0 is .IsNumeric { expr(.Isnull, [move call, expr(.Value(.Int(0)), [])]) } else { call }
     }
     if name is "row_number" | "rank" | "dense_rank" {
         p.expect(")")?
@@ -572,7 +587,7 @@ fn Parser.over(mut p: Parser, of: Ranked, move args: Vec<Expr>) -> Expr fails { 
 fn Parser.time(mut p: Parser) -> Expr { p.clocked = true; expr(.Value(.DateTime(p.now)), []) }
 
 /// The functions that give the time of the statement, all of them in UTC.
-fn is_clock(name: str) -> bool { match name { "getdate" | "getutcdate" | "sysdatetime" | "sysutcdatetime" | "now" => true, _ => false } }
+fn is_clock(name: str) -> bool { match name { "getdate" | "getutcdate" | "sysdatetime" | "sysutcdatetime" | "sysdatetimeoffset" | "now" => true, _ => false } }
 
 /// What follows `CASE`.
 fn Parser.cases(mut p: Parser) -> Expr fails { firecrest.store.Error } {

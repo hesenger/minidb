@@ -68,7 +68,10 @@ pub struct Join { pub source: Source, pub left: bool, pub on: Expr, pub right: b
 /// One answered column and its title.
 @derive(Eq)
 /// `title` is the name as it was written, or empty for what is only an expression.
-pub struct Output { pub item: Expr, pub name: str, pub title: str = "" }
+pub struct Output { pub item: Expr, pub name: str, pub title: str = ""
+    /// The sequence of `NEXT VALUE FOR`, in the query of an `INSERT`. Then `item` is the number of the row.
+    pub draws: str = ""
+}
 
 @derive(Eq)
 pub struct Order { pub by: Expr, pub descending: bool }
@@ -238,6 +241,9 @@ struct Parser {
     xml: Option<bool> = .None
     /// The last name as it was written.
     written: str
+    /// Whether it reads the query of an `INSERT`, and the sequences that it draws from.
+    fills: bool = false
+    draws: Vec<str> = []
 }
 
 fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None, seed: Vec<u8> = [], last: Option<i64> = .None) -> Parser fails { firecrest.store.Error } {
@@ -581,7 +587,13 @@ fn Parser.output(mut p: Parser) -> Output fails { firecrest.store.Error } {
         p.assigns.push(p.variable_named(n)?)
         return Output { item: p.assigned_value(n)?, name: "" }
     } } } }
+    let drawn = p.draws.len()
     let item = p.expr()?
+    if p.draws.len() > drawn {
+        if !(item.what is .Window { .. }) { fail bad("in the query of an INSERT, NEXT VALUE FOR goes alone in its column") }
+        let _ = if p.take("as") || p.at_name() { p.name()? } else { "" }
+        return Output { item: move item, name: "", draws: p.draws[drawn].clone() }
+    }
     let named = p.take("as")
     if p.peek() is .Text(s) {
         // 'x' as a title, but not where an operator is missing.
@@ -825,6 +837,7 @@ fn Parser.source(mut p: Parser, applied: bool = false) -> Source fails { firecre
         let alias = p.name()?
         return Source { table: "", alias: move alias, parts: [Part { q: q.clone(), all: true }], titles: p.titles()?, lateral }
     }
+    if p.peek() == .Symbol("(") { if p.tokens[p.at + 1] is .Word(s) { if std.text.eq_ignore_ascii_case(s, "values") { return p.listed_rows(lateral)? } } }
     if lateral && !applied { fail p.fail_at("(SELECT") }
     let plain = p.peek() == .End || p.tokens[p.at + 1] != .Symbol(".")
     let (table, name) = p.table_and_name()?
@@ -845,6 +858,27 @@ fn Parser.source(mut p: Parser, applied: bool = false) -> Source fails { firecre
     }
     if !p.reads.contains(table) { p.reads.push(table.clone()) }
     Source { table: move table, alias: move alias, lock }
+}
+
+/// `(VALUES (..), (..)) [AS] alias (names)`.
+fn Parser.listed_rows(mut p: Parser, lateral: bool) -> Source fails { firecrest.store.Error } {
+    p.at += 2
+    let parts: Vec<Part> = []
+    while true {
+        p.expect("(")?
+        let row = p.exprs()?
+        p.expect(")")?
+        if !parts.is_empty() { if parts[0].q.outputs.len() != row.len() { fail bad("the rows of VALUES have ${parts[0].q.outputs.len()} and ${row.len()} values") } }
+        parts.push(Part { q: one_row(row), all: true })
+        if !p.take(",") { break }
+    }
+    p.expect(")")?
+    let _ = p.take("as")
+    if !p.at_name() { fail p.fail_at("a name for the rows") }
+    let alias = p.name()?
+    let titles = p.titles()?
+    if titles.is_empty() { fail p.fail_at("the names of the columns of $alias") }
+    Source { table: "", alias: move alias, parts: move parts, titles: move titles, lateral }
 }
 
 /// A function that answers rows, after its `(`.

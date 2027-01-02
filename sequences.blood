@@ -25,6 +25,35 @@ pub fn next_number(mut db: firecrest.store.Db, name: str, count: u64) -> i64 nee
     apart(mut db, s, count)?
 }
 
+/// An `INSERT` whose query draws from sequences, with its rows instead: they are read first, and then
+/// each sequence gives as many numbers as there are rows.
+pub fn drawn(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Option<firecrest.sql.Stmt> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let .Insert { table, alias, columns, source, answer, .. } = stmt else { return .None }
+    let .Some(q) = source else { return .None }
+    let rows: Vec<Vec<firecrest.row.Value>> = []
+    if (q.outputs.find_index { o => !o.draws.is_empty() }) is .None { return .None }
+    {
+        firecrest.store.begin(mut db)
+        defer firecrest.store.end(mut db)
+        let t = open_writable(db, table)?
+        rows = rows_from(db, q, [t.columns[i].clone() for i in targets_of(t, columns)?])?
+    }
+    let firsts: Map<str, (i64, i64)> = Map.new()
+    for i in 0..q.outputs.len() {
+        let name = q.outputs[i].draws.clone()
+        if name.is_empty() || rows.is_empty() { continue }
+        // Two columns of the same sequence have the same number.
+        if (try firsts.get(name)).ok() is .None {
+            let first = next_number(mut db, name, rows.len())?
+            let of = sequences(db, .Some(name.clone()))?
+            firsts.insert(name.clone(), (first, if of.is_empty() { 1 } else { of[0].step }))
+        }
+        let (first, step) = firsts.get(name) catch { _ => continue }
+        for r in 0..rows.len() { rows[r][i] = .Int(first + (int_of(rows[r][i]) - 1) * step) }
+    }
+    .Some(.Insert { table: table.clone(), alias: alias.clone(), columns: columns.clone(), rows: move rows, source: .None, answer: answer.clone() })
+}
+
 /// A sequence as it is now. `given` is the last number, or nothing when there was none yet.
 pub struct Sequence { pub name: str, pub id: i64, pub start: i64, pub step: i64, pub least: i64, pub most: i64, pub given: Option<i64> }
 

@@ -281,3 +281,17 @@ func TestSequences(t *testing.T) {
 	s = start(t, s.folder, "--tds", "0")
 	tdsIs(t, ask(t, s.tdsDB(t, ""), "SELECT NEXT VALUE FOR code"), "161")
 }
+
+// Numbers for the rows of a query, in the order that OVER says.
+func TestSequenceOver(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20)); INSERT INTO item VALUES (1, 'saw'), (2, 'nail'), (3, 'lamp')")
+	tdsDo(t, db, "CREATE TABLE sale (id BIGINT PRIMARY KEY, item VARCHAR(20), qty INT, again DECIMAL(9, 2)); CREATE SEQUENCE dbo.sale_id START WITH 500 INCREMENT BY 10")
+	tdsIs(t, ask(t, db, "INSERT INTO sale (id, item, qty, again) SELECT NEXT VALUE FOR dbo.sale_id OVER (ORDER BY i.name), i.name, @p1, NEXT VALUE FOR sale_id OVER (ORDER BY i.name) FROM item i; SELECT @@ROWCOUNT; SELECT id, item, qty, again FROM sale ORDER BY id", 7), "3\n--\n500|lamp|7|500.00\n510|nail|7|510.00\n520|saw|7|520.00")
+	tdsIs(t, ask(t, db, "INSERT INTO sale (id, item) OUTPUT inserted.id SELECT NEXT VALUE FOR sale_id, name FROM item WHERE id = 1"), "530")
+	tdsIs(t, ask(t, db, "INSERT INTO sale (id, item) SELECT NEXT VALUE FOR sale_id, name FROM item WHERE id > 9; INSERT INTO sale (id) SELECT NEXT VALUE FOR sale_id; SELECT MAX(id), COUNT(*) FROM sale"), "540|5")
+	for _, q := range []string{"SELECT DISTINCT NEXT VALUE FOR sale_id, name FROM item", "SELECT 1 + NEXT VALUE FOR sale_id OVER (ORDER BY id), name FROM item", "SELECT NEXT VALUE FOR sale_id OVER (ORDER BY id), NEXT VALUE FOR sale_id FROM item", "SELECT n, 'a' FROM (SELECT NEXT VALUE FOR sale_id AS n FROM item) q"} {
+		tdsRefused(t, db, 102, "INSERT INTO sale (id, item) "+q)
+	}
+	tdsRefused(t, db, 102, "SELECT NEXT VALUE FOR sale_id OVER (ORDER BY id) FROM item")
+}

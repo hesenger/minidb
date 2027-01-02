@@ -99,7 +99,14 @@ fn Parser.insert(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         p.options()?
     } else if p.subquery()? is .Some(q) { source = .Some(q.clone()) } else {
         if !p.at_word("select") && !p.at_word("with") { fail p.fail_at("VALUES or SELECT") }
-        source = .Some(p.select()?)
+        p.fills = p.batch is .Some(_)
+        let q = p.select()?
+        p.fills = false
+        let here = [o.draws.len() for o in q.outputs if !o.draws.is_empty()].len()
+        if here != p.draws.len() || here > 0 && (q.distinct || q.limit is .Some(_)) { fail bad("in the query of an INSERT, NEXT VALUE FOR does not go in a subquery, or with UNION, DISTINCT or TOP") }
+        for a in q.outputs { for o in q.outputs { if !a.draws.is_empty() && a.draws == o.draws && a.item != o.item { fail bad("NEXT VALUE FOR the same sequence needs the same OVER in every column") } } }
+        p.draws = []
+        source = .Some(move q)
     }
     p.answer(mut answer, "returning")?
     if source is .Some(q) { let whole = q.clone(); p.finish(mut whole); source = .Some(move whole) }

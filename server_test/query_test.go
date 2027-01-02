@@ -247,3 +247,20 @@ func TestQueryJoinsAndRows(t *testing.T) {
 	tdsIs(t, ask(t, tds, "SELECT shop FROM sale EXCEPT SELECT id FROM shop; SELECT COUNT(DISTINCT shop), STRING_AGG(CAST(id AS VARCHAR(10)), ',') WITHIN GROUP (ORDER BY id DESC) FROM sale"), "9\n--\n3|4,3,2,1")
 	tdsIs(t, ask(t, tds, "SELECT STUFF((SELECT ', ' + name FROM shop WHERE above = 1 ORDER BY name FOR XML PATH('')), 1, 2, '')"), "north, south")
 }
+
+// Dates as the programs of SQL Server work with them, lists of values, and views as scripts write them.
+func TestQueryDatesAndValues(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, shop BIGINT, made DATETIME)")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, 1, '2026-01-31 10:00:00'), (2, 1, '2026-02-01'), (3, 2, NULL)")
+	tdsDo(t, db, "CREATE VIEW item_now AS SELECT id, made FROM item WHERE made < CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'UTC' AS DATETIME); ")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM item_now"), "2")
+	tdsIs(t, ask(t, db, "SELECT CONVERT(VARCHAR(10), made + 1, 120), CONVERT(CHAR(10), made - @p1, 23), CONVERT(VARCHAR(19), made + id, 120) FROM item ORDER BY id", 2), "2026-02-01|2026-01-29|2026-02-01 10:00:00\n2026-02-02|2026-01-30|2026-02-03 00:00:00\n<nil>|<nil>|<nil>")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM item WHERE made >= CAST(GETDATE() AS DATE) - 1 AND made < GETDATE() + 1"), "0")
+	tdsIs(t, ask(t, db, "SELECT DATEDIFF_BIG(SECOND, '2026-01-01T00:00:00', '2026-01-02T00:00:00'), DATEPART(WEEKDAY, '2026-01-04'), DATEPART(dw, '1900-01-06')"), "86400|1|7")
+	tdsIs(t, ask(t, db, "SELECT ISNUMERIC('12'), ISNUMERIC(' -1.5 '), ISNUMERIC('1a'), ISNUMERIC(''), ISNUMERIC(NULL)"), "1|1|0|0|0")
+	tdsIs(t, ask(t, db, "SELECT v.k, v.x FROM item i CROSS APPLY (VALUES ('a', i.id), ('b', i.shop)) v(k, x) WHERE i.id <> 2 ORDER BY i.id, v.k"), "a|1\nb|1\na|3\nb|2")
+	tdsIs(t, ask(t, db, "SELECT v.name, COUNT(i.id) FROM (VALUES (1, 'north'), (@p1, 'south')) AS v (id, name) LEFT JOIN item i ON i.shop = v.id GROUP BY v.name ORDER BY v.name", 5), "north|2\nsouth|0")
+	tdsRefused(t, db, 102, "SELECT made AT TIME ZONE 'Central Standard Time' FROM item")
+	tdsRefused(t, db, 102, "SELECT * FROM (VALUES (1), (2, 3)) v(a)")
+}

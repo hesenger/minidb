@@ -78,7 +78,7 @@ pub fn parse(s: str) -> Option<i64> {
 }
 
 @derive(Copy, Eq)
-pub enum Part { Year, Month, Day, Hour, Minute, Second }
+pub enum Part { Year, Month, Day, Hour, Minute, Second, Weekday }
 
 /// With the short names of SQL Server.
 pub fn part_named(name: str) -> Option<Part> {
@@ -89,6 +89,7 @@ pub fn part_named(name: str) -> Option<Part> {
         "hour" | "hh" => .Hour
         "minute" | "mi" | "n" => .Minute
         "second" | "ss" | "s" => .Second
+        "weekday" | "dw" => .Weekday
         _ => return .None
     })
 }
@@ -100,7 +101,7 @@ fn count_to(part: Part, t: i64) -> i64 {
     match part {
         .Year => date.year.to_i64()
         .Month => date.year.to_i64() * 12 + date.month.to_i64() - 1
-        .Day => day_of(t)
+        .Day | .Weekday => day_of(t)
         .Hour => floor(t, 3600)
         .Minute => floor(t, 60)
         .Second => t
@@ -116,6 +117,8 @@ pub fn part_of(part: Part, t: i64) -> i64 {
         .Hour => (t - day_of(t) * DAY) / 3600
         .Minute => (t - day_of(t) * DAY) / 60 % 60
         .Second => (t - day_of(t) * DAY) % 60
+        // From 1, a Sunday, as SQL Server in English. 1970-01-01 was a Thursday.
+        .Weekday => day_of(t) + 4 - floor(day_of(t) + 4, 7) * 7 + 1
     }
 }
 
@@ -138,7 +141,7 @@ pub fn add(part: Part, n: i64, t: i64) -> Option<i64> {
             let day = std.num.min(part_of(.Day, t), std.time.days_in_month(year.to_i32(), m).to_i64())
             (from_parts(year, months - year * 12 + 1, day) ?? 0) * DAY + t - day_of(t) * DAY
         }
-        .Day => if n > LAST - FIRST || n < FIRST - LAST { return .None } else { t + n * DAY }
+        .Day | .Weekday => if n > LAST - FIRST || n < FIRST - LAST { return .None } else { t + n * DAY }
         .Hour => if n > most / 3600 || n < -most / 3600 { return .None } else { t + n * 3600 }
         .Minute => if n > most / 60 || n < -most / 60 { return .None } else { t + n * 60 }
         .Second => t + n

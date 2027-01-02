@@ -67,7 +67,12 @@ fn Parser.next_value(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     p.expect("value")?
     p.expect("for")?
     let name = p.table()?
-    if p.take("over") { fail bad("NEXT VALUE FOR .. OVER is not supported") }
+    if p.fills && (p.at_word("over") || p.at_word("from") || p.at_word("as") || p.peek() == .Symbol(",")) {
+        p.draws.push(move name)
+        // Each row takes its number of these once it is known how many there are.
+        return if p.at_word("over") { p.over(.Number, [])? } else { expr(.Window { of: .Number, parts: 0, down: [], rows: false }, []) }
+    }
+    if p.at_word("over") { fail bad("NEXT VALUE FOR .. OVER is only supported in INSERT INTO .. SELECT") }
     let b = std.mem.replace(mut p.batch, .None) ?? fail bad("NEXT VALUE FOR is only supported in a batch of a client of SQL Server")
     let n = b.number("$NEXT${p.row} $name")
     b.given[n - 1].declared = true

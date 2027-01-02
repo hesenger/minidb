@@ -197,6 +197,7 @@ fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
     if step is .Run { stmt } {
         // The text is kept, so nothing else can be in it.
         if stmt is .CreateView { name, view, .. } {
+            while p.take(";") {}
             if first > 0 || p.peek() != .End { fail bad("CREATE VIEW goes alone") }
             step = .Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: p.text.clone() } }
         }

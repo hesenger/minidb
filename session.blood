@@ -292,6 +292,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
     if s.open > 0 && firecrest.server.is_lasting(stmt) { fail outside() }
     let needs_lease = dbs.is_shared() && !firecrest.server.is_status(stmt)
     if needs_lease { dbs.wait_to_answer()? }
+    if firecrest.drawn(mut db, stmt)? is .Some(full) { stmt = full.clone() }
     let command: u64 = 0
     let count: Option<u64> = .None
     match stmt {

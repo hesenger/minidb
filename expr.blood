@@ -144,7 +144,9 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
         }
         .Param { .. } => b.param(e, .Text)?
         .Add | .Subtract | .Multiply | .Divide | .Modulo => {
-            let args = b.alike(e.args)?
+            let first: Option<firecrest.sql.Expr> = if e.args[0].what is .Param { .. } { .None } else { .Some(b.value(e.args[0])?) }
+            if first is .Some(day) { if day.kind is .Date | .DateTime && e.what is .Add | .Subtract && !is_plain_null(e.args[0]) { return b.days_from(day, e)? } }
+            let args = b.alike(e.args, first)?
             if e.what is .Add && args[0].kind is .Text && args[1].kind is .Text { return folded(make(.Append, move args, .Text)) }
             for a in args { if !firecrest.numbers.is_number(a.kind) { fail .Sql("arithmetic needs numbers, not ${firecrest.sql.show_type(a.kind)}") } }
             make(e.what.clone(), args.clone(), firecrest.numbers.kind_of(e.what, args[0], args[1]))
@@ -252,12 +254,12 @@ fn Binder.seen(mut b: Binder, n: u64, kind: firecrest.sql.Type, named: firecrest
 
 /// Values that must have one type between them, still each with its own. `NULL` and the parameters
 /// take the type of the others.
-fn Binder.alike(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
+fn Binder.alike(mut b: Binder, es: Vec<firecrest.sql.Expr>, first: Option<firecrest.sql.Expr> = .None) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
     let kind: Option<firecrest.sql.Type> = .None
     let ready: Vec<Option<firecrest.sql.Expr>> = []
     for e in es {
         if e.what is .Param { .. } { ready.push(.None); continue }
-        let a = b.value(e)?
+        let a = if ready.is_empty() && first is .Some(f) { f.clone() } else { b.value(e)? }
         if !is_plain_null(e) { kind = .Some(if kind is .Some(k) { stronger(k, a.kind) } else { a.kind }) }
         ready.push(.Some(move a))
     }
@@ -272,6 +274,14 @@ fn Binder.alike(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql
         if is_plain_null(es[i]) { out[i].kind = k } else if out[i].kind is .Text && !(k is .Text) { out[i] = converted(out[i].clone(), k) }
     }
     out
+}
+
+/// A date plus or minus a number of days.
+fn Binder.days_from(mut b: Binder, day: firecrest.sql.Expr, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let days = b.param(e.args[1], .Int)?
+    if !(days.kind is .Int) { fail .Sql("a date plus or minus ${firecrest.sql.show_type(days.kind)} is not supported: it takes a whole number of days, and DATEADD and DATEDIFF do the rest") }
+    if e.what is .Subtract { days = make(.Negate, [move days], .Int) }
+    make(.Call(.DateAdd(.Day)), [move days, day.clone()], day.kind)
 }
 
 /// `alike`, and all of the same type.

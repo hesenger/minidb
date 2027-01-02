@@ -290,6 +290,8 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
 /// The rows that the query of an `INSERT` answers, in the order of its columns.
 fn rows_from(db: firecrest.store.Db, q: firecrest.sql.Query, columns: Vec<firecrest.sql.Column>) -> Vec<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let goes: Vec<Option<firecrest.sql.Column>> = [.Some(c.clone()) for c in columns]
+    // The number of a row is not for its column yet.
+    for i in 0..std.num.min(goes.len(), q.outputs.len()) { if !q.outputs[i].draws.is_empty() { goes[i] = .None } }
     let (p, b) = prepared(db, q, goes)?
     if p.outputs.len() != columns.len() { fail .Numbered { number: 213, code: "42601", msg: "${columns.len()} columns but ${p.outputs.len()} values" } }
     let memo = memo_for(b.subs)

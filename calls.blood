@@ -4,7 +4,7 @@ namespace firecrest.calls
 @derive(Copy, Eq)
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
-    CharIndex, Char, Replicate, Translate, Abs, Reverse, Stuff, PatIndex
+    CharIndex, Char, Replicate, Translate, Abs, Reverse, IsNumeric, Stuff, PatIndex
     Round, Ceiling, Floor, Power
     /// A text as it is written in XML.
     Escape
@@ -52,6 +52,7 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "translate" => (.Translate, 3, 3)
         "abs" => (.Abs, 1, 1)
         "reverse" => (.Reverse, 1, 1)
+        "isnumeric" => (.IsNumeric, 1, 1)
         "stuff" => (.Stuff, 4, 4)
         "patindex" => (.PatIndex, 2, 2)
         "round" => (.Round, 1, 3)
@@ -71,8 +72,10 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
 /// The ones whose first argument is a part of a date. Counts the others.
 pub fn named_with_part(name: str, part: firecrest.dates.Part) -> Option<(Function, u64)> {
     match name {
+        // A day of the week is not an amount.
+        "dateadd" | "datediff" | "datediff_big" if part == .Weekday => .None
         "dateadd" => .Some((.DateAdd(part), 2))
-        "datediff" => .Some((.DateDiff(part), 2))
+        "datediff" | "datediff_big" => .Some((.DateDiff(part), 2))
         "datepart" => .Some((.DatePart(part), 1))
         _ => .None
     }
@@ -97,7 +100,7 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
 
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
 pub fn gives(f: Function) -> firecrest.sql.Type {
-    match f { .Len | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
+    match f { .Len | .IsNumeric | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
 }
 
 fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
@@ -147,6 +150,7 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
             _ => fail .Sql("${firecrest.row.show(args[0])} is not a number")
         }
         .Escape => .Text(s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#x0D;"))
+        .IsNumeric => .Int(if (try firecrest.convert.cast(args[0], .Decimal { precision: firecrest.row.MAX_DIGITS, scale: 0 }, .Plain)).ok() is .Some(_) { 1 } else { 0 })
         .Reverse => .Text(firecrest.texts.reversed(s))
         .Stuff => {
             let (start, n, length) = (int(args[1]), int(args[2]), firecrest.texts.length(s).to_i64())
