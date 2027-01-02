@@ -66,7 +66,7 @@ fn check_asked(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<
         let left: Vec<Vec<u8>> = []
         for key in a.keys.keys() {
             if own is .Some(i) {
-                match (try db.tx.tables[i].keys.get(own_key(a.index, key.view_of()))).ok() {
+                match db.tx.tables[i].key(own_key(a.index, key.view_of()).view_of()) {
                     .Some(true) => continue
                     .Some(false) => fail missing_row(t, a, key)
                     .None => if db.tx.tables[i].emptied { fail missing_row(t, a, key) }
@@ -151,7 +151,7 @@ fn check_gone(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<R
             if r.action(r.gone[i]) != .Nothing { continue }
             let key = firecrest.entries.key_of_values(r.gone[i].was, order)
             // It may have come back in another row.
-            if own is .Some(k) { if (try db.tx.tables[k].keys.get(own_key(r.index, key.view_of()))).ok() is .Some(true) { continue } }
+            if own is .Some(k) { if db.tx.tables[k].key(own_key(r.index, key.view_of()).view_of()) is .Some(true) { continue } }
             gone.insert(move key, i)
         }
         let left = r.rows(mut db, gone, true)?
