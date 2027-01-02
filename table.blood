@@ -1640,7 +1640,7 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
         let some: Vec<u64> = []
         for i in 0..k.keys.len() {
             let name = own_key(k.index, k.keys[i].view_of())
-            match (try db.tx.tables[own].keys.get(name)).ok() {
+            match db.tx.tables[own].key(name.view_of()) {
                 .Some(true) => fail repeated(t, k.index, k.shown[i])
                 // Removed before by this transaction.
                 .Some(false) => {}
@@ -1649,7 +1649,7 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
                     some.push(i)
                 }
             }
-            db.tx.set_key(t.first, move name, true)
+            db.tx.set_key(t.first, name.view_of(), true)
             firecrest.store.count(mut db)?
         }
         fresh.push(move some)
@@ -1669,7 +1669,7 @@ fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<New
 fn remove_key(mut db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, key: [u8]) fails { firecrest.store.Error } {
     if t.first >= firecrest.tx.TEMP { return }
     let _ = lock_in(mut db, t.name, firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key)))?
-    db.tx.set_key(t.first, own_key(x, key), false)
+    db.tx.set_key(t.first, own_key(x, key).view_of(), false)
 }
 
 fn repeated(t: firecrest.indexes.Table, x: firecrest.indexes.Index, what: str) -> firecrest.store.Error { .Duplicate { msg: "$what already exists in ${t.name}", primary: x.name.is_empty() } }
