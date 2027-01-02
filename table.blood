@@ -205,22 +205,38 @@ const PIECE: u64 = 1000
 
 /// The query of a view, as a subquery of `FROM`.
 fn view_named(db: firecrest.store.Db, name: str, now: i64) -> Option<firecrest.sql.Source> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if name == VIEWS || find_table(db, VIEWS)? is .None { return .None }
-    let rows = select(db, firecrest.sql.parse("SELECT text FROM $VIEWS WHERE name = ? ORDER BY piece", [.Text(name.clone())])?)?
-    defer rows.close()
-    let text = ""
-    while rows.next(db)? is .Some(values) { if values[0] is .Text(s) { text.push(s) } }
+    let text = view_text(db, name)?
     if text.is_empty() { return .None }
     let .CreateView { view, .. } = firecrest.sql.parse(text, [], now)? else { fail firecrest.store.Error.Corrupt("the view $name is not one") }
     .Some(view.clone())
 }
 
-/// Reads a new view as it will be read, and answers whether there were others.
-fn check_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+/// Empty when there is none.
+fn view_text(db: firecrest.store.Db, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if name == VIEWS || find_table(db, VIEWS)? is .None { return "" }
+    let rows = select(db, firecrest.sql.parse("SELECT text FROM $VIEWS WHERE name = ? ORDER BY piece", [.Text(name.clone())])?)?
+    defer rows.close()
+    let text = ""
+    while rows.next(db)? is .Some(values) { if values[0] is .Text(s) { text.push(s) } }
+    text
+}
+
+/// Whether a query reads the view `name`, or others that read it.
+fn reaches(db: firecrest.store.Db, q: firecrest.sql.Query, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if q.reads.contains(name) { return true }
+    for r in q.reads { if view_named(db, r, 0)? is .Some(v) { if reaches(db, v.parts[0].q, name)? { return true } } }
+    false
+}
+
+/// Reads a new view as it will be read, and answers whether there were others, and this one.
+fn check_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source, act: firecrest.sql.ModuleAct) -> (bool, bool) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     firecrest.store.begin(mut db)
     defer firecrest.store.end(mut db)
-    if is_taken(db, name)? { fail firecrest.store.exists("table $name already exists") }
+    let was = act != .New && view_named(db, name, 0)? is .Some(_)
+    if act == .Change && !was { fail .Missing { msg: "no view $name", column: false } }
+    if !was && is_taken(db, name)? { fail firecrest.store.exists("table $name already exists") }
     check_schema(db, name)?
+    if was && reaches(db, view.parts[0].q, name)? { fail .Numbered { number: 4429, code: "42P19", msg: "the view $name cannot read itself" } }
     let (p, _) = prepared(db, view.parts[0].q)?
     let titles = if view.titles.is_empty() { p.names.clone() } else { view.titles.clone() }
     if titles.len() != p.names.len() { fail .Sql("${titles.len()} names for the ${p.names.len()} columns of $name") }
@@ -228,13 +244,14 @@ fn check_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source)
         if titles[i].is_empty() { fail .Sql("column ${i + 1} of $name has no name") }
         if titles.slice(0, i).contains(titles[i]) { fail .Sql("column ${titles[i]} appears twice") }
     }
-    find_table(db, VIEWS)? is .Some(_)
+    (find_table(db, VIEWS)? is .Some(_), was)
 }
 
-fn create_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+fn create_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source, text: str, act: firecrest.sql.ModuleAct) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if name.starts_with("sys_") { fail .Sql("$name is read-only") }
-    let made = check_view(mut db, name, view)?
+    let (made, was) = check_view(mut db, name, view, act)?
     if !made { let _ = exec(mut db, firecrest.sql.parse("CREATE TABLE $VIEWS (name TEXT, piece INT, text TEXT, PRIMARY KEY (name, piece))")?, true)? }
+    if was { let _ = drop_view(mut db, name)? }
     let marks: Vec<str> = []
     let values: Vec<firecrest.row.Value> = []
     let from: u64 = 0
@@ -1204,7 +1221,7 @@ pub fn exec(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool =
 
 /// The same, with what it answers.
 pub fn save(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false) -> Changed needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
-    if stmt is .CreateView { name, view, text } { return touched(create_view(mut db, name, view, text)?) }
+    if stmt is .CreateView { name, view, text, act } { return touched(create_view(mut db, name, view, text, act)?) }
     if stmt is .DropView(name) { return touched(drop_view(mut db, name)?) }
     if stmt is .CreateSchema { name, lenient } { return touched(create_schema(mut db, name, lenient)?) }
     if stmt is .DropSchema { name, lenient } { return touched(drop_schema(mut db, name, lenient)?) }

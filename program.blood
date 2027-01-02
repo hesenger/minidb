@@ -231,9 +231,9 @@ fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
     let step = p.step()?
     if step is .Run { stmt } {
         // The text is kept, so nothing else can be in it.
-        if stmt is .CreateView { name, view, .. } {
+        if stmt is .CreateView { name, view, act, .. } {
             if first > 0 || p.more()? { fail bad("CREATE VIEW goes alone") }
-            step = .Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: p.text.clone() } }
+            step = .Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: p.text.clone(), act } }
         }
     }
     code.push(p.instr(.Do, first, .Some(move step)))

@@ -1,0 +1,113 @@
+/// `SELECT .. FOR JSON PATH`: a query whose rows become one text.
+namespace firecrest.sql
+
+/// What SQL Server calls the column of a query that ends so. Some clients look for it.
+const JSON_TITLE: str = "JSON_F52E2B61-18A1-11d1-B105-00805F49916B"
+
+/// A property of an object: its path, and what it has.
+struct Property { path: Vec<str>, of: Expr }
+
+/// What follows `FOR JSON`. Each row is an object, and the query becomes one that joins them in its order.
+/// https://learn.microsoft.com/sql/relational-databases/json/format-query-results-as-json-with-for-json-sql-server
+fn Parser.json(mut p: Parser, q: Query) -> Query fails { firecrest.store.Error } {
+    let auto = p.take("auto")
+    if !auto { p.expect("path")? }
+    let (root, nulls, bare) = ("", false, false)
+    while p.take(",") {
+        if p.take("include_null_values") { nulls = true } else if p.take("without_array_wrapper") { bare = true } else {
+            p.expect("root")?
+            root = "root"
+            if p.take("(") {
+                let .Text(name) = p.peek() else { fail p.fail_at("a name between quotes") }
+                root = name.clone()
+                p.at += 1
+                p.expect(")")?
+            }
+        }
+    }
+    if bare && !root.is_empty() { fail bad("ROOT and WITHOUT_ARRAY_WRAPPER do not go together") }
+    // With more tables, AUTO puts the rows of one inside the other.
+    if auto && (!q.joins.is_empty() || q.from.table.is_empty() && q.from.parts.is_empty()) { fail bad("FOR JSON AUTO is only supported with one table; use PATH") }
+
+    let out = q.clone()
+    let order = q.order.clone()
+    let given = written_outputs(q)
+    let raw = [is_json(o.item) for o in given]
+    let items = [o.item.clone() for o in given]
+    if q.distinct || q.limit is .Some(_) || q.offset is .Some(_) || !q.group.is_empty() || q.having is .Some(_) || ([0u64 for o in given if has_total(o.item)]).len() > 0 {
+        // The rows come first, in their order, which only a query with a limit keeps.
+        if items.len() > 1 { for i in items { if star(i) is .Some(_) { fail bad("FOR JSON with DISTINCT, TOP or totals needs the names of the columns, and not *") } } }
+        let alone = star(items[0]) is .Some(_)
+        out.outputs = [Output { item: items[i].clone(), name: if alone { STAR.clone() } else { "c$i" } } for i in 0..items.len()]
+        if q.limit is .None { out.limit = .Some(constant(.Int(std.i64.MAX))) }
+        out = everything_of(Source { table: "", alias: "rows", parts: [Part { q: move out, all: true }] })
+        items = [expr(.Name(ColumnRef { table: "rows", name: if alone { STAR.clone() } else { "c$i" } }), []) for i in 0..items.len()]
+        order = []
+    }
+    let all: Vec<Property> = []
+    for i in 0..given.len() {
+        // The columns of `*` are known later, and each has its name.
+        let any = star(items[i]) is .Some(_)
+        let title = if any { "*$i" } else { given[i].title.clone() }
+        if title.is_empty() { fail .Numbered { number: 13605, code: "42601", msg: "the column ${i + 1} needs a name to be in JSON" } }
+        let path: Vec<str> = if auto || any { [title.clone()] } else { [part.clone() for part in title.split(".")] }
+        all.push(Property { path: move path, of: expr(.Call(.JsonPair { raw: raw[i], nulls, truth: false }), [constant(.Text("")), items[i].clone()]) })
+    }
+    let args: Vec<Expr> = [object(all, 0)?, constant(.Text(","))]
+    let down: u64 = 0
+    for o in order { if o.descending { down |= 1u64 << (args.len() - 2) }; args.push(o.by.clone()) }
+    if args.len() > 60 { fail bad("FOR JSON with more than 58 values in its order") }
+    let (before, after) = if bare { ("", "") } else if root.is_empty() { ("[", "]") } else { ("{${firecrest.json.quote(root)}:[", "]}") }
+    out.outputs = [Output { item: expr(.Call(.JsonList), [expr(.Total(.Join { down }), move args), constant(.Text(move before)), constant(.Text(move after))]), name: std.text.ascii_lower_str(JSON_TITLE), title: JSON_TITLE.clone() }]
+    out.order = []
+    // Without rows there is no text, as in SQL Server, and not an empty list.
+    out.having = .Some(expr(.Compare(.Gt), [expr(.Total(.Count), []), constant(.Int(0))]))
+    out
+}
+
+/// The columns of a query, which are the ones of a subquery in `FROM` when it says `*`.
+fn written_outputs(q: Query) -> Vec<Output> {
+    let out: Vec<Output> = []
+    for o in q.outputs {
+        if star(o.item) is .None || q.from.parts.is_empty() || !q.joins.is_empty() { out.push(o.clone()); continue }
+        for inner in written_outputs(q.from.parts[0].q) {
+            if star(inner.item) is .Some(_) { out.push(inner.clone()); continue }
+            let item = expr(.Name(ColumnRef { table: q.from.alias.clone(), name: inner.name.clone() }), [])
+            // What is JSON there stays so.
+            out.push(Output { item: if is_json(inner.item) { expr(.Call(.JsonText), [move item]) } else { item }, name: inner.name.clone(), title: inner.title.clone() })
+        }
+    }
+    out
+}
+
+/// Whether what it gives is JSON already, which goes in as it is.
+fn is_json(e: Expr) -> bool {
+    match e.what {
+        .Call(f) => f is .JsonList | .JsonText | .JsonQuery
+        .Subquery { how: .Value, of } => of[0].outputs.len() == 1 && is_json(of[0].outputs[0].item)
+        _ => false
+    }
+}
+
+/// The object of these properties, whose paths are the same until `depth`.
+fn object(all: Vec<Property>, depth: u64) -> Expr fails { firecrest.store.Error } {
+    let args: Vec<Expr> = []
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let name = all[i].path[depth].clone()
+        if names.contains(name) { fail .Numbered { number: 13601, code: "42601", msg: "the property ${std.text.join(all[i].path, ".")} is twice in the JSON, or away from the others of the same object" } }
+        if all[i].path.len() == depth + 1 {
+            let of = all[i].of.clone()
+            of.args[0] = constant(.Text(name.clone()))
+            args.push(move of)
+            i += 1
+        } else {
+            let inside: Vec<Property> = []
+            while i < all.len() && all[i].path.len() > depth + 1 && all[i].path[depth] == name { inside.push(all[i].clone()); i += 1 }
+            args.push(expr(.Call(.JsonPair { raw: true, nulls: false, truth: false }), [constant(.Text(name.clone())), object(inside, depth + 1)?]))
+        }
+        names.push(move name)
+    }
+    expr(.Call(.JsonObject { inside: depth > 0 }), move args)
+}

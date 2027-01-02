@@ -282,6 +282,16 @@ func TestSequences(t *testing.T) {
 	tdsIs(t, ask(t, s.tdsDB(t, ""), "SELECT NEXT VALUE FOR code"), "161")
 }
 
+func TestForJSON(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, name NVARCHAR(20), ok BIT); INSERT INTO item VALUES (1, N'a "+`"b"`+"', 1), (2, NULL, 0)")
+	tdsIs(t, ask(t, db, "SELECT id, name, ok FROM item ORDER BY id FOR JSON PATH"), `[{"id":1,"name":"a \"b\"","ok":true},{"id":2,"ok":false}]`)
+	// The names keep their capitals, which count in JSON.
+	tdsDo(t, db, "CREATE TABLE sale (Id INT PRIMARY KEY, [Item Name] NVARCHAR(20), ok BIT); INSERT INTO sale VALUES (1, N'saw', 0)")
+	tdsIs(t, ask(t, db, "SELECT (SELECT s.* FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) FROM sale s; SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'sale' ORDER BY ORDINAL_POSITION"), `{"Id":1,"Item Name":"saw","ok":false}`+"\n--\nId\nItem Name\nok")
+	tdsIs(t, ask(t, db, "DECLARE @j NVARCHAR(MAX) = (SELECT id AS [item.id] FROM item WHERE id = @p1 FOR JSON PATH); SELECT @j, JSON_VALUE(@j, '$[0].item.id'); SELECT i.id FROM OPENJSON(@j) WITH (id INT '$.item.id') i", 2), `[{"item":{"id":2}}]|2`+"\n--\n2")
+}
+
 // Numbers for the rows of a query, in the order that OVER says.
 func TestSequenceOver(t *testing.T) {
 	_, db := freshTDS(t)
@@ -294,4 +304,24 @@ func TestSequenceOver(t *testing.T) {
 		tdsRefused(t, db, 102, "INSERT INTO sale (id, item) "+q)
 	}
 	tdsRefused(t, db, 102, "SELECT NEXT VALUE FOR sale_id OVER (ORDER BY id) FROM item")
+}
+
+// Views change, and their text can be read, as the one of the others.
+func TestAlterView(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, n INT); INSERT INTO item VALUES (1, 7), (2, 8)")
+	tdsRefused(t, db, 208, "ALTER VIEW few AS SELECT id FROM item")
+	tdsDo(t, db, "\uFEFFCREATE OR ALTER VIEW few AS\u200B SELECT id FROM item")
+	tdsDo(t, db, "CREATE OR ALTER VIEW dbo.few AS SELECT id, n FROM item WHERE id = 1;")
+	tdsIs(t, ask(t, db, "SELECT * FROM few"), "1|7")
+	tdsDo(t, db, "ALTER VIEW few AS SELECT n FROM item WHERE id = 2")
+	tdsIs(t, ask(t, db, "SELECT * FROM few; SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.few')); SELECT COUNT(*) FROM sys.sql_modules WHERE definition LIKE '%ALTER VIEW%'"), "8\n--\nALTER VIEW few AS SELECT n FROM item WHERE id = 2\n--\n1")
+	tdsRefused(t, db, 2714, "CREATE VIEW few AS SELECT 1 AS a")
+	tdsRefused(t, db, 2714, "CREATE OR ALTER VIEW item AS SELECT 1 AS a")
+	tdsRefused(t, db, 4429, "ALTER VIEW few AS SELECT n FROM few")
+	tdsDo(t, db, "CREATE VIEW more AS SELECT n FROM few")
+	tdsRefused(t, db, 4429, "ALTER VIEW few AS SELECT n FROM more")
+	tdsIs(t, ask(t, db, "SELECT n FROM more"), "8")
+	tdsDo(t, db, "CREATE TYPE dbo.id_list AS TABLE (id INT)")
+	tdsIs(t, ask(t, db, "SELECT IIF(TYPE_ID('dbo.id_list') IS NULL, 0, 1), TYPE_ID('dbo.nothing'), TYPE_ID('int'); SELECT name, is_table_type FROM sys.types WHERE is_user_defined = 1; SELECT NCHAR(233), 7 / 2., CAST(7 AS INT) / 100."), "1|<nil>|56\n--\nid_list|true\n--\né|3.500000|0.070000")
 }

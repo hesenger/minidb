@@ -4,7 +4,7 @@ namespace firecrest.calls
 @derive(Copy, Eq)
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
-    CharIndex, Char, Replicate, Translate, Abs, Reverse, IsNumeric, Stuff, PatIndex
+    CharIndex, Char, NChar, Replicate, Translate, Abs, Reverse, IsNumeric, Stuff, PatIndex
     /// A text as it is compared when capitals and accents do not count.
     Folded
     Round, Ceiling, Floor, Power
@@ -29,6 +29,16 @@ pub enum Function {
     FromHex { prefix: bool }
     /// `wide` is for the types with an N, whose bytes are others.
     HashBytes { wide: bool }
+    /// `"name":value`, or nothing for `NULL` without `nulls`. `raw` is for JSON, which goes as it is, and
+    /// `truth` for a `BIT`.
+    JsonPair { raw: bool, nulls: bool, truth: bool }
+    /// The object of its pairs. One `inside` of another is nothing when it is empty.
+    JsonObject { inside: bool }
+    /// A text with others before and after it.
+    JsonList
+    /// A text that is known to be JSON.
+    JsonText
+    JsonValue, JsonQuery, IsJson
     /// Its argument is the secret that it begins from.
     NewId
 }
@@ -50,12 +60,16 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "lower" => (.Lower, 1, 1)
         "charindex" => (.CharIndex, 2, 3)
         "char" => (.Char, 1, 1)
+        "nchar" => (.NChar, 1, 1)
         "replicate" => (.Replicate, 2, 2)
         "translate" => (.Translate, 3, 3)
         "abs" => (.Abs, 1, 1)
         "reverse" => (.Reverse, 1, 1)
         "isnumeric" => (.IsNumeric, 1, 1)
         "stuff" => (.Stuff, 4, 4)
+        "json_value" => (.JsonValue, 2, 2)
+        "json_query" => (.JsonQuery, 1, 2)
+        "isjson" => (.IsJson, 1, 1)
         "patindex" => (.PatIndex, 2, 2)
         "round" => (.Round, 1, 3)
         "ceiling" | "ceil" => (.Ceiling, 1, 1)
@@ -94,7 +108,7 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
         .Substring | .Left | .Right | .Replicate | .Round | .Power => i > 0
         .Stuff => i == 1 || i == 2
         .CharIndex => i == 2
-        .Char | .DateFromParts | .DateAdd(_) => true
+        .Char | .NChar | .DateFromParts | .DateAdd(_) => true
         _ => false
     }
     if number { .Int } else { .Text }
@@ -102,7 +116,7 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
 
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
 pub fn gives(f: Function) -> firecrest.sql.Type {
-    match f { .Len | .IsNumeric | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
+    match f { .Len | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
 }
 
 fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
@@ -123,6 +137,14 @@ fn count(v: firecrest.row.Value) -> u64 fails { firecrest.store.Error } {
 /// What `f` gives for these arguments, which have the types it wants.
 pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value fails { firecrest.store.Error } {
     if f is .Concat | .ConcatWs { return joined(f, args) }
+    if f is .JsonPair { raw, nulls, truth } {
+        if args[1] is .Null && !nulls { return .Null }
+        return .Text("${firecrest.json.quote(text(args[0]))}:${as_json(args[1], raw, truth)}")
+    }
+    if f is .JsonObject { inside } {
+        let pairs = [text(a) for a in args if !(a is .Null)]
+        return if inside && pairs.is_empty() { .Null } else { .Text("{${std.text.join(pairs, ",")}}") }
+    }
     // Without a new text, the old one only goes away.
     if f is .Stuff { if args[3] is .Null { return run(f, [args[0].clone(), args[1].clone(), args[2].clone(), .Text("")])? } }
     for a in args { if a is .Null { return .Null } }
@@ -144,6 +166,8 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         .Lower => .Text(std.text.lower(s))
         .CharIndex => .Int(firecrest.texts.place(s, text(args[1]), if args.len() == 3 { int(args[2]) } else { 1 }).to_i64())
         .Char => firecrest.texts.character(int(args[0]))?
+        // The ones that take two characters there are out of reach of it.
+        .NChar => { let n = int(args[0]); if n < 0 || n > 0xFFFF || (n >= 0xD800 && n < 0xE000) { .Null } else { .Text(std.text.from_scalar(n.to_u32())) } }
         .Replicate => if int(args[1]) < 0 { .Null } else { .Text(firecrest.texts.repeated(s, int(args[1]).to_u64())) }
         .Translate => .Text(firecrest.texts.translated(s, text(args[1]), text(args[2]))?)
         .Abs => match args[0] {
@@ -153,6 +177,10 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         }
         .Escape => .Text(s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#x0D;"))
         .IsNumeric => .Int(if (try firecrest.convert.cast(args[0], .Decimal { precision: firecrest.row.MAX_DIGITS, scale: 0 }, .Plain)).ok() is .Some(_) { 1 } else { 0 })
+        .JsonList => .Text("${text(args[1])}$s${text(args[2])}")
+        .JsonText => .Text(move s)
+        .JsonValue | .JsonQuery => found(s, if args.len() > 1 { text(args[1]) } else { "$$" }, f is .JsonQuery)?
+        .IsJson => .Int(if (try firecrest.json.whole(s)).ok() is .Some(at) { if at.kind == .List || at.kind == .Object { 1 } else { 0 } } else { 0 })
         .Reverse => .Text(firecrest.texts.reversed(s))
         .Stuff => {
             let (start, n, length) = (int(args[1]), int(args[2]), firecrest.texts.length(s).to_i64())
@@ -234,6 +262,26 @@ fn formatted(v: firecrest.row.Value, pattern: str, culture: str) -> str fails { 
         _ => firecrest.numbers.format(v, pattern, portuguese)?
     }
     out ?? fail .Sql("FORMAT does not support the pattern $pattern")
+}
+
+/// A value as it is written in JSON.
+fn as_json(v: firecrest.row.Value, raw: bool, truth: bool) -> str {
+    match v {
+        .Null => "null"
+        .Int(n) => if truth { if n == 0 { "false" } else { "true" } } else { "$n" }
+        .Decimal { .. } => firecrest.row.show(v)
+        .Text(s) => if raw { s.clone() } else { firecrest.json.quote(s) }
+        .Date(days) => "\"${firecrest.dates.show_day(days)}\""
+        .DateTime(t) => "\"${firecrest.dates.show(t).replace(" ", "T")}\""
+        .Binary(b) => "\"${std.enc.base64_str(b, .Standard)}\""
+    }
+}
+
+/// What is at `path`: a list or an object for `JSON_QUERY`, and the other values for `JSON_VALUE`.
+fn found(s: str, path: str, whole: bool) -> firecrest.row.Value fails { firecrest.store.Error } {
+    let .Some(at) = firecrest.json.find(s, firecrest.json.whole(s)?, firecrest.json.path(path)?)? else { return .Null }
+    if (at.kind == .List || at.kind == .Object) != whole || at.kind == .Null { return .Null }
+    .Text(firecrest.json.text(s, at))
 }
 
 /// `CONCAT` takes `NULL` as an empty text, and `CONCAT_WS` leaves it out, with its separator.

@@ -377,6 +377,18 @@ fn Binder.unified(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.s
     [converted(a.clone(), kind ?? a.kind) for a in args]
 }
 
+/// The columns that `table.*` has, or `*` without a table, and the name of the table of each.
+fn Binder.columns_of(b: Binder, table: str) -> Vec<(str, firecrest.sql.Column)> fails { firecrest.store.Error } {
+    let level = b.levels.len()
+    while level > 0 {
+        level -= 1
+        let out: Vec<(str, firecrest.sql.Column)> = []
+        for s in b.levels[level].scope { if table.is_empty() || s.alias == table { for c in s.columns { out.push((s.alias.clone(), c.clone())) } } }
+        if !out.is_empty() || table.is_empty() { return out }
+    }
+    fail .Missing { msg: "no table $table", column: false }
+}
+
 fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     if f is .Abs {
         let a = b.value(e.args[0])?
@@ -385,6 +397,29 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         return make(.Call(f), [move a], kind)
     }
     if f is .NewId { return firecrest.sql.Expr { what: .Call(f), args: e.args.clone(), kind: .Text, named: .Uuid } }
+    if f is .JsonObject { .. } {
+        let pairs: Vec<firecrest.sql.Expr> = []
+        let names: Vec<str> = []
+        for a in e.args {
+            if a.what is .Call(.JsonPair { nulls, .. }) { if firecrest.sql.star(a.args[1]) is .Some(of) {
+                for c in b.columns_of(of)? {
+                    names.push(c.1.shown())
+                    let value = firecrest.sql.expr(.Name(firecrest.sql.ColumnRef { table: c.0.clone(), name: c.1.name.clone() }), [])
+                    pairs.push(b.value(firecrest.sql.expr(.Call(.JsonPair { raw: false, nulls, truth: false }), [constant(.Text(c.1.shown()), .Text), move value]))?)
+                }
+                continue
+            } }
+            if a.args[0].what is .Value(.Text(name)) { names.push(name.clone()) }
+            pairs.push(b.value(a)?)
+        }
+        for i in 0..names.len() { if names.slice(0, i).contains(names[i]) { fail .Numbered { number: 13601, code: "42601", msg: "the property ${names[i]} is twice in the JSON" } } }
+        return make(.Call(f), move pairs, .Text)
+    }
+    if f is .JsonPair { raw, nulls, .. } {
+        let a = b.value(e.args[1])?
+        let truth = name_of(a) is .Bit
+        return make(.Call(.JsonPair { raw, nulls, truth }), [e.args[0].clone(), move a], .Text)
+    }
     if f is .ToHex { prefix } {
         let a = b.param(e.args[0], .Binary)?
         if !(a.kind is .Binary) { fail .Sql("CONVERT does not support the style ${if prefix { "1" } else { "2" }} for ${firecrest.sql.show_type(a.kind)}") }

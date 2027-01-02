@@ -47,6 +47,7 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
         "information_schema.columns" => .Some([text("table_catalog"), text("table_schema"), text("table_name"), text("column_name"), number("ordinal_position"), text("is_nullable"), text("data_type"), number("character_maximum_length"), number("numeric_precision"), number("numeric_scale")])
         // For the functions that look something up. The first column is the one that is looked for.
         "sys.known_database" => .Some([text("known name")])
+        "sys.known_types" => .Some([text("known key"), number("known id")])
         "sys.known_schemas" => .Some([text("known name"), number("known id")])
         "sys.known_objects" => .Some([text("known key"), number("known id"), text("known schema"), text("known name"), text("known type")])
         "sys.known_columns" => .Some([text("known key"), text("known name"), number("known length")])

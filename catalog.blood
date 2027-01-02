@@ -115,7 +115,14 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
     let database = firecrest.row.Value.Text(firecrest.store.name_of(db.path))
     let asked: Option<str> = if table.starts_with("sys.known_") { asked_for(conds) } else { .None }
     match table {
-        "sys.types" => { for t in firecrest.system.TYPES { rows.push([.Text(t.0.clone()), .Int(t.1), .Int(t.1), .Int(4), .Int(t.2), .Int(t.3), .Int(t.4), .Int(1), .Int(0), .Int(0)]) } }
+        "sys.types" => {
+            for t in firecrest.system.TYPES { rows.push([.Text(t.0.clone()), .Int(t.1), .Int(t.1), .Int(4), .Int(t.2), .Int(t.3), .Int(t.4), .Int(1), .Int(0), .Int(0)]) }
+            for m in modules(db, .None)? { if m.1 == "TT" { let (schema, name) = firecrest.sql.split_key(m.0); rows.push([.Text(name.clone()), .Int(243), .Int(number_by_name(m.0)), .Int(schema_number(schemas(db)?, schema)), .Int(-1), .Int(0), .Int(0), .Int(0), .Int(1), .Int(1)]) } }
+        }
+        "sys.known_types" => {
+            for t in firecrest.system.TYPES { rows.push([.Text(t.0.clone()), .Int(t.1)]) }
+            for m in modules(db, .None)? { if m.1 == "TT" { rows.push([.Text(m.0.clone()), .Int(number_by_name(m.0))]) } }
+        }
         "sys.known_database" => rows.push([database.clone()])
         "sys.schemas" | "sys.known_schemas" => {
             for s in schemas(db)? { rows.push([.Text(s.0.clone()), .Int(s.1)]) }
@@ -137,7 +144,10 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
             }
         }
         "sys.procedures" => { let all = schemas(db)?; for m in modules(db, .None)? { let name = m.0.clone(); if m.1 != "P" { continue }; let (schema, short) = firecrest.sql.split_key(name); rows.push([.Text(short), .Int(number_by_name(name)), .Int(schema_number(all, schema)), .Int(0), .Text("P"), .Text(kind_name("P")), .Int(0)]) } }
-        "sys.sql_modules" => for m in modules(db, .None)? { if m.1 == "TT" { continue }; rows.push([.Int(number_by_name(m.0)), .Text(module_text(db, m.0)?)]) }
+        "sys.sql_modules" => for t in things(db, .None)? {
+            let text = match t.kind { "V" => view_text(db, t.key)?, "P" | "FN" | "IF" => module_text(db, t.key)?, _ => "" }
+            if !text.is_empty() { rows.push([.Int(t.id), .Text(move text)]) }
+        }
         "sys.sequences" => {
             let all = schemas(db)?
             for s in sequences(db, .None)? {
@@ -160,9 +170,9 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                         "information_schema.columns" => {
                             let size: firecrest.row.Value = if !(c.kind is .Text) || kind == "uniqueidentifier" { .Null } else if c.named.size() == 0 { .Int(-1) } else { .Int(c.named.size().to_i64()) }
                             let counts = c.kind is .Int | .Decimal { .. } && kind != "bit"
-                            [database.clone(), .Text(schema.clone()), .Text(table_name.clone()), .Text(c.name.clone()), .Int(place), .Text(if nullable { "YES" } else { "NO" }), .Text(kind), size, if counts { .Int(digits) } else { .Null }, if counts { .Int(scale) } else { .Null }]
+                            [database.clone(), .Text(schema.clone()), .Text(table_name.clone()), .Text(c.shown()), .Int(place), .Text(if nullable { "YES" } else { "NO" }), .Text(kind), size, if counts { .Int(digits) } else { .Null }, if counts { .Int(scale) } else { .Null }]
                         }
-                        _ => { let id = firecrest.system.number_of(kind); [.Int(t.id), .Text(c.name.clone()), .Int(place), .Int(id), .Int(id), .Int(bytes), .Int(digits), .Int(scale), yes_no(nullable), yes_no(!c.worked.is_empty()), yes_no(c.counter is .Some(_))] }
+                        _ => { let id = firecrest.system.number_of(kind); [.Int(t.id), .Text(c.shown()), .Int(place), .Int(id), .Int(id), .Int(bytes), .Int(digits), .Int(scale), yes_no(nullable), yes_no(!c.worked.is_empty()), yes_no(c.counter is .Some(_))] }
                     })
                 }
             }

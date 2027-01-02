@@ -32,10 +32,18 @@ pub fn ModuleKind.code(k: ModuleKind) -> str { match k { .Procedure => "P", .Sca
 @derive(Copy, Eq)
 pub enum ModuleAct { New, Change, Put }
 
+/// `CREATE`, `ALTER` or `CREATE OR ALTER`.
+fn Parser.making(mut p: Parser) -> Option<ModuleAct> {
+    if p.take("alter") { return .Some(.Change) }
+    if !p.take("create") { return .None }
+    if !p.take("or") { return .Some(.New) }
+    if p.take("alter") || p.take("replace") { .Some(.Put) } else { .None }
+}
+
 /// Takes the words that begin a procedure, or nothing when it is another statement.
 fn Parser.module_act(mut p: Parser) -> Option<ModuleAct> {
     let start = p.at
-    let act: Option<ModuleAct> = if p.take("alter") { .Some(.Change) } else if p.take("create") { if p.take("or") { if p.take("alter") || p.take("replace") { .Some(.Put) } else { .None } } else { .Some(.New) } } else { .None }
+    let act = p.making()
     if act is .Some(_) && (p.take("procedure") || p.take("proc") || p.take("function")) { return act }
     p.at = start
     .None

@@ -134,7 +134,7 @@ fn Parser.storage_options(mut p: Parser) fails { firecrest.store.Error } {
 
 /// The functions that look something up in the catalog.
 fn asks_catalog(name: str) -> bool {
-    match name { "schema_id" | "schema_name" | "object_id" | "object_name" | "object_schema_name" | "col_length" | "db_name" => true, _ => false }
+    match name { "schema_id" | "schema_name" | "object_id" | "object_name" | "object_schema_name" | "col_length" | "db_name" | "object_definition" | "type_id" => true, _ => false }
 }
 
 /// One of them, after its parenthesis, as a subquery over the tables that `firecrest.system` has for
@@ -150,6 +150,8 @@ fn Parser.catalog_call(mut p: Parser, name: str) -> Expr fails { firecrest.store
         "schema_name" => p.lookup("sys.known_schemas", "known name", [("known id", args[0].clone())])
         "object_name" => p.lookup("sys.known_objects", "known name", [("known id", args[0].clone())])
         "object_schema_name" => p.lookup("sys.known_objects", "known schema", [("known id", args[0].clone())])
+        "object_definition" => p.lookup("sys.sql_modules", "definition", [("object_id", args[0].clone())])
+        "type_id" => p.lookup("sys.known_types", "known id", [("known key", expr(.Call(.TableKey), [args[0].clone()]))])
         "col_length" => p.lookup("sys.known_columns", "known length", [("known key", expr(.Call(.TableKey), [args[0].clone()])), ("known name", expr(.Call(.Lower), [args[1].clone()]))])
         _ => {
             let conds: Vec<(str, Expr)> = [("known key", expr(.Call(.TableKey), [args[0].clone()]))]

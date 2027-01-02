@@ -69,7 +69,7 @@ fn Parser.insert(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     let columns: Vec<str> = []
     if p.peek() == .Symbol("(") && !p.opens_query() {
         p.at += 1
-        columns = p.names()?
+        columns = p.names(true)?
         p.expect(")")?
     }
     let answer = no_answer()
