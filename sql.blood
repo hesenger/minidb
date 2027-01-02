@@ -124,6 +124,7 @@ pub enum Stmt {
     DropSchema { name: str, lenient: bool }
     DropIndex { name: str, table: str }
     Sequence { of: SequenceOf }
+    Merge { of: Merge }
     /// `CALL` of a procedure, with its parameters in order.
     Call { name: str, args: Vec<firecrest.row.Value> }
     /// `CREATE PROCEDURE`, as a client of Postgres sends it.
@@ -235,6 +236,9 @@ struct Parser {
     nested: u64
     guard: Option<u64>
     catches: u64
+    /// The labels with the step after each, and the steps that go to them.
+    labels: Vec<(str, u64)>
+    gotos: Vec<(u64, str)>
     /// How many sources keep their rows locked.
     locks: u64
     /// After a subquery that ends in `FOR XML PATH('')`, whether it goes on with `, TYPE`.
@@ -247,7 +251,7 @@ struct Parser {
 }
 
 fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None, seed: Vec<u8> = [], last: Option<i64> = .None) -> Parser fails { firecrest.store.Error } {
-    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, stored: false, place: .Position(0), slots: [], now, level: 0, seed: seed.clone(), last, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
+    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, stored: false, place: .Position(0), slots: [], now, level: 0, seed: seed.clone(), last, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, row: 0, numbered: false, nested: 0, guard: .None, catches: 0, labels: [], gotos: [], locks: 0, written: "" }
     let places: Vec<u64> = []
     p.tokens = scan(text, batch is .Some(_), mut places)?
     if batch is .Some(b) { p.hold(b, text, places) }
@@ -315,6 +319,8 @@ fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecre
             out.push(.Param(n + 1))
         } else if c == '$' {
             i += 1
+            // What a row of MERGE went through.
+            if batch && i + 6 <= s.len() && std.text.eq_ignore_ascii_case(s[i..i + 6], "action") { i += 6; out.push(.Name("$$action")); continue }
             while i < s.len() && is_digit(s.byte(i)) { i += 1 }
             let n = std.num.parse_u64(s[start + 1..i]) catch { _ => fail bad("bad parameter at byte $start") }
             if n == 0 || n > MAX_PARAMS { fail bad("no parameter ${s[start..i]}") }
@@ -354,7 +360,7 @@ fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecre
             if two == "<=" || two == ">=" || two == "<>" || two == "!=" {
                 out.push(.Symbol(move two))
                 i += 2
-            } else if "(),*=<>?;.+-/%".contains(s[i..i + 1]) {
+            } else if "(),*=<>?;.+-/%:".contains(s[i..i + 1]) {
                 out.push(.Symbol(s[i..i + 1].clone()))
                 i += 1
             } else { fail bad("unexpected character at byte $i") }
@@ -1031,6 +1037,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     p.commons()?
     if p.at_word("select") { return .Select(p.select()?) }
     if p.take("insert") { return p.insert()? }
+    if p.take("merge") { return p.merge()? }
     if p.take("update") { return p.update()? }
     if p.take("delete") { return p.delete()? }
     fail p.fail_at("CREATE, DROP, INSERT, SELECT, UPDATE or DELETE")

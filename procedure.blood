@@ -116,7 +116,7 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
         return Module { name: move name, gives, act, params: move params, program: Program { p: move p, code: move code, changes: 0 }, text: text.clone(), now }
     }
     if function && p.peek() is .Word(s) && !std.text.eq_ignore_ascii_case(s, "begin") { fail p.fail_at("BEGIN") }
-    while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? }
+    p.read_steps(mut code)?
     if code.is_empty() { fail p.fail_at("what the procedure does") }
     if function {
         for c in code {

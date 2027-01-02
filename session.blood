@@ -43,6 +43,7 @@ const NOT_AVAILABLE: u32 = 40_613
 // What ends, as the clients know it.
 const SELECT: u64 = 0xC1
 const INSERT: u64 = 0xC3
+const MERGE: u64 = 279
 const DELETE: u64 = 0xC4
 const UPDATE: u64 = 0xC5
 
@@ -312,7 +313,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
             let done = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; firecrest.touched(0) } else if s.open > 0 { firecrest.changed(mut db, stmt)? } else { let done = firecrest.save(mut db, stmt)?; dbs.tidy()?; done }
             given = done.given.clone()
             if !done.columns.is_empty() { let _ = send_rows(sock, mut s, db, firecrest.answered(db, done)?)? }
-            command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, _ => 0 }
+            command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, .Merge { .. } => MERGE, _ => 0 }
             if command != 0 { count = .Some(done.count) }
         }
     }

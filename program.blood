@@ -80,8 +80,31 @@ pub fn program(text: str, move given: Vec<Given>, now: i64, seed: Vec<u8> = []) 
         code.push(p.instr(.Do, p.at, .Some(.Module(module(text, now, seed)?))))
         return Program { p: move p, code: move code, changes: 0 }
     }
-    while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? }
+    p.read_steps(mut code)?
     Program { p: move p, code: move code, changes: 0 }
+}
+
+/// Reads the steps until the end of the text.
+fn Parser.read_steps(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.store.Error } {
+    try { while p.more()? { p.read_step(mut code, mut Loop { inside: false, next: 0, breaks: [] })? } } catch { e => fail p.located(e) }
+    for g in p.gotos {
+        let at = p.labels.find_index { l => l.0 == g.1 } ?? fail .Numbered { number: 133, code: "42601", msg: "GOTO goes to ${g.1}, and there is no such label" }
+        let to = p.labels[at].1
+        code[g.0].act = .Jump(to)
+        if to == code.len() { continue }
+        // Out of a TRY or a CATCH, but not into one.
+        let around = code[g.0].guard
+        while around != code[to].guard && around is .Some(t) { around = code[t].guard }
+        if around != code[to].guard || code[to].catches > code[g.0].catches { fail .Numbered { number: 1026, code: "42601", msg: "GOTO cannot go into a TRY or a CATCH" } }
+    }
+}
+
+/// Adds to an error where the parser was, because a text can be long.
+fn Parser.located(p: Parser, move e: firecrest.store.Error) -> firecrest.store.Error {
+    let .Sql(msg) = e else { return e }
+    let at = std.num.min(if p.at > 0 { p.at - 1 } else { 0 }, p.tokens.len() - 1)
+    let near = [p.tokens[i].show() for i in at..std.num.min(at + 5, p.tokens.len() - 1)]
+    .Sql("$msg, in line ${p.lines[std.num.min(p.at, p.tokens.len() - 1)]}, near: ${std.text.join(near, " ")}")
 }
 
 /// Where `CONTINUE` goes, and the steps of each `BREAK`, which wait to know where the loop ends.
@@ -173,6 +196,18 @@ fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
         code.push(p.jump(around.next))
         return p.ended()?
     }
+    if p.peek() is .Word(s) { if p.tokens[p.at + 1] == .Symbol(":") {
+        let name = std.text.ascii_lower_str(s)
+        if (p.labels.find_index { l => l.0 == name }) is .Some(_) { fail bad("the label $name is there twice") }
+        p.labels.push((move name, code.len()))
+        p.at += 2
+        return
+    } }
+    if p.take("goto") {
+        p.gotos.push((code.len(), p.name()?))
+        code.push(p.jump(0))
+        return p.ended()?
+    }
     if p.take("declare") {
         if p.at_name() { p.at = first; code.push(p.cursor_step()?); return p.ended()? }
         while true { p.declaration(mut code)?; if !p.take(",") { break } }
@@ -197,8 +232,7 @@ fn Parser.read_one(mut p: Parser, mut code: Vec<Instr>, mut around: Loop) fails 
     if step is .Run { stmt } {
         // The text is kept, so nothing else can be in it.
         if stmt is .CreateView { name, view, .. } {
-            while p.take(";") {}
-            if first > 0 || p.peek() != .End { fail bad("CREATE VIEW goes alone") }
+            if first > 0 || p.more()? { fail bad("CREATE VIEW goes alone") }
             step = .Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: p.text.clone() } }
         }
     }
@@ -318,7 +352,7 @@ fn Parser.asked(p: Parser, move e: Expr) -> Query {
 
 /// Whether a statement can end here.
 fn Parser.is_ended(p: Parser) -> bool {
-    match p.peek() { .End => true, .Symbol(s) => s == ";", .Word(s) => begins_statement(std.text.ascii_lower_str(s)), _ => false }
+    match p.peek() { .End => true, .Symbol(s) => s == ";", .Word(s) => begins_statement(std.text.ascii_lower_str(s)) || p.tokens[p.at + 1] == .Symbol(":"), _ => false }
 }
 
 fn Parser.ended(p: Parser) fails { firecrest.store.Error } { if !p.is_ended() { fail p.fail_at("the end of the statement") } }

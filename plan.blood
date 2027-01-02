@@ -81,7 +81,7 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     let place = b.place.clone()
     let targets = std.mem.replace(mut b.targets, [])
     // The parts of a `UNION` are what goes to the columns.
-    if !targets.is_empty() && !q.from.parts.is_empty() && q.joins.is_empty() { b.targets = targets.clone() }
+    if !targets.is_empty() && !q.from.parts.is_empty() && q.joins.is_empty() && q.outputs.len() == 1 && firecrest.sql.star(q.outputs[0].item) is .Some(_) { b.targets = targets.clone() }
     // Views over views can be deeper than what a statement says.
     if level > 64 { fail .Sql("more than 64 queries one inside another") }
     b.levels.push(firecrest.expr.Level { scope: [], outer: move outer })

@@ -1,0 +1,118 @@
+/// `MERGE`: changes the rows of a table that others match, and adds the ones that are missing.
+/// https://learn.microsoft.com/sql/t-sql/statements/merge-transact-sql
+namespace firecrest.sql
+
+pub struct Merge {
+    pub table: str
+    pub alias: str
+    pub lock: Lock
+    pub source: Source
+    pub on: Expr
+    /// The pairs of a row of the table and one of the source, the rows of the source without one in
+    /// the table, and the rows of the table without one in the source.
+    pub both: Query
+    pub missing: Query
+    pub alone: Query
+    pub clauses: Vec<When>
+    pub answer: Answer
+}
+
+/// Which rows a `WHEN` is for.
+@derive(Copy, Eq)
+pub enum Whose { Both, Missing, Alone }
+
+pub struct When { pub of: Whose, pub cond: Option<Expr>, pub act: WhenAct }
+
+/// `columns` is empty when it does not say them. Without values it adds nothing.
+pub enum WhenAct { Update { sets: Vec<Assign> }, Delete, Insert { columns: Vec<str>, values: Vec<Expr> }, Nothing }
+
+/// What follows `MERGE`.
+fn Parser.merge(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
+    if p.take("top") { fail bad("MERGE with TOP is not supported") }
+    let _ = p.take("into")
+    let (table, name) = p.table_and_name()?
+    let lock = p.hints(true)?
+    let alias = if p.take("as") || (p.at_name() && !p.at_word("using")) { p.name()? } else { move name }
+    if lock == .None { lock = p.hints(true)? }
+    p.expect("using")?
+    let source = p.source()?
+    p.expect("on")?
+    let on = p.expr()?
+    if !p.reads.contains(table) { p.reads.push(table.clone()) }
+    let clauses: Vec<When> = []
+    while p.take("when") {
+        let not = p.take("not")
+        p.expect("matched")?
+        let of: Whose = if !not { .Both } else if p.take("by") { if p.take("source") { .Alone } else { p.expect("target")?; .Missing } } else { .Missing }
+        let cond: Option<Expr> = if p.take("and") { .Some(p.expr()?) } else { .None }
+        p.expect("then")?
+        let act: WhenAct = if p.take("do") { p.expect("nothing")?; .Nothing } else if of == .Missing { p.expect("insert")?; p.added()? } else if p.take("delete") { .Delete } else { p.expect("update")?; p.expect("set")?; let (sets, gives) = p.sets(alias)?; if !gives.is_empty() { fail bad("MERGE cannot give values to variables") }; .Update(move sets) }
+        clauses.push(When { of, cond: move cond, act: move act })
+    }
+    if clauses.is_empty() { fail p.fail_at("WHEN") }
+    let answer = no_answer()
+    p.answer(mut answer, "output")?
+    p.options()?
+    let target = Source { table: table.clone(), alias: alias.clone() }
+    let both = everything_of(target.clone())
+    both.joins = [Join { source: source.clone(), left: false, on: on.clone() }]
+    let missing = without(source, target, on)
+    let alone = without(target, source, on)
+    p.finish(mut both)
+    p.finish(mut missing)
+    p.finish(mut alone)
+    .Merge(Merge { table: move table, alias: move alias, lock, source: move source, on: move on, both: move both, missing: move missing, alone: move alone, clauses: move clauses, answer: move answer })
+}
+
+/// `INSERT [(a, b)] VALUES (..)`, after its first word.
+fn Parser.added(mut p: Parser) -> WhenAct fails { firecrest.store.Error } {
+    let columns: Vec<str> = []
+    if p.take("(") { columns = p.names()?; p.expect(")")? }
+    p.expect("values")?
+    p.expect("(")?
+    let values = p.exprs()?
+    p.expect(")")?
+    .Insert { columns: move columns, values: move values }
+}
+
+/// The rows of one table for which the other has none.
+fn without(of: Source, other: Source, on: Expr) -> Query {
+    let inner = everything_of(other.clone())
+    inner.outputs = [Output { item: constant(.Int(1)), name: "" }]
+    inner.conds = .Some(on.clone())
+    let q = everything_of(of.clone())
+    q.conds = .Some(expr(.Not, [expr(.Subquery { how: .Exists, of: [move inner] }, [])]))
+    q
+}
+
+/// The values that the condition of a `MERGE` wants in some columns of its table, which are the
+/// columns of a key. `.None` when it does not say all of them.
+pub fn Merge.sought(m: Merge, columns: Vec<str>) -> Option<Query> {
+    let q = m.missing.clone()
+    q.conds = .None
+    q.outputs = []
+    let parts: Vec<Expr> = [m.on.clone()]
+    while (parts.find_index { e => e.what is .And }) is .Some(i) {
+        let e = parts[i].clone()
+        parts[i] = expr(.Known(.Some(true)), [])
+        for a in e.args { parts.push(a.clone()) }
+    }
+    for c in columns {
+        let value: Option<Expr> = .None
+        for e in parts {
+            if !(e.what is .Compare(.Eq)) { continue }
+            for k in 0..2 { if m.is_column(e.args[k], c) && !m.names_table(e.args[1 - k]) { value = .Some(e.args[1 - k].clone()) } }
+        }
+        q.outputs.push(Output { item: value ?? return .None, name: "" })
+    }
+    .Some(move q)
+}
+
+fn Merge.is_column(m: Merge, e: Expr, name: str) -> bool { if e.what is .Name(c) { c.name == name && c.table == m.alias } else { false } }
+
+fn Merge.names_table(m: Merge, e: Expr) -> bool {
+    if e.what is .Name(c) { return c.table.is_empty() || c.table == m.alias }
+    if e.what is .Subquery { .. } { return true }
+    for a in e.args { if m.names_table(a) { return true } }
+    false
+}

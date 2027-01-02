@@ -216,6 +216,15 @@ fn Parser.update(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     let limit = p.top()?
     let t = p.target()?
     p.expect("set")?
+    let (sets, gives) = p.sets(t.alias)?
+    let answer = no_answer()
+    p.answer(mut answer, "output")?
+    let sources: Vec<Join> = if p.take("from") { p.sources()? } else { [] }
+    .Update(p.write(t, move sets, move sources, limit, move answer, move gives)?)
+}
+
+/// What goes after `SET`: the columns, and the variables.
+fn Parser.sets(mut p: Parser, alias: str) -> (Vec<Assign>, Vec<(u64, Gift)>) fails { firecrest.store.Error } {
     let sets: Vec<Assign> = []
     let gives: Vec<(u64, Gift)> = []
     while true {
@@ -236,21 +245,18 @@ fn Parser.update(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         }
         let column = p.name()?
         if p.take(".") {
-            if column != t.alias { fail bad("SET changes columns of ${t.alias}, and not of $column") }
+            if column != alias { fail bad("SET changes columns of $alias, and not of $column") }
             column = p.name()?
         }
         // `n += 1` is `n = n + 1`.
         let more: Option<What> = if p.take("+") { .Some(.Add) } else if p.take("-") { .Some(.Subtract) } else if p.take("*") { .Some(.Multiply) } else if p.take("/") { .Some(.Divide) } else { .None }
         p.expect("=")?
         let value = p.expr()?
-        if more is .Some(what) { value = expr(what.clone(), [expr(.Name(ColumnRef { table: t.alias.clone(), name: column.clone() }), []), move value]) }
+        if more is .Some(what) { value = expr(what.clone(), [expr(.Name(ColumnRef { table: alias.clone(), name: column.clone() }), []), move value]) }
         sets.push(Assign { column: move column, value: move value })
         if !p.take(",") { break }
     }
-    let answer = no_answer()
-    p.answer(mut answer, "output")?
-    let sources: Vec<Join> = if p.take("from") { p.sources()? } else { [] }
-    .Update(p.write(t, move sets, move sources, limit, move answer, move gives)?)
+    (sets, gives)
 }
 
 /// `DELETE [TOP (n)] [FROM] table [OUTPUT ..] [FROM .. | USING ..] [WHERE ..] [RETURNING ..]`.

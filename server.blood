@@ -219,13 +219,13 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
         .DropIndex { .. } => { let _ = save(c, dbs, mut db, stmt)?; "DROP INDEX" }
         .Reindex(_) => { let _ = save(c, dbs, mut db, stmt)?; "REINDEX" }
         .Sequence(s) => { let _ = save(c, dbs, mut db, stmt)?; match s.act { .New => "CREATE SEQUENCE", .Change => "ALTER SEQUENCE", .Drop => "DROP SEQUENCE" } }
-        .Insert { .. } | .Update(_) | .Delete(_) => {
+        .Insert { .. } | .Update(_) | .Delete(_) | .Merge(_) => {
             let done = save(c, dbs, mut db, stmt)?
             if !done.columns.is_empty() {
                 if described { firecrest.wire.push_columns(mut c.output, done.columns, p.formats) }
                 let _ = send_rows(sock, mut c, db, firecrest.answered(db, done)?, p, described)?
             }
-            "${match stmt { .Insert { .. } => "INSERT 0", .Update(_) => "UPDATE", _ => "DELETE" }} ${done.count}"
+            "${match stmt { .Insert { .. } => "INSERT 0", .Update(_) => "UPDATE", .Merge(_) => "MERGE", _ => "DELETE" }} ${done.count}"
         }
         .Call { name, args } => {
             let columns = firecrest.called_columns(db, name)?

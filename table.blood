@@ -512,6 +512,7 @@ pub fn param_kinds(db: firecrest.store.Db, p: firecrest.sql.Prepared) -> Vec<fir
             let f = finding(db, w)?
             (scope_of(f.t), f.params.clone())
         }
+        .Merge(m) => (scope_of(open_table(db, m.table)?), merge_params(db, m)?)
         _ => return out
     }
     for i in 0..found.len() { if found[i] is .Some(c) { out[i] = c.clone() } }
@@ -1223,6 +1224,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .Create { table, .. } => table.clone()
         .Insert { table, .. } => table.clone()
         .Update(w) | .Delete(w) => w.table.clone()
+        .Merge(m) => m.table.clone()
         .CreateIndex(x) => x.table.clone()
         .DropIndex { table, .. } => table.clone()
         .Reindex(table) => table.clone()
@@ -1238,6 +1240,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
     if stmt is .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) { let _ = db.locks.take(firecrest.locks.key(firecrest.store.CATALOG, firecrest.locks.hash(firecrest.indexes.LIST)))? }
     // Before seeing what there is, so that nothing enters in between.
     if stmt is .Update(w) | .Delete(w) { hold_written(mut db, w)? }
+    if stmt is .Merge(m) { hold_merged(mut db, m)? }
     firecrest.store.begin(mut db)
     defer firecrest.store.end(mut db)
     match stmt {
@@ -1254,6 +1257,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .Insert { table, alias, columns, rows, source, answer } => insert(mut db, table, alias, columns, rows, source, answer)?
         .Update(w) => update(mut db, w)?
         .Delete(w) => delete(mut db, w)?
+        .Merge(m) => merge(mut db, m)?
         _ => fail firecrest.store.Error.Sql("this statement does not change rows")
     }
 }
