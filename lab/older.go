@@ -9,8 +9,8 @@ import (
 	"sync"
 )
 
-// The program that an update starts from: an earlier commit, the first with the name Firecrest.
-const olderCommit = "f998c08"
+// The program that an update starts from: an earlier commit.
+const olderCommit = "5905df5"
 
 var (
 	building sync.Mutex
