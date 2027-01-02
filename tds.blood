@@ -54,6 +54,8 @@ pub fn Input.left(f: Input) -> u64 { f.bytes.len() - f.at }
 fn Input.need(f: Input, n: u64) fails { Fault } { if n > f.left() { fail .Broken("a message is cut short") } }
 
 fn Input.u8(mut f: Input) -> u8 fails { Fault } { f.need(1)?; f.at += 1; f.bytes.view_of()[f.at - 1] }
+/// Whether this byte is the next one.
+fn Input.comes(f: Input, b: u8) -> bool { f.at < f.bytes.len() && f.bytes.view_of()[f.at] == b }
 fn Input.u16(mut f: Input) -> u64 fails { Fault } { f.need(2)?; f.at += 2; std.bytes.load_u16_le(f.bytes.view_of(), f.at - 2).to_u64() }
 fn Input.u32(mut f: Input) -> u32 fails { Fault } { f.need(4)?; f.at += 4; std.bytes.load_u32_le(f.bytes.view_of(), f.at - 4) }
 fn Input.u64(mut f: Input) -> u64 fails { Fault } { f.need(8)?; f.at += 8; std.bytes.load_u64_le(f.bytes.view_of(), f.at - 8) }
@@ -269,7 +271,7 @@ fn read_kind(mut f: Input) -> Kind fails { Fault } {
             let _ = f.u8()?
             Kind { id, size, scale: 0, collation, max: false }
         }
-        0xF3 => fail unsupported("a table as a parameter")
+        0xF3 => fail unsupported("a table as the type of a column")
         0x22 => fail unsupported("parameters of type IMAGE")
         0x62 => fail unsupported("parameters of type SQL_VARIANT")
         0xF0 | 0xF1 | 0xF4 | 0xF5 => fail unsupported("parameters of type XML, JSON, VECTOR or of a CLR type")
@@ -447,8 +449,53 @@ fn from_float(text: str) -> firecrest.row.Value fails { Fault } {
 pub struct Call { pub name: str, pub number: u64, pub given: Vec<Sent> }
 
 /// A parameter as it came. `output` is whether the client wants it back.
-/// `missing` is for `DEFAULT`, in place of a value.
-pub struct Sent { pub name: str, pub output: bool, pub missing: bool = false, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type> }
+/// `missing` is for `DEFAULT`, in place of a value, and `rows` are the ones of a table.
+pub struct Sent { pub name: str, pub output: bool, pub missing: bool = false, pub rows: Option<Vec<Vec<firecrest.row.Value>>> = .None, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type> }
+
+/// The rows of a parameter that is a table, from its type on. What the client says of the columns is how
+/// to read them; what they are is for the type of the same name.
+/// https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/c264db71-c1ec-4fe8-b5ef-19d54b1e6566
+fn read_table(mut f: Input) -> Vec<Vec<firecrest.row.Value>> fails { Fault } {
+    let _ = f.u8()?
+    // The names of the database, the schema and the type.
+    for _ in 0..3 { let n = f.u8()?; f.skip(n.to_u64() * 2)? }
+    let count = f.u16()?
+    let kinds: Vec<Kind> = []
+    // With this bit, the column has its own value and comes in no row.
+    let left: Vec<bool> = []
+    if count != 0xFFFF {
+        for _ in 0..count {
+            let _ = f.u32()?
+            left.push(f.u16()? & 0x200 != 0)
+            let kind = read_kind(mut f)?
+            // Some clients say the size that an empty one has.
+            if kind.id is 0xA5 | 0xA7 | 0xAD | 0xAF | 0xE7 | 0xEF { kind.size = 0xFFFF }
+            kinds.push(kind)
+            let n = f.u8()?
+            f.skip(n.to_u64() * 2)?
+        }
+    }
+    let rows: Vec<Vec<firecrest.row.Value>> = []
+    while true {
+        match f.u8()? {
+            0 => break
+            // The order that they are in, which changes nothing.
+            0x10 => { let n = f.u16()?; f.skip(n * 3)? }
+            0x11 => { let n = f.u16()?; f.skip(n * 2)? }
+            _ => fail .Broken("the columns of a table have something else after them")
+        }
+    }
+    while f.u8()? == 1 {
+        let row: Vec<firecrest.row.Value> = []
+        for i in 0..kinds.len() {
+            if left[i] { fail unsupported("a column of a table without its value") }
+            let (v, offset) = read_value(mut f, kinds[i])?
+            row.push(match v { .DateTime(t) => .DateTime(t + offset * 60), v => v.clone() })
+        }
+        rows.push(move row)
+    }
+    rows
+}
 
 pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
     let out: Vec<Call> = []
@@ -469,11 +516,13 @@ pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
             let name = std.text.ascii_lower_str(f.utf16(chars.to_u64())?)
             let flags = f.u8()?
             if flags & 8 != 0 { fail unsupported("encrypted parameters") }
+            if call.given.len() == MAX_PARAMS { fail .Refused { number: 8003, msg: "there are more than $MAX_PARAMS parameters" } }
+            let plain = if name.starts_with("@") { name[1..name.len()].clone() } else { name.clone() }
+            if f.comes(0xF3) { call.given.push(Sent { name: move plain, output: false, rows: .Some(read_table(mut f)?), value: .Null, local: .Null, kind: .None }); continue }
             let kind = read_kind(mut f)?
             let (value, offset) = read_value(mut f, kind)?
-            if call.given.len() == MAX_PARAMS { fail .Refused { number: 8003, msg: "there are more than $MAX_PARAMS parameters" } }
             let local: firecrest.row.Value = match value { .DateTime(t) => .DateTime(t + offset * 60), v => v.clone() }
-            call.given.push(Sent { name: if name.starts_with("@") { name[1..name.len()].clone() } else { name }, output: flags & 1 != 0, missing: flags & 2 != 0, value: move value, local: move local, kind: kind.of() })
+            call.given.push(Sent { name: move plain, output: flags & 1 != 0, missing: flags & 2 != 0, value: move value, local: move local, kind: kind.of() })
         }
         out.push(move call)
     }

@@ -136,7 +136,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - A `DATETIME` has whole seconds: the fraction of a parameter is cut. One before 1753 cannot be answered
 - Numbers have up to 18 digits
 
-**What is refused**, with an error that says so: triggers, functions that fill a table, tables as parameters, tables `##a` for every connection, `SELECT INTO` a table that stays, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+**What is refused**, with an error that says so: triggers, functions that fill a table, tables `##a` for every connection, `SELECT INTO` a table that stays, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
 
 **Batches** have `DECLARE`, `SET @a = ..` and `+=`, `SELECT @a = ..`, `IF` and `ELSE`, `BEGIN` and `END`, `WHILE` with `BREAK` and `CONTINUE`, `GOTO`, `RETURN`, `PRINT`, `EXEC ('text')`, `sp_executesql` with `OUTPUT`, `@@ROWCOUNT`, `@@ERROR`, `TRY` and `CATCH` with `ERROR_NUMBER()` and the others, `THROW`, `RAISERROR`, `XACT_STATE()`, `SAVE TRAN` and `ROLLBACK TRAN name`, and the locks with a name, `sp_getapplock` and `sp_releaseapplock`, only in the mode `Exclusive`.
 
@@ -149,6 +149,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 **Procedures**: `CREATE PROCEDURE`, `CREATE OR ALTER`, `ALTER` and `DROP`, with parameters that have values of their own or are `OUTPUT`, and everything that a batch has. They call each other, up to 32 deep, and themselves. The text is kept in the database as it came, and each connection reads it once until it changes; `sys.procedures` and `sys.sql_modules` show them. A mistake in the text is an error of `CREATE`, and a table that is not there is one of the call.
 
 - A driver calls them by name, a batch with `EXEC`, and a client of Postgres with `CALL name(1, 'a', NULL)`, which has a value in the place of each `OUTPUT` parameter and answers them as one row. There, a procedure that answers rows is an error, because `CALL` has no place for them, and one that ends the transaction of its client too
+- `CREATE TYPE name AS TABLE (..)` gives a name to columns, for `DECLARE @a name` and for a parameter `@a name READONLY`, which a driver or a batch fills. One that is not given is empty
 - What a procedure sets with `SET`, and its temporary tables and cursors, go when it ends. One that leaves more or less transactions open than it found is error 266
 - Cursors have a copy of their rows from `OPEN` on, and go both ways. They go with the program that declared them, also with `GLOBAL`, and `WHERE CURRENT OF` is refused
 

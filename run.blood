@@ -81,11 +81,17 @@ fn run_program(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs:
     if inside { db.numbers.scope = .None }
     // What is made in a batch stays for the connection, and the variables do not.
     defer { if inside { db.numbers.scope = scope }; db.tx.end_temps(s.depth); s.cursors.retain { c => c.depth < s.depth }; s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
-    for t in g.tables() {
-        firecrest.create_temp(mut db, t.0, t.1, s.depth) catch {
-            std.sys.IoError { path, kind } => fail Raised { told: told_plain(OTHER, 16, "$path: $kind") }
-            e => fail Raised { told: told_of(e) }
+    let given = std.mem.replace(mut s.tables, [])
+    try {
+        for t in g.tables() { firecrest.create_temp(mut db, t.name, if t.design is .Some(d) { d.clone() } else { type_of(mut db, t.of)? }, s.depth)? }
+        for t in move given {
+            let (name, of, rows) = move t
+            firecrest.create_temp(mut db, name, type_of(mut db, of)?, s.depth)?
+            firecrest.fill_temp(mut db, name, move rows)?
         }
+    } catch {
+        std.sys.IoError { path, kind } => fail Raised { told: told_plain(OTHER, 16, "$path: $kind") }
+        e => fail Raised { told: told_of(e) }
     }
     s.goes_on = true
     let states = g.states()
@@ -213,9 +219,15 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
                 dbs.tidy()?
                 s.done(token, more, 0, 0)
             }
-            .DropModules { names, function, lenient } => {
+            .NewType { name, text } => {
                 if s.open > 0 { fail outside() }
-                firecrest.drop_modules(mut db, names, function, lenient)?
+                firecrest.keep_module(mut db, name, .New, "TT", text)?
+                dbs.tidy()?
+                s.done(token, more, 0, 0)
+            }
+            .DropModules { names, kind, lenient } => {
+                if s.open > 0 { fail outside() }
+                firecrest.drop_modules(mut db, names, kind, lenient)?
                 s.done(token, more, 0, 0)
             }
             .Exec(call) => run_exec(sock, mut s, mut db, dbs, place, mut g, call, more)?
@@ -349,7 +361,7 @@ fn run_exec(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
         return
     }
     let sent: Vec<Sent> = []
-    for i in 0..values.len() { sent.push(Sent { name: call.args[i].name.clone(), output: call.args[i].back is .Some(_), missing: call.args[i].missing, value: values[i].clone(), local: values[i].clone(), kind: .None }) }
+    for i in 0..values.len() { sent.push(Sent { name: call.args[i].name.clone(), output: call.args[i].back is .Some(_), missing: call.args[i].missing, rows: if call.args[i].table.is_empty() { .None } else { .Some(firecrest.rows_of_temp(mut db, call.args[i].table)?) }, value: values[i].clone(), local: values[i].clone(), kind: .None }) }
     let (status, outs) = execute(sock, mut s, mut db, dbs, place, call.name, sent)?
     push_returned(mut s.output, (status & 0xFFFF_FFFF).to_u32())
     s.done(0xFE, more, 0, 0)
@@ -411,6 +423,13 @@ fn run_module(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: 
     let same = if found is .Some(r) { r.stamp == stamp } else { false }
     let m = if same { found ?? return (0, []) } else { Ready { stamp, of: firecrest.sql.module(firecrest.module_text(db, name)?, clock(), dbs.status.seed())? } }
     let places = fill(mut m.of, sent)?
+    for k in 0..m.of.params.len() {
+        let p = m.of.params[k]
+        if p.table.is_empty() { continue }
+        // Without one it is empty.
+        let i = places.find_index { n => n == p.n }
+        s.tables.push(("@${p.name}", p.table.clone(), if i is .Some(i) { sent[i].rows.clone() ?? [] } else { [] }))
+    }
     // What it sets is for itself.
     let (before, nocount, xact_abort, timeout, open) = (s.procedure.clone(), s.nocount, s.xact_abort, db.locks.timeout, s.open)
     s.procedure = name.clone()
@@ -433,13 +452,14 @@ fn fill(mut m: firecrest.sql.Module, sent: Vec<Sent>) -> Vec<u64> fails { firecr
         let p = m.params[k].clone()
         if given[k] { fail Fault.Refused { number: 8143, msg: "the parameter @${p.name} came twice" } }
         if sent[i].output && !p.output { fail Fault.Refused { number: 8162, msg: "the parameter @${p.name} of ${m.name} is not OUTPUT" } }
+        if p.table.is_empty() == (sent[i].rows is .Some(_)) && !sent[i].missing { fail Fault.Refused { number: 206, msg: "the parameter @${p.name} of ${m.name} ${if p.table.is_empty() { "is not a table" } else { "is a table" }}" } }
         places.push(p.n)
         if sent[i].missing { continue }
         given[k] = true
         m.program.set(p.n, if p.kind is .Some(kind) { firecrest.convert.cast(sent[i].local, kind, p.named)? } else { sent[i].value.clone() })
     }
     for k in 0..m.params.len() {
-        if given[k] { continue }
+        if given[k] || !m.params[k].table.is_empty() { continue }
         let .Some(v) = m.params[k].default else { fail Fault.Refused { number: 201, msg: "the procedure ${m.name} expects the parameter @${m.params[k].name}, which was not supplied" } }
         m.program.set(m.params[k].n, v)
     }
@@ -454,10 +474,19 @@ fn Session.complain(mut s: Session, mut db: firecrest.store.Db, move t: Told) fa
     push_done(mut s.output, 0xFF, s.status(MORE | ERROR), 0, 0)
 }
 
+/// The columns of a type, which the statement can see now.
+fn type_of(mut db: firecrest.store.Db, name: str) -> firecrest.sql.Design needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    firecrest.store.begin(mut db)
+    defer firecrest.store.end(mut db)
+    firecrest.type_named(db, name)?
+}
+
 /// Runs a text with parameters, and answers what it leaves in each of the ones that were sent.
 fn run_with(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, text: str, declarations: str, sent: Vec<Sent>) -> (i64, Vec<Option<Out>>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left, Raised } {
     let (given, places) = bind(declarations, sent.view_of())?
+    let declared = firecrest.sql.declared(declarations)?
+    for i in 0..sent.len() { if sent[i].rows is .Some(rows) { s.tables.push(("@${declared[places[i] - 1].name}", declared[places[i] - 1].table.clone(), rows.clone())) } }
     let g = read_program(text, move given, dbs.status.seed())?
     let status = run_program(sock, mut s, mut db, dbs, place, mut g, 0xFF)?
     (status, outputs(g, sent, places))

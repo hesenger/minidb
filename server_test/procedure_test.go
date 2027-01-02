@@ -3,6 +3,7 @@ package server
 import (
 	"database/sql"
 	"testing"
+	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
 )
@@ -149,4 +150,42 @@ func TestProceduresCall(t *testing.T) {
 	do("DROP PROCEDURE ends")
 	do("DROP PROCEDURE IF EXISTS ends")
 	refused("42883", "DROP PROCEDURE ends")
+}
+
+// Tables as parameters, of a type that the program made.
+func TestProcedureTables(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, price DECIMAL(9,2))")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, 10.50), (2, 7.25), (3, 3.00)")
+	tdsDo(t, db, "CREATE TYPE dbo.id_list AS TABLE (id BIGINT NOT NULL PRIMARY KEY, name NVARCHAR(20) NULL, made DATETIME NULL, UNIQUE (name))")
+	tdsDo(t, db, "CREATE PROCEDURE sum_of @ids dbo.id_list READONLY, @more INT = 0 AS SELECT SUM(price) + @more, (SELECT COUNT(*) FROM @ids) FROM item WHERE id IN (SELECT id FROM @ids)")
+	tdsIs(t, ask(t, db, "DECLARE @l dbo.id_list; INSERT INTO @l (id) VALUES (1); INSERT INTO @l VALUES (2, 'b', '2026-01-02'); EXEC dbo.sum_of @l; EXEC sum_of @more = 1, @ids = @l; SELECT COUNT(*) FROM @l; EXEC sum_of"), "17.75|2\n--\n18.75|2\n--\n2\n--\n<nil>|0")
+	tdsIs(t, ask(t, db, "DECLARE @l id_list; INSERT INTO @l (id) VALUES (3); EXEC sp_executesql N'SELECT id FROM @x', N'@x dbo.id_list READONLY', @x = @l"), "3")
+
+	type row struct {
+		ID   int64
+		Name *string
+		Made *time.Time
+	}
+	name, made := "lamp", time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	list := mssql.TVP{TypeName: "dbo.id_list", Value: []row{{1, &name, &made}, {3, nil, nil}}}
+	var total string
+	var n int
+	if err := db.QueryRow("sum_of", sql.Named("ids", list), sql.Named("more", 2)).Scan(&total, &n); err != nil || total != "15.50" || n != 2 {
+		t.Errorf("%s %d %v", total, n, err)
+	}
+	var back time.Time
+	if err := db.QueryRow("SELECT i.price, x.name, x.made FROM @ids x JOIN item i ON i.id = x.id WHERE x.name = @name", sql.Named("ids", list), sql.Named("name", "lamp")).Scan(&total, &name, &back); err != nil || total != "10.50" || !back.Equal(made) {
+		t.Errorf("%s %s %v %v", total, name, back, err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM @ids", sql.Named("ids", mssql.TVP{TypeName: "dbo.id_list", Value: []row{}})).Scan(&n); err != nil || n != 0 {
+		t.Error(n, err)
+	}
+	tdsRefused(t, db, 2627, "DECLARE @l id_list; INSERT INTO @l (id) VALUES (3), (3)")
+	tdsRefused(t, db, 206, "EXEC sum_of 1")
+	tdsRefused(t, db, 2715, "DECLARE @l dbo.nothing")
+	tdsRefused(t, db, 102, "DECLARE @l FLOAT")
+	tdsRefused(t, db, 102, "CREATE PROCEDURE q @a dbo.id_list AS SELECT 1")
+	tdsDo(t, db, "DROP PROCEDURE sum_of; DROP TYPE dbo.id_list")
+	tdsRefused(t, db, 2715, "DECLARE @l dbo.id_list")
 }

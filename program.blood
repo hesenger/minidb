@@ -287,14 +287,11 @@ fn Parser.declaration(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.sto
     if p.take("cursor") { fail bad("variables for cursors are not supported; write DECLARE name CURSOR") }
     if p.take("table") {
         p.expect("(")?
-        p.tables.push(("@$name", p.design()?))
+        p.tables.push(Tabled { name: "@$name", design: .Some(p.design()?), of: "" })
         p.expect(")")?
-        p.declare(n, .None, .Plain)
-        let b = std.mem.replace(mut p.batch, .None) ?? return
-        b.given[n - 1].is_table = true
-        p.batch = .Some(move b)
-        return
+        return p.declare_table(n)
     }
+    if p.table_type()? is .Some(of) { p.tables.push(Tabled { name: "@$name", design: .None, of: of.clone() }); return p.declare_table(n) }
     // Without parentheses, because a size alone is not read here.
     let variant = p.take("sql_variant")
     let (kind, named): (Option<Type>, Alias) = if variant { (.None, .Plain) } else { let t = p.named_type(false, false)?; (.Some(t.0), t.1) }
@@ -302,6 +299,31 @@ fn Parser.declaration(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.sto
     p.start_statement()
     if p.peek() == .Symbol("=") { p.set_to(n, mut code)? }
 }
+
+fn Parser.declare_table(mut p: Parser, n: u64) {
+    p.declare(n, .None, .Plain)
+    let b = std.mem.replace(mut p.batch, .None) ?? return
+    b.given[n - 1].is_table = true
+    p.batch = .Some(move b)
+}
+
+/// The name of a type that the program made, when what comes is not one of the others.
+fn Parser.table_type(mut p: Parser) -> Option<str> fails { firecrest.store.Error } {
+    if p.at_word("sql_variant") { return .None }
+    let start = p.at
+    let other: Option<firecrest.store.Error> = try { let _ = p.named_type(false, false)?; .None } catch { e => .Some(move e) }
+    let after = p.at
+    p.at = start
+    if other is .None || !p.at_name() { return .None }
+    let qualified = p.tokens[p.at + 1] == .Symbol(".")
+    let (key, name) = p.table_and_name()?
+    // A type that exists, but not here, says why.
+    if !qualified && (after != p.at || !why_not(name).is_empty()) { p.at = start; return .None }
+    .Some(move key)
+}
+
+/// A variable that is a table: what its `DECLARE` says, or the name of its type.
+pub struct Tabled { pub name: str, pub design: Option<Design>, pub of: str }
 
 /// The `= value` of a variable, or `+= value` and the others.
 fn Parser.set_to(mut p: Parser, to: u64, mut code: Vec<Instr>) fails { firecrest.store.Error } {
@@ -441,7 +463,7 @@ fn names_variable(e: Expr, vars: Vec<u64>) -> bool {
 }
 
 /// The variables that are tables, which exist while the program runs, wherever their `DECLARE` is.
-pub fn Program.tables(g: Program) -> Vec<(str, Design)> { g.p.tables.clone() }
+pub fn Program.tables(g: Program) -> Vec<Tabled> { g.p.tables.clone() }
 
 /// The variables of the system that the program names.
 pub fn Program.states(g: Program) -> Vec<(u64, str)> {
@@ -472,7 +494,8 @@ pub struct Run {
 
 /// `name` is empty when it goes by its place, and `back` is the variable that takes what an `OUTPUT`
 /// leaves. `missing` is for `DEFAULT`.
-pub struct Arg { pub name: str, pub back: Option<u64>, pub missing: bool }
+/// `table` is the variable that is one.
+pub struct Arg { pub name: str, pub back: Option<u64>, pub missing: bool, pub table: str = "" }
 
 /// What follows `EXEC`.
 fn Parser.run(mut p: Parser) -> Run fails { firecrest.store.Error } {
@@ -502,6 +525,12 @@ fn Parser.run(mut p: Parser) -> Run fails { firecrest.store.Error } {
         let arg = Arg { name: "", back: .None, missing: false }
         if p.peek() is .Param(n) { if p.tokens[p.at + 1] == .Symbol("=") { arg.name = p.variable_name(n); p.at += 2 } }
         if p.take("default") { arg.missing = true; values.push(expr(.Value(.Null), [])) } else {
+            if p.peek() is .Param(n) { if p.batch is .Some(b) { if b.given[n - 1].is_table {
+                p.at += 1
+                args.push(Arg { name: arg.name.clone(), back: .None, missing: false, table: "@${b.given[n - 1].name}" })
+                values.push(expr(.Value(.Null), []))
+                continue
+            } } }
             let variable: Option<u64> = if p.peek() is .Param(n) { .Some(n) } else { .None }
             // A word is a text, without quotes.
             values.push(if p.peek() is .Word(s) && !std.text.eq_ignore_ascii_case(s, "null") { p.at += 1; expr(.Value(.Text(s.clone())), []) } else { p.signed()? })

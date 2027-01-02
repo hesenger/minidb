@@ -273,6 +273,13 @@ pub fn show_table(columns: Vec<Column>, rules: Vec<Rule>) -> str {
 
 fn show_names(names: Vec<str>) -> str { std.text.join([show_name(n) for n in names], ", ") }
 
+/// The same with its indexes, for the type of a table.
+fn show_design(d: Design) -> str {
+    let out = show_table(d.columns, d.rules)
+    for x in d.uniques { out.push(", UNIQUE (${show_names([c.0.clone() for c in x.columns])})") }
+    out
+}
+
 pub fn parse_table(text: str) -> Design fails { firecrest.store.Error } {
     let p = Parser.new(text, [], false)?
     p.stored = true

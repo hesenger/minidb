@@ -94,7 +94,9 @@ pub enum Step {
     /// A whole procedure.
     Module { of: Module }
     /// `DROP PROCEDURE`, which is lenient with `IF EXISTS`.
-    DropModules { names: Vec<str>, function: bool, lenient: bool }
+    DropModules { names: Vec<str>, kind: str, lenient: bool }
+    /// `CREATE TYPE name AS TABLE`, with the text of its columns.
+    NewType { name: str, text: str }
     /// `SAVE TRAN`, and the `ROLLBACK` to it.
     Save { name: str }
     Back { name: str }
@@ -161,13 +163,23 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
         return .DropTables { names: move names, lenient }
     }
     p.at = here
-    if p.take("drop") && (p.take("procedure") || p.take("proc") || p.take("function")) {
-        let function = p.tokens[p.at - 1] is .Word(s) && std.text.eq_ignore_ascii_case(s, "function")
+    if p.take("drop") && (p.take("procedure") || p.take("proc") || p.take("function") || p.take("type")) {
+        let kind = if p.tokens[p.at - 1] is .Word(s) { match std.text.ascii_lower_str(s) { "function" => "FN", "type" => "TT", _ => "P" } } else { "P" }
         let lenient = p.take("if")
         if lenient { p.expect("exists")? }
         let names: Vec<str> = [p.table()?]
         while p.take(",") { names.push(p.table()?) }
-        return .DropModules { names: move names, function, lenient }
+        return .DropModules { names: move names, kind: move kind, lenient }
+    }
+    p.at = here
+    if p.take("create") && p.take("type") {
+        let name = p.table()?
+        p.expect("as")?
+        p.expect("table")?
+        p.expect("(")?
+        let design = p.design()?
+        p.expect(")")?
+        return .NewType { name: move name, text: show_design(design) }
     }
     p.at = here
     if p.cursor_act()? is .Some(act) { return .Cursor(act.clone()) }
@@ -286,8 +298,11 @@ fn Parser.cursor_act(mut p: Parser) -> Option<CursorAct> fails { firecrest.store
 
 /// The declarations of `sp_executesql`, `@a INT, @b NVARCHAR(40)`: each name, without the `@` and in
 /// lower case, its type when it is one of the ones here, and whether it is `OUTPUT`.
-pub fn declared(text: str) -> Vec<(str, Option<Expr>, bool)> fails { firecrest.store.Error } {
-    let out: Vec<(str, Option<Expr>, bool)> = []
+/// One of them. `table` is the name of its type when it is a table, or maybe is.
+pub struct Declared { pub name: str, pub kind: Option<Expr>, pub output: bool, pub table: str }
+
+pub fn declared(text: str) -> Vec<Declared> fails { firecrest.store.Error } {
+    let out: Vec<Declared> = []
     let at: u64 = 0
     while at < text.len() {
         // To the next comma that is not between parentheses.
@@ -309,10 +324,12 @@ pub fn declared(text: str) -> Vec<(str, Option<Expr>, bool)> fails { firecrest.s
         if p.peek() is .End { fail p.fail_at("a type for @$name") }
         let start = p.at
         let kind: Option<Expr> = try { .Some(p.conversion(expr(.Value(.Null), []))?) } catch { _ => .None }
-        if kind is .None { p.at = start; let _ = p.name()?; if p.take("(") { while p.peek() != .End && !p.take(")") { p.at += 1 } } }
+        let table = ""
+        if kind is .None { p.at = start; table = p.table()?; if p.take("(") { while p.peek() != .End && !p.take(")") { p.at += 1 } } }
+        let _ = p.take("readonly")
         let back = p.take("output") || p.take("out")
         if p.peek() != .End { fail p.fail_at("the end of the declaration of @$name") }
-        out.push((move name, move kind, back))
+        out.push(Declared { name: move name, kind: move kind, output: back, table: move table })
     }
     out
 }

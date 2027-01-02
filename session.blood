@@ -86,6 +86,8 @@ pub struct Session {
     /// The procedure that is running, or empty.
     procedure: str
     cursors: Vec<Cursor>
+    /// The tables that the next program gets: the name of each variable, its type and its rows.
+    tables: Vec<(str, str, Vec<Vec<firecrest.row.Value>>)>
     /// `@@FETCH_STATUS`
     fetched: i64
     /// The procedures that it ran, as they were read.
@@ -348,17 +350,21 @@ fn bind(declarations: str, sent: [Sent]) -> (Vec<firecrest.sql.Given>, Vec<u64>)
     let numbers: Vec<u64> = []
     for i in 0..sent.len {
         // Without a name it is the one in the same place.
-        let at: Option<u64> = if sent[i].name.is_empty() { if i < declared.len() { .Some(i) } else { .None } } else { declared.find_index { d => d.0 == sent[i].name } }
+        let at: Option<u64> = if sent[i].name.is_empty() { if i < declared.len() { .Some(i) } else { .None } } else { declared.find_index { d => d.name == sent[i].name } }
         let .Some(n) = at else { fail Fault.Refused { number: NO_PARAMETER, msg: "@${if sent[i].name.is_empty() { "${i + 1}" } else { sent[i].name.clone() }} is not a parameter of this statement" } }
-        if sent[i].output && !declared[n].2 { fail Fault.Refused { number: OTHER, msg: "@${declared[n].0} is not declared as OUTPUT" } }
+        if sent[i].output && !declared[n].output { fail Fault.Refused { number: OTHER, msg: "@${declared[n].name} is not declared as OUTPUT" } }
         places[n] = .Some(i)
         numbers.push(n + 1)
     }
     let out: Vec<firecrest.sql.Given> = []
     for n in 0..declared.len() {
-        let .Some(i) = places[n] else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "the statement expects the parameter @${declared[n].0}, which was not supplied" } }
-        let given = firecrest.sql.Given { name: declared[n].0.clone(), value: sent[i].value.clone(), kind: sent[i].kind, local: sent[i].local.clone() }
-        if declared[n].1 is .Some(e) {
+        let .Some(i) = places[n] else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "the statement expects the parameter @${declared[n].name}, which was not supplied" } }
+        if sent[i].rows is .Some(_) {
+            out.push(firecrest.sql.Given { name: declared[n].name.clone(), value: .Null, kind: .None, local: .Null, is_table: true })
+            continue
+        }
+        let given = firecrest.sql.Given { name: declared[n].name.clone(), value: sent[i].value.clone(), kind: sent[i].kind, local: sent[i].local.clone() }
+        if declared[n].kind is .Some(e) {
             given.kind = .Some(e.kind)
             if e.what is .Convert { to } { given.named = to }
             given.value = as_declared(given.value, e)?
@@ -404,7 +410,7 @@ fn run_call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
             // Its text is read now, to say what is wrong with it.
             let declarations = text_at(c, 1)?
             let text = text_at(c, 2)?
-            let _ = read_program(text, [firecrest.sql.Given { name: d.0.clone(), value: .Null, kind: if d.1 is .Some(e) { .Some(e.kind) } else { .None }, local: .Null } for d in firecrest.sql.declared(declarations)?], dbs.status.seed())?
+            let _ = read_program(text, [firecrest.sql.Given { name: d.name.clone(), value: .Null, kind: if d.kind is .Some(e) { .Some(e.kind) } else { .None }, local: .Null, is_table: d.table.contains(".") } for d in firecrest.sql.declared(declarations)?], dbs.status.seed())?
             (0, [handle_out(s.prepare(text, declarations)?)])
         }
         12 => {
@@ -570,7 +576,7 @@ fn talk(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecr
 pub fn new_session() -> Session {
     Session {
         input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), packet: 4096, count: 0, database: "", number: 0, open: 0, transaction: 0, transactions: 0,
-        failed: false, ends: false, nocount: false, xact_abort: false, rows: 0, error: 0, called: "", saves: [], caught: [], trying: 0, depth: 0, procedure: "", cursors: [], fetched: 0, modules: Map.new(), quiet: false, goes_on: false, prepared: Map.new(), handles: 0,
+        failed: false, ends: false, nocount: false, xact_abort: false, rows: 0, error: 0, called: "", saves: [], caught: [], trying: 0, depth: 0, procedure: "", cursors: [], tables: [], fetched: 0, modules: Map.new(), quiet: false, goes_on: false, prepared: Map.new(), handles: 0,
     }
 }
 

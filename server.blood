@@ -235,7 +235,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
             "CALL"
         }
         .Keep { name, act, kind, text } => { firecrest.keep_module(mut db, name, act, kind, text)?; dbs.tidy()?; if kind == "P" { "CREATE PROCEDURE" } else { "CREATE FUNCTION" } }
-        .DropModule { name, function, lenient } => { firecrest.drop_modules(mut db, [name.clone()], function, lenient)?; if function { "DROP FUNCTION" } else { "DROP PROCEDURE" } }
+        .DropModule { name, kind, lenient } => { firecrest.drop_modules(mut db, [name.clone()], kind, lenient)?; if kind == "FN" { "DROP FUNCTION" } else { "DROP PROCEDURE" } }
         .SetLockTimeout(ms) => { db.locks.timeout = ms; "SET" }
         .SetIdentityInsert { table, on } => { firecrest.give_numbers(mut db, table, on)?; "SET" }
         .Begin => { c.state = 'T'; "BEGIN" }

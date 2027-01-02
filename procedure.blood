@@ -8,6 +8,8 @@ pub struct Formal {
     /// What it is when a call leaves it out.
     pub default: Option<firecrest.row.Value>
     pub output: bool
+    /// The name of its type, when it is a table.
+    pub table: str
     /// Its number among the variables of the program.
     pub n: u64
 }
@@ -72,6 +74,13 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
         p.at += 1
         let _ = p.take("as")
         if p.declared(n) { fail .Numbered { number: 134, code: "42723", msg: "the parameter @${p.variable_name(n)} is there twice" } }
+        if !function && p.table_type()? is .Some(of) {
+            p.expect("readonly")?
+            p.declare_table(n)
+            params.push(Formal { name: p.variable_name(n), kind: .None, named: .Plain, default: .None, output: false, table: of.clone(), n })
+            if !p.take(",") { break }
+            continue
+        }
         let (kind, named): (Option<Type>, Alias) = if p.take("sql_variant") { (.None, .Plain) } else { let t = p.named_type(false, false)?; (.Some(t.0), t.1) }
         let default: Option<firecrest.row.Value> = .None
         if p.take("=") { let v = p.literal()?; default = .Some(if kind is .Some(k) { firecrest.convert.cast(v, k, named)? } else { move v }) }
@@ -79,7 +88,7 @@ pub fn module(text: str, now: i64, seed: Vec<u8>) -> Module fails { firecrest.st
         if function && output { fail bad("a parameter of a function cannot be OUTPUT") }
         if p.take("readonly") { fail bad("READONLY is for parameters that are tables") }
         p.declare(n, kind, named)
-        params.push(Formal { name: p.variable_name(n), kind, named, default: move default, output, n })
+        params.push(Formal { name: p.variable_name(n), kind, named, default: move default, output, table: "", n })
         if !p.take(",") { break }
     }
     if wrapped { p.expect(")")? }

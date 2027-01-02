@@ -129,7 +129,7 @@ pub enum Stmt {
     Call { name: str, args: Vec<firecrest.row.Value> }
     /// `CREATE PROCEDURE`, as a client of Postgres sends it.
     Keep { name: str, act: ModuleAct, kind: str, text: str }
-    DropModule { name: str, function: bool, lenient: bool }
+    DropModule { name: str, kind: str, lenient: bool }
     /// Makes the indexes of a table again.
     Reindex { table: str }
     /// Compares every index with its table, and answers a row for each.
@@ -227,7 +227,7 @@ struct Parser {
     assigns: Vec<u64>
     /// Where `SELECT INTO` puts its rows, and the variables that are tables.
     into: Option<str>
-    tables: Vec<(str, Design)>
+    tables: Vec<Tabled>
     clocked: bool
     /// The row of an `INSERT` that is being read, and whether a query asks for the numbers of a sequence.
     row: u64
@@ -1011,7 +1011,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         if function || p.take("procedure") {
             let lenient = p.take("if")
             if lenient { p.expect("exists")? }
-            return .DropModule { name: p.table()?, function, lenient }
+            return .DropModule { name: p.table()?, kind: if function { "FN" } else { "P" }, lenient }
         }
         p.expect("database")?
         return .DropDatabase(p.name()?)
