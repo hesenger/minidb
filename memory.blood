@@ -42,7 +42,7 @@ const SMALL_PART: u64 = 8
 const FEW: u64 = 4
 /// What stays may have one part in this many of the memory, and that of one connection three parts in this many.
 const STAYS: u64 = 4
-const ALONE: u64 = 32
+const ALONE: u64 = 16
 /// An account takes at least this much at a time from what is for all, so that most of the counting
 /// touches nothing that others touch.
 const CHUNK: u64 = 65_536
@@ -506,12 +506,12 @@ fn Account.refusal(a: Account, kept: Option<Kept>) -> firecrest.store.Error {
     if a.gate.is_stopped() { return a.gate.why() }
     let transaction = kept is .Some(.Transaction | .Commit)
     let own = Shared.with(a.own) { o => o.too_much.store(transaction, .Relaxed); o.own.load(.Relaxed) }
-    let (part, alone) = Shared.with(a.own) { o => (o.part.load(.Relaxed), o.alone.load(.Relaxed)) }
+    let (part, alone, has) = Shared.with(a.own) { o => (o.part.load(.Relaxed), o.alone.load(.Relaxed), o.kept.load(.Relaxed)) }
     let msg = Shared.with(a.total) { t =>
         let _ = t.refused.fetch_add(1, .Relaxed)
         if kept is .Some(k) {
-            let what = if transaction { "what the transaction changed, with its temporary tables," } else if k == .Changes { "what the statement is going to change" } else { "what the connection keeps, as the text that it sent, its variables and its cursors," }
-            if own { "$what needs more than the ${size(alone)} of memory that a connection can have for it; --memory of the server sets it" } else { "there is no memory for $what now: the ${size(t.limits.stays)} for all of them are in use; --memory of the server sets it" }
+            let what = if kept is .Some(.Commit) { "the commit, which takes twice what the rows that it writes do," } else if transaction { "what the transaction changed, with its temporary tables," } else if k == .Changes { "what the statement is going to change" } else { "what the connection keeps, as the text that it sent, its variables and its cursors," }
+            if own { "there is no memory for $what: the connection has ${size(has)}, and needs more than the ${size(alone)} that one may have, which are 3/$ALONE of the memory; more --memory for the server raises it" } else { "there is not enough memory for $what now: the connection has ${size(has)}, and too little is left of the ${size(t.limits.stays)} for all of them, which are 1/$STAYS of the memory; more --memory for the server raises it" }
         } else if own { "the request needs more than ${size(std.num.max(part, alone))} of memory for something that cannot go to a file, like a long value; --memory of the server sets it" } else { "there is no memory for the request now, because others are using it; --memory of the server sets it" }
     }
     .Numbered { number: 701, msg: move msg }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,6 +107,9 @@ func TestMemoryIsGivenBack(t *testing.T) {
 
 func TestMemoryOfATransaction(t *testing.T) {
 	_, db := small(t)
+	for range 3 {
+		tdsDo(t, db, "INSERT INTO item SELECT TOP 30000 * FROM item")
+	}
 	for _, q := range []string{"INSERT INTO item SELECT a.id, a.name FROM item a JOIN (VALUES (1), (2), (3), (4)) b (n) ON a.id >= 0", "UPDATE item SET name = name + '!'", "DELETE FROM item"} {
 		c, err := db.Conn(ctx)
 		if err != nil {
@@ -115,14 +119,18 @@ func TestMemoryOfATransaction(t *testing.T) {
 		tdsRefused(t, c, 701, q)
 		tdsIs(t, ask(t, c, "SELECT @@TRANCOUNT"), "0")
 		c.Close()
-		tdsIs(t, ask(t, db, "SELECT COUNT(*), MIN(name) FROM item"), "30000|the item number 0")
+		tdsIs(t, ask(t, db, "SELECT COUNT(*), MIN(name) FROM item"), "120000|the item number 0")
 		givenBack(t, db, q)
+	}
+	_, err := db.ExecContext(ctx, "DELETE FROM item")
+	if err == nil || !regexp.MustCompile(`the connection has (9|10|11) MB, and needs more than the 12 MB that one may have.* more --memory for the server`).MatchString(err.Error()) {
+		t.Error(err)
 	}
 	// Inside TRY only the program ends it, and until then it cannot write.
 	tdsIs(t, ask(t, db, `BEGIN TRANSACTION
 		BEGIN TRY DELETE FROM item; SELECT 'done' END TRY
 		BEGIN CATCH SELECT ERROR_NUMBER(), XACT_STATE(); ROLLBACK END CATCH
-		SELECT COUNT(*), @@TRANCOUNT FROM item`), "701|-1\n--\n30000|0")
+		SELECT COUNT(*), @@TRANCOUNT FROM item`), "701|-1\n--\n120000|0")
 	tdsRefused(t, db, 701, "DELETE FROM item")
 	givenBack(t, db, "a statement without a transaction")
 	// In parts there is no limit.
