@@ -48,7 +48,7 @@ fn read(s: str, mut at: u64, depth: u64) -> Span fails { firecrest.store.Error }
 }
 
 fn word(s: str, mut at: u64, w: str) fails { firecrest.store.Error } {
-    if at + w.len() > s.len() || s[at..at + w.len()] != w { fail bad() }
+    if !s[at..s.len()].starts_with(w) { fail bad() }
     at += w.len()
 }
 

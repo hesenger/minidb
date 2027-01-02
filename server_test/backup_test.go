@@ -747,3 +747,34 @@ func cutLog(t *testing.T, folder string, entries int) {
 		t.Fatal(err)
 	}
 }
+
+// Names with accents, in the path of the place and in files of someone else that are in it.
+func TestBackupBesideOtherNames(t *testing.T) {
+	t.Parallel()
+	folder := filepath.Join(t.TempDir(), "dados é 漢")
+	a := start(t, folder)
+	exec1(t, a, "main", "CREATE TABLE item (id INT PRIMARY KEY)")
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	place := filepath.Join(real, "cópias")
+	backUpTo(t, folder, place)
+	backedUp(t, a)
+	history := histories(t, place)[0]
+	for _, part := range []string{"full", "log", "data", "."} {
+		for before := 38; before < 43; before++ {
+			name := strings.Repeat("0", before) + "é-1-é"
+			if err := os.WriteFile(filepath.Join(place, history, part, name), []byte("é"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	os.Mkdir(filepath.Join(place, "ação-é"), 0o700)
+	a.kill()
+	// Without what it remembers it reads all the names again.
+	os.Remove(filepath.Join(folder, "backup-state-0.txt"))
+	a = start(t, folder)
+	exec1(t, a, "main", "INSERT INTO item VALUES (1)")
+	backedUp(t, a)
+}

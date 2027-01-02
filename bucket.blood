@@ -62,7 +62,7 @@ fn Bucket.host(b: Bucket) -> str {
 
 /// The bucket and the folder, between slashes, and then `name`.
 fn Bucket.path(b: Bucket, name: str) -> str {
-    let in_it = if b.text.len() > 5 { b.text[5..b.text.len()].clone() } else { "" }
+    let in_it = if b.text.starts_with("s3://") { b.text[5..b.text.len()].clone() } else { "" }
     while in_it.ends_with("/") { in_it = in_it[0..in_it.len() - 1].clone() }
     "/$in_it/$name"
 }
@@ -87,7 +87,10 @@ fn hash(bytes: [u8]) -> str {
 fn escaped(text: str) -> str {
     let out = ""
     for i in 0..text.len() {
-        if is_plain(text[i..i + 1].clone()) && text.byte(i) != '/' || text.byte(i) == '~' { out.push(text[i..i + 1].clone()) } else { out.push("%${std.text.fmt_hex_u64_upper(text.byte(i).to_u64(), 2)}") }
+        // A character of several bytes has one code for each.
+        let c = text.byte(i)
+        let one = if c < 128 { std.text.from_scalar(c.to_u32()) } else { "" }
+        if c == '~' || c != '/' && !one.is_empty() && is_plain(one) { out.push(one) } else { out.push("%${std.text.fmt_hex_u64_upper(c.to_u64(), 2)}") }
     }
     out
 }

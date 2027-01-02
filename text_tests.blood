@@ -1,0 +1,91 @@
+/// Any text, also one that ends or is cut inside a character, gets an answer or an error, and never stops
+/// the process. What clients send is also tried by `TestAnyText`, through both protocols.
+namespace firecrest.text_tests
+
+const PIECES: [str; 62] = [
+    "'", "\"", "[", "]", "(", ")", "{", "}", "<", ">", "</", "/>", "<!--", "-->", "<![CDATA[", "]]>", "<?", "&", "&#x", ";", "%", "_", "^", "-", "\\", "\\u", "\\uD83D", "\n", "@", "$$", "$$.a", "#", ".", ",", ":", "=", "0x", "0", "1", "99", "/", "//", "s3://", "https://", " ", "  ", "a", "b", "tru", "nul", "Z",
+    "+00:00", "2026-01-31", "01/02/2026", "00:00:00", "member 1", "format 1", "key ", "<Code>", "</Code>", "database ", "full ",
+]
+const LETTERS: [str; 14] = ["é", "ã", "Ç", "ß", "e\u{301}", "\u{301}", "漢", "😀", "\u{200b}", "\u{feff}", "\u{a0}", "\u{7ff}", "\u{ffff}", "\u{10ffff}"]
+
+pub fn some(mut r: std.rand.Rng) -> str {
+    let out = ""
+    for _ in 0..r.below(7) { out.push(if r.below(2) == 0 { PIECES[r.below(62)] } else { LETTERS[r.below(14)] }) }
+    out
+}
+
+/// The same in bytes, which may not be UTF-8.
+pub fn harmed(mut r: std.rand.Rng, text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    for _ in 0..r.below(3) { if out.len() > 0 { let at = r.below(out.len()); out[at] = r.below(256).to_u8() } }
+    out.truncate(out.len() - r.below(std.num.min(out.len(), 3) + 1))
+    out
+}
+
+/// A text with some of its characters changed.
+fn like(mut r: std.rand.Rng, text: str) -> str {
+    let all = [std.text.from_scalar(c) for c in text.chars()]
+    for _ in 0..1 + r.below(2) { let at = r.below(all.len()); all[at] = if r.below(3) == 0 { some(mut r) } else { LETTERS[r.below(14)] } }
+    std.text.join(all, "")
+}
+
+test "a text with an accent where a part of it is cut" {
+    assert firecrest.restore.moment_of("2026-01-31T10:00:0é") is .None
+    assert firecrest.restore.moment_of("2026-01-31T10:00:00é") is .None
+    for s in ["[tru", "[fals", "[nul"] { let failed = (try firecrest.json.whole("${s}é]")).ok() is .None; assert failed }
+    // The length of the last text of a slice that begins far before the first character.
+    assert firecrest.texts.slice("aé", std.i64.MIN, 0) == ""
+    assert firecrest.texts.slice("aé", 2, 9) == "é"
+    assert firecrest.backup.read_full("a", "firecrest full backup 1\nfrom\nend\n") is .None
+}
+
+test "any text in a name, a path, a date, a pattern or a list" {
+    provide { std.sys.MemFs } {
+        let r = std.rand.seeded(7)
+        for _ in 0..20_000 {
+            let s = some(mut r)
+            let t = some(mut r)
+            let b = firecrest.bucket.Bucket { text: if r.below(2) == 0 { "s3:$s" } else { like(mut r, "s3://backups/shop") }, endpoint: if r.below(2) == 0 { "" } else { "https://$t" }, zone: some(mut r), access: "a", secret: "b", token: some(mut r) }
+            let _ = firecrest.vault.place_of(b) is .Some(_)
+            let _ = firecrest.restore.moment_of(like(mut r, "2026-01-31T10:20:30.5Z"))
+            let _ = firecrest.dates.parse(like(mut r, "2026-01-31 10:20:30.5"))
+            let _ = firecrest.dates.parse(like(mut r, "01/31/2026 10:20"))
+            let _ = firecrest.dates.format(0, if r.below(2) == 0 { s } else { like(mut r, "dd/MM/yyyy HH:mm:ss") }, true)
+            let _ = firecrest.convert.uuid(like(mut r, "{0f8fad5b-d9cb-469f-a165-70867728950e}"))
+            let _ = firecrest.row.parse_binary("\\x$s")
+            let _ = firecrest.backup.maker_of(s)
+            let _ = firecrest.backup.piece_of(like(mut r, "00000000000000000001-00000000000000000002-0123456789abcdef0123456789abcdef-0123456789abcdef0123456789abcdef")) is .Some(_)
+            let _ = firecrest.backup.read_full(s, like(mut r, "firecrest full backup 1\nfrom 1\nto 2 0123456789abcdef0123456789abcdef\nat 1\nmade 1\ndatabase main 1 1\npart a\nend\n")) is .Some(_)
+            let _ = firecrest.seal.key_of(like(mut r, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) is .Some(_)
+            let state = firecrest.decide.no_state()
+            let _ = state.read(like(mut r, "member 1 ab 127.0.0.1:1 in-sync"))
+            try { let _ = firecrest.zones.read(s)? } catch { _ => {} }
+            try { let _ = firecrest.like.pattern(s, r.below(2) == 0, if r.below(3) == 0 { some(mut r) } else { "" })?.has(t) } catch { _ => {} }
+            try { let _ = firecrest.like.pattern("$s%${some(mut r)}", r.below(2) == 0)?.place("$t$s") } catch { _ => {} }
+            let _ = firecrest.like.folded(s)
+            let json = if r.below(2) == 0 { s } else { like(mut r, "{\"a\": [true, null, -1.5e3, \"\\u00e9\\n\"], \"b\": {\"c\": false}}") }
+            try { let of = firecrest.json.whole(json)?; for m in firecrest.json.members(json, of)? { let _ = firecrest.json.text(json, m.at) }; let _ = firecrest.json.find(json, of, firecrest.json.path(like(mut r, "$$.a[0].\"b\""))?)? } catch { _ => {} }
+            assert try { let q = firecrest.json.quote(s); firecrest.json.text(q, firecrest.json.whole(q)?) == s } catch { _ => false }
+            let xml = if r.below(2) == 0 { "<a>$s</a>" } else { like(mut r, "<a v=\"1&amp;2\"><!-- b --><b>c<![CDATA[d]]></b><e/></a>") }
+            try { let p = firecrest.xml.path(if r.below(2) == 0 { t } else { like(mut r, "(/a/b/@v)[1]") })?; let _ = firecrest.xml.value(xml, p, r.below(2) == 0)?; let _ = firecrest.xml.nodes(xml, ["a", "b"])? } catch { _ => {} }
+            let _ = firecrest.sql.split_key(s)
+        }
+    }
+}
+
+test "any bytes in the files that a server reads when it starts" {
+    provide { std.sys.MemFs } {
+        let r = std.rand.seeded(9)
+        std.sys.Fs.make_dir_all("/d")?
+        for _ in 0..3000 {
+            std.sys.Fs.write("/d/version.txt", harmed(mut r, like(mut r, "format 1\nprogram 0.1.0\n")))?
+            try { firecrest.folder.take("/d")? } catch { _ => {} }
+            std.sys.Fs.write("/d/cluster.txt", harmed(mut r, like(mut r, "format 3\ncluster 0123456789abcdef\nkey ab\nnode 1\nid ab\naddress 127.0.0.1:1\nkeep 1\nterm 1\nepoch 1\nleader 1\nmember 1 ab 127.0.0.1:1 in-sync\n")))?
+            try { firecrest.cluster.open("/d")?.close() } catch { _ => {} }
+            std.sys.Fs.write("/d/events.txt", harmed(mut r, like(mut r, "2026-01-31T10:20:30.000Z\t1\t1\tstarted\tversion 1\n")))?
+            let status = firecrest.status.new("/d")
+            try { let _ = status.rows("sys_events")? } catch { _ => {} }
+            status.close()
+        }
+    }
+}

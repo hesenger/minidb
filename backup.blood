@@ -166,6 +166,13 @@ pub struct Piece { pub before: firecrest.seal.Spot, pub end: firecrest.seal.Spot
 
 pub fn Piece.name(p: Piece) -> str { "${digits(p.before.lsn + 1)}-${digits(p.end.lsn)}-${firecrest.seal.hex(p.before.mark)}-${firecrest.seal.hex(p.end.mark)}" }
 
+/// The second word of line `i` of a file, or nothing when it is not there.
+pub fn word(lines: Vec<str>, i: u64) -> str {
+    if i >= lines.len() { return "" }
+    let w = lines[i].split(" ")
+    if w.len() > 1 { w[1].clone() } else { "" }
+}
+
 fn number(text: str) -> u64 { std.num.parse_u64(text) catch { _ => 0 } }
 
 pub fn piece_of(name: str) -> Option<Piece> {
@@ -228,6 +235,7 @@ pub fn read_full(name: str, text: str) -> Option<Full> {
     let f = Full { name: name.clone(), from: 0, to: firecrest.seal.Spot { lsn: 0, mark: [0; 16] }, at: 0, made: 0, databases: [] }
     for i in 1..lines.len() - 2 {
         let w = lines[i].split(" ")
+        if w.len() < 2 { return .None }
         match w[0] {
             "program" => {}
             "from" => f.from = number(w[1])
@@ -260,8 +268,8 @@ pub fn fetch(place: firecrest.vault.Place, key: firecrest.seal.Key, name: str, m
 /// The names of the full backups of a history, oldest first. Two can be of the same moment, when the
 /// server was updated in between, and then the newer format comes later.
 pub fn fulls(place: firecrest.vault.Place, history: str) -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
-    let out = [f.name.clone() for f in place.list("$history/full", "")? if f.name.len() > 2 * DIGITS + 1]
     let entries = 2 * DIGITS + 1
+    let out = [f.name.clone() for f in place.list("$history/full", "")? if f.name.len() > entries && f.name.is_char_boundary(entries)]
     out.sort_by { a, b => std.bytes.cmp(std.bytes.of_str("${a[0..entries]}${digits(maker_of(a).format)}$a").view_of(), std.bytes.of_str("${b[0..entries]}${digits(maker_of(b).format)}$b").view_of()) }
     out
 }
@@ -350,9 +358,9 @@ fn Work.load(mut w: Work) needs { std.sys.Fs } fails { std.sys.IoError } {
     w.at = firecrest.seal.Spot { lsn: number(at[1]), mark: firecrest.seal.mark_of(at[2]) ?? return }
     w.at_time = number(at[3])
     w.at_sum = number(at[4])
-    w.begins = number(lines[2].split(" ")[1])
-    w.piece = piece_of(lines[3].split(" ")[1])
-    w.filling = number(lines[5].split(" ")[1])
+    w.begins = number(word(lines, 2))
+    w.piece = piece_of(word(lines, 3))
+    w.filling = number(word(lines, 5))
     w.history = history[1].clone()
 }
 

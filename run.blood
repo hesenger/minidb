@@ -424,7 +424,7 @@ fn pause_of(v: firecrest.row.Value) -> i64 fails { Fault } {
         let numbers: Vec<str> = if parts.len() == 3 { [parts[0].clone(), parts[1].clone(), last.clone()] } else { [parts[0].clone(), last.clone(), "0"] }
         while rest.len() < 3 { rest = "${rest}0" }
         let all = [std.num.parse_i64(n) ?? -1 for n in numbers]
-        let thousandths = std.num.parse_i64(rest[0..3]) ?? -1
+        let thousandths = if std.text.is_ascii(rest) { std.num.parse_i64(rest[0..3]) ?? -1 } else { -1 }
         if all[0] >= 0 && all[0] < 24 && all[1] >= 0 && all[1] < 60 && all[2] >= 0 && all[2] < 60 && thousandths >= 0 { ms = (all[0] * 3600 + all[1] * 60 + all[2]) * 1000 + thousandths }
     }
     if ms < 0 { fail .Refused { number: 148, msg: "$text is not a time for WAITFOR, as 00:00:02.500" } }

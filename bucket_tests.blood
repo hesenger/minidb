@@ -1,0 +1,17 @@
+namespace firecrest.bucket
+
+test "a name in a query, with any character" {
+    assert escaped("a/b~c é") == "a%2Fb~c%20%C3%A9"
+    let r = std.rand.seeded(3)
+    for _ in 0..5000 {
+        let s = firecrest.text_tests.some(mut r)
+        let back = ""
+        std.url.decode_component(escaped(s), mut back)?
+        assert back == s
+        let _ = inside(s, "Code", 0)
+    }
+}
+
+test "a place that only begins as a bucket" {
+    for text in ["s3:/é", "s3:é", "é", "s3://é", ""] { assert !(Bucket { text: text.clone(), endpoint: "", zone: "a", access: "b", secret: "c", token: "" }).problem().is_empty() }
+}

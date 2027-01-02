@@ -222,7 +222,7 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
             .Text("${firecrest.dates.show_day(firecrest.dates.day_of(t))}${if with_t { "T" } else { " " }}${firecrest.dates.show_time(t)}${if thousandths { ".000" } else { "" }}")
         }
         // One that is not like that stays so that it cannot be read as another day.
-        .DayFirst => .Text(if s.len() >= 10 && s.byte(2) == '/' && s.byte(5) == '/' { "${s[6..10]}-${s[3..5]}-${s[0..2]}${s[10..s.len()]}" } else { "$s, as dd/MM/yyyy," })
+        .DayFirst => .Text(if s.len() >= 10 && s.byte(2) == '/' && s.byte(5) == '/' && s.is_char_boundary(10) { "${s[6..10]}-${s[3..5]}-${s[0..2]}${s[10..s.len()]}" } else { "$s, as dd/MM/yyyy," })
         .Format => .Text(formatted(args[0], text(args[1]), if args.len() == 3 { text(args[2]) } else { "en-us" })?)
         .TableKey => .Text(firecrest.sql.key_of_text(s)?)
         .WholeSeconds => {

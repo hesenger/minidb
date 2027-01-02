@@ -49,7 +49,8 @@ pub fn left(s: str, n: u64) -> str { s[0..bytes_of(s, n)].clone() }
 /// `n` characters from the one at `start`, which can be before the first: those also count.
 /// https://learn.microsoft.com/sql/t-sql/functions/substring-transact-sql
 pub fn slice(s: str, start: i64, n: u64) -> str {
-    let last = (if n > s.len() && start > 0 { s.len().to_i64() } else { std.num.min(n, 1u64 << 62).to_i64() }) + std.num.min(start, s.len().to_i64() + 1) - 1
+    let begin = std.num.max(start, -(1i64 << 62))
+    let last = (if n > s.len() && start > 0 { s.len().to_i64() } else { std.num.min(n, 1u64 << 62).to_i64() }) + std.num.min(begin, s.len().to_i64() + 1) - 1
     let first = std.num.max(start, 1)
     if last < first { return "" }
     let from = bytes_of(s, first.to_u64() - 1)
