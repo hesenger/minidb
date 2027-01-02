@@ -10,6 +10,11 @@ pub struct Preset { pub name: str, pub text: str }
 @derive(Copy, Eq)
 pub struct Counter { pub from: i64, pub by: i64, pub open: bool }
 
+/// What happens to the rows that refer to a key when it is removed or becomes another. With `Nothing`
+/// there can be none.
+@derive(Copy, Eq)
+pub enum Action { Nothing, Cascade, SetNull }
+
 @derive(Eq)
 pub enum Rule {
     /// How the primary key is called, when it was said.
@@ -18,7 +23,7 @@ pub enum Rule {
     Check { name: str, text: str }
     /// Each row has one in `table` with these values in the columns `to`, unless one of them is `NULL`. Without
     /// `to` they are the ones of its primary key.
-    Reference { name: str, columns: Vec<str>, table: str, to: Vec<str> }
+    Reference { name: str, columns: Vec<str>, table: str, to: Vec<str>, on_delete: Action, on_update: Action }
 }
 
 /// What the parentheses of a `CREATE TABLE` say. The `UNIQUE` ones are indexes, whose `table` is empty.
@@ -31,6 +36,9 @@ pub struct Design {
     pub presets: Vec<(str, Preset)> = []
     pub filled: Vec<str> = []
 }
+
+/// What `ON DELETE` or `ON UPDATE` says of it, when it is something.
+fn say_action(what: str, a: Action) -> str { match a { .Nothing => "", .Cascade => " ON $what CASCADE", .SetNull => " ON $what SET NULL" } }
 
 pub fn Rule.name(r: Rule) -> str { match r { .Key(name) => name.clone(), .Check { name, .. } => name.clone(), .Reference { name, .. } => name.clone() } }
 
@@ -163,12 +171,19 @@ fn Parser.reference(mut p: Parser, mut out: Design, name: str, move columns: Vec
     let to: Vec<str> = []
     if p.take("(") { to = p.names()?; p.expect(")")? }
     if !to.is_empty() && to.len() != columns.len() { fail bad("${columns.len()} columns refer to ${to.len()}") }
+    let (on_delete, on_update): (Action, Action) = (.Nothing, .Nothing)
     while p.take("on") {
-        let what = if p.take("delete") { "DELETE" } else { p.expect("update")?; "UPDATE" }
-        if p.take("cascade") || p.take("set") { fail bad("ON $what only has NO ACTION: what refers to a row is not changed with it") }
-        if !p.take("restrict") { p.expect("no")?; p.expect("action")? }
+        if p.take("delete") { on_delete = p.action()? } else { p.expect("update")?; on_update = p.action()? }
     }
-    out.rules.push(.Reference { name: name.clone(), columns: move columns, table: move table, to: move to })
+    out.rules.push(.Reference { name: name.clone(), columns: move columns, table: move table, to: move to, on_delete, on_update })
+}
+
+fn Parser.action(mut p: Parser) -> Action fails { firecrest.store.Error } {
+    if p.take("cascade") { return .Cascade }
+    if p.pair("set", "default") { fail bad("a foreign key does not have SET DEFAULT, only NO ACTION, CASCADE and SET NULL") }
+    if p.pair("set", "null") { return .SetNull }
+    if !p.take("restrict") { p.expect("no")?; p.expect("action")? }
+    .Nothing
 }
 
 /// `name TYPE ..`, or `name AS (..)`, and the rules that go with it.
@@ -355,7 +370,7 @@ pub fn show_table(columns: Vec<Column>, rules: Vec<Rule>) -> str {
         parts.push("CONSTRAINT ${show_name(r.name())} ${match r {
             .Key(_) => "PRIMARY KEY ($list)"
             .Check { text, .. } => "CHECK $text"
-            .Reference { columns, table, to, .. } => "FOREIGN KEY (${show_names(columns)}) REFERENCES ${show_name(table)} (${show_names(to)})"
+            .Reference { columns, table, to, on_delete, on_update, .. } => "FOREIGN KEY (${show_names(columns)}) REFERENCES ${show_name(table)} (${show_names(to)})${say_action("DELETE", on_delete)}${say_action("UPDATE", on_update)}"
         }}")
     }
     std.text.join(parts, ", ")

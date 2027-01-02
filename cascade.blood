@@ -1,0 +1,141 @@
+/// `ON DELETE` and `ON UPDATE`: what a statement does to the rows that refer to the ones that it changed, and
+/// then to the rows that refer to these, in the same transaction.
+namespace firecrest
+
+/// The locks of the tables where the changes of `target` may go on. Their rules stay as they are then.
+fn share_followers(mut db: firecrest.store.Db, target: str) fails { firecrest.store.Error } {
+    if is_temp(target) { return }
+    let all: Vec<str> = [target.clone()]
+    let at: u64 = 0
+    while at < all.len() {
+        let name = all[at].clone()
+        at += 1
+        // While it waited for one of them, another may have taken its name.
+        let again = true
+        while again {
+            again = false
+            for t in firecrest.store.tables_that_name(db, name) {
+                if (t.rules.find_index { r => acts_on(r, name) }) is .None { continue }
+                if db.locks.take(table_lock(t.name), true)? { again = true }
+                if !all.contains(t.name) { all.push(t.name.clone()) }
+            }
+        }
+    }
+}
+
+fn acts_on(r: firecrest.sql.Rule, name: str) -> bool {
+    let .Reference { table, on_delete, on_update, .. } = r else { return false }
+    table == name && (on_delete != .Nothing || on_update != .Nothing)
+}
+
+/// Does what the rules say about the keys that left, one level of tables after the other, and then looks for
+/// the rows that still refer to one. The rules make a tree, as `check_paths` saw, so this ends.
+fn follow(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<Referring>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let levels: Vec<(firecrest.indexes.Table, Vec<Referring>)> = [(t.clone(), all.clone())]
+    let at: u64 = 0
+    while at < levels.len() {
+        let more: Vec<(firecrest.indexes.Table, Vec<Referring>)> = []
+        for r in levels[at].1 { if r.follow(mut db)? is .Some(next) { more.push((next.0.clone(), next.1.clone())) } }
+        for m in more { levels.push((m.0.clone(), m.1.clone())) }
+        at += 1
+    }
+    for l in levels { check_gone(mut db, l.0, l.1)? }
+}
+
+/// Deletes the rows that refer to the keys that left, or changes them, and answers their table and the keys
+/// that left it too.
+fn Referring.follow(r: Referring, mut db: firecrest.store.Db) -> Option<(firecrest.indexes.Table, Vec<Referring>)> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let order = r.order()
+    let keys: Map<Vec<u8>, u64> = Map.new()
+    let (deletes, changes) = (false, false)
+    for i in 0..r.gone.len() {
+        let what = r.action(r.gone[i])
+        if what == .Nothing { continue }
+        if what == .Cascade && r.gone[i].now.is_empty() { deletes = true } else { changes = true }
+        keys.insert(firecrest.entries.key_of_values(r.gone[i].was, order), i)
+    }
+    // All of them before the first one changes, whose new key may be the old one of others.
+    let places = r.rows(mut db, keys, false)?
+    if places.is_empty() { return .None }
+    let t = open_writable(db, r.table.name)?
+    let columns = [c.0 for c in r.columns]
+    let keep = if changes { upkeep(db, t, if deletes { [i for i in 0..t.columns.len()] } else { columns })? } else { leaving(db, t)? }
+    // A row that goes only needs its keys.
+    let needed = [changes || columns.contains(i) || (keep.keys.find_index { k => k.index.reads(i) }) is .Some(_) for i in 0..t.columns.len()]
+    let held: u64 = 0
+    for p in places {
+        let .Some(c) = hold_row(mut db, t, p.0, needed)? else { continue }
+        // It may refer to another by now.
+        let .Some(i) = (try keys.get(firecrest.entries.key_of_values([c.values[k].clone() for k in columns], order))).ok() else { continue }
+        let what = r.action(r.gone[i])
+        if what == .Cascade && r.gone[i].now.is_empty() { keep.remove(mut db, t, c)? } else {
+            let values = c.values.clone()
+            for k in 0..columns.len() { values[columns[k]] = if what == .SetNull { .Null } else { stored(t.columns[columns[k]], r.gone[i].now[k])? } }
+            keep.change(mut db, t, c, c.values, mut values)?
+        }
+        db.memory.reach(mut held, keep.size())?
+    }
+    keep.settle(mut db, t)?
+    .Some((move t, keep.referring.clone()))
+}
+
+/// Locks the row that was found in this place, and takes it as it is now, unless it was deleted.
+fn hold_row(mut db: firecrest.store.Db, t: firecrest.indexes.Table, found: u64, needed: Vec<bool>) -> Option<Claimed> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let place = found
+    while true {
+        let (page, slot) = firecrest.locks.place(place)
+        if page != firecrest.tx.OWN { let _ = db.locks.take(place)? }
+        let own = db.tx.find(t.first) ?? db.tx.tables.len()
+        let is_own = page == firecrest.tx.OWN || (own < db.tx.tables.len() && db.tx.tables[own].at(page, slot) is .Some(_))
+        let (row, to): (Option<Vec<u8>>, Option<u64>) = if is_own { (db.tx.tables[own].now(page, slot), .None) } else { firecrest.store.newest(db, page, slot)? }
+        if row is .Some(bytes) {
+            let before = firecrest.store.look_now(mut db)
+            defer firecrest.store.look_back(mut db, before)
+            let whole = firecrest.store.whole(db, bytes.view_of(), needed)?
+            let values = firecrest.row.decode(whole.view_of(), t.columns, needed) catch { _ => fail firecrest.store.Error.Corrupt("a row of ${t.name}") }
+            return .Some(Claimed { page, slot, values: move values, apart: apart_of(bytes.view_of()) })
+        }
+        place = to ?? return .None
+    }
+    .None
+}
+
+/// Fails when a change of one row could come to the same table by two ways, or come back to where it began.
+/// What happens to a row would then depend on which one comes first.
+/// https://learn.microsoft.com/sql/relational-databases/tables/primary-and-foreign-key-constraints
+fn check_paths(db: firecrest.store.Db, t: firecrest.indexes.Table) fails { firecrest.store.Error } {
+    if (t.rules.find_index { r => r is .Reference { table, .. } && acts_on(r, table) }) is .None { return }
+    let all = [o.clone() for o in firecrest.store.all_tables(db) if o.name != t.name]
+    all.push(t.clone())
+    // Whose changes can come to this table.
+    let starts: Vec<str> = [t.name.clone()]
+    let at: u64 = 0
+    while at < starts.len() {
+        for o in all { if o.name == starts[at] { for r in o.rules { if r is .Reference { table, .. } { if acts_on(r, table) && !starts.contains(table) { starts.push(table.clone()) } } } } }
+        at += 1
+    }
+    for s in starts { for deleted in [true, false] { check_path(all, s, deleted)? } }
+}
+
+/// A table that is reached: whether its rows are deleted, and if not the columns that change, or none for all.
+struct Reached { table: str, deleted: bool, columns: Vec<str> }
+
+fn check_path(all: Vec<firecrest.indexes.Table>, start: str, deleted: bool) fails { firecrest.store.Error } {
+    let met: Vec<Reached> = [Reached { table: start.clone(), deleted, columns: [] }]
+    let at: u64 = 0
+    while at < met.len() {
+        let from = met[at].clone()
+        at += 1
+        for o in all { for r in o.rules {
+            let .Reference { name, columns, table, to, on_delete, on_update } = r else { continue }
+            let what = if from.deleted { on_delete } else { on_update }
+            if table != from.table || what == .Nothing { continue }
+            if !from.deleted && !from.columns.is_empty() && (to.find_index { c => from.columns.contains(c) }) is .None { continue }
+            if (met.find_index { m => m.table == o.name }) is .Some(_) {
+                let does = if deleted { "a DELETE" } else { "an UPDATE" }
+                fail .Numbered { number: 1785, code: "42P16", msg: "$does of $start could come to ${o.name} in a cycle or by more than one path, the last one $name; one of these foreign keys has to be NO ACTION" }
+            }
+            met.push(Reached { table: o.name.clone(), deleted: from.deleted && what == .Cascade, columns: columns.clone() })
+        } }
+    }
+}

@@ -13,9 +13,9 @@ fn hold_tables(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, target: str
         .AddToTable { add, .. } => {
             if is_temp(target) { fail .Sql("ALTER TABLE is not supported for a temporary table") }
             let _ = db.locks.take(table_lock(target))?
-            // Nobody removes the rows that will be referred to.
-            for r in add.rules { if r is .Reference { table, .. } { let _ = db.locks.take(table_lock(table))? } }
+            hold_referred(mut db, add.rules)?
         }
+        .Create { design, .. } => if !is_temp(target) { hold_referred(mut db, design.rules)? }
         .Reshape { .. } | .Rename { .. } => {
             if is_temp(target) { fail .Sql("ALTER TABLE is not supported for a temporary table") }
             let _ = db.locks.take(table_lock(target))?
@@ -27,10 +27,21 @@ fn hold_tables(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, target: str
         }
         .DropTable { .. } => if !is_temp(target) { let _ = db.locks.take(table_lock(target))? }
         .Insert { answer, .. } => share_tables(mut db, target, answer.into)?
-        .Update(w) | .Delete(w) => share_tables(mut db, target, w.answer.into)?
-        .Merge(m) => share_tables(mut db, target, m.answer.into)?
+        .Update(w) | .Delete(w) => { share_tables(mut db, target, w.answer.into)?; share_followers(mut db, target)? }
+        .Merge(m) => { share_tables(mut db, target, m.answer.into)?; share_followers(mut db, target)? }
         .CreateIndex(_) | .DropIndex { .. } | .Truncate(_) => share_tables(mut db, target, "")?
         _ => {}
+    }
+}
+
+/// For a table with these rules. Nobody writes in the ones that it refers to until it is there, so that who
+/// removes their rows knows of it.
+fn hold_referred(mut db: firecrest.store.Db, rules: Vec<firecrest.sql.Rule>) fails { firecrest.store.Error } {
+    for r in rules {
+        let .Reference { table, on_delete, on_update, .. } = r else { continue }
+        let _ = db.locks.take(table_lock(table))?
+        // One at a time, so that two of them do not make a cycle without seeing each other.
+        if on_delete != .Nothing || on_update != .Nothing { let _ = db.locks.take(table_lock("ON DELETE"))? }
     }
 }
 
@@ -288,8 +299,8 @@ fn rename(mut db: firecrest.store.Db, name: str, of: Option<(bool, str)>, to: st
         for i in 0..c.1.included.len() { if c.1.included[i] == column { c.1.included[i] = to.clone() } }
         renamed.push((name.clone(), c.0.clone(), firecrest.indexes.list_row(c.1)))
     }
-    for r in 0..next.rules.len() { if next.rules[r] is .Reference { name: rule, columns, table, to: theirs } {
-        next.rules[r] = .Reference { name: rule.clone(), columns: [if c == column { to.clone() } else { c.clone() } for c in columns], table: table.clone(), to: theirs.clone() }
+    for r in 0..next.rules.len() { if next.rules[r] is .Reference { name: rule, columns, table, to: theirs, on_delete, on_update } {
+        next.rules[r] = .Reference { name: rule.clone(), columns: [if c == column { to.clone() } else { c.clone() } for c in columns], table: table.clone(), to: theirs.clone(), on_delete, on_update }
     } }
     let all: Vec<firecrest.indexes.Table> = [next.clone()]
     for o in firecrest.store.tables_that_name(db, name) { if o.first != t.first { all.push(o.clone()) } }
@@ -302,9 +313,9 @@ fn rename(mut db: firecrest.store.Db, name: str, of: Option<(bool, str)>, to: st
 
 /// A rule after the table `name` is called `now`, and its `column`, if that is not empty, `to`.
 fn refers_anew(r: firecrest.sql.Rule, name: str, now: str, column: str, to: str) -> firecrest.sql.Rule {
-    let .Reference { name: rule, columns, table, to: theirs } = r else { return r.clone() }
+    let .Reference { name: rule, columns, table, to: theirs, on_delete, on_update } = r else { return r.clone() }
     if table != name { return r.clone() }
-    .Reference { name: rule.clone(), columns: columns.clone(), table: now.clone(), to: [if c == column { to.clone() } else { c.clone() } for c in theirs] }
+    .Reference { name: rule.clone(), columns: columns.clone(), table: now.clone(), to: [if c == column { to.clone() } else { c.clone() } for c in theirs], on_delete, on_update }
 }
 
 fn unknown(name: str) -> firecrest.store.Error { .Numbered { number: 15248, code: "42704", msg: "there is no $name to give another name" } }

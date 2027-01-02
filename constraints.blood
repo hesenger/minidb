@@ -16,8 +16,11 @@ struct Rules {
     row: firecrest.cells.Row
 }
 
+fn no_rules() -> Rules { Rules { presets: [], drawing: [], worked: [], checks: [], counted: .None, row: firecrest.cells.new([], []) } }
+
 fn rules_of(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Rules fails { firecrest.store.Error } {
-    let out = Rules { presets: [], drawing: [], worked: [], checks: [], counted: t.columns.find_index { c => c.counter is .Some(_) }, row: firecrest.cells.new([], []) }
+    let out = no_rules()
+    out.counted = t.columns.find_index { c => c.counter is .Some(_) }
     for c in t.columns { let _ = out.row.compute(c.kind) }
     for i in 0..t.columns.len() {
         if t.columns[i].gone { out.worked.push((i, firecrest.expr.constant(.Null, t.columns[i].kind))) }
@@ -189,6 +192,8 @@ fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design, kno
         let own = if given.is_empty() { fresh_name(mut used, "fk_${called}_${std.text.join(columns, "_")}") } else { given.clone() }
         d.rules[i] = referenced(db, t, d.rules[i], own)?
     }
+    t.rules = d.rules.clone()
+    check_paths(db, t)?
     d
 }
 

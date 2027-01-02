@@ -1,0 +1,99 @@
+/// `ON DELETE` and `ON UPDATE`.
+namespace firecrest.constraint_tests
+
+const LEVELS: [str; 5] = [
+    "CREATE TABLE area (id INT PRIMARY KEY, code VARCHAR(9) UNIQUE)",
+    "CREATE TABLE shop (id INT PRIMARY KEY, area INT REFERENCES area (id) ON DELETE CASCADE ON UPDATE CASCADE, note TEXT, CONSTRAINT uq_shop UNIQUE (area, id))",
+    "CREATE TABLE sale (id INT PRIMARY KEY, area INT, shop INT, qty INT CHECK (qty > 0), twice AS (qty * 2), CONSTRAINT fk_sale FOREIGN KEY (area, shop) REFERENCES shop (area, id) ON DELETE CASCADE ON UPDATE CASCADE)",
+    "CREATE TABLE line (id INT PRIMARY KEY, sale INT REFERENCES sale ON UPDATE CASCADE ON DELETE SET NULL, text VARCHAR(20))",
+    "CREATE TABLE mark (line INT REFERENCES line (id), n INT)",
+]
+
+fn state(db: firecrest.store.Db) -> str needs { std.sys.Fs } {
+    std.text.join([all(db, q) for q in ["SELECT id FROM area ORDER BY id", "SELECT id, area FROM shop ORDER BY id", "SELECT id, area, shop, twice FROM sale ORDER BY id", "SELECT id, sale FROM line ORDER BY id", "SELECT line, n FROM mark ORDER BY n"]], " | ")
+}
+
+test "what refers to a row goes or changes with it, over several tables" {
+    for indexed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            for text in LEVELS { run(mut db, text)? }
+            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'line'") == "id INTEGER PRIMARY KEY, sale INTEGER, text VARCHAR(20), CONSTRAINT fk_line_sale FOREIGN KEY (sale) REFERENCES sale (id) ON DELETE SET NULL ON UPDATE CASCADE"
+            if indexed { for text in ["CREATE INDEX a ON shop (area)", "CREATE INDEX b ON sale (shop, area, qty)", "CREATE INDEX c ON line (sale)", "CREATE INDEX d ON mark (line)"] { run(mut db, text)? } }
+            let long = "x".repeat(3000)
+            run(mut db, "INSERT INTO area (id, code) VALUES (1, 'a'), (2, 'b'), (3, 'c')")?
+            run(mut db, "INSERT INTO shop VALUES (10, 1, '$long'), (11, 1, 'short'), (20, 2, NULL), (30, NULL, NULL)")?
+            run(mut db, "INSERT INTO sale (id, area, shop, qty) VALUES (100, 1, 10, 1), (101, 1, 11, 2), (200, 2, 20, 3), (300, NULL, 20, 4)")?
+            run(mut db, "INSERT INTO line VALUES (1, 100, 'one'), (2, 100, 'two'), (3, 200, 'three'), (4, NULL, 'four')")?
+            run(mut db, "INSERT INTO mark VALUES (3, 1), (NULL, 2)")?
+            let first = state(db)
+            assert first == "1;2;3 | 10,1;11,1;20,2;30,NULL | 100,1,10,2;101,1,11,4;200,2,20,6;300,NULL,20,8 | 1,100;2,100;3,200;4,NULL | 3,1;NULL,2"
+            // The keys change places, and each row goes with its own.
+            run(mut db, "UPDATE area SET id = 3 - id WHERE id < 3")?
+            assert state(db) == "1;2;3 | 10,2;11,2;20,1;30,NULL | 100,2,10,2;101,2,11,4;200,1,20,6;300,NULL,20,8 | 1,100;2,100;3,200;4,NULL | 3,1;NULL,2"
+            assert all(db, "SELECT LEN(note), note FROM shop WHERE id = 10") == "3000,$long"
+            run(mut db, "UPDATE area SET id = 3 - id WHERE id < 3")?
+            assert state(db) == first
+            run(mut db, "UPDATE sale SET id = id + 1000 WHERE id = 100")?
+            assert all(db, "SELECT id, sale FROM line WHERE sale = 1100 ORDER BY id") == "1,1100;2,1100"
+            // Undone with the rest, in a statement that fails and in a transaction.
+            assert said(mut db, "DELETE FROM line WHERE id = 3") == "547: fk_mark_line: mark has rows of id 3 of line"
+            let _ = firecrest.change(mut db, firecrest.sql.parse("DELETE FROM area WHERE id = 1")?)?
+            assert state(db) == "2;3 | 20,2;30,NULL | 200,2,20,6;300,NULL,20,8 | 1,NULL;2,NULL;3,200;4,NULL | 3,1;NULL,2"
+            firecrest.store.rollback(mut db)
+            run(mut db, "UPDATE sale SET id = 100 WHERE id = 1100")?
+            assert state(db) == first
+            run(mut db, "MERGE INTO area USING (SELECT 1 AS id, 7 AS other UNION ALL SELECT 2, NULL) s ON area.id = s.id WHEN MATCHED AND s.other IS NULL THEN DELETE WHEN MATCHED THEN UPDATE SET id = s.other;")?
+            assert state(db) == "3;7 | 10,7;11,7;30,NULL | 100,7,10,2;101,7,11,4;300,NULL,20,8 | 1,100;2,100;3,NULL;4,NULL | 3,1;NULL,2"
+            run(mut db, "DELETE FROM area")?
+            assert state(db) == " | 30,NULL | 300,NULL,20,8 | 1,NULL;2,NULL;3,NULL;4,NULL | 3,1;NULL,2"
+        }
+    }
+}
+
+test "what follows a key obeys the rules of its own table" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        for text in [
+            "CREATE TABLE item (id INT PRIMARY KEY, code VARCHAR(9) UNIQUE)", "CREATE TABLE part (id INT PRIMARY KEY, item INT REFERENCES item (id) ON UPDATE CASCADE ON DELETE CASCADE, code VARCHAR(4) UNIQUE, CHECK (item < 50))",
+            "CREATE TABLE tag (code VARCHAR(4) PRIMARY KEY REFERENCES item (code) ON UPDATE CASCADE)", "CREATE TABLE use_of (part INT NOT NULL REFERENCES part (id))",
+            "INSERT INTO item VALUES (1, 'a'), (2, 'b')", "INSERT INTO part VALUES (1, 1, 'p'), (2, 2, 'q')", "INSERT INTO tag VALUES ('a')", "INSERT INTO use_of VALUES (2)",
+        ] { run(mut db, text)? }
+        for c in [
+            ("UPDATE item SET id = 60 WHERE id = 1", "547: the CHECK constraint ck_part of part does not allow this row"),
+            ("DELETE FROM item WHERE id = 2", "547: fk_use_of_part: use_of has rows of id 2 of part"),
+            ("DELETE FROM item WHERE id = 1", "547: fk_tag_code: tag has rows of code a of item"),
+            ("UPDATE item SET code = 'abcdef' WHERE id = 1", "error: abcdef does not fit column code, which is VARCHAR(4)"),
+            ("ALTER TABLE item DROP COLUMN code", "5074: index uq_item_code depends on column code of item"),
+            ("DROP TABLE item", "3726: the table item cannot be dropped: fk_part_item of part refers to it"),
+            ("TRUNCATE TABLE item", "4712: the table item cannot be truncated: fk_part_item of part refers to it"),
+        ] { assert "${c.0}: ${said(mut db, c.0)}" == "${c.0}: ${c.1}" }
+        assert all(db, "SELECT i.id, i.code, p.item FROM item i JOIN part p ON p.item = i.id ORDER BY i.id") == "1,a,1;2,b,2"
+        // With other names, and after the database is read again.
+        let _ = firecrest.change(mut db, firecrest.sql.Stmt.Rename { table: "item", of: .Some((false, "id")), to: "number" })?
+        firecrest.store.commit(mut db)?
+        run(mut db, "UPDATE item SET number = 9, code = 'z' WHERE number = 1")?
+        assert all(db, "SELECT item FROM part ORDER BY item") == "2;9"
+        assert all(db, "SELECT code FROM tag") == "z"
+    }
+}
+
+test "changes that could go in a circle, or by two ways, are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        for c in [
+            ("CREATE TABLE a (id INT PRIMARY KEY, above INT REFERENCES a (id) ON DELETE CASCADE)", "1785: a DELETE of a could come to a in a cycle or by more than one path, the last one fk_a_above; one of these foreign keys has to be NO ACTION"),
+            ("CREATE TABLE a (id INT PRIMARY KEY, c INT)", "ok"), ("CREATE TABLE b (id INT PRIMARY KEY, a INT REFERENCES a ON DELETE CASCADE, a2 INT)", "ok"), ("CREATE TABLE c (id INT PRIMARY KEY, b INT REFERENCES b ON DELETE CASCADE, a INT)", "ok"),
+            ("ALTER TABLE a ADD CONSTRAINT fk_c FOREIGN KEY (c) REFERENCES c (id) ON DELETE CASCADE", "1785: a DELETE of a could come to a in a cycle or by more than one path, the last one fk_c; one of these foreign keys has to be NO ACTION"),
+            ("ALTER TABLE b ADD CONSTRAINT fk_two FOREIGN KEY (a2) REFERENCES a (id) ON DELETE SET NULL", "1785: a DELETE of a could come to b in a cycle or by more than one path, the last one fk_two; one of these foreign keys has to be NO ACTION"),
+            ("ALTER TABLE c ADD CONSTRAINT fk_a FOREIGN KEY (a) REFERENCES a (id) ON DELETE CASCADE", "1785: a DELETE of a could come to c in a cycle or by more than one path, the last one fk_c_b; one of these foreign keys has to be NO ACTION"),
+            // Another statement, and a column that no one refers to.
+            ("ALTER TABLE b ADD CONSTRAINT fk_two FOREIGN KEY (a2) REFERENCES a (id) ON UPDATE SET NULL", "ok"),
+            ("ALTER TABLE a ADD CONSTRAINT fk_c FOREIGN KEY (c) REFERENCES c (id)", "ok"),
+            ("ALTER TABLE b ALTER COLUMN a2 INT NOT NULL", "1761: fk_two cannot SET NULL: a2 does not allow it"),
+        ] { assert "${c.0}: ${said(mut db, c.0)}" == "${c.0}: ${c.1}" }
+    }
+}

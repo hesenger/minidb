@@ -23,7 +23,7 @@ fn size_of_asked(all: Vec<Asked>) -> u64 { let n: u64 = 0; for a in all { n += a
 fn asked_by(db: firecrest.store.Db, t: firecrest.indexes.Table, touched: Vec<u64>) -> Vec<Asked> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let out: Vec<Asked> = []
     for r in t.rules {
-        let .Reference { name, columns, table, to } = r else { continue }
+        let .Reference { name, columns, table, to, .. } = r else { continue }
         let mine: Vec<u64> = []
         for c in columns { mine.push(column_index(t, c)?) }
         if (mine.find_index { c => touched.contains(c) }) is .None { continue }
@@ -85,6 +85,9 @@ fn missing_row(t: firecrest.indexes.Table, a: Asked, key: Vec<u8>) -> firecrest.
     firecrest.store.conflict("${a.rule}: ${(try a.keys.get(key)).ok() ?? ""} of ${t.name} is not in ${a.table.name}", NO_ROW)
 }
 
+/// A key that left, with the values that took its place in the row, or without any when the row was deleted.
+struct Gone { was: Vec<firecrest.row.Value>, now: Vec<firecrest.row.Value> }
+
 /// A rule of another table, seen from the one it refers to.
 struct Referring {
     rule: str
@@ -92,8 +95,10 @@ struct Referring {
     index: firecrest.indexes.Index
     /// The columns of the other table that have the values of the ones of the index.
     columns: Vec<(u64, bool)>
+    on_delete: firecrest.sql.Action
+    on_update: firecrest.sql.Action
     /// The keys that the statement took away.
-    gone: Vec<Vec<firecrest.row.Value>>
+    gone: Vec<Gone>
     /// What they take, with the map of them.
     size: u64 = 0
 }
@@ -105,62 +110,86 @@ fn referring_to(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Vec<Refer
     let out: Vec<Referring> = []
     for other in firecrest.store.tables_that_name(db, t.name) {
         for r in other.rules {
-            let .Reference { name, columns, table, to } = r else { continue }
+            let .Reference { name, columns, table, to, on_delete, on_update } = r else { continue }
             if table != t.name { continue }
             let theirs: Vec<u64> = []
             for c in columns { theirs.push(column_index(other, c)?) }
             let (x, by) = reached(t, theirs, to)? ?? fail .Corrupt("$name refers to an index that is not there")
-            out.push(Referring { rule: name.clone(), table: other.clone(), index: move x, columns: move by, gone: [] })
+            out.push(Referring { rule: name.clone(), table: other.clone(), index: move x, columns: move by, on_delete, on_update, gone: [] })
         }
     }
     out
 }
 
-/// Notes what a row had, which is there no more.
-fn Referring.lose(mut r: Referring, was: Vec<firecrest.row.Value>) {
-    let values = [was[c.0].clone() for c in r.index.columns]
-    for v in values { if v is .Null { return } }
-    r.size += 2 * firecrest.memory.of_values(values) + SEEN
-    r.gone.push(move values)
+/// Notes the key that a row had, which is there no more. `now` is the row after it, empty when it was deleted.
+fn Referring.lose(mut r: Referring, was: Vec<firecrest.row.Value>, now: Vec<firecrest.row.Value>) {
+    let key = [was[c.0].clone() for c in r.index.columns]
+    for v in key { if v is .Null { return } }
+    let next = if now.is_empty() { [] } else { [now[c.0].clone() for c in r.index.columns] }
+    r.size += 2 * firecrest.memory.of_values(key) + firecrest.memory.of_values(next) + SEEN
+    r.gone.push(Gone { was: move key, now: move next })
 }
 
-/// Fails when a row still refers to one of the keys that left. The statement has their locks, so no one
-/// else can begin to.
+fn Referring.action(r: Referring, g: Gone) -> firecrest.sql.Action { if g.now.is_empty() { r.on_delete } else { r.on_update } }
+
+/// The order of the values of a key, as the index has them.
+fn Referring.order(r: Referring) -> Vec<(u64, bool)> { [(i, r.index.columns[i].1) for i in 0..r.index.columns.len()] }
+
+/// Fails when a row still refers to one of the keys that left, whose rule does nothing about it. The statement
+/// has their locks, so no one else can begin to.
 fn check_gone(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<Referring>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     for r in all {
-        let order: Vec<(u64, bool)> = [(i, r.index.columns[i].1) for i in 0..r.index.columns.len()]
         let own = db.tx.find(t.first)
+        let order = r.order()
         let gone: Map<Vec<u8>, u64> = Map.new()
         for i in 0..r.gone.len() {
-            let key = firecrest.entries.key_of_values(r.gone[i], order)
+            if r.action(r.gone[i]) != .Nothing { continue }
+            let key = firecrest.entries.key_of_values(r.gone[i].was, order)
             // It may have come back in another row.
             if own is .Some(k) { if (try db.tx.tables[k].keys.get(own_key(r.index, key.view_of()))).ok() is .Some(true) { continue } }
             gone.insert(move key, i)
         }
-        if gone.is_empty() { continue }
-        let before = firecrest.store.look_now(mut db)
-        defer firecrest.store.look_back(mut db, before)
-        let other = if firecrest.store.table_named(db, r.table.name) is .Some(now) { now.clone() } else { continue }
-        let columns = [c.0 for c in r.columns]
-        let indexed = (other.indexes.find_index { x => leads_with(x, columns) }) is .Some(_)
-        if indexed {
-            for i in gone.values() {
-                let parts: Vec<firecrest.sql.Expr> = []
-                for k in 0..columns.len() {
-                    parts.push(firecrest.expr.equals(columns[k], other.columns[columns[k]], r.gone[i][k]))
-                }
-                let scan = start_scan(db, other, firecrest.filter.Filter { parts: move parts }, all_columns(other))?
-                if next_match(db, mut scan)? is .Some(_) { fail still_used(t, r, r.gone[i]) }
-            }
-            continue
-        }
-        // Without an index, all of its rows are read, but once.
-        let scan = start_scan(db, other, everything(), [columns.contains(i) for i in 0..other.columns.len()])?
-        while next_match(db, mut scan)? is .Some(_) {
-            let key = firecrest.entries.key_of_values(scan.row.pick(columns.view_of())?, order)
-            if (try gone.get(key)).ok() is .Some(i) { fail still_used(t, r, r.gone[i]) }
-        }
+        let left = r.rows(mut db, gone, true)?
+        if !left.is_empty() { fail still_used(t, r, r.gone[left[0].1].was) }
     }
+}
+
+/// Where the rows of the other table that refer to these keys are, as it is now, and the number of the key of
+/// each. With `one`, only the first.
+fn Referring.rows(r: Referring, mut db: firecrest.store.Db, keys: Map<Vec<u8>, u64>, one: bool) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let out: Vec<(u64, u64)> = []
+    if keys.is_empty() { return out }
+    let before = firecrest.store.look_now(mut db)
+    defer firecrest.store.look_back(mut db, before)
+    let other = if firecrest.store.table_named(db, r.table.name) is .Some(now) { now.clone() } else { return out }
+    let columns = [c.0 for c in r.columns]
+    let needed = [columns.contains(i) for i in 0..other.columns.len()]
+    let held: u64 = 0
+    if (other.indexes.find_index { x => leads_with(x, columns) }) is .Some(_) {
+        for i in keys.values() {
+            let parts: Vec<firecrest.sql.Expr> = []
+            for k in 0..columns.len() {
+                parts.push(firecrest.expr.equals(columns[k], other.columns[columns[k]], r.gone[i].was[k]))
+            }
+            let scan = start_scan(db, other, firecrest.filter.Filter { parts: move parts }, needed.clone())?
+            while next_match(db, mut scan)? is .Some(f) {
+                out.push((firecrest.locks.row(f.page_no, f.slot), i))
+                if one { return out }
+            }
+            db.memory.reach(mut held, 32 * out.len())?
+        }
+        return out
+    }
+    // Without an index, all of its rows are read, but once.
+    let scan = start_scan(db, other, everything(), needed)?
+    let order = r.order()
+    while next_match(db, mut scan)? is .Some(f) {
+        let .Some(i) = (try keys.get(firecrest.entries.key_of_values(scan.row.pick(columns.view_of())?, order))).ok() else { continue }
+        out.push((firecrest.locks.row(f.page_no, f.slot), i))
+        if one { return out }
+        db.memory.reach(mut held, 32 * out.len())?
+    }
+    out
 }
 
 /// Whether an index begins with these columns, in any order.
@@ -177,7 +206,7 @@ fn still_used(t: firecrest.indexes.Table, r: Referring, key: Vec<firecrest.row.V
 /// Fails unless the rule of a new table can hold, and answers it with all that it did not say. `uniques` are
 /// the other indexes that the table will have.
 fn referenced(db: firecrest.store.Db, t: firecrest.indexes.Table, rule: firecrest.sql.Rule, named: str) -> firecrest.sql.Rule needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let .Reference { columns, table, to, .. } = rule else { return rule.clone() }
+    let .Reference { columns, table, to, on_delete, on_update, .. } = rule else { return rule.clone() }
     if is_temp(t.name) || is_temp(table) { fail .Sql("a temporary table has no FOREIGN KEY") }
     let other = if table == t.name { t.clone() } else if firecrest.store.table_named(db, table) is .Some(o) { o.clone() } else { fail .Numbered { number: 1767, code: "42P01", msg: "$named refers to $table, which is not there" } }
     let wanted = to.clone()
@@ -188,10 +217,14 @@ fn referenced(db: firecrest.store.Db, t: firecrest.indexes.Table, rule: firecres
         let c = column_index(t, columns[i])?
         let o = column_index(other, wanted[i])?
         if !same_keys(t.columns[c].kind, other.columns[o].kind) { fail .Numbered { number: 1778, code: "42804", msg: "$named: ${columns[i]} is not of the type of ${wanted[i]} of $table" } }
+        if on_delete == .SetNull || on_update == .SetNull {
+            if t.columns[c].required || t.columns[c].key > 0 { fail .Numbered { number: 1761, code: "42830", msg: "$named cannot SET NULL: ${columns[i]} does not allow it" } }
+        }
+        if !t.columns[c].worked.is_empty() && (on_delete == .SetNull || on_update != .Nothing) { fail .Sql("$named cannot change ${columns[i]}, which is worked out from others") }
         mine.push(c)
     }
     if reached(other, mine, wanted)? is .None { fail .Numbered { number: 1776, code: "42830", msg: "$named needs a primary key or a unique index of (${std.text.join(wanted, ", ")}) in $table" } }
-    .Reference { name: named.clone(), columns: columns.clone(), table: table.clone(), to: move wanted }
+    .Reference { name: named.clone(), columns: columns.clone(), table: table.clone(), to: move wanted, on_delete, on_update }
 }
 
 /// Whether equal values of both types have the same key.

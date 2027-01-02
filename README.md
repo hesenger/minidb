@@ -87,7 +87,8 @@ SELECT SCOPE_IDENTITY();                              -- 1
 - **A column worked out from others** is always kept in the row, so it can have an index, and cannot come from what changes by itself, such as the time
 - **`CHECK`** refuses a row when its condition is false, and not when it is unknown because of a `NULL`
 - A constraint without a name gets one, such as `ck_sale` or `uq_sale_item`. The errors have the numbers of SQL Server: 515 for a `NULL`, 547 for a `CHECK`, 2601 and 2627 for a repeated key, 544 for the number of an `IDENTITY` and 8115 for a number that does not fit
-- **`FOREIGN KEY (a) REFERENCES b (c)`** needs a primary key or a unique index of exactly these columns in the other table, and the same types. It only has `NO ACTION`. Removing a row that others refer to is the error 547, and looks for them by an index of those columns; without one it reads all of their table, once for each statement
+- **`FOREIGN KEY (a) REFERENCES b (c)`** needs a primary key or a unique index of exactly these columns in the other table, and the same types. Removing a row that others refer to is the error 547, and looks for them by an index of those columns; without one it reads all of their table, once for each statement
+- **`ON DELETE` and `ON UPDATE`** have `NO ACTION`, `CASCADE` and `SET NULL`. What follows is one statement with what began it, over as many tables as there are: it is undone with it, `@@ROWCOUNT` does not count it, and it obeys the other rules of each table. When a change could come to a table by two ways, or in a cycle, the foreign key is refused with the error 1785. There is no `SET DEFAULT`
 
 A table that is there gets more columns and constraints with `ALTER TABLE`:
 
@@ -388,7 +389,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `phrase.blood`, `expr.blood`: expressions, as they are read and as they are worked out. What is known before the first row is worked out once
 - `calls.blood`, `texts.blood`, `like.blood`: the functions
 - `listed.blood`, `json.blood`, `xml.blood`, `for_json.blood`: the functions that answer rows, JSON and XML as they are written, and rows as JSON
-- `rules.blood`, `constraints.blood`, `references.blood`, `identity.blood`, `alter.blood`: defaults, checks, foreign keys and numbers of a table, and how it changes
+- `rules.blood`, `constraints.blood`, `references.blood`, `cascade.blood`, `identity.blood`, `alter.blood`: defaults, checks, foreign keys and numbers of a table, and how it changes
 - `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another
 - `zones.blood`, `zone_names.blood`: the time zones, from the files of the system, and the names that Windows has for them
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read

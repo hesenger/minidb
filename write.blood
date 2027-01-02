@@ -274,6 +274,13 @@ fn upkeep(db: firecrest.store.Db, t: firecrest.indexes.Table, changed: Vec<u64>)
     Upkeep { rules: move rules, keys: move keys, asked: move asked, referring: move referring, targets: move targets }
 }
 
+/// The same for a statement that only deletes, which needs no rules.
+fn leaving(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Upkeep fails { firecrest.store.Error } {
+    let keys = new_keys(t)
+    let referring = if keys.is_empty() { [] } else { referring_to(db, t)? }
+    Upkeep { rules: no_rules(), keys: move keys, asked: [], referring: move referring, targets: [] }
+}
+
 fn Upkeep.size(u: Upkeep) -> u64 { size_of_keys(u.keys) + size_of_asked(u.asked) + size_of_referring(u.referring) }
 
 /// Changes a row that was claimed.
@@ -286,7 +293,7 @@ fn Upkeep.change(mut u: Upkeep, mut db: firecrest.store.Db, t: firecrest.indexes
         if had == u.keys[k].index.has_values(values) && before == firecrest.entries.key_of_values(values, u.keys[k].index.columns) { continue }
         if had { remove_key(mut db, t, u.keys[k].index, before.view_of())? }
         u.keys[k].add(t, values)?
-        for o in 0..u.referring.len() { if u.referring[o].index.name == u.keys[k].index.name { u.referring[o].lose(was) } }
+        for o in 0..u.referring.len() { if u.referring[o].index.name == u.keys[k].index.name { u.referring[o].lose(was, values) } }
     }
     for k in 0..u.asked.len() { u.asked[k].add(t, values) }
     db.tx.set(t.first, c.page, c.slot, .Some(encode(values, [k.clone() for k in c.apart if !u.targets.contains(k.column)])?))
@@ -296,7 +303,7 @@ fn Upkeep.change(mut u: Upkeep, mut db: firecrest.store.Db, t: firecrest.indexes
 /// Deletes a row that was claimed.
 fn Upkeep.remove(mut u: Upkeep, mut db: firecrest.store.Db, t: firecrest.indexes.Table, c: Claimed) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     for k in u.keys { if k.index.has_values(c.values) { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? } }
-    for o in 0..u.referring.len() { u.referring[o].lose(c.values) }
+    for o in 0..u.referring.len() { u.referring[o].lose(c.values, []) }
     db.tx.set(t.first, c.page, c.slot, .None)
     firecrest.store.count(db)?
 }
@@ -309,10 +316,15 @@ fn Upkeep.add(mut u: Upkeep, t: firecrest.indexes.Table, values: Vec<firecrest.r
 }
 
 /// After all the old keys left.
-fn Upkeep.finish(u: Upkeep, mut db: firecrest.store.Db, t: firecrest.indexes.Table) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+fn Upkeep.settle(u: Upkeep, mut db: firecrest.store.Db, t: firecrest.indexes.Table) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     add_keys(mut db, t, u.keys)?
     check_asked(mut db, t, u.asked)?
-    check_gone(mut db, t, u.referring)?
+}
+
+/// The same, and then what the rows of other tables that refer to this one need.
+fn Upkeep.finish(u: Upkeep, mut db: firecrest.store.Db, t: firecrest.indexes.Table) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    u.settle(mut db, t)?
+    follow(mut db, t, u.referring)?
 }
 
 fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -320,27 +332,23 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     let t = f.t.clone()
     let tell = told(t, w.alias, w.answer, true, false, goes_to(db, w.answer)?)?
     let out = tell.begin()
-    let keys = new_keys(t)
+    let keep = leaving(db, t)?
     // Only the keys are needed of each row, unless it is answered.
     for i in 0..t.columns.len() {
-        let in_key = keys.find_index { k => k.index.reads(i) } is .Some(_)
+        let in_key = keep.keys.find_index { k => k.index.reads(i) } is .Some(_)
         if !in_key && tell.columns.is_empty() { f.plan.outputs[1 + i] = firecrest.expr.constant(.Null, t.columns[i].kind) }
     }
     let kinds = columns_of(f.plan)
     let rows = f.all(db)?
     let at = firecrest.memory.reader()
-    let referring = if keys.is_empty() { [] } else { referring_to(db, t)? }
     let held: u64 = 0
     while at.move_on(rows, db.memory)? {
         let .Some(c) = f.claim(mut db, at.row(rows), kinds)? else { continue }
-        for k in keys { if k.index.has_values(c.values) { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? } }
-        for o in 0..referring.len() { referring[o].lose(c.values) }
-        db.tx.set(t.first, c.page, c.slot, .None)
-        firecrest.store.count(db)?
-        db.memory.reach(mut held, size_of_referring(referring))?
+        keep.remove(mut db, t, c)?
+        db.memory.reach(mut held, keep.size())?
         tell.add(mut out, c.values, [], db.memory)?
     }
-    check_gone(mut db, t, referring)?
+    keep.finish(mut db, t)?
     keep_answer(mut db, w.answer, mut out)?
     out
 }

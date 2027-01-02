@@ -53,7 +53,7 @@ test "a table that could not work is refused" {
             ("a INT DEFAULT 1 DEFAULT 2", "error: column a has two defaults"), ("a INT IDENTITY, b INT IDENTITY", "error: a table has one IDENTITY at most"), ("a VARCHAR(5) IDENTITY", "error: IDENTITY goes in a column of integers, and its step is not 0"),
             ("a INT CHECK (b > 1)", "missing: no column b"), ("a INT CHECK (a IN (SELECT 1))", "error: a subquery cannot be in a default or a constraint"), ("a INT CONSTRAINT x CHECK (a > 1) CONSTRAINT x CHECK (a > 2)", "2714: there are two constraints with the name x"),
             ("a INT, b AS (a + c)", "missing: no column c"), ("a INT, b AS (GETDATE())", "error: b is kept in the row, so it cannot come from what changes, such as the time"), ("a INT, b AS (a), c AS (b)", "missing: no column b"),
-            ("a INT, FOREIGN KEY (a) REFERENCES b (c) ON DELETE CASCADE", "error: ON DELETE only has NO ACTION: what refers to a row is not changed with it"), ("a DECIMAL(39,2)", "error: DECIMAL says up to 38 digits, and up to 18 decimals, which are not more than the digits"),
+            ("a INT, FOREIGN KEY (a) REFERENCES b (c) ON DELETE SET DEFAULT", "error: a foreign key does not have SET DEFAULT, only NO ACTION, CASCADE and SET NULL"), ("a DECIMAL(39,2)", "error: DECIMAL says up to 38 digits, and up to 18 decimals, which are not more than the digits"),
             ("a INT DEFAULT (?)", "error: missing parameter 1"), ("a INT UNIQUE WITH (IGNORE_DUP_KEY = ON)", "error: WITH (IGNORE_DUP_KEY = ON) is not supported"),
         ] { let got = said(mut db, "CREATE TABLE t (${c.0})"); assert "${c.0}: $got" == "${c.0}: ${c.1}" }
     }
@@ -188,7 +188,8 @@ test "a foreign key keeps what it refers to" {
         for c in [
             ("a INT REFERENCES nothing", "1767: fk_x_a refers to nothing, which is not there"), ("a INT REFERENCES shop (area)", "1776: fk_x_a needs a primary key or a unique index of (area) in shop"),
             ("a BIGINT, b INT, FOREIGN KEY (a, b) REFERENCES shop", "1776: fk_x_a_b needs as many columns as the ones of shop that it refers to"), ("a VARCHAR(5) REFERENCES shop", "1778: fk_x_a: a is not of the type of id of shop"),
-            ("a INT REFERENCES shop (id) ON DELETE CASCADE", "error: ON DELETE only has NO ACTION: what refers to a row is not changed with it"),
+            ("a INT NOT NULL REFERENCES shop (id) ON DELETE SET NULL", "1761: fk_x_a cannot SET NULL: a does not allow it"),
+            ("b INT, a AS (b) REFERENCES shop (id) ON UPDATE CASCADE", "error: fk_x_a cannot change a, which is worked out from others"),
         ] { assert said(mut db, "CREATE TABLE x (${c.0})") == c.1 }
     }
 }
