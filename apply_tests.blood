@@ -1,0 +1,46 @@
+/// Subqueries of `FROM` that read the tables before them.
+namespace firecrest.apply_tests
+
+fn wrong(db: firecrest.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs } { firecrest.subquery_tests.wrong(db, cases) }
+
+test "cross apply, outer apply and lateral" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.join_tests.pairs()?
+        defer firecrest.store.close(move db)
+        for _ in 0..2 {
+            assert wrong(db, [
+                ("SELECT a.id, t.id FROM a CROSS APPLY (SELECT b.id FROM b WHERE b.k = a.k) t", "2|1;2|4;3|1;3|4"), ("SELECT a.id, t.id FROM a OUTER APPLY (SELECT TOP 1 b.id FROM b WHERE b.k = a.k ORDER BY b.id DESC) t", "1|NULL;2|4;3|4;4|NULL"), ("SELECT a.id, t.id, t.y FROM a LEFT JOIN LATERAL (SELECT b.id, b.y FROM b WHERE b.k = a.k ORDER BY b.id LIMIT 1) t ON t.y = 'u' AND a.id > 2", "1|NULL|NULL;2|NULL|NULL;3|1|u;4|NULL|NULL"), ("SELECT a.id, t.id FROM a, LATERAL (SELECT id FROM b WHERE b.id < a.id) AS t WHERE t.id > 1", "3|2;4|2;4|3"), ("SELECT a.id, t.id FROM a CROSS JOIN LATERAL (SELECT TOP 2 id FROM b WHERE b.id <> a.id ORDER BY id) t WHERE a.id > 2", "3|1;3|2;4|1;4|2")
+                // A total has a row even over nothing.
+                ("SELECT a.id, t.n, t.s FROM a CROSS APPLY (SELECT COUNT(*) AS n, SUM(b.id) AS s FROM b WHERE b.k = a.k) t", "1|0|NULL;2|2|5;3|2|5;4|0|NULL"), ("SELECT a.id, t.k FROM a OUTER APPLY (SELECT b.k FROM b WHERE b.k = a.k GROUP BY b.k HAVING COUNT(*) > 1) t", "1|NULL;2|20;3|20;4|NULL"), ("SELECT a.id, t.n FROM a CROSS APPLY (SELECT DISTINCT TOP 1 b.k + a.id AS n FROM b WHERE b.k > a.k ORDER BY 1 DESC) t", "1|31;2|32;3|33")
+                // One after another, and with something else joined.
+                ("SELECT a.id, d.two, e.four FROM a CROSS APPLY (SELECT a.id * 2 AS two) d CROSS APPLY (SELECT d.two * 2 AS four) e WHERE e.four > 8", "3|6|12;4|8|16"), ("SELECT a.id, t.id, c.id FROM a CROSS APPLY (SELECT MAX(b.id) AS id FROM b WHERE b.k = a.k) t LEFT JOIN c ON c.id = t.id - 1", "1|NULL|NULL;2|4|3;3|4|3;4|NULL|NULL"), ("SELECT c.id, a.id, t.id FROM a RIGHT JOIN c ON c.k = a.k OUTER APPLY (SELECT b.id FROM b WHERE b.k = c.k) t", "1|1|NULL;2|NULL|2;3|NULL|NULL"), ("SELECT a.id, t.n FROM a CROSS APPLY (SELECT 1 AS n UNION ALL SELECT b.id FROM b WHERE b.k = a.k) t WHERE a.id < 3", "1|1;2|1;2|1;2|4")
+                ("SELECT a.id, t.id FROM a CROSS APPLY (SELECT TOP 1 id FROM c ORDER BY id DESC) t WHERE a.id = 1", "1|3"), ("SELECT COUNT(*) FROM a CROSS APPLY c", "12"), ("SELECT id, (SELECT SUM(t.id) FROM b CROSS APPLY (SELECT a.id * b.id AS id) t) FROM a", "1|10;2|20;3|30;4|40"), ("SELECT TOP 2 a.id, t.y FROM a OUTER APPLY (SELECT TOP 1 b.y FROM b WHERE b.k = a.k ORDER BY b.id) t ORDER BY a.id DESC", "4|NULL;3|u"), ("SELECT a.id, t.r, t.id FROM a CROSS APPLY (SELECT b.id, ROW_NUMBER() OVER (ORDER BY b.id DESC) AS r FROM b WHERE b.k = a.k) t WHERE t.r = 1", "2|1|4;3|1|4")
+                // Without it, the tables before are not seen.
+                ("SELECT a.id FROM a JOIN (SELECT id FROM b WHERE b.k = a.k) t ON t.id = a.id", "error: no column a.k"), ("SELECT a.id FROM a CROSS APPLY (SELECT id FROM b WHERE b.k = c.k) t, c", "error: no column c.k"), ("SELECT 1 FROM a RIGHT JOIN LATERAL (SELECT 1 AS n) t ON 1 = 1", "error: LATERAL does not go with RIGHT or FULL JOIN"), ("SELECT 1 FROM a OUTER JOIN b ON 1 = 1", "error: expected APPLY, found JOIN")
+            ]) == ""
+            let _ = firecrest.exec(mut db, firecrest.sql.parse("CREATE INDEX by_k ON b (k, id)")?) catch { _ => 0 }
+        }
+    }
+}
+
+test "what an apply gives is the same for each row by its index and for all of them at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("many.db")?
+        defer firecrest.store.close(move db)
+        for s in ["CREATE TABLE shop (id INT PRIMARY KEY, kind INT)", "CREATE TABLE sale (id INT PRIMARY KEY, shop INT, units INT)", "CREATE INDEX by_shop ON sale (shop, id)"] { let _ = firecrest.exec(mut db, firecrest.sql.parse(s)?)? }
+        for start in 0..4 {
+            let shops = [" (${start * 200 + i}, ${i % 7})" for i in 0..200]
+            let sales = [" (${start * 500 + i}, ${(start * 500 + i) * 7919 % 700}, ${i % 13})" for i in 0..500]
+            let _ = firecrest.exec(mut db, firecrest.sql.parse("INSERT INTO shop VALUES${std.text.join(shops, ",")}")?)?
+            let _ = firecrest.exec(mut db, firecrest.sql.parse("INSERT INTO sale VALUES${std.text.join(sales, ",")}")?)?
+        }
+        // The first ones use the index, and the last ones what was worked out for all.
+        let applied = firecrest.tests.all(db, "SELECT s.id, t.id, t.units FROM shop s OUTER APPLY (SELECT TOP 2 id, units FROM sale x WHERE x.shop = s.id ORDER BY id DESC) t ORDER BY s.id, t.id")?
+        let how = firecrest.tests.all(db, "EXPLAIN SELECT s.id, t.id FROM shop s OUTER APPLY (SELECT TOP 2 id FROM sale x WHERE x.shop = s.id ORDER BY id DESC) t")?
+        assert how.contains("APPLY: for each different value outside by its index, and after many of them once for all of them, in a hash by 1 column")
+        let joined = firecrest.tests.all(db, "SELECT s.id, t.id, t.units FROM shop s LEFT JOIN (SELECT id, shop, units, ROW_NUMBER() OVER (PARTITION BY shop ORDER BY id DESC) AS n FROM sale) t ON t.shop = s.id AND t.n <= 2 ORDER BY s.id, t.id")?
+        assert applied == joined
+        let totals = firecrest.tests.all(db, "SELECT s.id, t.n, t.u FROM shop s CROSS APPLY (SELECT COUNT(*) AS n, SUM(units) AS u FROM sale x WHERE x.shop = s.id) t ORDER BY s.id")?
+        assert totals == firecrest.tests.all(db, "SELECT s.id, COUNT(x.id), SUM(x.units) FROM shop s LEFT JOIN sale x ON x.shop = s.id GROUP BY s.id ORDER BY s.id")?
+    }
+}

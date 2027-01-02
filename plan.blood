@@ -40,6 +40,8 @@ pub struct From { pub table: firecrest.indexes.Table, pub left: bool, pub derive
     pub titles: Vec<str> = []
     /// Whether its rows without a match stay, as the ones before with `left`.
     pub right: bool = false
+    /// Whether it reads the tables before it, so that its rows are others for each one of theirs.
+    pub lateral: bool = false
 }
 
 /// A table that the statement names, or the query of a view, or a function of the program.
@@ -52,6 +54,8 @@ pub struct Sub { pub how: firecrest.sql.How, pub parts: Vec<Plan>, pub all: Vec<
     pub own: Option<(firecrest.sql.Module, u64)> = .None
     /// What `all` says of each part is only for `UNION`. Empty is `UNION` for every one.
     pub meets: Vec<firecrest.sql.Meets> = []
+    /// Whether it is a table that reads the ones before it.
+    pub lateral: bool = false
 }
 
 /// A subquery that only reads the row outside to say that some of its own values are equal to
@@ -70,13 +74,15 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     // Views over views can be deeper than what a statement says.
     if level > 64 { fail .Sql("more than 64 queries one inside another") }
     b.levels.push(firecrest.expr.Level { scope: [], outer: move outer })
-    // A subquery in FROM does not see the tables next to it.
-    let from: Vec<From> = [table_of(mut b, q.from, false)?]
-    for j in q.joins { from.push(table_of(mut b, j.source, j.left)?); from[from.len() - 1].right = j.right }
+    let from: Vec<From> = []
     let scope: Vec<firecrest.filter.Source> = []
     let width: u64 = 0
-    for i in 0..from.len() {
+    for i in 0..q.joins.len() + 1 {
         let of = if i == 0 { q.from.clone() } else { q.joins[i - 1].source.clone() }
+        // A subquery in FROM does not see the tables next to it, but for the ones before with APPLY.
+        b.levels[level].scope = if of.lateral { scope.clone() } else { [] }
+        from.push(table_of(mut b, of, i > 0 && q.joins[i - 1].left)?)
+        from[i].right = i > 0 && q.joins[i - 1].right
         let alias = of.alias.clone()
         let key = if !of.table.is_empty() && firecrest.sql.split_key(of.table).1 == alias { of.table.clone() } else { "" }
         // Two tables with the same name in two schemas are not the same.
@@ -278,8 +284,13 @@ fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) ->
         for i in 0..columns.len() { columns[i].name = s.titles[i].clone() }
     }
     let titles = if s.titles.is_empty() { sub.parts[0].titles.clone() } else { s.titles.clone() }
+    let used: Vec<u64> = []
+    for e in outer { firecrest.expr.columns(e, mut used) }
+    let lateral = !used.is_empty()
+    sub.lateral = lateral
+    if lateral && sub.parts.len() == 1 { sub.tied = tie(sub.parts[0], .Rows) }
     b.subs.push(move sub)
-    From { table: listing(move columns), left, derived: [firecrest.expr.make(.Answer { n: b.subs.len() - 1, how: .Rows }, move outer)], titles: move titles }
+    From { table: listing(move columns), left, lateral, derived: [firecrest.expr.make(.Answer { n: b.subs.len() - 1, how: .Rows }, move outer)], titles: move titles }
 }
 
 /// A subquery in an expression. For `.In`, `of` has the value to look for.
@@ -340,9 +351,9 @@ fn tie(p: Plan, how: firecrest.sql.How) -> Option<Tied> {
     // Nothing else may read the row outside.
     for e in all.every() { if firecrest.expr.is_tied(e) { return .None } }
     if p.limit is .Some(e) {
-        // With a limit of one, the first row for each value is the one.
-        let one = e.what == .Value(.Int(1))
-        if !one || how == .In { return .None }
+        // The first rows for each value are the ones.
+        let .Value(.Int(n)) = e.what else { return .None }
+        if n < 1 || how == .In || (how != .Rows && n > 1) { return .None }
         all.limit = .None
     }
     let outputs: Vec<firecrest.sql.Expr> = []

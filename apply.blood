@@ -1,0 +1,176 @@
+/// Subqueries in `FROM` that read the tables before them: `CROSS APPLY`, `OUTER APPLY` and `LATERAL`.
+/// What they give for some values is kept for the other rows that have the same ones.
+namespace firecrest
+
+/// Rows kept for different values. With more, they are forgotten and worked out again when needed.
+const KEPT: u64 = 200_000
+
+struct Applied {
+    /// The number of the subquery, and what it reads of the row so far.
+    n: u64
+    args: Vec<firecrest.sql.Expr>
+    /// For each values, the place in `first` of its first row, or of `NONE`. The side of the join has
+    /// the one after each.
+    places: Map<Vec<u8>, u64>
+    first: Vec<u64>
+    /// Whether `places` is for every row outside, by the values that the subquery compares with.
+    whole: bool
+    /// How many more values an index is used for.
+    left: Option<u64>
+    /// The first row of what it gives for values that no row has.
+    nothing: Option<u64>
+}
+
+fn applied(e: firecrest.sql.Expr) -> Applied {
+    Applied { n: if e.what is .Answer { n, .. } { n } else { 0 }, args: e.args.clone(), places: Map.new(), first: [], whole: false, left: .None, nothing: .None }
+}
+
+fn Applied.find(a: Applied, key: [u8]) -> Option<u64> { if a.places.index_of_slice_opt(key) is .Some(i) { .Some(a.first[i]) } else { .None } }
+
+fn Applied.keep(mut a: Applied, key: [u8], at: u64) {
+    a.places.insert(key.to_vec(), a.first.len())
+    a.first.push(at)
+}
+
+/// The first row of table `t` for the row where the tables before it stand, or `NONE`.
+fn apply(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let n = r.sides[t - 1].applied[0].n
+    let outer: Vec<firecrest.row.Value> = []
+    for e in r.sides[t - 1].applied[0].args { outer.push(firecrest.expr.value(e, r.scan.row)?) }
+    let key = std.bytes.Bytes.new()
+    if !r.sides[t - 1].applied[0].whole {
+        for v in outer { firecrest.row.push_key(mut key, v) }
+        if r.sides[t - 1].applied[0].find(key.view_of()) is .Some(at) { return at }
+        if r.scan.row.count(t) > KEPT { r.forget(t) }
+        let .Some(tied) = subs[n].tied else { return work_out_rows(db, subs, mut memo, mut r, t, outer, key.view_of())? }
+        if r.sides[t - 1].applied[0].left != .Some(0) { return work_out_rows(db, subs, mut memo, mut r, t, outer, key.view_of())? }
+        r.forget(t)
+        work_out_every(db, subs, mut memo, mut r, t, tied)?
+    }
+    let .Some(tied) = subs[n].tied else { return firecrest.cells.NONE }
+    key.clear()
+    let equal = true
+    let row = firecrest.cells.new([], [])
+    row.outer = outer.clone()
+    for e in tied.by {
+        let v = firecrest.expr.value(e, row)?
+        if v is .Null { equal = false }
+        firecrest.row.push_key(mut key, v)
+    }
+    if equal { if r.sides[t - 1].applied[0].find(key.view_of()) is .Some(at) { return at } }
+    if r.sides[t - 1].applied[0].nothing is .Some(at) { return at }
+    // A total over nothing is a row too.
+    let none = subs[n].parts[0].clone()
+    let first = firecrest.cells.NONE
+    if none.grouped && none.keys.is_empty() {
+        none.conds.parts = [firecrest.expr.make(.Known(.Some(false)), [])]
+        first = add_rows(db, subs, mut memo, mut r, t, none, [])?.0
+    }
+    r.sides[t - 1].applied[0].nothing = .Some(first)
+    first
+}
+
+/// No row that was given before is being used when it goes to another.
+fn Joined.forget(mut r: Joined, t: u64) {
+    r.scan.row.clear(t)
+    r.sides[t - 1].after.clear()
+    r.sides[t - 1].applied[0].places = Map.new()
+    r.sides[t - 1].applied[0].first = []
+}
+
+/// Adds a row after the last one that was given for the same, and answers its place.
+fn Joined.push_row(mut r: Joined, t: u64, values: Vec<firecrest.row.Value>, last: u64) -> u64 fails { firecrest.store.Error } {
+    for v in values { if v is .Text(s) { if s.len() > 65_535 { fail .Sql("a text of ${s.len()} bytes in a subquery of FROM; the limit is 65535") } } }
+    let at = r.scan.row.count(t)
+    r.scan.row.add(t, firecrest.row.encode(values).view_of())
+    r.sides[t - 1].after.push(firecrest.cells.NONE)
+    if last != firecrest.cells.NONE { r.sides[t - 1].after[last] = at }
+    at
+}
+
+/// Adds the rows of a query, and answers the first one, and for how many values like these an index
+/// is better than working out all of them.
+fn add_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, p: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let first = firecrest.cells.NONE
+    let last = first
+    let of = begin_query(db, subs, mut memo, p, outer, firecrest.sort.MEMORY)?
+    defer of.close()
+    while of.next(db, subs, mut memo)? is .Some(values) {
+        last = r.push_row(t, values, last)?
+        if first == firecrest.cells.NONE { first = last }
+    }
+    // Without an index for every table, each value costs as much as all of them.
+    (first, if of.source.read_whole { 0 } else { TRIES + firecrest.paths.entries(db, of.source.scan.path)? / WORTH })
+}
+
+/// Runs the subquery for these values.
+fn work_out_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, outer: Vec<firecrest.row.Value>, key: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let n = r.sides[t - 1].applied[0].n
+    let first = firecrest.cells.NONE
+    memo.depth += 1
+    if subs[n].parts.len() == 1 && only_answers(subs[n].parts[0]) {
+        // `(SELECT a * b AS total)` is only a name for what it answers.
+        let row = firecrest.cells.new([], [])
+        row.outer = outer.clone()
+        let values: Vec<firecrest.row.Value> = []
+        for e in subs[n].parts[0].outputs { values.push(firecrest.expr.value(e, row)?) }
+        first = r.push_row(t, values, first)?
+    } else if subs[n].parts.len() == 1 {
+        let (at, worth) = add_rows(db, subs, mut memo, mut r, t, subs[n].parts[0], outer)?
+        first = at
+        r.sides[t - 1].applied[0].left = .Some(if r.sides[t - 1].applied[0].left is .Some(left) { std.num.max(left, 1) - 1 } else { worth })
+    } else {
+        let columns: Vec<firecrest.sql.Column> = [firecrest.sql.Column { name: "", kind: e.kind } for e in subs[n].parts[0].outputs]
+        let all: Vec<bool> = Vec.filled(columns.len(), true)
+        let (conds, plans): (Vec<firecrest.sql.Expr>, Vec<str>) = ([], [])
+        let given = [firecrest.expr.constant(v.clone(), firecrest.expr.type_of(v)) for v in outer]
+        let last = first
+        for bytes in derive(db, subs, mut memo, firecrest.expr.make(.Answer { n, how: .Rows }, given), [], mut conds, [], all, mut plans, .None)? {
+            let values = firecrest.row.decode(bytes.view_of(), columns, all) catch { _ => fail firecrest.store.Error.Corrupt("a row of a subquery") }
+            last = r.push_row(t, values, last)?
+            if first == firecrest.cells.NONE { first = last }
+        }
+    }
+    memo.depth -= 1
+    r.sides[t - 1].applied[0].keep(key, first)
+    first
+}
+
+/// Whether a query has one row, which is what it answers, and nothing to read for it.
+fn only_answers(p: firecrest.plan.Plan) -> bool {
+    p.from.len() == 1 && p.from[0].table.name.is_empty() && p.from[0].derived.is_empty() && p.conds.parts.is_empty() && !p.grouped && !p.is_cut() && !p.numbered && p.windows.is_empty() && p.wholes.is_empty() && !p.asks()
+}
+
+/// Runs the subquery once for every row outside.
+fn work_out_every(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, tied: firecrest.plan.Tied) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let most = subs[r.sides[t - 1].applied[0].n].parts[0].most()?
+    memo.depth += 1
+    let of = begin_query(db, subs, mut memo, tied.all, [], firecrest.sort.MEMORY)?
+    defer of.close()
+    // For each values, in the order of `first`, how many rows there are and the last one.
+    let found: Vec<(u64, u64)> = []
+    let key = std.bytes.Bytes.new()
+    let keys = tied.by.len()
+    while of.next(db, subs, mut memo)? is .Some(values) {
+        key.clear()
+        let equal = true
+        for i in 0..keys {
+            if values[i] is .Null { equal = false }
+            firecrest.row.push_key(mut key, values[i])
+        }
+        // A NULL is equal to nothing.
+        if !equal { continue }
+        if r.sides[t - 1].applied[0].places.index_of_slice_opt(key.view_of()) is .Some(i) {
+            // They come in order, and only the first ones are answered.
+            if found[i].0 == most { continue }
+            let last = r.push_row(t, values.slice(keys, values.len()), found[i].1)?
+            found[i] = (found[i].0 + 1, last)
+            continue
+        }
+        let at = r.push_row(t, values.slice(keys, values.len()), firecrest.cells.NONE)?
+        r.sides[t - 1].applied[0].keep(key.view_of(), at)
+        found.push((1, at))
+    }
+    memo.depth -= 1
+    r.sides[t - 1].applied[0].whole = true
+}

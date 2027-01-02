@@ -81,13 +81,13 @@ pub fn Row.answer(r: Row, n: u64) -> Option<firecrest.row.Value> {
 /// Rows held of a table.
 pub fn Row.count(r: Row, table: u64) -> u64 { r.batches[table].len }
 
-/// Forgets the rows of the first table.
-pub fn Row.clear(mut r: Row) {
-    r.batches[0].len = 0
-    r.batches[0].cells.clear()
-    r.batches[0].nulls.clear()
-    r.batches[0].text.clear()
-    r.batches[0].places.clear()
+/// Forgets the rows of a table.
+pub fn Row.clear(mut r: Row, table: u64 = 0) {
+    r.batches[table].len = 0
+    r.batches[table].cells.clear()
+    r.batches[table].nulls.clear()
+    r.batches[table].text.clear()
+    r.batches[table].places.clear()
 }
 
 /// Reads a stored row, with all its values in it, onto the first table, and stands on it.
@@ -95,6 +95,9 @@ pub fn Row.read(mut r: Row, bytes: [u8]) {
     r.at[0] = r.batches[0].len
     r.batches[0].read(bytes)
 }
+
+/// Adds a row to the ones of a table.
+pub fn Row.add(mut r: Row, table: u64, bytes: [u8]) { r.batches[table].read(bytes) }
 
 fn Batch.read(mut b: Batch, bytes: [u8]) {
     let stored = firecrest.row.count(bytes)

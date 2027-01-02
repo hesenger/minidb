@@ -62,6 +62,8 @@ struct Side {
     /// For an `OR` of equalities, a hash table for each. Then `after` links only the rows that may
     /// match the ones before it now, each of them once.
     either: Vec<Side>
+    /// For a subquery that reads the tables before it, what it gave so far.
+    applied: Vec<Applied>
 }
 
 /// The rows that pass `WHERE`, joined. The first table is streamed; the joined ones are held in
@@ -562,7 +564,7 @@ fn explain(db: firecrest.store.Db, q: firecrest.sql.Query) -> Vec<str> needs { s
     let _ = settle_ties(mut p)
     let out = read_tables(db, b.subs, mut memo, p, none)?.plans.clone()
     for s in b.subs {
-        if s.how == .Rows { continue }
+        if s.how == .Rows && !s.lateral { continue }
         // With any values, to see whether there are indexes for it.
         let values = [firecrest.expr.constant(firecrest.expr.sample(k), k) for k in firecrest.plan.outer_kinds(s.parts[0])]
         let source = read_tables(db, b.subs, mut memo, s.parts[0].with(values), [v_of(e) for e in values])?
@@ -570,7 +572,7 @@ fn explain(db: firecrest.store.Db, q: firecrest.sql.Query) -> Vec<str> needs { s
             let by = "once for all of them, in a hash by ${t.by.len()} column${if t.by.len() == 1 { "" } else { "s" }}"
             if source.read_whole { by } else { "for each different value outside by its index, and after many of them $by" }
         } else { "for each different value outside" }
-        out.push("${match s.how { .Exists => "EXISTS", .In => "IN", _ => "subquery" }}: $when")
+        out.push("${match s.how { .Exists => "EXISTS", .In => "IN", .Rows => "APPLY", _ => "subquery" }}: $when")
         for line in source.plans { out.push("  $line") }
     }
     out
@@ -821,6 +823,7 @@ fn first_alone(p: firecrest.plan.Plan) -> Option<firecrest.plan.Plan> fails { fi
     let needed: Vec<bool> = Vec.filled(p.scope[p.scope.len() - 1].offset + p.scope[p.scope.len() - 1].columns.len(), false)
     for e in p.answer() { need(mut needed, e) }
     for on in p.on { for e in on { need(mut needed, e) } }
+    for f in p.from { for e in f.derived { need(mut needed, e) } }
     let one = p.clone()
     one.scope.truncate(1)
     one.from.truncate(1)
@@ -850,6 +853,7 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let last = scope.len() - 1
     let needed: Vec<bool> = Vec.filled(scope[last].offset + scope[last].columns.len(), false)
     for e in picked { need(mut needed, e) }
+    for f in tables { for e in f.derived { need(mut needed, e) } }
     // A condition on one table runs while reading it. One of `WHERE` does not on the table of a
     // LEFT JOIN, where it must also see the NULLs of the rows without a match.
     let early: Vec<Vec<firecrest.sql.Expr>> = Vec.filled(tables.len(), [])
@@ -868,7 +872,7 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
             if (t is .Some(0) || used.is_empty()) && !firecrest.plan.may_be_missing(tables, 0) { first_asks.parts.push(e.clone()) } else { rest.parts.push(e.clone()) }
             continue
         }
-        if t is .None || (t is .Some(i) && firecrest.plan.may_be_missing(tables, i)) { rest.parts.push(e.clone()); need(mut needed, e); continue }
+        if t is .None || (t is .Some(i) && (firecrest.plan.may_be_missing(tables, i) || tables[i].lateral)) { rest.parts.push(e.clone()); need(mut needed, e); continue }
         set_early(mut early, mut needed, scope, t ?? 0, e)
     }
 
@@ -877,7 +881,9 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let sides: Vec<Side> = []
     for j in 0..p.on.len() {
         let side = new_side(tables[j + 1].left, tables[j + 1].right)
+        if tables[j + 1].lateral { side.applied = [applied(tables[j + 1].derived[0])] }
         for e in p.on[j] {
+            if tables[j + 1].lateral { need(mut needed, e); side.also.parts.push(e.clone()); if firecrest.expr.asks(e) { asks = true }; continue }
             if firecrest.expr.asks(e) { asks = true; need(mut needed, e); side.also.parts.push(e.clone()); continue }
             if only_table(scope, e) == .Some(j + 1) && !side.right { set_early(mut early, mut needed, scope, j + 1, e); continue }
             need(mut needed, e)
@@ -929,11 +935,16 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     for t in 1..tables.len() {
         let start = scope[t].offset
         let used = needed.slice(start, start + tables[t].table.columns.len())
+        if tables[t].lateral {
+            plans.push("${scope[t].alias}: a subquery, for the rows before it")
+            scan.row.join(firecrest.cells.new(tables[t].table.columns, used))
+            continue
+        }
         let wanted = firecrest.paths.nothing()
         let sought = ""
         if can_seek(tables[t], start, sides[t - 1]) {
             for k in 0..t {
-                if (k == 0 && !held) || scan.row.count(k) > HELD { continue }
+                if (k == 0 && !held) || tables[k].lateral || scan.row.count(k) > HELD { continue }
                 wanted = keys_from(mut scan.row, scope, sides[t - 1], k, t)?
                 if wanted.columns.is_empty() { continue }
                 if tables[t].derived.is_empty() {
@@ -1025,7 +1036,7 @@ fn set_early(mut early: Vec<Vec<firecrest.sql.Expr>>, mut needed: Vec<bool>, sco
     early[t].push(move own)
 }
 
-fn new_side(left: bool, right: bool) -> Side { Side { before: [], own: [], left, right, matched: [], also: everything(), heads: [], after: [], either: [] } }
+fn new_side(left: bool, right: bool) -> Side { Side { before: [], own: [], left, right, matched: [], also: everything(), heads: [], after: [], either: [], applied: [] } }
 
 /// For an `OR` that is true only with one of some equalities, all of them.
 fn one_of(e: firecrest.sql.Expr, start: u64) -> Vec<Side> {
@@ -1119,7 +1130,10 @@ fn Side.link(mut s: Side, row: firecrest.cells.Row) -> u64 {
 
 /// Moves table `t` to its first match. A `LEFT JOIN` without one gets a row of `NULL`.
 fn enter(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if !r.sides[t - 1].either.is_empty() {
+    if !r.sides[t - 1].applied.is_empty() {
+        let first = apply(db, subs, mut memo, mut r, t)?
+        if match_from(db, subs, mut memo, mut r, t, first)? { return true }
+    } else if !r.sides[t - 1].either.is_empty() {
         let first = r.sides[t - 1].link(r.scan.row)
         if match_from(db, subs, mut memo, mut r, t, first)? { return true }
     } else if r.scan.row.hash(r.sides[t - 1].before) is .Some(h) {

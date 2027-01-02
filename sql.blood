@@ -45,6 +45,8 @@ pub struct Source {
     pub lock: Lock = .None
     /// Or the function whose rows it is.
     pub listed: Option<Expr> = .None
+    /// Whether it is a subquery that reads the tables before it, with `APPLY` or `LATERAL`.
+    pub lateral: bool = false
 }
 
 /// `all` is whether `UNION ALL` comes before it, which keeps the repeated rows.
@@ -765,13 +767,15 @@ fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { firecrest.store.Er
 fn Parser.at_name(p: Parser) -> bool { match p.peek() { .Word(s) => !is_reserved(s) && !(p.batch is .Some(_) && begins_statement(std.text.ascii_lower_str(s))), .Name(_) => true, _ => false } }
 
 /// `table [[AS] alias] [WITH (hint, ..)]`, or `(SELECT ..) [AS] alias [(names)]`.
-fn Parser.source(mut p: Parser) -> Source fails { firecrest.store.Error } {
+fn Parser.source(mut p: Parser, applied: bool = false) -> Source fails { firecrest.store.Error } {
+    let lateral = p.take("lateral") || applied
     if p.subquery()? is .Some(q) {
         let _ = p.take("as")
         if !p.at_name() { fail p.fail_at("a name for the subquery") }
         let alias = p.name()?
-        return Source { table: "", alias: move alias, parts: [Part { q: q.clone(), all: true }], titles: p.titles()? }
+        return Source { table: "", alias: move alias, parts: [Part { q: q.clone(), all: true }], titles: p.titles()?, lateral }
     }
+    if lateral && !applied { fail p.fail_at("(SELECT") }
     let plain = p.peek() == .End || p.tokens[p.at + 1] != .Symbol(".")
     let (table, name) = p.table_and_name()?
     if p.take("(") {
@@ -830,9 +834,10 @@ fn Parser.listed(mut p: Parser, name: str) -> Expr fails { firecrest.store.Error
 fn Parser.joins(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {
     let out: Vec<Join> = []
     while true {
-        for word in ["outer"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} ${std.text.ascii_upper_str(p.peek().show())} is not supported") } }
-        let every = p.take("cross")
-        if every && p.at_word("apply") { fail bad("CROSS APPLY is not supported") }
+        let missing = p.take("outer")
+        let every = !missing && p.take("cross")
+        if missing && !p.at_word("apply") { fail p.fail_at("APPLY") }
+        if p.take("apply") { out.push(Join { source: p.source(true)?, left: missing, on: always() }); continue }
         if every { p.expect("join")? }
         if every || p.take(",") { out.push(Join { source: p.source()?, left: false, on: always() }); continue }
         let both = p.take("full")
@@ -842,6 +847,7 @@ fn Parser.joins(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {
         else if p.take("inner") { p.how_to_join(); p.expect("join")? }
         else if !p.take("join") { break }
         let source = p.source()?
+        if right && source.lateral { fail bad("LATERAL does not go with RIGHT or FULL JOIN") }
         p.expect("on")?
         let on = p.expr()?
         out.push(Join { source: move source, left, on: move on, right })
