@@ -4,6 +4,10 @@ namespace firecrest.sql
 @derive(Copy, Eq)
 pub enum Total { Count, Sum, Min, Max }
 
+/// What `OVER` goes with.
+@derive(Copy, Eq)
+pub enum Ranked { Number, Rank, DenseRank, Total { total: Total } }
+
 /// What is asked of a subquery: its only value, whether it has rows, whether one of them is a value,
 /// or all the rows, as a table.
 @derive(Copy, Eq)
@@ -31,6 +35,10 @@ pub enum What {
     Total { total: Total }
     /// The sum and the count of the same.
     Average
+    /// A value worked out from several rows, without putting them together. Its arguments are the one
+    /// of the total, if it has one, then what parts the rows and what each part is sorted by. `down`
+    /// is for each of these last. With `rows` a total goes up to this row, and not to its equals.
+    Window { of: Ranked, parts: u64, down: Vec<bool>, rows: bool }
 
     // The ones below are conditions: true, false or unknown.
     And, Or, Not
@@ -54,6 +62,9 @@ pub enum What {
     Append
     /// By its place in the joined row.
     Column { at: u64 }
+    /// What is only known of the rows that are answered: 0 is the number of the row, and the others
+    /// are totals of all the rows there were.
+    Last { at: u64 }
     /// `.None` is unknown.
     Known { truth: Option<bool> }
     /// A column compared with what it would keep in its cell.
@@ -285,21 +296,67 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         if args.len() < c.1 || args.len() > c.2 { fail bad("$name with ${args.len()} arguments") }
         return expr(.Call(c.0), move args)
     }
+    if name is "row_number" | "rank" | "dense_rank" {
+        p.expect(")")?
+        if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "over") { return p.over(match name { "rank" => .Rank, "dense_rank" => .DenseRank, _ => .Number }, [])? } }
+        fail p.fail_at("OVER")
+    }
     if total_named(name) is .Some(_) && p.take("distinct") { fail bad("$name with DISTINCT is not supported") }
     if name == "avg" {
         let of = p.expr()?
         p.expect(")")?
-        return expr(.Average, [expr(.Total(.Sum), [of.clone()]), expr(.Total(.Count), [move of])])
+        let start = p.at
+        let sum = p.total(.Sum, [of.clone()])?
+        // Both are over the same rows.
+        p.at = start
+        return expr(.Average, [move sum, p.total(.Count, [move of])?])
     }
     let total = total_named(name) ?? fail bad("no function $name")
     if total == .Count && p.take("*") {
         p.expect(")")?
-        return expr(.Total(total), [])
+        return p.total(total, [])?
     }
     let of = p.expr()?
     p.expect(")")?
-    if p.take("over") { fail bad("OVER is not supported") }
-    expr(.Total(total), [move of])
+    p.total(total, [move of])?
+}
+
+/// A total of a group, or with `OVER` one of some rows.
+fn Parser.total(mut p: Parser, total: Total, move args: Vec<Expr>) -> Expr fails { firecrest.store.Error } {
+    if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "over") { return p.over(.Total(total), move args)? } }
+    expr(.Total(total), move args)
+}
+
+/// `OVER ([PARTITION BY a, b] [ORDER BY c DESC])`.
+fn Parser.over(mut p: Parser, of: Ranked, move args: Vec<Expr>) -> Expr fails { firecrest.store.Error } {
+    p.expect("over")?
+    p.expect("(")?
+    let parts: u64 = 0
+    if p.take("partition") {
+        p.expect("by")?
+        for e in p.exprs()? { args.push(e.clone()); parts += 1 }
+    }
+    let down: Vec<bool> = []
+    if p.take("order") {
+        p.expect("by")?
+        while true {
+            args.push(p.expr()?)
+            let descending = p.take("desc")
+            if !descending { let _ = p.take("asc") }
+            down.push(descending)
+            if !p.take(",") { break }
+        }
+    }
+    let rows = p.take("rows")
+    if rows || p.take("range") {
+        // The only frame is from the first row until this one.
+        let between = p.take("between")
+        if !p.take("unbounded") || !p.take("preceding") { fail bad("a window only goes from UNBOUNDED PRECEDING to CURRENT ROW") }
+        if between && !(p.take("and") && p.take("current") && p.take("row")) { fail bad("a window only goes from UNBOUNDED PRECEDING to CURRENT ROW") }
+        if down.is_empty() { fail bad("a window with ROWS or RANGE needs ORDER BY") }
+    }
+    p.expect(")")?
+    expr(.Window { of, parts, down: move down, rows }, move args)
 }
 
 /// The functions that give the time of the statement, all of them in UTC.
@@ -343,7 +400,7 @@ fn total_named(s: str) -> Option<Total> {
 /// Words that are not names, so that what is missing or not supported is noticed where it is.
 fn is_reserved(word: str) -> bool {
     match std.text.ascii_lower_str(word) {
-        "select" | "from" | "where" | "group" | "having" | "order" | "by" | "limit" | "option" | "union" | "except" | "intersect" => true
+        "select" | "from" | "where" | "group" | "having" | "order" | "by" | "limit" | "offset" | "fetch" | "option" | "union" | "except" | "intersect" => true
         "join" | "inner" | "left" | "right" | "full" | "outer" | "cross" | "on" | "as" | "with" | "for" | "over" | "into" => true
         "and" | "or" | "not" | "in" | "is" | "null" | "like" | "between" | "exists" | "case" | "when" | "then" | "else" | "end" => true
         "asc" | "desc" | "distinct" | "top" => true

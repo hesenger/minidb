@@ -49,8 +49,10 @@ pub fn name_of(e: firecrest.sql.Expr) -> firecrest.sql.Alias {
         .Convert { to } => to
         // As in SQL Server, a NULL alone is an INT.
         .Value(.Null) => if e.kind is .Int { .Int } else { .Plain }
-        .Total(.Min) | .Total(.Max) => name_of(e.args[0])
-        .Total(.Count) => .Int
+        .Total(.Min) | .Total(.Max) | .Window { of: .Total(.Min), .. } | .Window { of: .Total(.Max), .. } => name_of(e.args[0])
+        .Window { of: .Total(.Sum), .. } => firecrest.sql.calculated(names_of([e.args[0].clone()], e.kind), e.kind)
+        .Window { of: .Total(.Count), .. } | .Total(.Count) => .Int
+        .Window { .. } => .BigInt
         .Total(.Sum) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) => firecrest.sql.calculated(names_of(e.args, e.kind), e.kind)
         .Call(_) => if e.kind is .Int { .Int } else { .Plain }
         .Coalesce | .Isnull => firecrest.sql.together(names_of(e.args, e.kind), e.kind)
@@ -165,6 +167,7 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
             make(e.what.clone(), [move a], e.kind)
         }
         .Total(total) => b.total(e, total)?
+        .Window { of, parts, down, rows } => b.window(e, of, parts, down, rows)?
         .Average => {
             let args: Vec<firecrest.sql.Expr> = [b.value(e.args[0])?, b.value(e.args[1])?]
             // https://learn.microsoft.com/sql/t-sql/functions/avg-transact-sql
@@ -318,16 +321,41 @@ fn Binder.total(mut b: Binder, e: firecrest.sql.Expr, total: firecrest.sql.Total
     b.place = "another total"
     let of = b.value(e.args[0])?
     b.place = ""
-    let kind: firecrest.sql.Type = match (total, of.kind) {
+    let kind = total_kind(total, of.kind)?
+    make(.Total(total), [move of], kind)
+}
+
+fn total_kind(total: firecrest.sql.Total, of: firecrest.sql.Type) -> firecrest.sql.Type fails { firecrest.store.Error } {
+    match (total, of) {
         (.Count, _) => .Int
         (.Sum, .Int) => .Int
         // A sum has more digits than each value.
         (.Sum, .Decimal { scale, .. }) => .Decimal { precision: firecrest.row.MAX_DIGITS, scale }
-        (.Sum, _) => fail .Sql("cannot SUM ${firecrest.sql.show_type(of.kind)}")
-        _ => of.kind
+        (.Sum, _) => fail .Sql("cannot SUM ${firecrest.sql.show_type(of)}")
+        _ => of
     }
-    make(.Total(total), [move of], kind)
 }
+
+/// What it is parted and sorted by loses the constants, which change nothing: `ORDER BY (SELECT NULL)`
+/// is how one says that any order will do.
+fn Binder.window(mut b: Binder, e: firecrest.sql.Expr, of: firecrest.sql.Ranked, parts: u64, down: Vec<bool>, rows: bool) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    if !b.place.is_empty() { fail .Sql("OVER cannot be in ${b.place}") }
+    let first = e.args.len() - parts - down.len()
+    let args: Vec<firecrest.sql.Expr> = []
+    let (kept, sorted): (u64, Vec<bool>) = (0, [])
+    for i in 0..e.args.len() {
+        let a = b.value(e.args[i])?
+        if has(a, { w => w is .Window { .. } }) { fail .Sql("OVER cannot be inside another") }
+        if i >= first && is_constant(a) { continue }
+        if i >= first + parts { sorted.push(down[i - first - parts]) } else if i >= first { kept += 1 }
+        args.push(move a)
+    }
+    let kind: firecrest.sql.Type = if of is .Total(total) { if first == 0 { .Int } else { total_kind(total, args[0].kind)? } } else { .Int }
+    make(.Window { of, parts: kept, down: move sorted, rows }, move args, kind)
+}
+
+/// Whether it is the same for every row.
+pub fn is_constant(e: firecrest.sql.Expr) -> bool { e.what is .Value(_) || (e.what is .Answer { .. } && e.args.is_empty()) }
 
 /// Values to compare with each other. As in SQL Server, a text among dates or numbers becomes one of
 /// them, and it is an error when it cannot. Here a parameter keeps all its decimals and its time,
@@ -436,7 +464,7 @@ fn settled(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
 
 /// The value itself when it does not depend on any row. One that fails is left for when a row needs it.
 fn folded(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
-    if e.args.is_empty() || e.what is .Total(_) { return e }
+    if e.args.is_empty() || e.what is .Total(_) | .Window { .. } { return e }
     for a in e.args { if !(a.what is .Value(_) | .Known(_)) { return e } }
     let none = firecrest.cells.new([], [])
     let out = try {

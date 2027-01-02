@@ -73,6 +73,17 @@ pub fn begins(key: [u8]) -> [u8] { key[0..std.num.min(key.len, KEPT)] }
 
 pub fn is_cut(key: [u8]) -> bool { key.len > KEPT }
 
+/// Whether a key keeps all of these columns, which begin it, whatever they have.
+pub fn is_whole(columns: Vec<firecrest.sql.Column>) -> bool {
+    let most: u64 = 0
+    for c in columns {
+        if c.kind is .Text && c.named.size() == 0 { return false }
+        // A character that counts for one has up to 3 bytes.
+        most += if c.kind is .Text { c.named.size() * 3 + 3 } else { 9 }
+    }
+    most <= KEPT
+}
+
 /// Whether a stored key that begins like this may have lost its end.
 pub fn may_be_cut(key: [u8]) -> bool { key.len >= KEPT }
 

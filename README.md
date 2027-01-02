@@ -209,10 +209,12 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 
 - `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`
 - `CREATE [UNIQUE] INDEX name ON table (a, b DESC)`, `DROP INDEX name ON table`, `REINDEX table`, and the table `sys_indexes`. A unique index takes one row with `NULL`, as in SQL Server. `INCLUDE (c)` is accepted and has no use yet, and an index of only some rows (`WHERE`) is an error. While an index is made, the commits to its database wait and the reads go on. `CHECK INDEXES` compares each one with its table
-- A statement reads by an index when its conditions set the first columns, with `=`, `IN` or `IS NULL`, and maybe a range on the next one, and that gives a small part of the table. Joins do when few rows look for a match, and `ORDER BY` with `LIMIT` when an index has that order, except by a text. `EXPLAIN SELECT ..` answers a line for each table: a scan, or which index
+- A statement reads by an index when its conditions set the first columns, with `=`, `IN` or `IS NULL`, and maybe a range on the next one, and that gives a small part of the table. Joins do when few rows look for a match, and `ORDER BY` with `LIMIT` when an index has that order, except by a text that may be longer than an index keeps, as `VARCHAR(400)`. `EXPLAIN SELECT ..` answers a line for each table: a scan, or which index
 - `CREATE VIEW name AS SELECT ..` and `DROP VIEW name`. The text of the view is kept in `sys_views` and read again by each statement, as a subquery in `FROM`. Nothing changes through a view
 - `BEGIN`, `COMMIT`, `ROLLBACK`, always `READ COMMITTED`. Without `BEGIN`, each statement is a transaction. An error inside one undoes all of it
-- `SELECT`, also without `FROM`, with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`, `UNION [ALL]`, and `WITH a AS (..)` that does not read itself
+- `SELECT`, also without `FROM`, with `JOIN`, `LEFT JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `DISTINCT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `ORDER BY`, `LIMIT` or `TOP`, `OFFSET`, `UNION [ALL]`, and `WITH a AS (..)` that does not read itself
+- Pages of a list: `ORDER BY a OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`, `LIMIT 20 OFFSET 40`, or a subquery with `ROW_NUMBER()` and a condition on the number. Only the rows of the page are built, and the sort keeps no more than the last one of them needs. Rows of a table that are equal in the order come in the order of an index that has it, or as they are stored, so that no page repeats or skips one while nobody writes. Ordering by a constant, as `(SELECT NULL)`, is the order of the table
+- `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` with `OVER ([PARTITION BY ..] [ORDER BY ..])`. With an order, a total goes from the first row of the part to the last equal of this one, or to this one with `ROWS UNBOUNDED PRECEDING`; there is no other frame
 - Subqueries in `SELECT`: as a value, in `IN`, `EXISTS` and `FROM`, and also reading the row outside, except in `FROM`. One runs only when a row needs it, and what it gave is remembered for the next rows with the same values. When it only compares for equality with the row outside, it uses an index for the first different values, and after some of them, or without an index, it runs once for all the rows and is kept in a hash. Any other runs for each different value outside. `EXPLAIN` says which. The rows of one in `FROM` are held in memory, only with the columns in use, after the conditions from outside that mean the same inside
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do. In `INSERT` and `SET` there are only plain values
 - `CASE`, `IIF`, `COALESCE`, `ISNULL`, `NULLIF`, `CAST`, `CONVERT` with the styles 103, 108 and 112, `ABS`
@@ -232,7 +234,7 @@ What is not supported is an error that says its name, and is never ignored. Wher
 - `DECIMAL` has 18 digits instead of 38. So `/` and `*` can give fewer decimals, never less than 6, and a result with more than 18 digits is an error
 - Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
 
-Not there yet: `APPLY`, `EXCEPT`, windows, subqueries in `UPDATE` and `DELETE`, `ALTER TABLE`, users.
+Not there yet: `APPLY`, `EXCEPT`, subqueries in `UPDATE` and `DELETE`, `ALTER TABLE`, users.
 
 ## Speed
 
@@ -282,7 +284,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
 - `types.blood`: the names of the types and their limits
-- `sql.blood`, `plan.blood`, `filter.blood`, `report.blood`: the parser, what a `SELECT` has to do, `WHERE` and totals
+- `sql.blood`, `plan.blood`, `filter.blood`, `report.blood`, `window.blood`: the parser, what a `SELECT` has to do, `WHERE`, totals, and values over several rows
 
 Joined tables, except the first, and groups are held in memory without a limit.
 

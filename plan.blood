@@ -9,6 +9,8 @@ pub struct Plan {
     pub on: Vec<Vec<firecrest.sql.Expr>>
     pub conds: firecrest.filter.Filter
     pub names: Vec<str>
+    /// The names as they were written, empty for what has none.
+    pub titles: Vec<str>
     /// What is answered and what it is sorted by. With `grouped`, over the columns of a group: first
     /// what it is grouped by, and then the totals. Otherwise over the joined row.
     pub outputs: Vec<firecrest.sql.Expr>
@@ -17,14 +19,26 @@ pub struct Plan {
     pub having: firecrest.filter.Filter
     pub distinct: bool
     pub limit: Option<firecrest.sql.Expr>
+    pub offset: Option<firecrest.sql.Expr>
     pub grouped: bool
     /// These are always over the joined row.
     pub keys: Vec<firecrest.sql.Expr>
     pub totals: Vec<firecrest.sql.Expr>
+    /// Windows that need the rows sorted for them, over the joined row or the one of a group. Then
+    /// `outputs`, `order` and `wholes` are over `carried`, which are columns of that row, and the windows.
+    pub windows: Vec<firecrest.sql.Expr>
+    pub carried: Vec<firecrest.sql.Expr>
+    /// Whether the number of each row is asked for, and totals of all the rows, before `LIMIT`.
+    /// `outputs` have them as `.Last`.
+    pub numbered: bool
+    pub wholes: Vec<firecrest.sql.Expr>
 }
 
 /// A table of the query. `derived` has the subquery whose rows it is, instead of pages, or nothing.
-pub struct From { pub table: firecrest.indexes.Table, pub left: bool, pub derived: Vec<firecrest.sql.Expr> }
+pub struct From { pub table: firecrest.indexes.Table, pub left: bool, pub derived: Vec<firecrest.sql.Expr>
+    /// The names of its columns as they were written, when it is a subquery.
+    pub titles: Vec<str> = []
+}
 
 /// A table that the statement names, or the query of a view.
 pub struct Known { pub name: str, pub table: Vec<firecrest.indexes.Table>, pub view: Vec<firecrest.sql.Source> }
@@ -78,21 +92,30 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     for e in q.group { keys.push(b.value(e)?) }
     b.place = ""
     let names: Vec<str> = []
+    let titles: Vec<str> = []
     let outputs: Vec<firecrest.sql.Expr> = []
     for o in q.outputs {
+        if firecrest.sql.star(o.item) is .Some(of) {
+            let found = false
+            for t in 0..scope.len() {
+                if !of.is_empty() && scope[t].alias != of { continue }
+                found = true
+                for i in 0..scope[t].columns.len() {
+                    let c = scope[t].columns[i].clone()
+                    names.push(c.name.clone())
+                    titles.push(if from[t].titles.is_empty() { c.name.clone() } else { from[t].titles[i].clone() })
+                    outputs.push(firecrest.expr.column(scope[t].offset + i, c))
+                }
+            }
+            if !found { fail .Missing { msg: "no table $of", column: false } }
+            continue
+        }
         names.push(o.name.clone())
+        titles.push(o.title.clone())
         outputs.push(b.value(o.item)?)
     }
-    if q.outputs.is_empty() {
-        if !q.group.is_empty() { fail .Sql("GROUP BY needs the columns by name") }
-        for s in scope {
-            for i in 0..s.columns.len() {
-                names.push(s.columns[i].name.clone())
-                outputs.push(firecrest.expr.column(s.offset + i, s.columns[i]))
-            }
-        }
-    }
     let having: Vec<firecrest.sql.Expr> = if q.having is .Some(e) { firecrest.expr.parts(b.condition(e)?) } else { [] }
+    for e in having { if firecrest.window.has_window(e) { fail .Sql("OVER cannot be in HAVING") } }
     let order: Vec<(firecrest.sql.Expr, bool)> = []
     for o in q.order {
         // The name of an answered column comes before the ones of the tables.
@@ -103,16 +126,20 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
             _ => .None
         }
         let by = if named is .Some(i) { outputs[i].clone() } else { b.value(o.by)? }
+        // One that is the same for all the rows sorts nothing: `ORDER BY (SELECT NULL)`.
+        if named is .None && firecrest.expr.is_constant(by) { continue }
         if q.distinct && !outputs.contains(by) { fail .Sql("with DISTINCT, what ORDER BY sorts by must be answered") }
         order.push((move by, o.descending))
     }
-    b.place = "LIMIT or TOP"
+    b.place = "LIMIT, TOP or OFFSET"
     let limit: Option<firecrest.sql.Expr> = .None
     if q.limit is .Some(e) { limit = .Some(b.param(e, .Int)?) }
+    let offset: Option<firecrest.sql.Expr> = .None
+    if q.offset is .Some(e) { offset = .Some(b.param(e, .Int)?) }
     b.place = move place
     let out: Vec<firecrest.sql.Expr> = b.levels[level].outer.clone()
     b.levels.truncate(level)
-    let p = Plan { scope: move scope, from: move from, on: move on, conds: firecrest.filter.Filter { parts: move conds }, names: move names, outputs: move outputs, order: move order, having: firecrest.filter.Filter { parts: move having }, distinct: q.distinct, limit: move limit, grouped: !keys.is_empty() || q.having is .Some(_), keys: move keys, totals: [] }
+    let p = Plan { scope: move scope, from: move from, on: move on, conds: firecrest.filter.Filter { parts: move conds }, names: move names, titles: move titles, outputs: move outputs, order: move order, having: firecrest.filter.Filter { parts: move having }, distinct: q.distinct, limit: move limit, offset: move offset, grouped: !keys.is_empty() || q.having is .Some(_), keys: move keys, totals: [], windows: [], carried: [], numbered: false, wholes: [] }
     for e in p.outputs { if has_total(e) { p.grouped = true } }
     for o in p.order { if has_total(o.0) { p.grouped = true } }
     if p.grouped {
@@ -120,6 +147,7 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
         for i in 0..p.having.parts.len() { p.having.parts[i] = p.over_groups(p.having.parts[i].clone())? }
         for i in 0..p.order.len() { p.order[i].0 = p.over_groups(p.order[i].0.clone())? }
     }
+    firecrest.window.settle(mut p)
     (move p, move out)
 }
 
@@ -151,7 +179,7 @@ fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) ->
     for part in s.parts {
         let (p, all) = of(mut b, part.q, move outer)?
         outer = move all
-        if p.limit is .None { p.order = [] }
+        if !p.is_cut() && !p.numbered { p.order = [] }
         if !sub.parts.is_empty() && p.outputs.len() != sub.parts[0].outputs.len() { fail .Sql("UNION of ${sub.parts[0].outputs.len()} columns with ${p.outputs.len()}") }
         sub.parts.push(move p)
         sub.all.push(part.all)
@@ -173,8 +201,9 @@ fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) ->
         if s.titles.len() != columns.len() { fail .Sql("${s.titles.len()} names for the ${columns.len()} columns of ${s.alias}") }
         for i in 0..columns.len() { columns[i].name = s.titles[i].clone() }
     }
+    let titles = if s.titles.is_empty() { sub.parts[0].titles.clone() } else { s.titles.clone() }
     b.subs.push(move sub)
-    From { table: listing(move columns), left, derived: [firecrest.expr.make(.Answer { n: b.subs.len() - 1, how: .Rows }, move outer)] }
+    From { table: listing(move columns), left, derived: [firecrest.expr.make(.Answer { n: b.subs.len() - 1, how: .Rows }, move outer)], titles: move titles }
 }
 
 /// A subquery in an expression. For `.In`, `of` has the value to look for.
@@ -185,11 +214,11 @@ pub fn subquery(mut b: firecrest.expr.Binder, how: firecrest.sql.How, q: firecre
     let named: firecrest.sql.Alias = .Plain
     if how == .Exists {
         // It is enough to know that there is a row.
-        if !p.distinct && !p.grouped { p.outputs = [firecrest.expr.constant(.Int(1), .Int)]; p.names = [""]; p.order = [] }
+        if !p.distinct && !p.grouped { p.outputs = [firecrest.expr.constant(.Int(1), .Int)]; p.names = [""]; p.order = []; p.windows = []; p.carried = []; p.wholes = []; p.numbered = false }
         if p.limit is .None { p.limit = .Some(firecrest.expr.constant(.Int(1), .Int)) }
     } else {
         if p.outputs.len() != 1 { fail .Sql("a subquery here answers one column, not ${p.outputs.len()}") }
-        if p.limit is .None && how == .In { p.order = [] }
+        if !p.is_cut() && !p.numbered && how == .In { p.order = [] }
         kind = p.outputs[0].kind
         if how == .Value { named = firecrest.expr.name_of(p.outputs[0]) }
     }
@@ -213,6 +242,8 @@ fn of_one(mut b: firecrest.expr.Binder, q: firecrest.sql.Query) -> (Plan, Vec<fi
 
 /// Turns the query of a subquery into one for every row outside, when it can be done.
 fn tie(p: Plan, how: firecrest.sql.How) -> Option<Tied> {
+    // The rows of one value are numbered and added up apart from the others.
+    if p.offset is .Some(_) || p.numbered || !p.windows.is_empty() || !p.wholes.is_empty() { return .None }
     let all = p.clone()
     let keys: Vec<firecrest.sql.Expr> = []
     let by: Vec<firecrest.sql.Expr> = []
@@ -265,9 +296,16 @@ fn Plan.every(p: Plan) -> Vec<firecrest.sql.Expr> {
     for e in p.keys { out.push(e.clone()) }
     for e in p.totals { out.push(e.clone()) }
     for o in p.order { out.push(o.0.clone()) }
+    for e in p.windows { out.push(e.clone()) }
+    for e in p.carried { out.push(e.clone()) }
+    for e in p.wholes { out.push(e.clone()) }
     if p.limit is .Some(e) { out.push(e.clone()) }
+    if p.offset is .Some(e) { out.push(e.clone()) }
     out
 }
+
+/// Whether it may not answer all the rows that it finds.
+pub fn Plan.is_cut(p: Plan) -> bool { p.limit is .Some(_) || p.offset is .Some(_) }
 
 /// The types of what it reads of the row outside.
 pub fn outer_kinds(p: Plan) -> Vec<firecrest.sql.Type> {
@@ -306,20 +344,29 @@ pub fn Plan.with(p: Plan, values: Vec<firecrest.sql.Expr>) -> Plan {
     out.totals = [firecrest.expr.replaced(e, values, none) for e in p.totals]
     for i in 0..out.order.len() { out.order[i].0 = firecrest.expr.replaced(p.order[i].0, values, none) }
     if p.limit is .Some(e) { out.limit = .Some(firecrest.expr.replaced(e, values, none)) }
+    if p.offset is .Some(e) { out.offset = .Some(firecrest.expr.replaced(e, values, none)) }
+    out.windows = [firecrest.expr.replaced(e, values, none) for e in p.windows]
+    out.carried = [firecrest.expr.replaced(e, values, none) for e in p.carried]
+    out.wholes = [firecrest.expr.replaced(e, values, none) for e in p.wholes]
     out
 }
 
 /// Adds to the query of a table a condition on the rows that it answers, or says that it would not
 /// mean the same inside.
 pub fn Plan.take(mut p: Plan, e: firecrest.sql.Expr) -> bool {
-    if p.limit is .Some(_) { return false }
+    if firecrest.window.narrow(mut p, e) { return true }
+    if p.is_cut() || p.numbered || !p.wholes.is_empty() { return false }
     let used: Vec<u64> = []
     firecrest.expr.columns(e, mut used)
     let values = p.outputs.clone()
+    if !p.windows.is_empty() {
+        for c in used { let .Some(v) = firecrest.window.before(p, c) else { return false }; values[c] = v.clone() }
+        if used.is_empty() { return false }
+    }
     if p.grouped {
         // Only on what it is grouped by, which is the same in every row of a group.
         for c in used {
-            let .Column(at) = p.outputs[c].what else { return false }
+            let .Column(at) = values[c].what else { return false }
             if at >= p.keys.len() { return false }
             values[c] = p.keys[at].clone()
         }
@@ -329,11 +376,19 @@ pub fn Plan.take(mut p: Plan, e: firecrest.sql.Expr) -> bool {
     true
 }
 
-/// How many rows can be answered.
 /// What each row answers, and then what the rows are sorted by.
 pub fn Plan.answer(p: Plan) -> Vec<firecrest.sql.Expr> {
     let out = p.outputs.clone()
     for o in p.order { out.push(o.0.clone()) }
+    out
+}
+
+/// What is read of the joined row.
+pub fn Plan.reads(p: Plan) -> Vec<firecrest.sql.Expr> {
+    if p.grouped { return p.inputs() }
+    if !p.windows.is_empty() { return firecrest.window.inputs(p) }
+    let out = p.answer()
+    for e in p.wholes { out.push(e.clone()) }
     out
 }
 
@@ -344,10 +399,25 @@ pub fn Plan.inputs(p: Plan) -> Vec<firecrest.sql.Expr> {
     out
 }
 
+/// How many rows can be answered.
 pub fn Plan.most(p: Plan) -> u64 fails { firecrest.store.Error } {
-    let .Some(e) = p.limit else { return std.u64.MAX }
+    if p.limit is .Some(e) { counted(e, "LIMIT and TOP")? } else { std.u64.MAX }
+}
+
+/// How many are left out before them.
+pub fn Plan.skips(p: Plan) -> u64 fails { firecrest.store.Error } {
+    if p.offset is .Some(e) { counted(e, "OFFSET")? } else { 0 }
+}
+
+/// The ones that have to be found, in all.
+pub fn Plan.reach(p: Plan) -> u64 fails { firecrest.store.Error } {
+    let (most, skips) = (p.most()?, p.skips()?)
+    if most > std.u64.MAX - skips { std.u64.MAX } else { most + skips }
+}
+
+fn counted(e: firecrest.sql.Expr, what: str) -> u64 fails { firecrest.store.Error } {
     if e.what is .Value(.Int(n)) { if n >= 0 { return n.to_u64() } }
-    fail .Sql("LIMIT and TOP need a whole number, not negative")
+    fail .Sql("$what need a whole number, not negative")
 }
 
 fn has_total(e: firecrest.sql.Expr) -> bool {
@@ -373,7 +443,7 @@ fn Plan.over_groups(mut p: Plan, move e: firecrest.sql.Expr) -> firecrest.sql.Ex
 }
 
 /// Expressions as columns of a row: the ones that are not already in it are computed.
-pub struct Shape { pub columns: Vec<u64>, priv computed: Vec<(u64, firecrest.sql.Expr)> }
+pub struct Shape { pub columns: Vec<u64>, pub computed: Vec<(u64, firecrest.sql.Expr)> }
 
 pub fn shape(mut row: firecrest.cells.Row, es: Vec<firecrest.sql.Expr>) -> Shape {
     let s = Shape { columns: [], computed: [] }

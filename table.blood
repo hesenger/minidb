@@ -18,6 +18,8 @@ struct Scan {
     filter: firecrest.filter.Filter
     /// Whether the rows found stay in `row`, instead of only the ones of the last page.
     keep: bool
+    /// Whether `row` has where each row is stored.
+    marks: bool
     row: firecrest.cells.Row
     page_no: u64
     /// The slots of the rows found in this page, and the next one to answer.
@@ -86,7 +88,7 @@ const HELD: u64 = 4096
 enum Stage { Streaming, Unsorted, Sorted }
 
 /// The rows of a `SELECT`, read as `next` is called. `close` it at the end.
-pub linear struct Rows { priv reading: Reading, priv subs: Vec<firecrest.plan.Sub>, priv memo: Memo, pub names: Vec<str>, pub kinds: Vec<firecrest.sql.Type>, pub named: Vec<firecrest.sql.Alias> }
+pub linear struct Rows { priv reading: Reading, priv subs: Vec<firecrest.plan.Sub>, priv memo: Memo, pub names: Vec<str>, pub titles: Vec<str>, pub kinds: Vec<firecrest.sql.Type>, pub named: Vec<firecrest.sql.Alias> }
 
 pub fn Rows.close(move r: Rows) needs { std.sys.Fs } {
     let Rows { reading, .. } = move r
@@ -100,22 +102,42 @@ pub fn Rows.next(mut r: Rows, db: firecrest.store.Db) -> Option<Vec<firecrest.ro
     row
 }
 
-/// A query being read: the one of the statement or a subquery.
+/// A query being read: the one of the statement or a subquery. Its rows are the joined ones, or the
+/// groups, or what the windows make of either. `shape` is over them.
 linear struct Reading {
     source: Joined
     /// With `grouped`, all the groups, already complete.
     grouped: bool
     groups: firecrest.report.Groups
-    /// Over the joined row or over the one of a group: what is answered and then what it is sorted by.
-    shape: firecrest.plan.Shape
     having: firecrest.filter.Filter
+    /// With `windowed`, the rows go through the windows, and `inputs` is what they take.
+    windowed: bool
+    windows: firecrest.window.Windows
+    inputs: firecrest.plan.Shape
+    /// What is answered, or what it is worked out from when the rows are sorted first; then what they
+    /// are sorted by, and what `wholes` adds up.
+    shape: firecrest.plan.Shape
     /// With `DISTINCT`, the rows that were answered already.
     distinct: bool
     seen: Set<Vec<u8>>
     stage: Stage
     /// Unused when `Streaming`.
     sorter: firecrest.sort.Sorter
-    /// Rows still allowed by `LIMIT`.
+    /// Where the sorter finds the place of a row in the table, which decides between equal ones.
+    tie: Option<u64>
+    /// Totals of all the rows, and where `shape` has what they add up.
+    wholes: firecrest.report.Groups
+    added: Vec<u64>
+    /// What is answered when it waits until the rows are sorted, so that it is only worked out for the
+    /// ones that are answered: a row with what was kept of them, its number and the totals of all.
+    late: bool
+    last: firecrest.cells.Row
+    answers: firecrest.plan.Shape
+    /// Where the number goes when nothing has to wait, and how many rows were left out or answered.
+    number: Option<u64>
+    count: u64
+    /// Rows still left out by `OFFSET`, and the ones still allowed by `LIMIT`.
+    skips: u64
     left: u64
     columns: Vec<firecrest.sql.Column>
     /// Whether what it answers needs subqueries.
@@ -123,8 +145,9 @@ linear struct Reading {
 }
 
 fn Reading.close(move r: Reading) needs { std.sys.Fs } {
-    let Reading { sorter, .. } = move r
+    let Reading { sorter, windows, .. } = move r
     sorter.close()
+    windows.close()
 }
 
 fn catalog() -> firecrest.indexes.Table {
@@ -250,7 +273,7 @@ fn start_scan(db: firecrest.store.Db, t: firecrest.indexes.Table, move conds: fi
     let own = db.tx.find(t.first)
     let added = if own is .Some(i) { db.tx.tables[i].added.len() } else { 0 }
     Scan {
-        gates: move gates, filter: move filter, keep: false, row: firecrest.cells.new(t.columns, needed),
+        gates: move gates, filter: move filter, keep: false, marks: false, row: firecrest.cells.new(t.columns, needed),
         page_no: 0, found: [], at: 0, next: if path.is_empty() { t.first } else { FOUND }, own, added,
         path: move path, change: 0, changes: if own is .Some(i) { db.tx.tables[i].changes.len() } else { 0 },
         rows: move rows,
@@ -349,7 +372,9 @@ fn Scan.read_rows(mut s: Scan) fails { firecrest.store.Error } {
 fn Scan.read_row(mut s: Scan, bytes: [u8], slot: u64) fails { firecrest.store.Error } {
     if !s.gates.pass(bytes) { return }
     s.row.read(bytes)
-    if s.filter.passes(s.row)? { s.found.push(slot) } else { s.row.unread() }
+    if !s.filter.passes(s.row)? { s.row.unread(); return }
+    s.found.push(slot)
+    if s.marks { s.row.mark(firecrest.locks.row(s.page_no, slot)) }
 }
 
 /// How many rows pass the gates, without reading any. The transaction must not have changed the table.
@@ -447,7 +472,7 @@ pub fn select(db: firecrest.store.Db, stmt: firecrest.sql.Stmt, sort_memory: u64
             let (p, b) = prepared(db, q)?
             let memo = memo_for(b.subs)
             let reading = begin_query(db, b.subs, mut memo, p, [], sort_memory)?
-            Rows { reading: move reading, subs: b.subs.clone(), memo: move memo, names: p.names.clone(), kinds: kinds_of(p), named: names_of(p) }
+            Rows { reading: move reading, subs: b.subs.clone(), memo: move memo, names: p.names.clone(), titles: p.titles.clone(), kinds: kinds_of(p), named: names_of(p) }
         }
         .CheckIndexes => {
             let rows = [firecrest.row.encode([.Text(c.table.clone()), .Text(c.index.clone()), .Int(c.entries.to_i64()), if c.problem.is_empty() { .Null } else { .Text(c.problem.clone()) }]) for c in firecrest.store.check_indexes(db)?]
@@ -473,6 +498,7 @@ fn explain(db: firecrest.store.Db, q: firecrest.sql.Query) -> Vec<str> needs { s
     let memo = memo_for(b.subs)
     let none: Vec<firecrest.row.Value> = []
     for i in 0..p.conds.parts.len() { p.conds.parts[i] = known(db, b.subs, mut memo, p.conds.parts[i])? }
+    let _ = settle_ties(mut p)
     let out = read_tables(db, b.subs, mut memo, p, none)?.plans.clone()
     for s in b.subs {
         if s.how == .Rows { continue }
@@ -501,18 +527,18 @@ fn listing(db: firecrest.store.Db, columns: Vec<firecrest.sql.Column>, rows: Vec
     let memo = memo_for([])
     let reading = begin_query(db, [], mut memo, p, [], sort_memory)?
     reading.source.scan.rows = rows.clone()
-    Rows { reading: move reading, subs: [], memo: move memo, names: p.names.clone(), kinds: kinds_of(p), named: names_of(p) }
+    Rows { reading: move reading, subs: [], memo: move memo, names: p.names.clone(), titles: p.titles.clone(), kinds: kinds_of(p), named: names_of(p) }
 }
 
 /// Starts a query. `outer` is what it reads of the row outside, when it is a subquery.
 fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, query: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>, sort_memory: u64) -> Reading needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let p = if outer.is_empty() { query.clone() } else { query.with([firecrest.expr.constant(v.clone(), firecrest.expr.type_of(v)) for v in outer]) }
-    let left = p.most()?
+    let (left, skips, reach) = (p.most()?, p.skips()?, p.reach()?)
     let asks = p.asks()
     if asks { for i in 0..p.conds.parts.len() { p.conds.parts[i] = known(db, subs, mut memo, p.conds.parts[i])? } }
+    let steady = settle_ties(mut p)
     let source = read_tables(db, subs, mut memo, p, outer)?
     source.scan.row.outer = outer.clone()
-    let answer = p.answer()
     let inputs = p.inputs()
     let groups = firecrest.report.new(p.keys, p.totals)
     groups.row.outer = outer.clone()
@@ -527,44 +553,136 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
             }
         }
     }
-    let shape = if p.grouped { firecrest.plan.shape(mut groups.row, answer) } else { firecrest.plan.shape(mut source.scan.row, answer) }
-    let order: Vec<(u64, bool)> = []
-    for i in 0..p.order.len() { order.push((shape.columns[p.outputs.len() + i], p.order[i].1)) }
-    shape.columns.truncate(p.outputs.len())
-    let columns = columns_of(p)
-    let sorter = firecrest.sort.new(db.path, columns, shape.columns, order, left, sort_memory)
+    let windowed = !p.windows.is_empty()
+    let windows = firecrest.window.start(db.path, p, sort_memory)
+    errdefer windows.close()
+    windows.row.outer = outer.clone()
+    let given = if windowed { firecrest.window.inputs(p) } else { [] }
+    let inputs = if p.grouped { firecrest.plan.shape(mut groups.row, given) } else { firecrest.plan.shape(mut source.scan.row, given) }
+
     let ordered = if source.scan.path.is_empty() { false } else { source.scan.path[0].ordered }
-    let stage: Stage = if order.is_empty() || ordered { .Streaming } else { .Unsorted }
-    Reading { source: move source, grouped: p.grouped, groups: move groups, shape: move shape, having: p.having.clone(), distinct: p.distinct, seen: Set.new(), stage, sorter: move sorter, left, columns: move columns, asks }
+    let sorts = !p.order.is_empty() && !ordered
+    let plain = p.outputs.find_index { e => !(e.what is .Column(_)) } is .None
+    let late = !p.distinct && !plain && (sorts || !p.wholes.is_empty())
+    // What is read of each row: first what is kept of it.
+    let kept: Vec<firecrest.sql.Expr> = []
+    if late { for e in p.outputs { firecrest.window.columns_of(e, mut kept) } } else { kept = p.outputs.clone() }
+    let keeps = kept.len()
+    let wanted = kept.clone()
+    if sorts { for o in p.order { wanted.push(o.0.clone()) } }
+    let added = wanted.len()
+    for t in p.wholes { if !t.args.is_empty() { wanted.push(t.args[0].clone()) } }
+    let last = firecrest.cells.new([], [])
+    last.outer = outer.clone()
+    let number: Option<u64> = .None
+    let answers = firecrest.plan.shape(mut last, [])
+    if late {
+        for e in kept { let _ = last.compute(e.kind) }
+        let _ = last.compute(.Int)
+        for t in p.wholes { let _ = last.compute(t.kind) }
+        answers = firecrest.plan.shape(mut last, [firecrest.window.over_last(e, kept) for e in p.outputs])
+    } else if p.numbered {
+        let at = if windowed { windows.row.compute(.Int) } else if p.grouped { groups.row.compute(.Int) } else { source.scan.row.compute(.Int) }
+        number = .Some(at)
+        wanted = [firecrest.window.with_number(e, at) for e in wanted]
+    }
+    let shape = if windowed { firecrest.plan.shape(mut windows.row, [firecrest.window.over_windows(e, windows) for e in wanted]) } else if p.grouped { firecrest.plan.shape(mut groups.row, wanted) } else { firecrest.plan.shape(mut source.scan.row, wanted) }
+    let order: Vec<(u64, bool)> = []
+    if sorts { for i in 0..p.order.len() { order.push((shape.columns[keeps + i], p.order[i].1)) } }
+    let tie: Option<u64> = .None
+    if sorts && steady is .Some(backwards) {
+        source.scan.marks = true
+        let at = source.scan.row.compute(.Int)
+        order.push((at, backwards))
+        tie = .Some(at)
+    }
+    let columns = if late { [firecrest.sql.Column { name: "", kind: e.kind }  for e in kept] } else { columns_of(p) }
+    let sorter = firecrest.sort.new(db.path, columns, shape.columns.slice(0, keeps), order, reach, sort_memory)
+    let stage: Stage = if sorts || late { .Unsorted } else { .Streaming }
+    Reading {
+        source: move source, grouped: p.grouped, groups: move groups, having: p.having.clone(), windowed, windows: move windows, inputs: move inputs, shape: shape.clone(), distinct: p.distinct, seen: Set.new(), stage, sorter: move sorter, tie
+        wholes: firecrest.report.new([], p.wholes), added: shape.columns.slice(added, shape.columns.len()), late, last: move last, answers: move answers, number, count: 0, skips, left, columns: move columns, asks
+    }
 }
 
 /// Moves to the next row to answer, with its computed columns.
 fn Reading.advance(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     while r.move_on(db, subs, mut memo)? {
-        if r.grouped && !(if r.asks { holds(db, subs, mut memo, r.having, mut r.groups.row)? } else { r.having.passes(r.groups.row)? }) { continue }
+        // What is left out without sorting is not worked out either.
+        if r.stage == .Streaming && !r.distinct && r.skips > 0 { r.skips -= 1; r.count += 1; continue }
+        r.fill(db, subs, mut memo)?
         if !r.distinct { return true }
         let values = r.values()?
         let key = std.bytes.Bytes.new()
-        for v in values { firecrest.row.push_key(mut key, v) }
-        if r.seen.insert(key.into_vec()) { return true }
+        for i in 0..r.columns.len() { firecrest.row.push_key(mut key, values[i]) }
+        if !r.seen.insert(key.into_vec()) { continue }
+        if r.stage == .Streaming && r.skips > 0 { r.skips -= 1; continue }
+        return true
     }
     false
 }
 
-fn Reading.values(r: Reading) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
-    if r.grouped { r.groups.row.pick(r.shape.columns.view_of())? } else { r.source.scan.row.pick(r.shape.columns.view_of())? }
-}
-
-/// Moves to the next joined row or group.
-fn Reading.move_on(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if r.grouped {
-        if !r.groups.next() { return false }
+/// Works out `shape` for the row where it stands.
+fn Reading.fill(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if r.number is .Some(at) {
+        r.count += 1
+        let n: firecrest.row.Value = .Int(r.count.to_i64())
+        if r.windowed { r.windows.row.set(at, move n) } else if r.grouped { r.groups.row.set(at, move n) } else { r.source.scan.row.set(at, move n) }
+    }
+    if r.windowed {
+        if r.asks { fill(db, subs, mut memo, r.shape, mut r.windows.row)? } else { r.shape.fill(mut r.windows.row)? }
+    } else if r.grouped {
         if r.asks { fill(db, subs, mut memo, r.shape, mut r.groups.row)? } else { r.shape.fill(mut r.groups.row)? }
     } else {
-        if !advance(db, subs, mut memo, mut r.source)? { return false }
         if r.asks { fill(db, subs, mut memo, r.shape, mut r.source.scan.row)? } else { r.shape.fill(mut r.source.scan.row)? }
     }
-    true
+}
+
+fn Reading.values(r: Reading) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
+    let columns = r.shape.columns.slice(0, r.columns.len())
+    if r.windowed { r.windows.row.pick(columns.view_of())? } else if r.grouped { r.groups.row.pick(columns.view_of())? } else { r.source.scan.row.pick(columns.view_of())? }
+}
+
+/// Moves to the next joined row, or group that passes `HAVING`.
+fn Reading.find(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !r.grouped { return advance(db, subs, mut memo, mut r.source)? }
+    while r.groups.next() {
+        if if r.asks { holds(db, subs, mut memo, r.having, mut r.groups.row)? } else { r.having.passes(r.groups.row)? } { return true }
+    }
+    false
+}
+
+/// Moves to the next row, after the windows if there are any.
+fn Reading.move_on(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !r.windowed { return r.find(db, subs, mut memo)? }
+    if !r.windows.complete {
+        while r.find(db, subs, mut memo)? {
+            if r.grouped {
+                if r.asks { fill(db, subs, mut memo, r.inputs, mut r.groups.row)? } else { r.inputs.fill(mut r.groups.row)? }
+                r.windows.add(r.groups.row, r.inputs.columns.view_of())?
+            } else {
+                if r.asks { fill(db, subs, mut memo, r.inputs, mut r.source.scan.row)? } else { r.inputs.fill(mut r.source.scan.row)? }
+                r.windows.add(r.source.scan.row, r.inputs.columns.view_of())?
+            }
+        }
+        r.windows.finish()?
+    }
+    r.windows.next()?
+}
+
+/// Reads all the rows, to sort them and for the totals of all.
+fn Reading.gather(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    while r.advance(db, subs, mut memo)? {
+        if r.tie is .Some(at) { let place = r.source.scan.row.place(0); r.source.scan.row.set(at, .Int(place.to_i64())) }
+        let added = r.added.view_of()
+        if r.windowed { r.wholes.add(r.windows.row, added)?; r.sorter.add(r.windows.row)? } else if r.grouped { r.wholes.add(r.groups.row, added)?; r.sorter.add(r.groups.row)? } else { r.wholes.add(r.source.scan.row, added)?; r.sorter.add(r.source.scan.row)? }
+    }
+    r.sorter.finish()?
+    r.stage = .Sorted
+    if !r.late { return }
+    let _ = r.wholes.next()
+    let first = r.columns.len() + 1
+    for i in 0..r.wholes.totals_count() { let v = r.wholes.row.value(i)?; r.last.set(first + i, move v) }
 }
 
 fn Reading.next(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> Option<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -575,35 +693,97 @@ fn Reading.next(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan
         if !r.advance(db, subs, mut memo)? { return .None }
         return .Some(r.values()?)
     }
-    if r.stage == .Unsorted {
-        while r.advance(db, subs, mut memo)? { if r.grouped { r.sorter.add(r.groups.row)? } else { r.sorter.add(r.source.scan.row)? } }
-        r.sorter.finish()?
-        r.stage = .Sorted
+    if r.stage == .Unsorted { r.gather(db, subs, mut memo)? }
+    while r.skips > 0 {
+        if r.sorter.next()? is .None { return .None }
+        r.skips -= 1
+        r.count += 1
     }
-    r.sorter.next()?
+    let row = r.sorter.next()?
+    if !r.late { return row }
+    let .Some(values) = move row else { return .None }
+    r.count += 1
+    for i in 0..values.len() { r.last.set(i, values[i].clone()) }
+    r.last.set(values.len(), .Int(r.count.to_i64()))
+    if r.asks { fill(db, subs, mut memo, r.answers, mut r.last)? } else { r.answers.fill(mut r.last)? }
+    .Some(r.last.pick(r.answers.columns.view_of())?)
+}
+
+/// Says what goes first of the rows that are equal in the order of a query of one table, when it
+/// answers a page of them. Without it each page could have them in another order, and then some rows
+/// would be in two of them and others in none. Answers whether the last one stored goes first.
+fn settle_ties(mut p: firecrest.plan.Plan) -> Option<bool> {
+    if p.order.is_empty() || p.from.len() > 1 || !p.from[0].derived.is_empty() || p.grouped || p.distinct || !p.windows.is_empty() || !(p.is_cut() || p.numbered) { return .None }
+    let order: Vec<(u64, bool)> = []
+    for o in p.order { if o.0.what is .Column(c) { order.push((c, o.1)) } else { return .None } }
+    let .Some(s) = firecrest.paths.steady(p.from[0].table, p.conds.parts, order) else { return .None }
+    for c in s.0 { p.order.push((firecrest.expr.column(c.0, p.from[0].table.columns[c.0]), c.1)) }
+    .Some(s.1)
 }
 
 /// Starts reading the tables of a query, in its order when an index has it and few rows are wanted.
-fn read_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, p: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let source = join_tables(db, subs, mut memo, p, outer, if p.grouped { p.inputs() } else { p.answer() })?
+fn read_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, query: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let p = query.clone()
+    let first: Option<Table> = .None
+    if first_alone(p)? is .Some(one) { first = .Some(read_first(db, subs, mut memo, one, outer)?); p.conds.parts = [] }
+    let source = join_tables(db, subs, mut memo, p, outer, p.reads(), first)?
     let order: Vec<(u64, bool)> = []
     for o in p.order { if o.0.what is .Column(c) { order.push((c, o.1)) } }
-    if p.limit is .Some(_) && !order.is_empty() && order.len() == p.order.len() && !p.grouped && !p.distinct && p.from.len() == 1 && source.first.parts.is_empty() && source.rest.parts.is_empty() && source.scan.own is .None {
-        if firecrest.paths.in_order(db, p.from[0].table, p.conds.parts, order, p.most()?, source.scan.path)? is .Some(path) {
+    if p.limit is .Some(_) && !order.is_empty() && order.len() == p.order.len() && !p.grouped && !p.distinct && p.windows.is_empty() && p.from.len() == 1 && source.first.parts.is_empty() && source.rest.parts.is_empty() && source.scan.own is .None {
+        if firecrest.paths.in_order(db, p.from[0].table, p.conds.parts, order, if p.wholes.is_empty() { p.reach()? } else { std.u64.MAX }, source.scan.path)? is .Some(path) {
             source.scan.path = [path.clone()]
             source.scan.next = FOUND
         }
     }
-    if p.from[0].derived.is_empty() {
-        let first = if source.scan.path.is_empty() { "scan" } else { source.scan.path[0].show(p.from[0].table) }
-        source.plans[0] = "${p.scope[0].alias}: $first"
+    if p.from[0].derived.is_empty() && first is .None {
+        let how = if source.scan.path.is_empty() { "scan" } else { source.scan.path[0].show(p.from[0].table) }
+        source.plans[0] = "${p.scope[0].alias}: $how"
         if source.scan.path.is_empty() && !p.from[0].table.name.is_empty() { source.read_whole = true }
     }
     source
 }
 
-/// Starts reading the tables, with the columns that `picked` and the conditions need.
-fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, p: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>, picked: Vec<firecrest.sql.Expr>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+/// The rows of a table that are not in pages, and how they were found.
+struct Table { rows: Vec<Vec<u8>>, plans: Vec<str>, read_whole: bool }
+
+/// The query of the first table alone, when it says which rows are answered: what is joined to it takes
+/// none out, and the order and the conditions are only about it. So only the rows of the page look for
+/// theirs in the other tables.
+fn first_alone(p: firecrest.plan.Plan) -> Option<firecrest.plan.Plan> fails { firecrest.store.Error } {
+    if p.from.len() == 1 || p.limit is .None || p.grouped || p.distinct || !p.windows.is_empty() || !p.wholes.is_empty() { return .None }
+    for f in p.from.slice(1, p.from.len()) { if !f.left { return .None } }
+    let width = p.scope[0].columns.len()
+    let used: Vec<u64> = []
+    for e in p.conds.parts { firecrest.expr.columns(e, mut used) }
+    for o in p.order { firecrest.expr.columns(o.0, mut used) }
+    for c in used { if c >= width { return .None } }
+    let needed: Vec<bool> = Vec.filled(p.scope[p.scope.len() - 1].offset + p.scope[p.scope.len() - 1].columns.len(), false)
+    for e in p.answer() { need(mut needed, e) }
+    for on in p.on { for e in on { need(mut needed, e) } }
+    let one = p.clone()
+    one.scope.truncate(1)
+    one.from.truncate(1)
+    one.on = []
+    one.numbered = false
+    one.names = [c.name.clone() for c in p.scope[0].columns]
+    one.titles = one.names.clone()
+    one.outputs = [if needed[i] { firecrest.expr.column(i, p.scope[0].columns[i]) } else { firecrest.expr.constant(.Null, p.scope[0].columns[i].kind) } for i in 0..width]
+    one.limit = .Some(firecrest.expr.constant(.Int(std.num.min(p.reach()?, 1u64 << 62).to_i64()), .Int))
+    one.offset = .None
+    .Some(move one)
+}
+
+fn read_first(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, p: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>) -> Table needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let r = begin_query(db, subs, mut memo, p, outer, firecrest.sort.MEMORY)?
+    defer r.close()
+    let rows: Vec<Vec<u8>> = []
+    while r.next(db, subs, mut memo)? is .Some(values) { rows.push(firecrest.row.encode(values)) }
+    Table { rows: move rows, plans: r.source.plans.clone(), read_whole: r.source.read_whole }
+}
+
+/// Starts reading the tables, with the columns that `picked` and the conditions need. The rows of the
+/// first one may be here already.
+fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, p: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>, picked: Vec<firecrest.sql.Expr>, first_rows: Option<Table>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let scope = p.scope
     let tables = p.from
     let last = scope.len() - 1
@@ -657,13 +837,19 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let read_whole = false
     let of_first = needed.slice(0, tables[0].table.columns.len())
     let given: Vec<Vec<u8>> = []
-    if !tables[0].derived.is_empty() {
+    let apart = !tables[0].derived.is_empty() || first_rows is .Some(_)
+    if first_rows is .Some(t) {
+        plans = t.plans.clone()
+        given = t.rows.clone()
+        read_whole = t.read_whole
+    } else if apart {
         plans[0] = "${scope[0].alias}: a subquery"
-        if !never { given = derive(db, subs, mut memo, tables[0].derived[0], outer, mut early[0], [], of_first, mut plans)? }
+        if !never { given = derive(db, subs, mut memo, tables[0].derived[0], outer, mut early[0], [], of_first, mut plans, if tables.len() == 1 && rest.parts.is_empty() && first_asks.parts.is_empty() { firecrest.window.wish(p)? } else { .None })? }
     }
     let first = firecrest.filter.Filter { parts: early[0].clone() }
-    let scan = start_scan(db, tables[0].table, first.clone(), of_first.clone())?
-    if !tables[0].derived.is_empty() { scan.rows = move given }
+    let source = if apart { firecrest.plan.listing(tables[0].table.columns.clone()) } else { tables[0].table.clone() }
+    let scan = start_scan(db, source, first.clone(), of_first.clone())?
+    if apart { scan.rows = move given }
     if never { scan.next = 0 }
     // With few rows of the first table, an index of the next one may find the rows that match.
     let held = false
@@ -672,7 +858,7 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     if held {
         scan.keep = true
         // The rows of a subquery are read only once, so all of them stay.
-        let inside = !tables[0].derived.is_empty()
+        let inside = apart
         while held && next_match(db, mut scan)? is .Some(_) { held = inside || scan.row.count(0) <= HELD }
         if !held { scan = start_scan(db, tables[0].table, first.clone(), of_first.clone())? }
     }
@@ -698,7 +884,7 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
         plans.push("")
         let found: Vec<Vec<u8>> = []
         let inside = !tables[t].derived.is_empty()
-        if inside && !never { found = derive(db, subs, mut memo, tables[t].derived[0], outer, mut early[t], wanted_in(tables[t].table.columns, wanted), used, mut plans)? }
+        if inside && !never { found = derive(db, subs, mut memo, tables[t].derived[0], outer, mut early[t], wanted_in(tables[t].table.columns, wanted), used, mut plans, .None)? }
         let other = start_scan(db, tables[t].table, firecrest.filter.Filter { parts: early[t].clone() }, used.clone(), if inside { firecrest.paths.nothing() } else { wanted })?
         if inside { other.rows = move found }
         if never { other.next = 0 }

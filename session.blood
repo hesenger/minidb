@@ -282,8 +282,8 @@ fn run_text(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
 fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
     s.writes = false
-    let (stmt, titles) = match step {
-        .Run { stmt, titles } => (stmt.clone(), titles.clone())
+    let stmt = match step {
+        .Run { stmt } => stmt.clone()
         other => {
             match other {
                 .Begin => { if s.failed { fail undone() }; s.begin() }
@@ -318,7 +318,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
             if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
             let rows = firecrest.select(db, stmt)?
             defer rows.close()
-            push_columns(mut s.output, rows.names, titles, rows.kinds, rows.named)
+            push_columns(mut s.output, rows.names, rows.titles, rows.kinds, rows.named)
             let n: u64 = 0
             while rows.next(db)? is .Some(values) {
                 let at = s.output.len()

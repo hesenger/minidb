@@ -15,7 +15,10 @@ struct Step { size: u64, text: bool, cell: u64 }
 
 /// Rows of one table. A cell is the number, the days or seconds of a date, the units of a decimal, or where
 /// a text is in `text`: `offset * 65536 + length`.
-struct Batch { steps: Vec<Step>, width: u64, len: u64, cells: Vec<i64>, nulls: Vec<bool>, text: std.bytes.Bytes }
+struct Batch { steps: Vec<Step>, width: u64, len: u64, cells: Vec<i64>, nulls: Vec<bool>, text: std.bytes.Bytes
+    /// Where each row is stored, when someone asked for it.
+    places: Vec<u64>
+}
 
 /// Where a column is.
 @derive(Copy)
@@ -45,7 +48,7 @@ pub fn new(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>) -> Row {
     }
     // Nothing after the last used column needs reading.
     steps.truncate(used)
-    let batch = Batch { steps: move steps, width, len: 0, cells: [], nulls: [], text: std.bytes.Bytes.new() }
+    let batch = Batch { steps: move steps, width, len: 0, cells: [], nulls: [], text: std.bytes.Bytes.new(), places: [] }
     Row { places: move places, batches: [move batch], at: [NONE], computed: [], outer: [], answers: [] }
 }
 
@@ -81,6 +84,7 @@ pub fn Row.clear(mut r: Row) {
     r.batches[0].cells.clear()
     r.batches[0].nulls.clear()
     r.batches[0].text.clear()
+    r.batches[0].places.clear()
 }
 
 /// Reads a stored row, as `firecrest.row.encode` wrote it, onto the first table, and stands on it.
@@ -117,6 +121,12 @@ fn Batch.read(mut b: Batch, bytes: [u8]) {
         at += s.size
     }
 }
+
+/// Notes where the last row that was read is stored. Either all the rows of a table have it, or none.
+pub fn Row.mark(mut r: Row, place: u64) { r.batches[0].places.push(place) }
+
+/// Where the row of a table is stored.
+pub fn Row.place(r: Row, table: u64) -> u64 { r.batches[table].places[r.at[table]] }
 
 /// Undoes the last `read`.
 pub fn Row.unread(mut r: Row) {

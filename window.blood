@@ -1,0 +1,383 @@
+/// Windows: values worked out from several rows that stay apart, as `ROW_NUMBER() OVER (..)`. The
+/// plan looks first for the ones that need nothing more than what the query does anyway: the number
+/// of a row in the order of the answer, and totals of all the rows. The others sort the rows by what
+/// each window says, and read them part by part.
+namespace firecrest.window
+
+fn windows_of(e: firecrest.sql.Expr, mut out: Vec<firecrest.sql.Expr>) {
+    if e.what is .Window { .. } { if !out.contains(e) { out.push(e.clone()) }; return }
+    for a in e.args { windows_of(a, mut out) }
+}
+
+pub fn has_window(e: firecrest.sql.Expr) -> bool { firecrest.expr.has(e, { w => w is .Window { .. } }) }
+
+/// What a window sorts by.
+fn order_of(w: firecrest.sql.Expr) -> Vec<(firecrest.sql.Expr, bool)> {
+    let .Window { down, .. } = w.what else { return [] }
+    let first = w.args.len() - down.len()
+    [(w.args[first + i].clone(), down[i]) for i in 0..down.len()]
+}
+
+/// The total that a window is of, as one of a group, when it is of all the rows.
+fn whole(w: firecrest.sql.Expr) -> Option<firecrest.sql.Expr> {
+    let .Window { of: .Total(total), parts, down, rows } = w.what else { return .None }
+    if parts > 0 || !down.is_empty() || rows { return .None }
+    .Some(firecrest.expr.make(.Total(total), w.args.clone(), w.kind))
+}
+
+fn begins_with(a: Vec<(firecrest.sql.Expr, bool)>, b: Vec<(firecrest.sql.Expr, bool)>) -> bool {
+    if b.len() > a.len() { return false }
+    for i in 0..b.len() { if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false } }
+    true
+}
+
+/// `e` with other expressions in the place of some.
+fn swapped(e: firecrest.sql.Expr, from: Vec<firecrest.sql.Expr>, to: Vec<firecrest.sql.Expr>) -> firecrest.sql.Expr {
+    let at = from.find_index { f => f == e }
+    if at is .Some(i) { return to[i].clone() }
+    let out = e.clone()
+    for i in 0..out.args.len() { out.args[i] = swapped(e.args[i], from, to) }
+    out
+}
+
+fn last(at: u64, kind: firecrest.sql.Type, named: firecrest.sql.Alias) -> firecrest.sql.Expr { firecrest.sql.Expr { what: .Last(at), args: [], kind, named } }
+
+/// Finds the windows of a query and says how each is worked out.
+pub fn settle(mut p: firecrest.plan.Plan) {
+    let all: Vec<firecrest.sql.Expr> = []
+    for e in p.outputs { windows_of(e, mut all) }
+    let sorting: Vec<firecrest.sql.Expr> = []
+    for o in p.order { windows_of(o.0, mut sorting) }
+    for w in sorting { if !all.contains(w) { all.push(w.clone()) } }
+    if all.is_empty() { return }
+    let (from, to): (Vec<firecrest.sql.Expr>, Vec<firecrest.sql.Expr>) = ([], [])
+    if !p.distinct {
+        for w in all {
+            if !(w.what is .Window { of: .Number, parts: 0, .. }) { continue }
+            let by = order_of(w)
+            // The numbers go in the order of the answer when one of the two says no more than the other.
+            let first = if p.order.is_empty() { true } else { p.order[0].0 == w && !p.order[0].1 }
+            if first || begins_with(by, p.order) { p.order = move by } else if !begins_with(p.order, by) || !sorting.is_empty() { continue }
+            p.numbered = true
+            from.push(w.clone())
+            to.push(last(0, .Int, .BigInt))
+            break
+        }
+        for w in all {
+            if sorting.contains(w) { continue }
+            if whole(w) is .Some(t) {
+                p.wholes.push(t.clone())
+                from.push(w.clone())
+                to.push(last(p.wholes.len(), w.kind, firecrest.expr.name_of(w)))
+            }
+        }
+    }
+    for i in 0..p.outputs.len() { p.outputs[i] = swapped(p.outputs[i], from, to) }
+    all = []
+    for e in p.outputs { windows_of(e, mut all) }
+    for o in p.order { windows_of(o.0, mut all) }
+    if all.is_empty() { return }
+    // What comes after works on rows that have the columns still in use, and then the windows.
+    let used: Vec<firecrest.sql.Expr> = []
+    for e in p.outputs { columns_of(e, mut used) }
+    for o in p.order { columns_of(o.0, mut used) }
+    for e in p.wholes { columns_of(e, mut used) }
+    let places: Vec<firecrest.sql.Expr> = []
+    for i in 0..used.len() + all.len() {
+        let e = if i < used.len() { used[i].clone() } else { all[i - used.len()].clone() }
+        places.push(firecrest.sql.Expr { what: .Column(i), args: [], kind: e.kind, named: firecrest.expr.name_of(e) })
+    }
+    let before = used.clone()
+    for w in all { before.push(w.clone()) }
+    for i in 0..p.outputs.len() { p.outputs[i] = swapped(p.outputs[i], before, places) }
+    for i in 0..p.order.len() { p.order[i].0 = swapped(p.order[i].0, before, places) }
+    for i in 0..p.wholes.len() { p.wholes[i] = swapped(p.wholes[i], before, places) }
+    p.carried = move used
+    p.windows = move all
+}
+
+/// The columns that it reads outside of any window, each once.
+pub fn columns_of(e: firecrest.sql.Expr, mut out: Vec<firecrest.sql.Expr>) {
+    if e.what is .Window { .. } { return }
+    if e.what is .Column(_) { if !out.contains(e) { out.push(e.clone()) } }
+    for a in e.args { columns_of(a, mut out) }
+}
+
+/// Whether the column `c` of the answer is its number.
+fn is_number(p: firecrest.plan.Plan, e: firecrest.sql.Expr) -> bool { if e.what is .Column(c) { p.outputs[c].what == .Last(0) } else { false } }
+
+/// Leaves out the rows whose number is not as this condition on the answer says, when it is about it.
+pub fn narrow(mut p: firecrest.plan.Plan, e: firecrest.sql.Expr) -> bool {
+    let .Cell { op, cell } = e.what else { return false }
+    if !p.numbered || op == .Ne || !is_number(p, e.args[0]) { return false }
+    let (from, to): (i64, i64) = (constant(p.offset) ?? 0, std.i64.MAX)
+    if p.offset is .Some(_) && constant(p.offset) is .None { return false }
+    if p.limit is .Some(_) { let .Some(n) = constant(p.limit) else { return false }; to = if n > to - from { to } else { from + n } }
+    let n = std.num.clamp(cell, 0, std.i64.MAX - 1)
+    if op is .Gt { from = std.num.max(from, n) }
+    if op is .Ge | .Eq { from = std.num.max(from, n - 1) }
+    if op is .Le | .Eq { to = std.num.min(to, n) }
+    if op is .Lt { to = std.num.min(to, n - 1) }
+    p.offset = .Some(number(from))
+    if to != std.i64.MAX { p.limit = .Some(number(std.num.max(to - from, 0))) }
+    true
+}
+
+fn number(n: i64) -> firecrest.sql.Expr { firecrest.expr.constant(.Int(n), .Int) }
+
+fn constant(e: Option<firecrest.sql.Expr>) -> Option<i64> { if e is .Some(x) { if x.what is .Value(.Int(n)) { if n >= 0 { return .Some(n) } } }; .None }
+
+/// That only the first `most` rows of a table, in this order, are of use.
+pub struct Wish { pub order: Vec<(firecrest.sql.Expr, bool)>, pub most: u64 }
+
+/// What a query of one table, without anything to test that the table does not, wishes of it.
+pub fn wish(p: firecrest.plan.Plan) -> Option<Wish> fails { firecrest.store.Error } {
+    if p.limit is .None || p.grouped || p.distinct || !p.windows.is_empty() || !p.wholes.is_empty() { return .None }
+    .Some(Wish { order: p.order.clone(), most: p.reach()? })
+}
+
+/// What is answered, over a row with the columns `kept`, the number of the row and then the totals.
+pub fn over_last(e: firecrest.sql.Expr, kept: Vec<firecrest.sql.Expr>) -> firecrest.sql.Expr {
+    let at: Option<u64> = if e.what is .Last(i) { .Some(kept.len() + i) } else if e.what is .Column(_) { kept.find_index { k => k == e } } else { .None }
+    if at is .Some(i) { return firecrest.sql.Expr { what: .Column(i), args: [], kind: e.kind, named: e.named } }
+    let out = e.clone()
+    for i in 0..out.args.len() { out.args[i] = over_last(e.args[i], kept) }
+    out
+}
+
+/// The same with the number in the column `at`.
+pub fn with_number(e: firecrest.sql.Expr, at: u64) -> firecrest.sql.Expr {
+    if e.what is .Last(_) { return firecrest.sql.Expr { what: .Column(at), args: [], kind: e.kind, named: e.named } }
+    let out = e.clone()
+    for i in 0..out.args.len() { out.args[i] = with_number(e.args[i], at) }
+    out
+}
+
+/// The same over the row of the windows, which has other columns between what is carried and them.
+pub fn over_windows(e: firecrest.sql.Expr, w: Windows) -> firecrest.sql.Expr {
+    if e.what is .Column(at) { if at < w.picked.len() { return firecrest.sql.Expr { what: .Column(w.picked[at]), args: [], kind: e.kind, named: e.named } } }
+    let out = e.clone()
+    for i in 0..out.args.len() { out.args[i] = over_windows(e.args[i], w) }
+    out
+}
+
+/// Tells a query whose rows are a table that only the first `most` in this order, which is over what
+/// it answers, are of use. It is only an advice: who asks sorts them and counts them again.
+pub fn cap(mut p: firecrest.plan.Plan, order: Vec<(firecrest.sql.Expr, bool)>, most: u64) {
+    let n = std.num.min(most, 1u64 << 62).to_i64()
+    if p.numbered || order.is_empty() {
+        if !order.is_empty() { if order[0].1 || !is_number(p, order[0].0) { return } }
+        if p.limit is .Some(_) { let .Some(before) = constant(p.limit) else { return }; n = std.num.min(n, before) }
+        p.limit = .Some(number(n))
+        return
+    }
+    if p.limit is .Some(_) || p.offset is .Some(_) { return }
+    let by: Vec<(firecrest.sql.Expr, bool)> = []
+    for o in order {
+        let .Column(c) = o.0.what else { return }
+        if firecrest.expr.has(p.outputs[c], { w => w is .Last(_) }) { return }
+        by.push((p.outputs[c].clone(), o.1))
+    }
+    p.order = move by
+    p.limit = .Some(number(n))
+}
+
+/// What each column of the answer is worth where a condition is tested before the windows. `.None`
+/// for one that would leave rows out of a part: only what parts the rows of every window can be tested.
+pub fn before(p: firecrest.plan.Plan, c: u64) -> Option<firecrest.sql.Expr> {
+    let .Column(at) = p.outputs[c].what else { return .None }
+    if at >= p.carried.len() { return .None }
+    for w in p.windows {
+        let .Window { parts, down, .. } = w.what else { return .None }
+        let first = w.args.len() - parts - down.len()
+        if !w.args.slice(first, first + parts).contains(p.carried[at]) { return .None }
+    }
+    .Some(p.carried[at].clone())
+}
+
+/// The rows of a query with the values of its windows. Each sort is for all the windows that part and
+/// sort the rows alike, and only what no one can tell apart yet waits in memory: the rows of a part,
+/// or the ones that are equal in its order.
+pub linear struct Windows {
+    /// Has what the windows read and what is carried over, and then the windows.
+    pub row: firecrest.cells.Row
+    windows: Vec<firecrest.sql.Expr>
+    columns: Vec<firecrest.sql.Column>
+    /// How many of its columns are not windows, and the ones that leave.
+    given: u64
+    picked: Vec<u64>
+    /// The windows of each sort, and the sort that runs.
+    groups: Vec<Vec<u64>>
+    now: u64
+    /// Whether all the rows went in.
+    pub complete: bool
+    path: str
+    memory: u64
+    sorter: firecrest.sort.Sorter
+    /// Rows that are ready, and the next one of them.
+    ready: Vec<Vec<firecrest.row.Value>>
+    at: u64
+    /// The row after them, which was read already.
+    after: Option<Vec<firecrest.row.Value>>
+    part: Vec<u8>
+    place: Vec<u8>
+    /// The rows of the part until now, the ones before the equals of this one, and the different ones.
+    seen: i64
+    rank: i64
+    dense: i64
+    so_far: Vec<firecrest.row.Value>
+}
+
+/// What the rows that go in must have, in this order.
+pub fn inputs(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Expr> {
+    let out = p.carried.clone()
+    for w in p.windows { for a in w.args { if !out.contains(a) { out.push(a.clone()) } } }
+    out
+}
+
+pub fn start(path: str, p: firecrest.plan.Plan, memory: u64) -> Windows {
+    let given = inputs(p)
+    let row = firecrest.cells.new([], [])
+    let columns: Vec<firecrest.sql.Column> = []
+    for e in given { let _ = row.compute(e.kind); columns.push(firecrest.sql.Column { name: "", kind: e.kind }) }
+    let windows: Vec<firecrest.sql.Expr> = []
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..p.windows.len() {
+        let w = p.windows[i]
+        let _ = row.compute(w.kind)
+        columns.push(firecrest.sql.Column { name: "", kind: w.kind })
+        // Its arguments are columns of this row.
+        let own = w.clone()
+        for a in 0..own.args.len() { own.args[a] = firecrest.expr.make(.Column(given.find_index { g => g == w.args[a] } ?? 0), [], w.args[a].kind) }
+        windows.push(move own)
+        let same = groups.find_index { g => is_alike(windows[g[0]], windows[i]) }
+        if same is .Some(g) { groups[g].push(i) } else { groups.push([i]) }
+    }
+    let picked: Vec<u64> = []
+    for i in 0..p.carried.len() { picked.push(i) }
+    for i in 0..windows.len() { picked.push(given.len() + i) }
+    let order = if groups.is_empty() { [] } else { sorted_by(windows[groups[0][0]]) }
+    let all: Vec<u64> = [i for i in 0..columns.len()]
+    Windows {
+        row: move row, windows: move windows, columns: columns.clone(), given: given.len(), picked: move picked, groups: move groups, now: 0, complete: false, path: path.clone(), memory,
+        sorter: firecrest.sort.new(path, columns, all, order, std.u64.MAX, memory), ready: [], at: 0, after: .None, part: [], place: [], seen: 0, rank: 0, dense: 0, so_far: []
+    }
+}
+
+/// Whether one sort is enough for both.
+fn is_alike(a: firecrest.sql.Expr, b: firecrest.sql.Expr) -> bool {
+    let .Window { parts: p, down: d, .. } = a.what else { return false }
+    let .Window { parts: q, down: e, .. } = b.what else { return false }
+    p == q && d == e && a.args.slice(a.args.len() - p - d.len(), a.args.len()) == b.args.slice(b.args.len() - q - e.len(), b.args.len())
+}
+
+/// The columns that part the rows, and the ones that sort each part.
+fn by_of(w: firecrest.sql.Expr) -> (Vec<u64>, Vec<u64>) {
+    let .Window { parts, down, .. } = w.what else { return ([], []) }
+    let all: Vec<u64> = []
+    for a in w.args.slice(w.args.len() - parts - down.len(), w.args.len()) { if a.what is .Column(c) { all.push(c) } }
+    (all.slice(0, parts), all.slice(parts, all.len()))
+}
+
+fn sorted_by(w: firecrest.sql.Expr) -> Vec<(u64, bool)> {
+    let .Window { down, .. } = w.what else { return [] }
+    let (parts, order) = by_of(w)
+    let out = [(c, false) for c in parts]
+    for i in 0..order.len() { out.push((order[i], down[i])) }
+    out
+}
+
+pub fn Windows.close(move w: Windows) needs { std.sys.Fs } {
+    let Windows { sorter, .. } = move w
+    sorter.close()
+}
+
+/// Adds the row that `from` stands on, with the values of `inputs` in these columns.
+pub fn Windows.add(mut w: Windows, from: firecrest.cells.Row, columns: [u64]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    for i in 0..columns.len { w.row.set(i, from.value(columns[i])?) }
+    w.sorter.add(w.row)?
+}
+
+/// No more rows. All the sorts but the last run to the end.
+pub fn Windows.finish(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    w.sorter.finish()?
+    w.complete = true
+    while w.now + 1 < w.groups.len() {
+        let all: Vec<u64> = [i for i in 0..w.columns.len()]
+        let next = firecrest.sort.new(w.path, w.columns, all, sorted_by(w.windows[w.groups[w.now + 1][0]]), std.u64.MAX, w.memory)
+        errdefer next.close()
+        while w.step()? { next.add(w.row)? }
+        next.finish()?
+        let old = std.mem.replace(mut w.sorter, move next)
+        old.close()
+        w.now += 1
+        w.seen = 0
+    }
+}
+
+/// Moves `row` to the next one.
+pub fn Windows.next(mut w: Windows) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } { w.step()? }
+
+fn key_of(values: Vec<firecrest.row.Value>, columns: Vec<u64>) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    for c in columns { firecrest.row.push_key(mut key, values[c]) }
+    key.into_vec()
+}
+
+fn Windows.step(mut w: Windows) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if w.at == w.ready.len() { w.gather()? }
+    if w.at == w.ready.len() { return false }
+    for i in 0..w.ready[w.at].len() { w.row.set(i, std.mem.replace(mut w.ready[w.at][i], .Null)) }
+    w.at += 1
+    true
+}
+
+/// Reads rows until all the values of some of them are known.
+fn Windows.gather(mut w: Windows) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    w.ready = []
+    w.at = 0
+    let mine = w.groups[w.now].clone()
+    let (parts, order) = by_of(w.windows[mine[0]])
+    // A total goes up to the equals of a row, so the row waits for them.
+    let waits = false
+    for i in mine { if w.windows[i].what is .Window { of: .Total(_), rows: false, .. } { waits = true } }
+    while true {
+        let next = std.mem.replace(mut w.after, .None)
+        if next is .None { next = w.sorter.next()? }
+        let .Some(values) = move next else { break }
+        let part = key_of(values, parts)
+        let place = key_of(values, order)
+        let fresh = w.seen == 0 || part != w.part
+        let other = fresh || place != w.place
+        if other && !w.ready.is_empty() { w.after = .Some(move values); break }
+        if fresh {
+            w.seen = 0
+            w.dense = 0
+            w.so_far = [if x.what is .Window { of: .Total(.Count), .. } { firecrest.row.Value.Int(0) } else { .Null } for x in w.windows]
+        }
+        if other { w.rank = w.seen + 1; w.dense += 1 }
+        w.seen += 1
+        w.part = move part
+        w.place = move place
+        for i in mine {
+            let .Window { of, rows, .. } = w.windows[i].what else { continue }
+            match of {
+                .Number => values[w.given + i] = .Int(w.seen)
+                .Rank => values[w.given + i] = .Int(w.rank)
+                .DenseRank => values[w.given + i] = .Int(w.dense)
+                .Total(total) => {
+                    let of: firecrest.row.Value = .Int(1)
+                    if w.windows[i].args.len() > parts.len() + order.len() { if w.windows[i].args[0].what is .Column(c) { of = values[c].clone() } }
+                    w.so_far[i] = firecrest.report.totalled(total, w.so_far[i], of)?
+                    if rows { values[w.given + i] = w.so_far[i].clone() }
+                }
+            }
+        }
+        w.ready.push(move values)
+        if !waits { return }
+    }
+    for i in mine {
+        if !(w.windows[i].what is .Window { of: .Total(_), rows: false, .. }) { continue }
+        for r in 0..w.ready.len() { w.ready[r][w.given + i] = w.so_far[i].clone() }
+    }
+}

@@ -53,6 +53,8 @@ pub fn Groups.add(mut g: Groups, row: firecrest.cells.Row, columns: [u64]) fails
     }
 }
 
+pub fn Groups.totals_count(g: Groups) -> u64 { g.totals.len() }
+
 /// The only group when each total is `COUNT(*)`.
 pub fn Groups.set_count(mut g: Groups, count: i64) { g.groups.push(Vec.filled(g.totals.len(), .Int(count))) }
 
@@ -66,7 +68,7 @@ pub fn Groups.next(mut g: Groups) -> bool {
 }
 
 /// `NULL` counts for nothing in every total.
-fn totalled(total: firecrest.sql.Total, so_far: firecrest.row.Value, v: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
+pub fn totalled(total: firecrest.sql.Total, so_far: firecrest.row.Value, v: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
     if v is .Null { return so_far.clone() }
     if total is .Count { return plus(so_far, .Int(1))? }
     if so_far is .Null { return v.clone() }

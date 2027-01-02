@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -115,6 +116,21 @@ func TestQueryNotSupported(t *testing.T) {
 			CONCAT(YEAR(MAX(s.at)), '-', RIGHT('0' + CAST(MONTH(MAX(s.at)) AS VARCHAR(2)), 2))
 		FROM dbo.customer c LEFT JOIN dbo.sale s ON s.customer = c.id AND s.at >= @P0 AND s.at < DATEADD(dd, 1, @P1)
 		GROUP BY c.id, c.name HAVING COUNT(s.id) > 0 ORDER BY SUM(s.amount) DESC`, "2026-01-01", "2026-02-28", 5)
+}
+
+func TestQueryPages(t *testing.T) {
+	s, tds := freshTDS(t)
+	c := s.on(t, "x")
+	for _, q := range []string{"CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20), price DECIMAL(9, 2))", "INSERT INTO item VALUES (1, 'cup', 2.50), (2, 'pen', 0.75), (3, 'bag', 9.00), (4, 'hat', 9.00)"} {
+		answer(t, c, q)
+	}
+	expect(t, c, "1|cup|4;2|pen|4", "SELECT id, name, COUNT(*) OVER () AS total FROM item ORDER BY price DESC, id LIMIT $1 OFFSET $2", 2, 2)
+	expect(t, c, "4|2|2;1|3|3", "SELECT * FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY price DESC, id) AS n, RANK() OVER (ORDER BY price DESC, id) AS r FROM item) q WHERE n > $1 AND n <= $2 ORDER BY n", 1, 3)
+	tdsIs(t, ask(t, tds, "SELECT id, name, COUNT(*) OVER () AS total FROM item ORDER BY price DESC, id OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY", sql.Named("skip", 2), sql.Named("take", 2)), "1|cup|4\n2|pen|4")
+	tdsIs(t, ask(t, tds, "SELECT TOP (@p1) [t].[id], [t].[n] FROM (SELECT [i].[id], ROW_NUMBER() OVER(ORDER BY (SELECT 1)) AS [n] FROM [item] AS [i]) AS [t] WHERE [t].[n] > @p2 ORDER BY [t].[n]", 2, 1), "2|2\n3|3")
+	if _, err := c.Exec(ctx, "SELECT id FROM item ORDER BY id OFFSET $1 ROWS", -1); err == nil || !strings.Contains(err.Error(), "not negative") {
+		t.Errorf("a negative OFFSET: %v", err)
+	}
 }
 
 func TestQuerySubqueries(t *testing.T) {

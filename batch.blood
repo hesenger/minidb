@@ -41,7 +41,7 @@ fn Parser.before_conversion(mut p: Parser) -> Expr fails { firecrest.store.Error
 
 /// A statement of a batch, or what only concerns the connection.
 pub enum Step {
-    Run { stmt: Stmt, titles: Vec<str> }
+    Run { stmt: Stmt }
     /// `BEGIN TRANSACTION`, which can be inside another.
     Begin, Commit, Rollback
     /// `SET NOCOUNT`, and `SET XACT_ABORT`.
@@ -78,7 +78,7 @@ pub fn parse_batch(text: str, batch: Batch, now: i64) -> Vec<Step> fails { firec
         if step is .Run { stmt, .. } {
             if stmt is .CreateView { name, view, .. } {
                 if first > 0 || p.peek() != .End { fail bad("CREATE VIEW goes alone") }
-                out.push(.Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: text.clone() }, titles: [] })
+                out.push(.Run { stmt: .CreateView { name: name.clone(), view: view.clone(), text: text.clone() } })
                 continue
             }
         }
@@ -111,15 +111,7 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
     for word in ["save", "alter", "truncate", "merge", "while", "print", "return", "waitfor", "raiserror"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     let stmt = p.statement()?
     p.check_locks(stmt)?
-    let titles = if stmt is .Select(q) { titles_of(q) } else { [] }
-    .Run { stmt: move stmt, titles: move titles }
-}
-
-/// The names of what a query answers, as they were written. Empty when it is `*` of a table.
-fn titles_of(q: Query) -> Vec<str> {
-    if !q.outputs.is_empty() { return [o.title.clone() for o in q.outputs] }
-    if q.from.parts.is_empty() || !q.joins.is_empty() || !q.from.titles.is_empty() { return [] }
-    titles_of(q.from.parts[0].q)
+    .Run { stmt: move stmt }
 }
 
 fn Parser.on(mut p: Parser) -> bool fails { firecrest.store.Error } {

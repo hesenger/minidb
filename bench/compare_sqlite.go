@@ -313,6 +313,9 @@ func (r random) query() (sql string, ordered bool) {
 		}
 		return sql, false
 	}
+	if r.chance(0.2) {
+		return r.window(used, sql)
+	}
 	if r.chance(0.15) {
 		return "SELECT DISTINCT " + r.expression(used) + " AS o" + sql + " ORDER BY o" + r.choice("", " DESC") + r.choice("", " LIMIT 3"), true
 	}
@@ -339,9 +342,42 @@ func (r random) query() (sql string, ordered bool) {
 		for i := range by {
 			by[i] = r.choice(used...) + "." + by[i]
 		}
-		return "SELECT " + strings.Join(by, ", ") + sql + " ORDER BY " + by[0] + r.choice("", " DESC") + ", " + strings.Join(by, r.choice("", " DESC")+", ") + r.choice("", " DESC") + " LIMIT " + strconv.Itoa(r.between(0, 5)), true
+		return "SELECT " + strings.Join(by, ", ") + sql + " ORDER BY " + by[0] + r.choice("", " DESC") + ", " + strings.Join(by, r.choice("", " DESC")+", ") + r.choice("", " DESC") + " LIMIT " + strconv.Itoa(r.between(0, 5)) + r.choice("", " OFFSET "+strconv.Itoa(r.between(0, 5))), true
 	}
 	return "SELECT " + strings.Join(refs, ", ") + sql, false
+}
+
+// window asks for values over several rows. The order of a number has every table's id, because equal
+// rows could have any. Half of the time it is a page of the rows by their number.
+func (r random) window(used []string, sql string) (string, bool) {
+	col := func() string { return r.choice(used...) + "." + r.choice(columns...) }
+	var ids, every []string
+	for _, t := range used {
+		ids = append(ids, t+".id", t+".k", t+".v", t+".d", t+".s")
+		for _, c := range r.sample(columns, 2) {
+			every = append(every, t+"."+c)
+		}
+	}
+	over := func(order string) string {
+		part := ""
+		if r.chance(0.6) {
+			part = "PARTITION BY " + col() + " "
+		}
+		return " OVER (" + part + order + ")"
+	}
+	by := "ORDER BY " + col() + r.choice("", " DESC")
+	exact := by + ", " + strings.Join(ids, ", ")
+	number := "ROW_NUMBER()" + over(exact)
+	total := r.choice("COUNT(*)", "SUM("+r.choice(used...)+".v)", "MIN("+col()+")", "MAX("+col()+")", "COUNT("+col()+")")
+	totals := []string{total + over(""), total + over(by), total + over(exact+" ROWS UNBOUNDED PRECEDING"), r.choice("RANK()", "DENSE_RANK()") + over(by), "COUNT(*) OVER ()"}
+	values := strings.Join(append(r.sample(totals, r.between(1, 3)), every...), ", ")
+	if r.chance(0.5) {
+		return "SELECT " + number + " AS n, " + values + sql, false
+	}
+	// Each column needs its own name to be asked for from outside.
+	inner := "SELECT ROW_NUMBER() OVER (" + exact + ") AS n, " + totals[r.IntN(len(totals))] + " AS w" + sql
+	from := r.between(0, 6)
+	return fmt.Sprintf("SELECT n, w FROM (%s) q WHERE n > %d AND n <= %d ORDER BY n", inner, from, from+r.between(0, 6)), true
 }
 
 var number = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)

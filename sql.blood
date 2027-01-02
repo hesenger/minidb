@@ -67,8 +67,9 @@ pub struct Query {
     pub group: Vec<Expr>
     pub having: Option<Expr>
     pub order: Vec<Order>
-    /// `TOP` or `LIMIT`.
+    /// `TOP`, `LIMIT` or `FETCH`, and how many rows are left out before.
     pub limit: Option<Expr>
+    pub offset: Option<Expr> = .None
     /// Only in the query of a statement: the tables that it names anywhere, and what `GETDATE()` gives.
     pub reads: Vec<str> = []
     pub now: i64 = 0
@@ -514,7 +515,21 @@ fn Parser.exprs(mut p: Parser) -> Vec<Expr> fails { firecrest.store.Error } {
     out
 }
 
+/// What a column that is all the ones of a table has for a name.
+pub const STAR: str = "*"
+
+fn everything() -> Output { Output { item: expr(.Name(ColumnRef { table: "", name: STAR.clone() }), []), name: STAR.clone() } }
+
+/// The table whose columns are all asked for, empty for every table. `.None` for an expression.
+pub fn star(e: Expr) -> Option<str> { if e.what is .Name(c) { if c.name == STAR { return .Some(c.table.clone()) } }; .None }
+
 fn Parser.output(mut p: Parser) -> Output fails { firecrest.store.Error } {
+    if p.take("*") { return everything() }
+    if p.at + 2 < p.tokens.len() && p.at_name() && p.tokens[p.at + 1] == .Symbol(".") && p.tokens[p.at + 2] == .Symbol("*") {
+        let table = p.name()?
+        p.at += 2
+        return Output { item: expr(.Name(ColumnRef { table: move table, name: STAR.clone() }), []), name: STAR.clone() }
+    }
     let item = p.expr()?
     let named = p.take("as")
     if p.peek() is .Text(s) {
@@ -540,7 +555,7 @@ fn Parser.ends_select(p: Parser) -> bool {
     match p.peek() {
         .End => true
         .Symbol(s) => s == ";" || s == ")"
-        .Word(s) => match std.text.ascii_lower_str(s) { "where" | "group" | "having" | "order" | "option" | "union" | "except" | "intersect" | "for" => true, w => p.batch is .Some(_) && begins_statement(w) }
+        .Word(s) => match std.text.ascii_lower_str(s) { "where" | "group" | "having" | "order" | "limit" | "offset" | "fetch" | "option" | "union" | "except" | "intersect" | "for" => true, w => p.batch is .Some(_) && begins_statement(w) }
         _ => false
     }
 }
@@ -574,7 +589,7 @@ fn Parser.query(mut p: Parser) -> Query fails { firecrest.store.Error } {
             if !p.take(",") { break }
         }
     }
-    if q.limit is .None && p.take("limit") { q.limit = .Some(p.expr()?) }
+    p.page(mut q)?
     p.options()?
     if p.take("union") { fail bad("ORDER BY and LIMIT go after the last UNION") }
     if p.take("for") {
@@ -583,13 +598,37 @@ fn Parser.query(mut p: Parser) -> Query fails { firecrest.store.Error } {
         q.from.lock = .Rows
         p.locks += 1
     }
-    for word in ["except", "intersect", "offset"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    for word in ["except", "intersect"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     p.inside -= 1
     q
 }
 
+/// `LIMIT 20 OFFSET 40`, in any order, or `OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`.
+fn Parser.page(mut p: Parser, mut q: Query) fails { firecrest.store.Error } {
+    let topped = q.limit is .Some(_)
+    while true {
+        if p.take("limit") {
+            if q.limit is .Some(_) { fail bad("there are two limits: TOP, LIMIT or FETCH") }
+            q.limit = .Some(p.expr()?)
+        } else if p.take("offset") {
+            if topped || q.offset is .Some(_) { fail bad("OFFSET goes once, and not with TOP") }
+            q.offset = .Some(p.expr()?)
+            if !p.take("rows") { let _ = p.take("row") }
+        } else if p.take("fetch") {
+            if !p.take("next") { p.expect("first")? }
+            if q.limit is .Some(_) { fail bad("there are two limits: TOP, LIMIT or FETCH") }
+            q.limit = .Some(if p.at_rows() { expr(.Value(.Int(1)), []) } else { p.expr()? })
+            if !p.take("rows") { p.expect("row")? }
+            if p.take("with") { fail bad("FETCH with TIES is not supported") }
+            p.expect("only")?
+        } else { return }
+    }
+}
+
+fn Parser.at_rows(p: Parser) -> bool { if p.peek() is .Word(s) { std.text.eq_ignore_ascii_case(s, "row") || std.text.eq_ignore_ascii_case(s, "rows") } else { false } }
+
 fn everything_of(move from: Source) -> Query {
-    Query { distinct: false, outputs: [], from: move from, joins: [], conds: .None, group: [], having: .None, order: [], limit: .None }
+    Query { distinct: false, outputs: [everything()], from: move from, joins: [], conds: .None, group: [], having: .None, order: [], limit: .None }
 }
 
 /// The query between parentheses, when one comes.
@@ -645,16 +684,14 @@ fn Parser.one_select(mut p: Parser) -> Query fails { firecrest.store.Error } {
         for word in ["percent", "with"] { if p.take(word) { fail bad("TOP with ${std.text.ascii_upper_str(word)} is not supported") } }
     }
     let outputs: Vec<Output> = []
-    if !p.take("*") {
-        while true {
-            outputs.push(p.output()?)
-            if !p.take(",") { break }
-        }
+    while true {
+        outputs.push(p.output()?)
+        if !p.take(",") { break }
     }
     let from = Source { table: "", alias: "" }
     if p.take("into") { fail bad("SELECT INTO is not supported") }
     if !p.take("from") {
-        if outputs.is_empty() || !p.ends_select() { p.expect("from")? }
+        if (outputs.find_index { o => star(o.item) is .Some(_) }) is .Some(_) || !p.ends_select() { p.expect("from")? }
     } else { from = p.source()? }
     let joins = p.joins()?
     let conds = p.where_clause()?
@@ -858,7 +895,6 @@ fn Parser.whole(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     while p.take(";") {}
     let stmt = p.statement()?
     p.check_locks(stmt)?
-    for word in ["over"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     while p.take(";") {}
     if p.peek() != .End { fail p.fail_at("end of statement") }
     stmt

@@ -1,0 +1,106 @@
+/// Pages of lists, and values over several rows. The expected results are worked out by hand.
+namespace firecrest.window_tests
+
+fn all(db: firecrest.store.Db, text: str, params: Vec<firecrest.row.Value> = []) -> str needs { std.sys.Fs } { firecrest.expr_tests.all(db, text, params) }
+fn wrong(db: firecrest.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs } { firecrest.subquery_tests.wrong(db, cases) }
+fn run(mut db: firecrest.store.Db, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } { firecrest.subquery_tests.run(mut db, text)? }
+
+test "a page of a list" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("SELECT id FROM sale ORDER BY id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY", "2;3"), ("SELECT id FROM sale ORDER BY id DESC OFFSET 3 ROW FETCH FIRST 9 ROW ONLY", "2;1"), ("SELECT id FROM sale ORDER BY id OFFSET 0 ROWS", "1;2;3;4;5")
+            ("SELECT id FROM sale ORDER BY amount LIMIT 2 OFFSET 1", "4;1"), ("SELECT id FROM sale ORDER BY amount OFFSET 1 LIMIT 2", "4;1"), ("SELECT id FROM sale OFFSET 4", "5"), ("SELECT id FROM sale OFFSET 9", ""), ("SELECT id FROM sale ORDER BY id LIMIT 0 OFFSET 1", ""), ("SELECT id FROM sale FETCH FIRST ROW ONLY", "1")
+            ("SELECT DISTINCT customer FROM sale ORDER BY customer OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY", "2;4"), ("SELECT DISTINCT customer FROM sale LIMIT 2 OFFSET 1", "2;4"), ("SELECT customer, COUNT(*) FROM sale GROUP BY customer ORDER BY customer OFFSET 1 ROWS", "2|1;4|1;9|1")
+            ("SELECT id FROM sale ORDER BY (SELECT NULL) OFFSET 2 ROWS FETCH NEXT 1 ROWS ONLY", "3"), ("SELECT id FROM city UNION ALL SELECT id FROM customer ORDER BY id OFFSET 5 ROWS", "3;4"), ("SELECT id FROM (SELECT id FROM sale ORDER BY id DESC OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY) q WHERE id < 4", "3")
+            ("SELECT (SELECT id FROM city ORDER BY id OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY)", "2"), ("SELECT id FROM city c WHERE EXISTS (SELECT 1 FROM customer x WHERE x.city = c.id ORDER BY x.id OFFSET 1 ROWS)", "1")
+            ("SELECT TOP 1 id FROM sale ORDER BY id OFFSET 1 ROWS", "error: OFFSET goes once, and not with TOP"), ("SELECT id FROM sale OFFSET -1 ROWS", "error: OFFSET need a whole number, not negative"), ("SELECT id FROM sale LIMIT 1 LIMIT 2", "error: there are two limits: TOP, LIMIT or FETCH")
+            // What is answered is only worked out for the rows of the page.
+            ("SELECT id, 10 / (id - 5) FROM sale ORDER BY id OFFSET 1 ROWS FETCH NEXT 3 ROWS ONLY", "2|-3;3|-5;4|-10"), ("SELECT id, 10 / (id - 1) FROM sale OFFSET 3 ROWS", "4|3;5|2")
+            // A table that takes no row out.
+            ("SELECT s.id, c.name FROM sale s LEFT JOIN customer c ON c.id = s.customer ORDER BY s.id DESC OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY", "5|NULL;4|Dora;3|Bob"), ("SELECT c.id, s.id FROM customer c LEFT JOIN sale s ON s.customer = c.id WHERE c.id < 4 ORDER BY c.id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY", "1|2;2|3")
+            ("SELECT c.id, s.id FROM customer c LEFT JOIN sale s ON s.customer = c.id WHERE s.id IS NULL ORDER BY c.id LIMIT 1", "3|NULL"), ("SELECT c.id, s.id FROM customer c LEFT JOIN sale s ON s.customer = c.id ORDER BY s.id DESC LIMIT 1", "4|4")
+        ]) == ""
+        assert all(db, "SELECT id FROM sale ORDER BY id OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY", [.Int(2), .Int(1)]) == "3"
+    }
+}
+
+test "all the columns of one table" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("SELECT c.* FROM city c JOIN customer x ON x.city = c.id WHERE x.id = 2", "2|Porto|N"), ("SELECT x.id, c.*, x.name FROM city c JOIN customer x ON x.city = c.id WHERE x.id = 2", "2|2|Porto|N|Bob"), ("SELECT *, id + 1 FROM city WHERE id = 3", "3|Braga|NULL|4"), ("SELECT q.* FROM (SELECT id, name FROM city) q WHERE q.id = 1", "1|Lisbon"), ("SELECT z.* FROM city c", "error: no table z")
+        ]) == ""
+    }
+}
+
+test "numbers and totals over several rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("SELECT ROW_NUMBER() OVER (ORDER BY name) AS n, id FROM city", "1|3;2|1;3|2"), ("SELECT id, ROW_NUMBER() OVER (ORDER BY name) AS n FROM city ORDER BY id", "1|2;2|3;3|1"), ("SELECT id, ROW_NUMBER() OVER (ORDER BY name) AS n FROM city ORDER BY n DESC", "2|3;1|2;3|1")
+            ("SELECT ROW_NUMBER() OVER (ORDER BY id) + 10, id FROM sale ORDER BY id OFFSET 2 ROWS FETCH NEXT 2 ROWS ONLY", "13|3;14|4"), ("SELECT ROW_NUMBER() OVER (ORDER BY id) AS n FROM sale ORDER BY n OFFSET 3 ROWS", "4;5"), ("SELECT ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, id FROM city", "1|1;2|2;3|3"), ("SELECT id, ROW_NUMBER() OVER (ORDER BY CURRENT_TIMESTAMP) FROM city OFFSET 1", "2|2;3|3")
+            ("SELECT id, ROW_NUMBER() OVER (PARTITION BY customer ORDER BY amount DESC) AS n FROM sale ORDER BY id", "1|2;2|1;3|1;4|1;5|1"), ("SELECT customer, id FROM (SELECT id, customer, ROW_NUMBER() OVER (PARTITION BY customer ORDER BY id DESC) AS n FROM sale) q WHERE n = 1 ORDER BY customer", "1|2;2|3;4|4;9|5")
+            ("SELECT id, RANK() OVER (ORDER BY city), DENSE_RANK() OVER (ORDER BY city), ROW_NUMBER() OVER (ORDER BY city, id) FROM customer ORDER BY id", "1|2|2|2;2|4|3|4;3|1|1|1;4|2|2|3")
+            // Before the limit and after the conditions and the groups.
+            ("SELECT id, COUNT(*) OVER () AS total FROM sale WHERE id > 1 ORDER BY id DESC OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY", "4|4;3|4"), ("SELECT TOP 1 id, SUM(units) OVER (), COUNT(units) OVER (), MIN(amount) OVER (), MAX(amount) OVER (), AVG(units) OVER () FROM sale", "1|12|4|-5.00|99.99|3"), ("SELECT id, COUNT(*) OVER () FROM sale WHERE id > 9", "")
+            ("SELECT customer, COUNT(*), COUNT(*) OVER (), SUM(COUNT(*)) OVER (), RANK() OVER (ORDER BY COUNT(*) DESC) FROM sale GROUP BY customer HAVING customer < 9 ORDER BY customer", "1|2|3|4|1;2|1|3|4|2;4|1|3|4|2"), ("SELECT DISTINCT COUNT(*) OVER (PARTITION BY customer) FROM sale ORDER BY COUNT(*) OVER (PARTITION BY customer)", "1;2")
+            ("SELECT id, SUM(units) OVER (PARTITION BY customer) FROM sale ORDER BY id", "1|3;2|3;3|2;4|0;5|7"), ("SELECT id, units * 100 / SUM(units) OVER () FROM sale WHERE units > 0", "1|25;3|16;5|58"), ("SELECT id FROM sale ORDER BY COUNT(*) OVER (PARTITION BY customer) DESC, id", "1;2;3;4;5")
+            // With an order, until the equals of this row, or until the row.
+            ("SELECT id, SUM(id) OVER (ORDER BY id) FROM city", "1|1;2|3;3|6"), ("SELECT id, COUNT(*) OVER (ORDER BY city) FROM customer ORDER BY id", "1|3;2|4;3|1;4|3"), ("SELECT id, COUNT(*) OVER (ORDER BY city ROWS UNBOUNDED PRECEDING) FROM customer ORDER BY id", "1|2;2|4;3|1;4|3"), ("SELECT id, SUM(units) OVER (PARTITION BY customer ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM sale ORDER BY id", "1|3;2|3;3|2;4|0;5|7")
+            // With subqueries, and inside them.
+            ("SELECT id, ROW_NUMBER() OVER (ORDER BY (SELECT name FROM city x WHERE x.id = c.city), id), (SELECT name FROM city x WHERE x.id = c.city) FROM customer c ORDER BY id", "1|2|Lisbon;2|4|Porto;3|1|NULL;4|3|Lisbon"), ("SELECT id, (SELECT COUNT(*) OVER () FROM sale s WHERE s.customer = c.id ORDER BY s.id OFFSET 1 ROWS) FROM customer c", "1|2;2|NULL;3|NULL;4|NULL")
+            ("SELECT id FROM sale WHERE ROW_NUMBER() OVER (ORDER BY id) = 1", "error: OVER cannot be in WHERE"), ("SELECT SUM(COUNT(*) OVER ()) FROM sale", "error: OVER cannot be in another total"), ("SELECT RANK() FROM sale", "error: expected OVER, found FROM"), ("SELECT SUM(id) OVER (ORDER BY id ROWS 2 PRECEDING) FROM sale", "error: a window only goes from UNBOUNDED PRECEDING to CURRENT ROW"), ("SELECT COUNT(*) FROM sale HAVING COUNT(*) OVER () > 1", "error: OVER cannot be in HAVING")
+        ]) == ""
+    }
+}
+
+test "the pages of a list have every row once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/list.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE item (id INT PRIMARY KEY, kind INT, made DATE, name VARCHAR(20), shop INT)")?
+        run(mut db, "CREATE TABLE shop (id INT PRIMARY KEY, name VARCHAR(20))")?
+        run(mut db, "INSERT INTO shop VALUES ${std.text.join(["($i, 'shop $i')" for i in 0..3000], ", ")}")?
+        // Few different values, so most rows are equal in the order.
+        for from in [0u64, 1000, 2000] { run(mut db, "INSERT INTO item VALUES ${std.text.join(["(${i * 7 % 3000}, ${i % 3}, '2026-01-0${i % 4 + 1}', 'n${i % 5}', $i)" for i in from..from + 1000], ", ")}")? }
+        run(mut db, "CREATE INDEX by_made ON item (made)")?
+        run(mut db, "CREATE INDEX by_name ON item (name, made DESC)")?
+        for list in [
+            "SELECT id FROM item ORDER BY made OFFSET ? ROWS FETCH NEXT 100 ROWS ONLY", "SELECT id FROM item ORDER BY made DESC OFFSET ? ROWS FETCH NEXT 100 ROWS ONLY", "SELECT id FROM item ORDER BY name DESC, made LIMIT 100 OFFSET ?", "SELECT id FROM item ORDER BY name LIMIT 100 OFFSET ?", "SELECT id FROM item ORDER BY (SELECT 1) OFFSET ? ROWS FETCH NEXT 100 ROWS ONLY"
+            "SELECT i.id FROM item i LEFT JOIN shop s ON s.id = i.shop ORDER BY i.made DESC LIMIT 100 OFFSET ?", "SELECT i.id FROM item i JOIN shop s ON s.id = i.shop ORDER BY i.made DESC LIMIT 100 OFFSET ?"
+            "SELECT TOP 100 q.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY CURRENT_TIMESTAMP) AS rn FROM item) AS q WHERE q.rn > ? ORDER BY q.rn", "SELECT TOP 100 q.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY made DESC) AS rn FROM item) AS q WHERE q.rn > ? ORDER BY q.rn", "SELECT q.id FROM (SELECT i.id, ROW_NUMBER() OVER (ORDER BY i.name DESC, i.made) AS rn FROM item i LEFT JOIN shop s ON s.id = i.shop) q WHERE q.rn BETWEEN ? + 1 AND @P0 + 100"
+        ] {
+            let met: Set<str> = Set.new()
+            for page in 0..30i64 {
+                let ids = all(db, list, [.Int(page * 100)]).split(";")
+                assert "$list, $page: ${ids.len()}" == "$list, $page: 100"
+                for id in ids { let _ = met.insert(id.clone()) }
+            }
+            assert "$list: ${met.len()}" == "$list: 3000"
+        }
+        // Only the rows of the page are looked for.
+        assert wrong(db, [
+            ("EXPLAIN SELECT id FROM item ORDER BY made DESC OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY", "item: index by_made, about 30 rows, in order"), ("EXPLAIN SELECT id FROM item ORDER BY name, made DESC LIMIT 10", "item: index by_name, about 10 rows, in order")
+            ("EXPLAIN SELECT TOP 10 q.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY made) AS rn FROM item) q WHERE q.rn > 10 ORDER BY q.rn", "q: a subquery;  item: index by_made, about 20 rows, in order")
+            ("EXPLAIN SELECT i.id, s.name FROM item i LEFT JOIN shop s ON s.id = i.shop ORDER BY i.made LIMIT 10", "i: index by_made, about 10 rows, in order;s: the primary key by id, about 10 rows for 10 keys of i"), ("EXPLAIN SELECT i.id, s.name FROM item i LEFT JOIN shop s ON s.id = i.shop ORDER BY i.shop LIMIT 10", "i: scan;s: the primary key by id, about 10 rows for 10 keys of i")
+            ("EXPLAIN SELECT TOP 10 * FROM (SELECT id, made FROM item) q ORDER BY made", "q: a subquery;  item: index by_made, about 10 rows, in order")
+            ("SELECT TOP 3 name, COUNT(*) OVER () FROM item ORDER BY name DESC", "n4|3000;n4|3000;n4|3000"), ("SELECT MAX(n), COUNT(*) FROM (SELECT ROW_NUMBER() OVER (PARTITION BY kind ORDER BY made) AS n FROM item) q", "1000|3000")
+        ]) == ""
+    }
+}
+
+test "windows over more rows than the memory for sorting" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/big.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT)")?
+        run(mut db, "INSERT INTO t VALUES ${std.text.join(["($i, ${i % 7}, ${i * 13 % 2000})" for i in 0..2000], ", ")}")?
+        let text = "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY v) AS n, SUM(v) OVER (PARTITION BY g) AS s, RANK() OVER (ORDER BY v) AS r, COUNT(*) OVER () FROM t ORDER BY id"
+        assert firecrest.tests.all(db, text, [], 4096)? == all(db, text)
+        assert all(db, "SELECT SUM(n), SUM(r), MIN(s) FROM ($text OFFSET 0 ROWS) q") == all(db, "SELECT (SELECT SUM(c * (c + 1) / 2) FROM (SELECT COUNT(*) AS c FROM t GROUP BY g) x), 2000 * 2001 / 2, (SELECT MIN(s) FROM (SELECT SUM(v) AS s FROM t GROUP BY g) y)")
+    }
+}
