@@ -90,9 +90,14 @@ fn check(mut gates: firecrest.gates.Gates, e: firecrest.sql.Expr, columns: Vec<f
         })
         // Nothing is certainly out of a list that has a `NULL`.
         .Among { cells, unknown } => if unknown && !wanted { .Range(firecrest.gates.Range { spot: move spot, cell: 0, below: false, equal: false, above: false }) } else { .In { spot: move spot, cells: cells.clone(), wanted } }
-        .Compare(op) => .Text {
-            spot: move spot, texts: texts_of(e)
-            below: firecrest.expr.holds(op, .Less) == wanted, equal: firecrest.expr.holds(op, .Equal) == wanted, above: firecrest.expr.holds(op, .Greater) == wanted,
+        .Compare(op) => {
+            let texts = texts_of(e)
+            // Compared with a `NULL`, no row is certainly one nor the other.
+            let known = !texts.is_empty()
+            .Text {
+                spot: move spot, texts: move texts,
+                below: known && firecrest.expr.holds(op, .Less) == wanted, equal: known && firecrest.expr.holds(op, .Equal) == wanted, above: known && firecrest.expr.holds(op, .Greater) == wanted,
+            }
         }
         .In => {
             let out = !wanted && texts_of(e).len() == e.args.len() - 1

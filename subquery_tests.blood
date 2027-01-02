@@ -230,3 +230,18 @@ test "a join by one of two columns gives each pair once" {
         ]) == ""
     }
 }
+
+test "a text compared with a NULL of the row outside is neither true nor false" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE item (id INT PRIMARY KEY, name VARCHAR(20))")?
+        run(mut db, "INSERT INTO item VALUES (1, 'bag'), (2, NULL), (3, 'cup')")?
+        let cases: Vec<(str, str)> = []
+        for c in [
+            ("i.name = o.name", "1;3"), ("i.name <> o.name", "1;3"), ("NOT (i.name = o.name)", "1;3"), ("i.name < o.name", "3"), ("i.name >= o.name", "1;3")
+            ("NOT (i.name < o.name)", "1;3"), ("i.name IN (o.name, 'x')", "1;3"), ("i.name NOT IN ('x', o.name)", "1;3"), ("NOT (i.name LIKE o.name)", "1;3")
+        ] { cases.push(("SELECT o.id FROM item o WHERE EXISTS (SELECT 1 FROM item i WHERE ${c.0})", c.1.clone())) }
+        assert wrong(db, cases) == ""
+    }
+}
