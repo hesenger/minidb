@@ -1,0 +1,63 @@
+/// The functions that answer rows, in `FROM`.
+namespace firecrest.listed
+
+/// `STRING_SPLIT`, with the place of each piece or without it, and `OPENJSON`, which has the columns
+/// of its `WITH`, or `key`, `value` and `type`.
+@derive(Eq)
+pub enum Listed { Split { placed: bool }, Json { shape: Vec<Piece> } }
+
+/// A column of `WITH`. `whole` is `AS JSON`: a list or an object as it is written.
+@derive(Eq)
+pub struct Piece { pub of: firecrest.sql.Column, pub path: Vec<firecrest.json.Step>, pub whole: bool }
+
+fn text(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.clone(), kind: .Text, named: .NVarChar(0) } }
+
+pub fn columns(of: Listed) -> Vec<firecrest.sql.Column> {
+    match of {
+        .Split { placed } => if placed { [text("value"), firecrest.sql.Column { name: "ordinal", kind: .Int, named: .BigInt }] } else { [text("value")] }
+        .Json { shape } => if shape.is_empty() { [text("key"), text("value"), firecrest.sql.Column { name: "type", kind: .Int, named: .Int }] } else { [p.of.clone() for p in shape] }
+    }
+}
+
+/// The rows for these arguments. With a `NULL` there are none.
+pub fn rows(of: Listed, args: Vec<firecrest.row.Value>) -> Vec<Vec<firecrest.row.Value>> fails { firecrest.store.Error } {
+    let texts: Vec<str> = []
+    for a in args { if a is .Text(s) { texts.push(s.clone()) } else { return [] } }
+    let out: Vec<Vec<firecrest.row.Value>> = []
+    match of {
+        .Split { placed } => {
+            if firecrest.texts.units(texts[1]) != 1 { fail .Sql("the separator of STRING_SPLIT is one character") }
+            let n: i64 = 0
+            for piece in texts[0].split(texts[1]) {
+                n += 1
+                out.push(if placed { [.Text(piece.clone()), .Int(n)] } else { [.Text(piece.clone())] })
+            }
+        }
+        .Json { shape } => {
+            let s = texts[0].clone()
+            let all = firecrest.json.whole(s)?
+            let steps = if texts.len() > 1 { firecrest.json.path(texts[1])? } else { [] }
+            let at = firecrest.json.find(s, all, steps)? ?? return out
+            if shape.is_empty() {
+                for m in firecrest.json.members(s, at)? { out.push([.Text(m.name.clone()), if m.at.kind == .Null { .Null } else { .Text(firecrest.json.text(s, m.at)) }, .Int(firecrest.json.number_of(m.at.kind))]) }
+                return out
+            }
+            // A list has a row for each of its values, and an object is one row.
+            let each: Vec<firecrest.json.Span> = if at.kind == .List { [m.at for m in firecrest.json.members(s, at)?] } else if at.kind == .Object { [at] } else { [] }
+            for one in each {
+                let row: Vec<firecrest.row.Value> = []
+                for p in shape { row.push(piece(s, firecrest.json.find(s, one, p.path)?, p)?) }
+                out.push(move row)
+            }
+        }
+    }
+    out
+}
+
+fn piece(s: str, at: Option<firecrest.json.Span>, p: Piece) -> firecrest.row.Value fails { firecrest.store.Error } {
+    let v = at ?? return .Null
+    if v.kind == .Null || p.whole != (v.kind == .List || v.kind == .Object) { return .Null }
+    let text = firecrest.json.text(s, v)
+    if v.kind == .Truth && p.of.named is .Bit { return .Int(if text == "true" { 1 } else { 0 }) }
+    firecrest.convert.cast(.Text(move text), p.of.kind, p.of.named)?
+}

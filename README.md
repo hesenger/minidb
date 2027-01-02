@@ -240,6 +240,7 @@ There are no releases yet, so a version is a commit, and what counts is whether 
 - `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` with `OVER ([PARTITION BY ..] [ORDER BY ..])`. With an order, a total goes from the first row of the part to the last equal of this one, or to this one with `ROWS UNBOUNDED PRECEDING`; there is no other frame
 - Subqueries: as a value, in `IN`, `EXISTS` and `FROM`, and also reading the row outside, except in `FROM`. One runs only when a row needs it, and what it gave is remembered for the next rows with the same values. When it only compares for equality with the row outside, it uses an index for the first different values, and after some of them, or without an index, it runs once for all the rows and is kept in a hash. Any other runs for each different value outside. `EXPLAIN` says which. The rows of one in `FROM` are held in memory, only with the columns in use, after the conditions from outside that mean the same inside
 - Expressions wherever there is a value or a condition: `+ - * / %`, comparisons, `AND`, `OR`, `NOT`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`. Spaces at the end of a text count for nothing when it is compared, as in SQL Server, and capitals and accents always do.
+- Lists that come as texts, in `FROM`: `STRING_SPLIT(text, separator[, 1])`, whose separator is one character, and `OPENJSON(text[, path]) [WITH (id INT '$.id', rest NVARCHAR(MAX) AS JSON)]`. A number keeps the digits it was written with, names are exact, and what is not there is `NULL`. Paths with `strict` are refused
 - `CASE`, `IIF`, `COALESCE`, `ISNULL`, `NULLIF`, `CAST`, `CONVERT` with the styles 103, 108 and 112, `ABS`
 - Texts: `+`, `CONCAT`, `CONCAT_WS`, `SUBSTRING`, `LEFT`, `RIGHT`, `LEN`, `REPLACE`, `TRIM`, `LTRIM`, `RTRIM`, `UPPER`, `LOWER`, `CHARINDEX`, `CHAR`, `REPLICATE`, `TRANSLATE`
 - Dates: `DATEADD`, `DATEDIFF` and `DATEPART` of years, months, days, hours, minutes and seconds, `YEAR`, `MONTH`, `DAY`, `DATEFROMPARTS`, and the time of the statement, always in UTC: `GETDATE`, `GETUTCDATE`, `SYSDATETIME`, `SYSUTCDATETIME`, `NOW()` and `CURRENT_TIMESTAMP`
@@ -310,6 +311,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `databases.blood`, `server.blood`, `queue.blood`, `wire.blood`: the server
 - `phrase.blood`, `expr.blood`: expressions, as they are read and as they are worked out. What is known before the first row is worked out once
 - `calls.blood`, `texts.blood`: the functions
+- `listed.blood`, `json.blood`: the functions that answer rows, and JSON as it is written
 - `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
 - `types.blood`: the names of the types and their limits

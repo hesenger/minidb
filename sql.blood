@@ -37,6 +37,8 @@ pub struct Source {
     /// Names for its columns, when they were given apart.
     pub titles: Vec<str> = []
     pub lock: Lock = .None
+    /// Or the function whose rows it is.
+    pub listed: Option<Expr> = .None
 }
 
 /// `all` is whether `UNION ALL` comes before it, which keeps the repeated rows.
@@ -770,7 +772,11 @@ fn Parser.source(mut p: Parser) -> Source fails { firecrest.store.Error } {
     }
     let plain = p.peek() == .End || p.tokens[p.at + 1] != .Symbol(".")
     let (table, name) = p.table_and_name()?
-    if p.peek() == .Symbol("(") { fail bad("the function $table in FROM is not supported") }
+    if p.take("(") {
+        let of = p.listed(name)?
+        let _ = p.take("as")
+        return Source { table: "", alias: if p.at_name() { p.name()? } else { name.clone() }, titles: p.titles()?, listed: .Some(move of) }
+    }
     let alias = if p.take("as") || p.at_name() { p.name()? } else { name.clone() }
     let lock = p.hints(false)?
     if lock != .None { p.locks += 1 }
@@ -783,6 +789,41 @@ fn Parser.source(mut p: Parser) -> Source fails { firecrest.store.Error } {
     }
     if !p.reads.contains(table) { p.reads.push(table.clone()) }
     Source { table: move table, alias: move alias, lock }
+}
+
+/// A function that answers rows, after its `(`.
+fn Parser.listed(mut p: Parser, name: str) -> Expr fails { firecrest.store.Error } {
+    let args = p.exprs()?
+    p.expect(")")?
+    if name == "string_split" {
+        let placed = false
+        if args.len() == 3 {
+            placed = match args[2].what { .Value(.Int(n)) => n == 1, .Value(.Null) => false, _ => fail bad("the last argument of STRING_SPLIT is 0 or 1") }
+            args.truncate(2)
+        }
+        if args.len() != 2 { fail bad("STRING_SPLIT has a text, a separator, and 1 when the places are wanted") }
+        return expr(.Listed(.Split { placed }), move args)
+    }
+    if name != "openjson" { fail bad("the function $name in FROM is not supported") }
+    if args.is_empty() || args.len() > 2 { fail bad("OPENJSON has a text and a path") }
+    let shape: Vec<firecrest.listed.Piece> = []
+    // A hint can also come next.
+    if p.peek() is .Word(_) && p.take("with") {
+        p.expect("(")?
+        while true {
+            let column = p.name()?
+            let title = p.written.clone()
+            let (kind, named) = p.named_type(false, false)?
+            let path: Vec<firecrest.json.Step> = [.Name(move title)]
+            if p.peek() is .Text(s) { path = firecrest.json.path(s)?; p.at += 1 }
+            let whole = p.take("as")
+            if whole { p.expect("json")? }
+            shape.push(firecrest.listed.Piece { of: Column { name: move column, kind, named }, path: move path, whole })
+            if !p.take(",") { break }
+        }
+        p.expect(")")?
+    }
+    expr(.Listed(.Json { shape: move shape }), move args)
 }
 
 fn Parser.joins(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {

@@ -187,6 +187,13 @@ fn work_out_all(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo:
 /// and the ones that can be tested inside leave it. What is not `needed` is answered as `NULL`.
 /// `plans` is for how each table inside is read, and `wish` says that only some of the rows are of use.
 fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr, outer: Vec<firecrest.row.Value>, mut conds: Vec<firecrest.sql.Expr>, wanted: Vec<firecrest.sql.Expr>, needed: Vec<bool>, mut plans: Vec<str>, wish: Option<firecrest.window.Wish>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if e.what is .Listed(of) {
+        let row = firecrest.cells.new([], [])
+        row.outer = outer.clone()
+        let args: Vec<firecrest.row.Value> = []
+        for a in e.args { args.push(firecrest.expr.value(a, row) catch { firecrest.store.Error.Unanswered { .. } => fail .Sql("a subquery cannot be an argument of a function in FROM"), e => fail e }) }
+        return [firecrest.row.encode(r) for r in firecrest.listed.rows(of, args)?]
+    }
     let .Answer { n, .. } = e.what else { fail firecrest.store.Error.Sql("a table was not prepared") }
     let parts = subs[n].parts.clone()
     // A row that was given in the place of its table.

@@ -1,0 +1,260 @@
+/// JSON as it is written. Nothing is turned into other values than texts, so numbers stay exact.
+/// https://www.rfc-editor.org/rfc/rfc8259
+namespace firecrest.json
+
+/// As `OPENJSON` numbers them.
+@derive(Copy, Eq)
+pub enum Kind { Null, Text, Number, Truth, List, Object }
+
+/// Where a value is in the text.
+@derive(Copy, Eq)
+pub struct Span { pub kind: Kind, pub from: u64, pub to: u64 }
+
+/// Something inside a list or an object. In a list its name is its place.
+pub struct Member { pub name: str, pub at: Span }
+
+const MAX_DEPTH: u64 = 128
+
+pub fn number_of(k: Kind) -> i64 { match k { .Null => 0, .Text => 1, .Number => 2, .Truth => 3, .List => 4, .Object => 5 } }
+
+fn bad() -> firecrest.store.Error { .Numbered { number: 13609, code: "22032", msg: "the text is not JSON" } }
+
+fn blank(s: str, mut at: u64) { while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\n' || s.byte(at) == '\r' || s.byte(at) == '\t') { at += 1 } }
+
+/// The one value of a whole text.
+pub fn whole(s: str) -> Span fails { firecrest.store.Error } {
+    let at: u64 = 0
+    let v = read(s, mut at, 0)?
+    blank(s, mut at)
+    if at < s.len() { fail bad() }
+    v
+}
+
+fn read(s: str, mut at: u64, depth: u64) -> Span fails { firecrest.store.Error } {
+    if depth > MAX_DEPTH { fail .Sql("JSON with more than $MAX_DEPTH values one inside another") }
+    blank(s, mut at)
+    if at == s.len() { fail bad() }
+    let from = at
+    let kind: Kind = match s.byte(at) {
+        '"' => { quoted(s, mut at)?; .Text }
+        '{' => { let _ = inside(s, mut at, depth, false)?; .Object }
+        '[' => { let _ = inside(s, mut at, depth, false)?; .List }
+        't' => { word(s, mut at, "true")?; .Truth }
+        'f' => { word(s, mut at, "false")?; .Truth }
+        'n' => { word(s, mut at, "null")?; .Null }
+        _ => { number(s, mut at)?; .Number }
+    }
+    Span { kind, from, to: at }
+}
+
+fn word(s: str, mut at: u64, w: str) fails { firecrest.store.Error } {
+    if at + w.len() > s.len() || s[at..at + w.len()] != w { fail bad() }
+    at += w.len()
+}
+
+fn digits(s: str, mut at: u64) fails { firecrest.store.Error } {
+    let from = at
+    while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' { at += 1 }
+    if at == from { fail bad() }
+}
+
+fn number(s: str, mut at: u64) fails { firecrest.store.Error } {
+    if s.byte(at) == '-' { at += 1 }
+    let zero = at < s.len() && s.byte(at) == '0'
+    let from = at
+    digits(s, mut at)?
+    if zero && at > from + 1 { fail bad() }
+    if at < s.len() && s.byte(at) == '.' { at += 1; digits(s, mut at)? }
+    if at < s.len() && (s.byte(at) == 'e' || s.byte(at) == 'E') {
+        at += 1
+        if at < s.len() && (s.byte(at) == '+' || s.byte(at) == '-') { at += 1 }
+        digits(s, mut at)?
+    }
+}
+
+fn quoted(s: str, mut at: u64) fails { firecrest.store.Error } {
+    at += 1
+    while at < s.len() && s.byte(at) != '"' {
+        if s.byte(at) < 0x20 { fail bad() }
+        if s.byte(at) == '\\' {
+            at += 1
+            if at == s.len() { fail bad() }
+            if s.byte(at) == 'u' {
+                for k in 1..5 { if at + k >= s.len() || digit(s.byte(at + k)) is .None { fail bad() } }
+            } else if !"\"\\/bfnrt".contains(s[at..at + 1]) { fail bad() }
+        }
+        at += 1
+    }
+    if at >= s.len() { fail bad() }
+    at += 1
+}
+
+/// Goes over a list or an object, and answers what is in it when it is to be kept.
+fn inside(s: str, mut at: u64, depth: u64, keep: bool) -> Vec<Member> fails { firecrest.store.Error } {
+    let out: Vec<Member> = []
+    let named = s.byte(at) == '{'
+    let end: u8 = if named { '}' } else { ']' }
+    at += 1
+    blank(s, mut at)
+    if at < s.len() && s.byte(at) == end { at += 1; return out }
+    let n: u64 = 0
+    while true {
+        let name = ""
+        if named {
+            blank(s, mut at)
+            if at == s.len() || s.byte(at) != '"' { fail bad() }
+            let from = at
+            quoted(s, mut at)?
+            if keep { name = text(s, Span { kind: .Text, from, to: at }) }
+            blank(s, mut at)
+            if at == s.len() || s.byte(at) != ':' { fail bad() }
+            at += 1
+        } else if keep { name = "$n" }
+        let v = read(s, mut at, depth + 1)?
+        if keep { out.push(Member { name: move name, at: v }) }
+        n += 1
+        blank(s, mut at)
+        if at == s.len() { fail bad() }
+        let c = s.byte(at)
+        at += 1
+        if c == end { return out }
+        if c != ',' { fail bad() }
+    }
+    out
+}
+
+/// What is in a list or an object, in order. Other values have nothing.
+pub fn members(s: str, of: Span) -> Vec<Member> fails { firecrest.store.Error } {
+    if of.kind != .List && of.kind != .Object { return [] }
+    let at = of.from
+    inside(s, mut at, 0, true)?
+}
+
+fn digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) } else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) } else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10) } else { .None }
+}
+
+fn unit(s: str, at: u64) -> u32 {
+    let n: u32 = 0
+    for k in 0..4 { n = n * 16 + (digit(s.byte(at + k)) ?? 0) }
+    n
+}
+
+/// A value as text: what is between the quotes, or how it is written.
+pub fn text(s: str, v: Span) -> str {
+    if v.kind != .Text { return s[v.from..v.to].clone() }
+    let inner = s[v.from + 1..v.to - 1]
+    if !inner.contains("\\") { return inner.clone() }
+    let out = ""
+    let at: u64 = 0
+    let plain: u64 = 0
+    while at < inner.len() {
+        if inner.byte(at) != '\\' { at += 1; continue }
+        out.push(inner[plain..at])
+        let c = inner.byte(at + 1)
+        at += 2
+        match c {
+            'b' => out.push(std.text.from_scalar(8))
+            'f' => out.push(std.text.from_scalar(12))
+            'n' => out.push("\n")
+            'r' => out.push("\r")
+            't' => out.push("\t")
+            'u' => {
+                let n = unit(inner, at)
+                at += 4
+                // Two halves make one character, and a half alone is none.
+                if n >= 0xD800 && n < 0xDC00 && at + 6 <= inner.len() && inner.byte(at) == '\\' && inner.byte(at + 1) == 'u' {
+                    let low = unit(inner, at + 2)
+                    if low >= 0xDC00 && low < 0xE000 { n = 0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00); at += 6 }
+                }
+                out.push(std.text.from_scalar(if n >= 0xD800 && n < 0xE000 { 0xFFFD } else { n }))
+            }
+            _ => out.push(inner[at - 1..at])
+        }
+        plain = at
+    }
+    out.push(inner[plain..inner.len()])
+    out
+}
+
+/// One step of a path: a name or a place.
+@derive(Eq)
+pub enum Step { Name { s: str }, At { n: u64 } }
+
+/// Reads `$.name."other name"[0]`.
+/// https://learn.microsoft.com/sql/relational-databases/json/json-path-expressions-sql-server
+pub fn path(written: str) -> Vec<Step> fails { firecrest.store.Error } {
+    let s = written.trim()
+    if s.starts_with("lax ") { s = s[4..s.len()].trim() }
+    if s.starts_with("strict ") { fail .Sql("paths of JSON with strict are not supported") }
+    let wrong = firecrest.store.Error.Numbered { number: 13607, code: "22032", msg: "$written is not a path of JSON, as $$.name[0]" }
+    if !s.starts_with("$$") { fail wrong }
+    let out: Vec<Step> = []
+    let at: u64 = 1
+    while at < s.len() {
+        if s.byte(at) == '[' {
+            at += 1
+            let n: u64 = 0
+            let from = at
+            while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' && at < from + 9 { n = n * 10 + (s.byte(at) - '0').to_u64(); at += 1 }
+            if at == from || at == s.len() || s.byte(at) != ']' { fail wrong }
+            at += 1
+            out.push(.At(n))
+            continue
+        }
+        if s.byte(at) != '.' || at + 1 == s.len() { fail wrong }
+        at += 1
+        let from = at
+        if s.byte(at) == '"' {
+            quoted(s, mut at) catch { _ => fail wrong }
+            out.push(.Name(text(s, Span { kind: .Text, from, to: at })))
+            continue
+        }
+        while at < s.len() && s.byte(at) != '.' && s.byte(at) != '[' { at += 1 }
+        if at == from { fail wrong }
+        out.push(.Name(s[from..at].clone()))
+    }
+    out
+}
+
+/// What a path leads to, if it is there. Names are exact.
+pub fn find(s: str, of: Span, steps: Vec<Step>) -> Option<Span> fails { firecrest.store.Error } {
+    let now = of
+    for step in steps {
+        let next: Option<Span> = .None
+        match step {
+            .Name(name) => if now.kind == .Object { for m in members(s, now)? { if m.name == name { next = .Some(m.at); break } } }
+            .At(n) => if now.kind == .List { let all = members(s, now)?; if n < all.len() { next = .Some(all[n].at) } }
+        }
+        now = next ?? return .None
+    }
+    .Some(now)
+}
+
+/// A text between quotes.
+pub fn quote(s: str) -> str {
+    let out = "\""
+    let plain: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 0x20 && c != '"' && c != '\\' && c != '/' { continue }
+        out.push(s[plain..i])
+        plain = i + 1
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '/' => out.push("\\/")
+            8 => out.push("\\b")
+            12 => out.push("\\f")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => { out.push("\\u00"); out.push(HEX[(c >> 4).to_u64()..(c >> 4).to_u64() + 1]); out.push(HEX[(c & 15).to_u64()..(c & 15).to_u64() + 1]) }
+        }
+    }
+    out.push(s[plain..s.len()])
+    out.push("\"")
+    out
+}
+
+const HEX: str = "0123456789abcdef"

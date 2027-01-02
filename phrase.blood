@@ -52,6 +52,9 @@ pub enum What {
     /// A query between parentheses. With `.In` its argument is the value to look for.
     Subquery { how: How, of: Vec<Query> }
 
+    /// The rows of a function in `FROM`.
+    Listed { of: firecrest.listed.Listed }
+
     // And these are only made by `firecrest.expr`.
     /// What a subquery gives, by its number in the statement. Its arguments are what it reads of the
     /// row outside, and for `.In` the value to look for.

@@ -187,6 +187,19 @@ fn link(from: Vec<From>, scope: Vec<firecrest.filter.Source>, mut on: Vec<Vec<fi
 /// Where the rows of a source are.
 fn table_of(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -> From fails { firecrest.store.Error } {
     if !s.parts.is_empty() { return derived(mut b, s, left)? }
+    if s.listed is .Some(e) {
+        let .Listed(of) = e.what else { fail .Sql("a function was not prepared") }
+        let args: Vec<firecrest.sql.Expr> = []
+        for a in e.args { args.push(firecrest.expr.converted(b.param(a, .Text)?, .Text)) }
+        let columns = firecrest.listed.columns(of)
+        let titles = [c.name.clone() for c in columns]
+        if !s.titles.is_empty() {
+            if s.titles.len() != columns.len() { fail .Sql("${s.titles.len()} names for ${columns.len()} columns") }
+            for i in 0..columns.len() { columns[i].name = s.titles[i].clone() }
+            titles = s.titles.clone()
+        }
+        return From { table: listing(move columns), left, derived: [firecrest.expr.make(e.what.clone(), move args)], titles: move titles }
+    }
     // Without a name it is the one row of a SELECT without FROM.
     if s.table.is_empty() { return From { table: listing([]), left, derived: [] } }
     if b.tables is .Some(tables) {

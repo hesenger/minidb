@@ -1,0 +1,24 @@
+/// Lists that come as texts: JSON, and pieces with something between them.
+namespace firecrest.json_tests
+
+test "the rows of a list in a text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert firecrest.subquery_tests.wrong(db, [
+            ("SELECT value FROM STRING_SPLIT('a,b,,c', ',')", "a;b;;c"), ("SELECT s.value, s.ordinal FROM STRING_SPLIT('x y', ' ', 1) AS s", "x|1;y|2"), ("SELECT value FROM STRING_SPLIT(NULL, ',')", "")
+            ("SELECT id FROM sale WHERE id IN (SELECT CAST(value AS INT) FROM STRING_SPLIT('2,4', ',')) ORDER BY id", "2;4"), ("SELECT s.id FROM STRING_SPLIT('5,3', ',') l JOIN sale s ON s.id = CAST(l.value AS INT) ORDER BY 1", "3;5")
+            ("SELECT (SELECT COUNT(*) FROM STRING_SPLIT(c.name, 'o')) FROM city c WHERE c.id = 2", "3"), ("SELECT COUNT(*) FROM STRING_SPLIT('', ',')", "1"), ("SELECT value FROM STRING_SPLIT('a', '')", "error: the separator of STRING_SPLIT is one character")
+            ("SELECT * FROM OPENJSON('[\"a\", 1.50, null, true, {\"x\": [1]}, []]')", "0|a|1;1|1.50|2;2|NULL|0;3|true|3;4|{\"x\": [1]}|5;5|[]|4"), ("SELECT v.[key], v.[value] FROM OPENJSON('{\"k\": \"v\", \"n\": 12345678901234567890}') v", "k|v;n|12345678901234567890")
+            ("SELECT [key] FROM OPENJSON('{\"a\": {\"b c\": [5, 6]}}', '$$.a.\"b c\"')", "0;1"), ("SELECT * FROM OPENJSON('{\"a\": 1}', '$$.b')", ""), ("SELECT * FROM OPENJSON(NULL)", "")
+            ("SELECT j.k, j.n + 1 FROM OPENJSON('[{\"k\":\"a\",\"n\":1},{\"k\":\"b\",\"n\":2},{}]') WITH (k VARCHAR(40) '$$.k', n INT '$$.n') AS j", "a|2;b|3;NULL|NULL")
+            ("SELECT * FROM OPENJSON('{\"id\": 7, \"Name\": \"lamp\", \"ok\": true, \"price\": \"2.50\", \"tags\": [1,2], \"day\": \"2024-02-29\"}') WITH (id BIGINT, Name VARCHAR(3), ok BIT, price DECIMAL(9,2), tags NVARCHAR(MAX) AS JSON, first INT '$$.tags[0]', day DATE, tag INT '$$.tags')", "7|lam|1|2.50|[1,2]|1|2024-02-29|NULL")
+            ("SELECT value FROM OPENJSON('[\"\\u00e9\\ud83d\\ude00\\n\\/\\\"\\\\\"]')", "é😀\n/\"\\"), ("SELECT id FROM OPENJSON('[1, 2]') WITH (id INT '$$')", "1;2")
+            ("SELECT * FROM OPENJSON('[1,]')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('[01]')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('{\"a\" 1}')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('[1] 2')", "error: the text is not JSON"), ("SELECT * FROM OPENJSON('')", "error: the text is not JSON")
+            ("SELECT * FROM OPENJSON('[1]', 'a')", "error: a is not a path of JSON, as $$.name[0]"), ("SELECT * FROM nothing('a')", "error: the function nothing in FROM is not supported")
+        ]) == ""
+        assert firecrest.expr_tests.all(db, "SELECT value FROM STRING_SPLIT($1, $2)", [.Text("a;b"), .Text(";")]) == "a;b"
+    }
+}
+
+test "a text between quotes" { assert firecrest.json.quote("a\"b\\c/\n\té") == "\"a\\\"b\\\\c\\/\\n\\té\"" }
