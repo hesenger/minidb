@@ -40,12 +40,19 @@ pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails {
     }
 }
 
+/// Whether the table or a column of it was called something else.
+fn has_other_names(was: Table, t: Table) -> bool {
+    if was.name != t.name { return true }
+    for i in 0..std.num.min(was.columns.len(), t.columns.len()) { if was.columns[i].name != t.columns[i].name && !t.columns[i].gone { return true } }
+    false
+}
+
 /// Puts a table in the place of what it was, maybe with another name.
 pub fn Catalog.put(mut c: Catalog, at: u64, move t: Table) {
     c.touch(at)
     let first = t.first
     // The name that it has between two others in the same commit is of no one.
-    if c.tables[at].name != t.name && (c.past.find_index { p => p.table.first == first && p.until == NOW }) is .None { c.past.push(Past { table: c.tables[at].clone(), until: NOW }) }
+    if has_other_names(c.tables[at], t) && (c.past.find_index { p => p.table.first == first && p.until == NOW }) is .None { c.past.push(Past { table: c.tables[at].clone(), until: NOW }) }
     // Of two that change names, the other one may have it already.
     if c.named(c.tables[at].name) == .Some(at) { let _ = c.names.remove(c.tables[at].name) }
     c.names.insert(t.name.clone(), at)
@@ -218,8 +225,8 @@ pub struct Catalog {
     priv firsts: Map<u64, u64>
     /// The places of the tables that the commit in progress changed or added, or `.None` when any can be other.
     priv touched: Option<Vec<u64>>
-    /// The tables that got another name, as they were before commit `until`, the oldest first. A statement that
-    /// began before it still finds the rows that it sees by the name that they had.
+    /// The tables that got another name, or a column that did, as they were before commit `until`, the oldest first. A statement that
+    /// began before it still finds the rows that it sees by the names that they had.
     priv past: Vec<Past>
 }
 

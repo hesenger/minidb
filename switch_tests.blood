@@ -215,6 +215,36 @@ test "a table has the rows that it had until the commit that switches it is show
     }
 }
 
+test "a table has the name that it had until the commit that changes it is shown" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        for text in ["CREATE TABLE sale (id INT PRIMARY KEY, qty INT)", "CREATE INDEX by_qty ON sale (qty)", "CREATE TABLE made (id INT PRIMARY KEY, qty INT)", "INSERT INTO sale VALUES (1, 1)", "INSERT INTO made VALUES (2, 2)"] { run(mut db, text)? }
+        let other = firecrest.store.share(db)?
+        defer firecrest.store.close(move other)
+        // Each name, what both see before, and what they see after. The last one gets a name that another table had.
+        let steps: Vec<(str, Option<(bool, str)>, str, Vec<(str, str, str)>)> = [
+            ("sale", .None, "sold", [("SELECT id FROM sale WHERE qty = 1", "1", "other"), ("SELECT id FROM sold WHERE qty = 1", "other", "1")]),
+            ("made", .None, "sale", [("SELECT id FROM sale", "other", "2"), ("SELECT id FROM made", "2", "other")]),
+            ("sold", .Some((false, "qty")), "units", [("SELECT qty FROM sold WHERE qty = 1", "1", "other"), ("SELECT units FROM sold WHERE units = 1", "other", "1")]),
+        ]
+        for s in steps {
+            let old = firecrest.store.share(db)?
+            defer firecrest.store.close(move old)
+            firecrest.store.begin(mut old)
+            let _ = firecrest.change(mut db, .Rename { table: s.0.clone(), of: s.1.clone(), to: s.2.clone() })?
+            // In the log, and nobody knows yet.
+            let _ = firecrest.store.stage(mut db)?
+            for q in s.3 { assert "staged ${s.2}: ${q.0} ${shown(mut other, q.0)}" == "staged ${s.2}: ${q.0} ${q.1}" }
+            firecrest.store.rollback(mut db)
+            firecrest.store.checkpoint(mut db)?
+            for q in s.3 { assert "shown ${s.2}: ${q.0} ${shown(mut other, q.0)}" == "shown ${s.2}: ${q.0} ${q.2}" }
+            for q in s.3 { assert "old ${s.2}: ${q.0} ${all(old, q.0)}" == "old ${s.2}: ${q.0} ${q.1}" }
+            firecrest.store.end(mut old)
+        }
+    }
+}
+
 /// The rows of each group of pages, by their `id`, and which one each table has.
 struct Model { pages: Vec<Map<u64, (u64, u64)>>, names: Vec<u64> }
 
