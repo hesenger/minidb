@@ -583,9 +583,12 @@ fn Parser.xml(mut p: Parser) -> bool fails { firecrest.store.Error } {
     true
 }
 
-/// The query of `(SELECT ', ' + name .. FOR XML PATH(''))` as one that joins the texts.
-fn joined_texts(q: Query) -> Query fails { firecrest.store.Error } {
-    if q.outputs.len() != 1 || !(q.outputs[0].name is "" | "text()") || star(q.outputs[0].item) is .Some(_) { fail bad("FOR XML PATH('') needs one column without a name, because a name would be a tag") }
+/// The query of `(SELECT ', ' + name .. FOR XML PATH(''))` as one that joins the texts. `read` is
+/// whether `.value('.')` takes only the texts of it, without the tags.
+fn joined_texts(q: Query, read: bool) -> Query fails { firecrest.store.Error } {
+    if q.outputs.len() != 1 || star(q.outputs[0].item) is .Some(_) { fail bad("FOR XML PATH('') needs one column") }
+    let name = q.outputs[0].name.clone()
+    if !(name is "" | "text()") && (!read || name.contains("(") || name.starts_with("@")) { fail bad("FOR XML PATH('') needs one column without a name, because a name would be a tag; `.value('.', type)` after it leaves the tags out") }
     let out = q.clone()
     let of = q.outputs[0].item.clone()
     let order = q.order.clone()
@@ -616,8 +619,9 @@ fn Parser.single(mut p: Parser) -> Option<Expr> fails { firecrest.store.Error } 
     let .Some(q) = p.subquery(true)? else { return .None }
     let typed = std.mem.replace(mut p.xml, .None)
     let .Some(t) = typed else { return .Some(expr(.Subquery { how: .Value, of: [q.clone()] }, [])) }
-    let out = expr(.Subquery { how: .Value, of: [joined_texts(q)?] }, [])
-    if !t || p.peek() != .Symbol(".") { return .Some(expr(.Call(.Escape), [move out])) }
+    let read = t && p.peek() == .Symbol(".")
+    let out = expr(.Subquery { how: .Value, of: [joined_texts(q, read)?] }, [])
+    if !read { return .Some(expr(.Call(.Escape), [move out])) }
     // `.value('.', 'NVARCHAR(MAX)')` gives back the text as it was.
     p.at += 1
     p.expect("value")?
