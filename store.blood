@@ -6,36 +6,49 @@
 /// statements that begin later see them, and reach the data file at a checkpoint. Opening makes
 /// the changes in the log again, so a crash at any point leaves each transaction whole or absent.
 ///
-/// The same functions change the pages the first time and when repeating the log, and both go
-/// through the changes in the same order, so each row ends in the same place.
+/// The log says in which page and slot each row goes, so making the changes again decides nothing.
+///
+/// The first page of the file, after what every page begins with:
+///
+///     [magic u32][format u32][size of a page u32][pages u32][last commit u64][first commit of the log it needs u64]
+///     [history 16][the commit where the database began u64][its name, with its length first 64][0 32]
+///
+/// `history` is the one of the log that the file goes with. With it and the name, a file in another folder or
+/// with the name of another database is refused. The zeros are for what says how a file is encrypted, one day.
 namespace firecrest.store
 
-const MAGIC: u64 = 0x3152_4346
+/// The format of everything that is kept or sent: data files, indexes, the log, backups, and what nodes say to
+/// each other. It goes up by one when any of it changes.
+pub const FORMAT: u64 = 10
+const MAGIC: u64 = 0x4244_4346
+/// What a file had at byte 4 before format 10.
+const OLD_MAGIC: u64 = 0x3152_4346
+/// Where the first page has each thing.
+const MAGIC_AT: u64 = 32
+const PAGES: u64 = 44
+const LAST: u64 = 48
+const FROM: u64 = 56
+const HISTORY: u64 = 64
+const BEGAN: u64 = 80
+const NAME: u64 = 88
+const NAMED: u64 = 64
+const CRYPT: u64 = 152
+const HEAD_END: u64 = 184
 /// What triggers a checkpoint after a commit: the size of the log, or of the pages not saved.
 const LOG_LIMIT: u64 = 16_777_216
 /// The most bytes of a data file that one call writes.
 const TOGETHER: u64 = 1_048_576
 /// Memory for the pages of a database opened alone.
 const ALONE: u64 = 4_194_304
+/// Rows that take more than this in one table go to pages with much room or to new ones.
+const LARGE: u64 = 1_048_576
 /// Unsaved pages worth a checkpoint when the pages take more than their part of the memory.
 const FEW: u64 = 256
 /// The first page of the catalog, the table that lists the others.
-pub const CATALOG: u64 = 1
+pub const CATALOG: u64 = 2
 
-/// A change in the log: `[kind u8][table u32][page u32][slot u16][size u32][row]`, with zeros for
-/// what the kind does not use. A table is its first page.
 /// Who has the pages of a database only open to be copied.
 pub const COPYING: u64 = 0xffff_fff0
-/// The version of the data files. What the first page says of the file is the size of the pages, and
-/// above it the version.
-const VERSION: u64 = 2
-const WRITTEN: u32 = (firecrest.page.SIZE | VERSION << 24).to_u32()
-const CHANGE_HEADER: u64 = 15
-const NEW_TABLE: u8 = 1
-const INSERT: u8 = 2
-const UPDATE: u8 = 3
-const DELETE: u8 = 4
-
 pub enum Error {
     Sql { msg: str }
     Corrupt { msg: str }
@@ -68,8 +81,9 @@ pub fn needs_value(msg: str) -> Error { .Numbered { number: 515, msg: msg.clone(
 /// A rule of a table that a statement would break.
 pub fn conflict(msg: str) -> Error { .Numbered { number: 547, msg: msg.clone() } }
 
-/// A page changed by the commit in progress. A `fresh` one has no version before.
-struct Changed { n: u64, fresh: bool, bytes: std.bytes.Bytes }
+/// A page changed by the commit in progress. No one used a `fresh` one before. One that goes `whole` in the log
+/// is not in `changes` yet, and a row left one that is `cut`.
+struct Changed { n: u64, fresh: bool, whole: bool, cut: bool, bytes: std.bytes.Bytes }
 
 /// What the handles of a database share, besides the pages.
 struct Common {
@@ -87,6 +101,11 @@ struct Common {
     logged: u64
     /// A checkpoint failed midway. Opening the database again repairs it.
     broken: bool
+    /// Where there is room in the data file.
+    space: Space
+    /// The last commit that gave back pages, and the last one that made the file shorter.
+    gave: u64
+    cut: u64
 }
 
 /// The pages that a checkpoint has to write, which begins now. What is committed from here on is for the
@@ -136,6 +155,25 @@ pub linear struct Db {
     priv places: Map<u64, u64>
     /// The same changes, for the log.
     priv changes: std.bytes.Bytes
+    priv pending: Vec<Pending>
+    priv pending_at: Map<u64, u64>
+    /// Pages that go whole in the log, and the ones given back that it does not have yet, with their table.
+    priv whole: Vec<u64>
+    priv giving: Vec<(u64, u64)>
+    /// All that the commit gives back.
+    priv given: Vec<u64>
+    priv is_given: Map<u64, bool>
+    /// What the changed pages are from now on.
+    priv noted: Vec<(u64, Noted)>
+    /// The page after the last empty one that it took.
+    priv taken: u64
+    priv filling: Filling
+    /// Whether it adds so many rows to a table that pages with little room are not worth it.
+    priv is_large: bool
+    /// The commit that the oldest of the running statements sees.
+    priv oldest: u64
+    /// Whether it makes the file shorter.
+    priv shorter: bool
     /// Rows that left their page, and where they went, by `firecrest.locks.row`.
     priv moved: Vec<(u64, u64)>
     /// What they do to the indexes, and the new catalog if they change it.
@@ -157,9 +195,16 @@ pub fn open(path: str) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error
     defer log.close()
     let status = firecrest.status.new("")
     defer status.close()
+    if log.is_new() {
+        if std.sys.Fs.exists(path)? { fail .Sql("$path has no log beside it; bring it in with CREATE DATABASE ... FROM") }
+        // Alone in its folder, its path is enough to tell it from others.
+        let h = std.hash.xxh64(std.bytes.of_str(path).view_of(), 1)
+        let history: [u8; 16] = [0; 16]
+        for i in 0..8u64 { history[i] = (h >> (8 * i).to_u32() & 255).to_u8() }
+        log.begin(1, history)?
+    }
     let db = open_in(path, name_of(path), log, status, pool, 1)?
     errdefer close(move db)
-    if log.is_new() { log.begin(lsn(db) + 1)? }
     catch_up(mut db)?
     db
 }
@@ -181,54 +226,92 @@ pub fn name_of(path: str) -> str {
 pub fn open_in(path: str, name: str, log: firecrest.wal.Log, status: firecrest.status.Status, pool: firecrest.pool.Pool, owner: u64) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if !std.sys.Fs.exists(path)? || std.sys.Fs.stat(path)?.len == 0 {
         let fresh = "${path}.new"
-        write_empty(fresh, 0)?
+        write_empty(fresh, name, log.history(), 0)?
         std.sys.Fs.rename(fresh, path)?
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
     }
     let data = std.sys.Fs.open(path, .ReadWrite)?
     let index = index_fd(path, owner != COPYING) catch { e => { std.sys.Fs.close_quiet(move data); fail e } }
     let gate = pool.memory.gate.enter() catch { e => { std.sys.Fs.close_quiet(move data); match move index { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }; fail e } }
-    let common = Shared.new_mutex(Common { catalog: firecrest.indexes.new(), before: [], counters: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
+    let common = Shared.new_mutex(Common { catalog: firecrest.indexes.new(), before: [], counters: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false, space: no_space(), gave: 0, cut: 0 })
     let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), Shared.new(firecrest.queue.new()), firecrest.locks.new(move gate))
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
     if db.index is .Some(fd) { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
     check_written(path, db.data)?
     restore_pages(db)?
-    let magic = view(db, 0) { p => firecrest.page.u32_at(p.view_of(), 4) }?
-    if magic != MAGIC { fail .Corrupt("not a firecrest file") }
-    let saved = view(db, 0) { p => std.bytes.load_u64_le(p.view_of(), 12) }?
+    if owner != COPYING { check_place(path, name, log.history(), db.data)? }
+    let saved = view(db, 0) { p => std.bytes.load_u64_le(p.view_of(), LAST) }?
+    let space = read_space(db)?
+    Shared.with_mutex(db.common) { mut c => c.space = space.clone() }
     Shared.with_mutex(db.common) { mut c => c.last = saved }
     reveal(db, saved)
     open_index(mut db, saved)?
     db
 }
 
-/// Writes a database without tables. The log goes on from `saved`.
-pub fn write_empty(path: str, saved: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let head = firecrest.page.blank()
-    head.put_u32_le(4, MAGIC.to_u32())
-    head.put_u32_le(8, 2)
-    head.put_u64_le(12, saved)
-    head.put_u32_le(20, WRITTEN)
-    seal(mut head)
-    let catalog = firecrest.page.new()
-    firecrest.page.set_last(mut catalog, CATALOG)
-    seal(mut catalog)
-    head.push_bytes(catalog.view_of())
+/// Another log begins: nothing of any other goes with it.
+pub fn new_history() -> [u8; 16] needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(16) catch { _ => fail Error.Sql("this machine gives no random numbers") }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = random[i] }
+    out
+}
+
+/// Writes a database without tables, which begins at commit `began` of this log.
+pub fn write_empty(path: str, name: str, history: [u8; 16], began: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = firecrest.page.new(firecrest.page.HEAD, 0)
+    all.put_u32_le(PAGES, 3)
+    stamp(mut all, name, history, began)
+    let map = new_map(1)
+    let catalog = firecrest.page.new(firecrest.page.ROWS, CATALOG)
+    firecrest.page.set_previous(mut catalog, CATALOG)
+    set_noted(mut map, place_in_map(CATALOG).1, noted_of(catalog.view_of(), CATALOG))
+    firecrest.page.seal(mut map, 1)
+    firecrest.page.seal(mut catalog, CATALOG)
+    all.push_bytes(map.view_of())
+    all.push_bytes(catalog.view_of())
     let file = std.sys.Fs.open(path, .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move file)
     std.sys.Fs.truncate(file, 0)?
-    let _ = std.sys.Fs.write_at(file, 0, head.view_of())?
+    let _ = std.sys.Fs.write_at(file, 0, all.view_of())?
     std.sys.Fs.sync(file, .Stable)?
 }
 
-fn seal(mut p: std.bytes.Bytes) { p.put_u32_le(0, std.hash.crc32c(p.view_range(4, firecrest.page.SIZE))) }
+/// Says in the first page of a file which database it is from now on.
+fn stamp(mut p: std.bytes.Bytes, name: str, history: [u8; 16], began: u64) {
+    p.put_u32_le(MAGIC_AT, MAGIC.to_u32())
+    p.put_u32_le(MAGIC_AT + 4, FORMAT.to_u32())
+    p.put_u32_le(MAGIC_AT + 8, firecrest.page.SIZE.to_u32())
+    p.put_u64_le(LAST, began)
+    p.put_u64_le(FROM, began + 1)
+    for i in 0..16u64 { p.set(HISTORY + i, history[i]) }
+    p.put_u64_le(BEGAN, began)
+    let short = kept_name(name)
+    for i in 0..NAMED { p.set(NAME + i, if i == 0 { short.len().to_u8() } else if i <= short.len() { short[i - 1] } else { 0 }) }
+    firecrest.page.seal(mut p, 0)
+}
+
+fn kept_name(name: str) -> Vec<u8> { let b = std.bytes.of_str(name); b.view_range(0, std.num.min(b.len(), NAMED - 1)).to_vec() }
+
+/// Makes the file at `path`, which no one has open, one of this log and with this name.
+pub fn rename_file(path: str, name: str, history: [u8; 16], began: Option<u64> = .None) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    check_written(path, file)?
+    let p = std.bytes.Bytes.from_vec(std.sys.Fs.read_exact_at(file, 0, firecrest.page.SIZE)?)
+    let (last, from) = (std.bytes.load_u64_le(p.view_of(), LAST), std.bytes.load_u64_le(p.view_of(), FROM))
+    let was = firecrest.page.u32_at(p.view_of(), 0)
+    stamp(mut p, name, history, began ?? std.bytes.load_u64_le(p.view_of(), BEGAN))
+    if began is .None { p.put_u64_le(LAST, last); p.put_u64_le(FROM, from); firecrest.page.seal(mut p, 0) }
+    let _ = std.sys.Fs.write_at(file, 0, p.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
+    follow_head(index_path(path), was, firecrest.page.u32_at(p.view_of(), 0))?
+}
 
 /// Makes `to` a copy of the database `source`, which no one may have open, with what the log still
-/// has of it. `used` is the log of this server, for a database of its own. The log goes on from
-/// `saved`.
-pub fn copy(source: str, to: str, saved: u64, used: firecrest.wal.Log, status: firecrest.status.Status, pool: firecrest.pool.Pool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// has of it. `used` is the log of this server, for a database called `name`, which goes on from `saved` there.
+pub fn copy(source: str, to: str, name: str, saved: u64, used: firecrest.wal.Log, status: firecrest.status.Status, pool: firecrest.pool.Pool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let held = std.sys.Fs.open(source, .Read)?
     defer std.sys.Fs.close_quiet(move held)
     std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
@@ -236,16 +319,20 @@ pub fn copy(source: str, to: str, saved: u64, used: firecrest.wal.Log, status: f
     for beside in ["", ".pages"] {
         if std.sys.Fs.exists("$source$beside")? { let _ = std.sys.Fs.copy_file("$source$beside", "$to$beside")? }
     }
-    let db = open_in(to, name_of(source), used, status, pool, COPYING)?
+    let first = std.sys.Fs.read_exact_at(held, 0, HEAD_END)?
+    let (called, history) = (name_in(first.view_of()), history_in(first.view_of()))
+    let db = open_in(to, called, used, status, pool, COPYING)?
     defer retire_as_is(move db)
-    if log_folder(source) == log_folder(to) { repeat(mut db, used)? } else if std.sys.Fs.exists(log_folder(source))? {
+    if log_folder(source) == log_folder(to) { if history == used.history() { repeat(mut db, used)? } } else if std.sys.Fs.exists(log_folder(source))? {
         let theirs = firecrest.wal.open(log_folder(source))?
         defer theirs.close()
-        repeat(mut db, theirs)?
+        // A file that was put beside the log of others has nothing in it.
+        if history == theirs.history() { repeat(mut db, theirs)? }
     }
     Shared.with_mutex(db.common) { mut c => c.last = saved }
     let numbers = Shared.with_mutex(db.common) { mut c => c.take_unsaved() }
     write_pages(mut db, saved, numbers)?
+    rename_file(to, name, used.history(), .Some(saved))?
 }
 
 fn handle(
@@ -255,6 +342,7 @@ fn handle(
     let memory = pool.memory.account(path, locks.gate)
     Db {
         path: path.clone(), name: name.clone(), memory: move memory, data: move data, index: move index, rebuilt: "", rebuilt_in: 0, log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, disk: move disk, locks: move locks,
+        pending: [], pending_at: Map.new(), whole: [], giving: [], given: [], is_given: Map.new(), noted: [], taken: 0, filling: no_filling(), is_large: false, oldest: 0, shorter: false,
         tx: firecrest.tx.new(), numbers: Numbers { last: .None, scope: .None, given: "" }, now: 0, at: firecrest.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None,
     }
 }
@@ -293,11 +381,19 @@ pub fn follow(mut db: Db, lsn: u64, changes: [u8]) needs { std.sys.Fs } fails { 
 pub fn saved_in(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move file)
-    lsn_of(std.sys.Fs.read_exact_at(file, 0, 24)?.view_of())
+    lsn_of(std.sys.Fs.read_exact_at(file, 0, HEAD_END)?.view_of())
 }
 
 /// The same, by the first page.
-pub fn lsn_of(first: [u8]) -> u64 { std.bytes.load_u64_le(first, 12) }
+pub fn lsn_of(first: [u8]) -> u64 { std.bytes.load_u64_le(first, LAST) }
+
+fn history_in(first: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = first[HISTORY + i] }
+    out
+}
+
+fn name_in(first: [u8]) -> str { std.bytes.Bytes.from_vec(first[NAME + 1..NAME + 1 + std.num.min(first[NAME].to_u64(), NAMED - 1)].to_vec()).to_str() ?? "" }
 
 /// Makes again the commits that the log has and the data file does not.
 pub fn catch_up(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -318,51 +414,66 @@ pub fn catch_up_shared(db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Err
 
 /// Makes again what a log has of this database.
 fn repeat(mut db: Db, log: firecrest.wal.Log) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let first = log.pending(db.name) ?? return
-    let saved = lsn(db)
-    let reader = firecrest.wal.read_from(db.name, std.num.max(first, saved + 1))
+    if log.pending(db.name) is .None { return }
+    // Every commit that the file does not have comes after this one.
+    let first = view(db, 0) { p => std.bytes.load_u64_le(p.view_of(), FROM) }?
+    let reader = firecrest.wal.read_from(db.name, std.num.max(first, log.first()))
     while log.next(mut reader)? is .Some(commit) { redo_all(mut db, commit.lsn, commit.rest.view_of())? }
 }
 
 /// Makes the changes of commit `lsn` again.
 fn redo_all(mut db: Db, lsn: u64, changes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    db.oldest = db.snaps.oldest()
     let next: u64 = 0
     while next < changes.len {
-        let size = std.bytes.load_u32_le(changes, next + 11).to_u64()
-        redo(mut db, changes[next..next + CHANGE_HEADER + size])?
-        next += CHANGE_HEADER + size
+        let end = if next + CHANGE_HEADER > changes.len { changes.len + 1 } else { next + CHANGE_HEADER + firecrest.page.u32_at(changes, next + 1) }
+        if end > changes.len { fail .Corrupt("entry $lsn of the log is not whole") }
+        redo(mut db, changes[next], changes[next + CHANGE_HEADER..end])?
+        next = end
     }
     settle_entries(mut db, false)?
-    show(mut db, lsn)?
+    settle_maps(mut db)?
+    show(mut db, lsn, changes.len)?
     discard(mut db)
     reveal(db, lsn)
 }
 
-fn redo(mut db: Db, c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let table = std.bytes.load_u32_le(c, 1).to_u64()
-    let page = std.bytes.load_u32_le(c, 5).to_u64()
-    let slot = std.bytes.load_u16_le(c, 9).to_u64()
-    let row = c[CHANGE_HEADER..c.len]
-    match c[0] {
-        NEW_TABLE => { let _ = new_table(mut db)? }
-        INSERT => insert(mut db, table, row)?
-        UPDATE => update(mut db, table, page, slot, row)?
-        DELETE => delete(mut db, table, page, slot)?
-        _ => fail .Corrupt("unknown change in the log")
-    }
-}
-
 /// Refuses a file that this program does not read, before the log is replayed over it.
 fn check_written(path: str, data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    // The first versions had a log beside each file.
-    if std.sys.Fs.exists("${path}.log")? { fail .Sql("$path is of an older version, because it has its own log, ${path}.log; update it one version at a time") }
-    if std.sys.Fs.size(data)? < 24 { return }
-    let head = std.sys.Fs.read_exact_at(data, 0, 24)?
-    if std.bytes.load_u32_le(head.view_of(), 4).to_u64() != MAGIC { return }
-    let written = std.bytes.load_u32_le(head.view_of(), 20).to_u64()
-    if written >> 24 > VERSION { fail .Sql("$path is of a later version than this program, ${firecrest.status.VERSION}") }
-    let size = written % (1 << 24)
-    if size != firecrest.page.SIZE { fail .Sql("the file has pages of $size bytes and this program uses ${firecrest.page.SIZE}") }
+    if std.sys.Fs.size(data)? < HEAD_END { fail .Corrupt("$path is not a firecrest file") }
+    let head = std.sys.Fs.read_exact_at(data, 0, HEAD_END)?
+    let h = head.view_of()
+    if firecrest.page.u32_at(h, MAGIC_AT) != MAGIC {
+        if firecrest.page.u32_at(h, 4) == OLD_MAGIC { fail .Sql("$path is of an earlier version, which this one, ${firecrest.status.VERSION}, does not read; load its data again from where it came") }
+        fail .Corrupt("$path is not a firecrest file")
+    }
+    check_format(path, firecrest.page.u32_at(h, MAGIC_AT + 4))?
+    let size = firecrest.page.u32_at(h, MAGIC_AT + 8)
+    if size != firecrest.page.SIZE { fail .Sql("$path has pages of $size bytes and this program uses ${firecrest.page.SIZE}") }
+    for i in CRYPT..HEAD_END { if h[i] != 0 { fail .Sql("$path has something that this version, ${firecrest.status.VERSION}, does not know, such as being encrypted") } }
+}
+
+/// Fails when what is in `what` has another format than the one of this program.
+pub fn check_format(what: str, format: u64) fails { Error } {
+    if format > FORMAT { fail .Sql("$what is of a later version than this program, ${firecrest.status.VERSION}") }
+    if format < FORMAT { fail .Sql("$what is of an earlier version, which this one, ${firecrest.status.VERSION}, does not read; load its data again from where it came") }
+}
+
+/// Refuses a file that goes with another log, or that is another database.
+fn check_place(path: str, name: str, history: [u8; 16], data: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let head = std.sys.Fs.read_exact_at(data, 0, HEAD_END)?
+    if history_in(head.view_of()) != history { fail .Sql("$path goes with another log, so it is of another folder; bring it in with CREATE DATABASE ... FROM") }
+    let called = name_in(head.view_of())
+    if std.bytes.of_str(called).view_of() != kept_name(name).view_of() { fail .Sql("$path is the database $called, and its name says $name; give it its name back, or bring it in with CREATE DATABASE ... FROM") }
+}
+
+/// How many pages a data file that no one has open says that it has, and the log that it goes with.
+pub fn pages_of(path: str) -> (u64, [u8; 16]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    check_written(path, file)?
+    let head = std.sys.Fs.read_exact_at(file, 0, HEAD_END)?
+    (firecrest.page.u32_at(head.view_of(), PAGES), history_in(head.view_of()))
 }
 
 /// Whether there is a Firecrest file at `path`.
@@ -371,7 +482,9 @@ pub fn is_database(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let head = std.bytes.Bytes.new()
-    std.sys.Fs.read_at(fd, 0, 8, mut head)? == 8 && std.bytes.load_u32_le(head.view_of(), 4).to_u64() == MAGIC
+    if std.sys.Fs.read_at(fd, 0, HEAD_END, mut head)? < HEAD_END { return false }
+    // One of before is told what it is when it is read.
+    firecrest.page.u32_at(head.view_of(), MAGIC_AT) == MAGIC || firecrest.page.u32_at(head.view_of(), 4) == OLD_MAGIC
 }
 
 /// Another handle, for another thread.
@@ -450,18 +563,18 @@ fn load(db: Db, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.
     let p = std.bytes.Bytes.with_capacity(firecrest.page.SIZE)
     if n >= INDEX {
         if db.index is .Some(fd) { let _ = std.sys.Fs.read_at(fd, (n - INDEX) * firecrest.page.SIZE, firecrest.page.SIZE, mut p)? }
-        if !firecrest.page.is_sound(p.view_of()) { fail .Corrupt("page ${n - INDEX} of the indexes is damaged; they are made again when the database opens") }
+        if !firecrest.page.is_sound(p.view_of(), n) { fail .Corrupt("page ${n - INDEX} of the indexes is damaged; they are made again when the database opens") }
         return p
     }
     if std.sys.Fs.read_at(db.data, n * firecrest.page.SIZE, firecrest.page.SIZE, mut p)? < firecrest.page.SIZE { fail .Corrupt("page $n is missing") }
-    if !firecrest.page.is_sound(p.view_of()) { fail .Corrupt("bad checksum in page ${n}") }
+    if !firecrest.page.is_sound(p.view_of(), n) { fail .Corrupt("bad checksum in page ${n}") }
     p
 }
 
 /// Puts a page among the ones the statement changed.
 fn put(mut db: Db, n: u64, move p: std.bytes.Bytes, fresh: bool) -> u64 {
     let i = db.changed.len()
-    db.changed.push(Changed { n, fresh, bytes: move p })
+    db.changed.push(Changed { n, fresh, whole: false, cut: false, bytes: move p })
     db.places.insert(n, i)
     i
 }
@@ -473,79 +586,87 @@ fn own(mut db: Db, n: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, 
     put(mut db, n, move copy, false)
 }
 
-fn note(mut db: Db, kind: u8, table: u64, page: u64, slot: u64, row: [u8]) {
-    db.changes.push_byte(kind)
-    db.changes.push_u32_le(table.to_u32())
-    db.changes.push_u32_le(page.to_u32())
-    db.changes.push_u16_le(slot.to_u16())
-    db.changes.push_u32_le(row.len.to_u32())
-    db.changes.push_bytes(row)
-}
-
 /// Makes an empty table and answers its first page.
 fn new_table(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    note(mut db, NEW_TABLE, 0, 0, 0, [])
-    let n = take_page(mut db, firecrest.page.new(), 0)?
-    let i = own(mut db, n)?
-    firecrest.page.set_last(mut db.changed[i].bytes, n)
+    let n = take_page(mut db)?
+    let p = firecrest.page.new(firecrest.page.ROWS, n)
+    firecrest.page.set_previous(mut p, n)
+    let i = put(mut db, n, move p, true)
+    db.changed[i].whole = true
+    db.whole.push(n)
     n
 }
 
-/// Adds a row at the end of a table.
+/// Whether the rows of a table say what other tables are, so that their order in the log matters.
+fn is_defining(mut db: Db, table: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if table == CATALOG { return true }
+    table_now(mut db, table)?
+    if db.table is .Some(t) { t.name == firecrest.indexes.LIST } else { false }
+}
+
+/// Adds a row to a table.
 fn insert(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    note(mut db, INSERT, table, 0, 0, row)
-    if firecrest.row.has_list(row) { let short = set_apart(mut db, row)?; insert_short(mut db, table, short.view_of())? } else { insert_short(mut db, table, row)? }
+    if firecrest.row.has_list(row) { let short = set_apart(mut db, table, row)?; insert_short(mut db, table, short.view_of())? } else { insert_short(mut db, table, row)? }
 }
 
 fn insert_short(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let to = append(mut db, table, row)?
-    note_entries(mut db, table, [], 0, row, to)?
+    let defines = is_defining(mut db, table)?
+    if defines { flush_changes(mut db)? }
+    let (page, slot) = find_place(mut db, table, row.len)?
+    put_row(mut db, page, slot, row)?
+    note_entries(mut db, table, [], 0, row, firecrest.locks.row(page, slot))?
+    if defines { flush_changes(mut db)? }
 }
 
 fn update(mut db: Db, table: u64, page: u64, slot: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    note(mut db, UPDATE, table, page, slot, row)
+    let defines = is_defining(mut db, table)?
+    if defines { flush_changes(mut db)? }
     let was = row_at(db, page, slot)?
-    let now = if firecrest.row.has_list(row) { set_apart(mut db, row)? } else { row.to_vec() }
+    let now = if firecrest.row.has_list(row) { set_apart(mut db, table, row)? } else { row.to_vec() }
     let from = firecrest.locks.row(page, slot)
-    let to = from
-    let i = own(mut db, page)?
-    if !firecrest.page.update(mut db.changed[i].bytes, slot, now.view_of()) {
-        to = append(mut db, table, now.view_of())?
-        db.moved.push((from, to))
+    let fits = view(db, page) { p => firecrest.page.fits(p.view_of(), slot, now.len()) }?
+    if fits {
+        put_row(mut db, page, slot, now.view_of())?
+        note_entries(mut db, table, was.view_of(), from, now.view_of(), from)?
+    } else {
+        let (to, new_slot) = find_place(mut db, table, now.len())?
+        if defines {
+            // A page that is new is there first.
+            flush_changes(mut db)?
+            move_row(mut db, table, page, slot, to, new_slot, now.view_of())?
+            let at = open_change(mut db, MOVE)
+            db.changes.push_u32_le(table.to_u32())
+            db.changes.push_u32_le(page.to_u32())
+            db.changes.push_u16_le(slot.to_u16())
+            db.changes.push_u32_le(to.to_u32())
+            db.changes.push_u16_le(new_slot.to_u16())
+            db.changes.push_bytes(now.view_of())
+            close_change(mut db, at)
+        } else {
+            put_row(mut db, page, slot, [])?
+            put_row(mut db, to, new_slot, now.view_of())?
+            note_entries(mut db, table, was.view_of(), from, now.view_of(), firecrest.locks.row(to, new_slot))?
+        }
+        db.moved.push((from, firecrest.locks.row(to, new_slot)))
     }
-    note_entries(mut db, table, was.view_of(), from, now.view_of(), to)?
-    free_long(mut db, was.view_of(), now.view_of())?
+    free_long(mut db, table, was.view_of(), now.view_of())?
+    if defines { flush_changes(mut db)? }
 }
 
 /// A row as the commit in progress has it, or nothing when it was deleted.
 fn row_at(db: Db, page: u64, slot: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    view(db, page) { p => if firecrest.page.row(p.view_of(), slot) is .Some(row) { row.to_vec() } else { [] } }?
+    view(db, page) { p => if slot < firecrest.page.nslots(p.view_of()) { if firecrest.page.row(p.view_of(), slot) is .Some(row) { return row.to_vec() } }; [] }?
 }
 
 fn delete(mut db: Db, table: u64, page: u64, slot: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    note(mut db, DELETE, table, page, slot, [])
+    let defines = is_defining(mut db, table)?
+    if defines { flush_changes(mut db)? }
     let was = row_at(db, page, slot)?
     note_entries(mut db, table, was.view_of(), firecrest.locks.row(page, slot), [], 0)?
-    let i = own(mut db, page)?
-    firecrest.page.delete(mut db.changed[i].bytes, slot)
-    if table == CATALOG { free_table(mut db, listed_first(whole(db, was.view_of())?.view_of()) ?? fail .Corrupt("bad catalog row"))? }
-    free_long(mut db, was.view_of(), [])?
-}
-
-/// Puts a row in the table's last page, or in a new page linked after it, and answers where.
-fn append(mut db: Db, table: u64, row: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let n = view(db, table) { p => firecrest.page.last(p.view_of()) }?
-    let i = own(mut db, n)?
-    if !firecrest.page.insert(mut db.changed[i].bytes, row) {
-        let fresh = take_page(mut db, firecrest.page.new(), 0)?
-        firecrest.page.set_next(mut db.changed[i].bytes, fresh)
-        let first = own(mut db, table)?
-        firecrest.page.set_last(mut db.changed[first].bytes, fresh)
-        n = fresh
-        i = own(mut db, n)?
-        let _ = firecrest.page.insert(mut db.changed[i].bytes, row)
-    }
-    firecrest.locks.row(n, firecrest.page.nslots(db.changed[i].bytes.view_of()) - 1)
+    put_row(mut db, page, slot, [])?
+    free_long(mut db, table, was.view_of(), [])?
+    if defines { flush_changes(mut db)? }
+    if table == CATALOG { empty_table(mut db, listed_first(whole(db, was.view_of())?.view_of()) ?? fail .Corrupt("bad catalog row"), true)? }
 }
 
 /// What a lock takes, here and in the table of all of them.
@@ -576,6 +697,17 @@ fn discard(mut db: Db) {
     db.changed = []
     db.places = Map.new()
     db.changes.clear()
+    db.pending = []
+    db.pending_at = Map.new()
+    db.whole = []
+    db.giving = []
+    db.given = []
+    db.is_given = Map.new()
+    db.noted = []
+    db.taken = 0
+    db.filling = no_filling()
+    db.is_large = false
+    db.shorter = false
     db.moved = []
     db.leaving = []
     db.entering = []
@@ -661,9 +793,10 @@ pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.
         errdefer discard(mut db)
         make(mut db, tx)?
     }
-    let lsn = db.log.add(firecrest.wal.CHANGES, db.name, db.changes.view_of())
+    let lsn = db.log.add(firecrest.wal.CHANGES, db.name, db.changes.view_of())?
     errdefer db.log.break_off()
-    show(mut db, lsn)?
+    let size = db.changes.len()
+    show(mut db, lsn, size)?
     discard(mut db)
     lsn
 }
@@ -695,37 +828,27 @@ fn drop_listed(mut db: Db, table: u64, name: str) needs { std.sys.Fs } fails { s
     delete(mut db, CATALOG, page, slot)?
 }
 
-/// Gives back the pages of a table, with the ones of its long values.
-fn free_table(mut db: Db, table: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// Takes out all the rows of a table, with their long values, or the table itself.
+fn empty_table(mut db: Db, table: u64, goes: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    flush_changes(mut db)?
+    let pages: Vec<u64> = []
     let n = table
     while n != 0 {
+        if n != table || goes { pages.push(n) }
         let long: Vec<Vec<u8>> = []
-        let next = view(db, n) { p =>
+        n = view(db, n) { p =>
             let b = p.view_of()
             for slot in 0..firecrest.page.nslots(b) { if firecrest.page.row(b, slot) is .Some(row) { if firecrest.row.has_list(row) { long.push(row.to_vec()) } } }
             firecrest.page.next(b)
         }?
-        for row in long { free_long(mut db, row.view_of(), [])? }
-        give_page(mut db, n)?
-        n = next
+        for row in long { for v in firecrest.row.list(row.view_of()) { add_long_pages(db, v.page, mut pages)? } }
     }
-    // Another table can begin in this page, with its own numbers.
-    Shared.with_mutex(db.common) { mut c => let _ = c.counters.remove(table) }
-}
-
-/// Deletes all the rows of a table.
-fn empty_table(mut db: Db, table: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let n = table
-    while n != 0 {
-        let slots: Vec<u64> = []
-        let next = view(db, n) { p =>
-            let b = p.view_of()
-            for slot in 0..firecrest.page.nslots(b) { if firecrest.page.row(b, slot) is .Some(_) { slots.push(slot) } }
-            firecrest.page.next(b)
-        }?
-        for slot in slots { delete(mut db, table, n, slot)? }
-        n = next
-    }
+    take_all(mut db, table, pages)?
+    db.filling = no_filling()
+    let at = open_change(mut db, EMPTY)
+    db.changes.push_u32_le(table.to_u32())
+    push_runs(mut db.changes, pages)
+    close_change(mut db, at)
 }
 
 /// Changes the row of a table in the catalog.
@@ -736,6 +859,8 @@ fn alter_listed(mut db: Db, a: firecrest.tx.Altered) needs { std.sys.Fs } fails 
 }
 
 fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    db.oldest = db.snaps.oldest()
+    give_back(mut db)?
     for t in tx.created {
         let _ = add_table(mut db, t)?
         for row in t.indexes { make_index(mut db, .New { row: row.clone(), list: firecrest.indexes.list_table() })? }
@@ -758,11 +883,12 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
     let memory = db.memory.share()
     defer memory.close()
     for w in tx.tables {
-        if w.emptied { empty_table(mut db, w.table)? }
+        if w.emptied { empty_table(mut db, w.table, false)? }
         for c in w.changes {
             if c.row is .Some(row) { update(mut db, w.table, c.page, c.slot, row.view_of())? } else { delete(mut db, w.table, c.page, c.slot)? }
         }
         let at: u64 = 0
+        db.is_large = w.added.size() > LARGE
         while at < w.added.count { at = w.added.each(at, w.added.count, memory) { _, row => insert(mut db, w.table, row)? }? }
         if w.added.count > 0 { keep_counter(mut db, w.table)? }
     }
@@ -772,21 +898,33 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
     if tx.index is .Some(change) { make_index(mut db, change)? }
     // Once the rows have their new values.
     for a in tx.altered { for row in a.indexes { make_index(mut db, .New { row: row.clone(), list: firecrest.indexes.list_table() })? } }
+    flush_changes(mut db)?
+    if shorter_end(db)? is .Some(end) {
+        shorten(mut db, end)?
+        let at = open_change(mut db, END)
+        db.changes.push_u32_le(end.to_u32())
+        close_change(mut db, at)
+    }
+    settle_maps(mut db)?
 }
 
 fn reveal(db: Db, last: u64) {
     for o in db.snaps.advance(last) { db.pool.drop_older(o.page, o.since) }
 }
 
-/// Puts the changed pages in memory as versions of commit `lsn`.
-fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+/// Puts the changed pages in memory as versions of commit `lsn`, whose changes take `size` bytes in the log.
+fn show(mut db: Db, lsn: u64, size: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let replaced: Vec<firecrest.snaps.Old> = []
     let numbers: Vec<u64> = []
+    // A page that was given back longer ago than any statement began is not read by anyone.
+    let is_read = Shared.with_mutex(db.common) { mut c => c.gave > db.oldest }
+    settle_space(mut db, lsn)?
     db.places = Map.new()
     let changed = std.mem.replace(mut db.changed, [])
     for c in move changed {
-        let Changed { n, fresh, bytes } = move c
-        let since = db.pool.put(n, lsn, move bytes) { => if fresh { std.bytes.Bytes.new() } else { load(db, n)? } }?
+        let Changed { n, fresh, bytes, .. } = move c
+        if n < INDEX { firecrest.page.set_commit(mut bytes, lsn) }
+        let since = db.pool.put(n, lsn, move bytes) { => if fresh && !(is_read && has_page(db, n)?) { std.bytes.Bytes.new() } else { load(db, n)? } }?
         replaced.push(firecrest.snaps.old(n, since, lsn))
         numbers.push(n)
     }
@@ -799,10 +937,13 @@ fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Erro
         }
         for n in numbers { c.unsaved.insert(n, true) }
         c.last = lsn
-        c.logged += db.changes.len()
+        c.logged += size
     }
     db.snaps.replace(replaced, db.moved, lsn)
 }
+
+/// Whether the data file has something where page `n` goes.
+fn has_page(db: Db, n: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { n < INDEX && std.sys.Fs.size(db.data)? >= (n + 1) * firecrest.page.SIZE }
 
 /// Whether there is enough to save for a checkpoint.
 fn is_trim_due(db: Db) -> bool {
@@ -843,8 +984,9 @@ pub fn freeze(db: Db, reader: u64) -> std.os.Fd needs { std.sys.Fs } fails { std
     // After a checkpoint that failed the file may be half of each.
     check_usable(db)?
     let file = std.sys.Fs.open(db.path, .Read)?
-    let size = std.sys.Fs.size(file) catch { e => { std.sys.Fs.close_quiet(move file); fail e } }
-    db.log.shelf.begin(reader, db.path, size / firecrest.page.SIZE)
+    // What is after the end that the file says it has is nothing.
+    let head = std.sys.Fs.read_exact_at(file, 0, HEAD_END) catch { e => { std.sys.Fs.close_quiet(move file); fail e } }
+    db.log.shelf.begin(reader, db.path, firecrest.page.u32_at(head.view_of(), PAGES))
     file
 }
 
@@ -900,14 +1042,14 @@ fn write_pages(mut db: Db, last: u64, changed: Vec<u64>) needs { std.sys.Fs } fa
         let start = pages.len()
         view(db, n) { p => pages.push_bytes(p.view_of()) }?
         if n == 0 {
-            pages.put_u64_le(start + 12, last)
-            pages.put_u32_le(start + 20, WRITTEN)
+            pages.put_u64_le(start + LAST, last)
+            pages.put_u64_le(start + FROM, last + 1)
         }
         if n == INDEX {
             pages.put_u64_le(start + 20, last)
             pages.put_u32_le(start + 28, data)
         }
-        let crc = std.hash.crc32c(pages.view_range(start + 4, start + firecrest.page.SIZE))
+        let crc = firecrest.page.sum(pages.view_range(start, start + firecrest.page.SIZE), n)
         pages.put_u32_le(start, crc)
         if n == 0 { data = crc }
     }
@@ -920,9 +1062,17 @@ fn write_pages(mut db: Db, last: u64, changed: Vec<u64>) needs { std.sys.Fs } fa
     sync_name(db)?
     db.log.shelf.keep(db.path, db.data, pages.view_range(12, pages.len()))
     save(db.data, db.index, pages.view_range(12, pages.len()))?
+    cut_file(db)?
     // Left there, it would only be written again.
     std.sys.Fs.truncate(beside, 0)?
     for n in numbers { db.pool.saved(n, db.at) }
+}
+
+/// Takes off the data file what is after its end, unless someone may still read it.
+fn cut_file(db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let size = pages_in(db)? * firecrest.page.SIZE
+    let cut = Shared.with_mutex(db.common) { mut c => c.cut }
+    if std.sys.Fs.size(db.data)? > size && db.snaps.oldest() >= cut && !db.log.shelf.is_read(db.path) { std.sys.Fs.truncate(db.data, size)? }
 }
 
 /// The file beside the data has to be found after a crash.

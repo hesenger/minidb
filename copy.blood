@@ -154,7 +154,7 @@ fn Cluster.receive_copy(c: Cluster, dbs: firecrest.databases.Databases, mut l: f
     let last = {
         let log = firecrest.wal.open("$to/log")?
         defer log.close()
-        log.begin(from)?
+        log.begin(from, c.history() ?? dbs.log.history())?
         while m.kind == LOG {
             log.flush(log.take(m.body.view_of())?)?
             if c.role() != .Follows { return }

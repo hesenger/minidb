@@ -1,7 +1,7 @@
 namespace firecrest.wal.tests
 
 fn put(l: firecrest.wal.Log, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
-    let lsn = l.add(firecrest.wal.CHANGES, "d", std.bytes.of_str(text).view_of())
+    let lsn = l.add(firecrest.wal.CHANGES, "d", std.bytes.of_str(text).view_of())?
     l.flush(lsn)?
     lsn
 }
@@ -26,7 +26,7 @@ test "an entry is confirmed when every node that counts has it" {
         defer a.close()
         let b = firecrest.wal.open("/b")?
         defer b.close()
-        for l in [1u64, 2] { if l == 1 { a.begin(1)? } else { b.begin(1)? } }
+        for l in [1u64, 2] { if l == 1 { a.begin(1, [7; 16])? } else { b.begin(1, [7; 16])? } }
         a.doubt()
         a.lead()
         b.doubt()
@@ -61,7 +61,7 @@ test "an entry is confirmed when every node that counts has it" {
         // Another log does not go on from here.
         let c = firecrest.wal.open("/c")?
         defer c.close()
-        c.begin(3)?
+        c.begin(3, [7; 16])?
         let msg = try { send(a, c)?; let feed = firecrest.wal.feed_from(1); let batch = a.read(mut feed, false)?; if batch is .Some(x) { let _ = c.take(x.bytes.view_of())? }; "" } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
         assert msg == "the leader sent entry 1 after 4"
         // Nor do entries of another get into the log of the one that leads.
@@ -77,7 +77,7 @@ test "what another leader did not get is cut, but never what was confirmed" {
         {
             let a = firecrest.wal.open("/a")?
             defer a.close()
-            a.begin(1)?
+            a.begin(1, [7; 16])?
             a.doubt()
             a.make(1)
             for t in ["a", "b"] { let _ = put(a, t)? }
@@ -107,7 +107,7 @@ test "the log waits for a node that is away, up to a limit" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let a = firecrest.wal.open("/a")?
         defer a.close()
-        a.begin(1)?
+        a.begin(1, [7; 16])?
         a.follower(2, 3, false)
         for _ in 0..6u64 { let _ = put(a, "x".repeat(9_000_000))? }
         a.forget("d")

@@ -14,7 +14,6 @@ namespace firecrest.cluster
 
 /// The port between nodes, unless another is given.
 pub const PORT: u64 = 7433
-const FORMAT: u64 = 3
 /// How long an order of a person is good for, in milliseconds.
 const ORDER: u64 = 12_000
 /// Milliseconds of difference between two clocks that mean that the machine slept.
@@ -64,8 +63,7 @@ const BACKUPS: u64 = 36
 
 /// What `cluster.txt` says.
 struct Plan {
-    /// Of the file. Since 2 the epoch is of the decisions, and the log has its own.
-    format: u64
+    /// The history of the log that all its nodes have.
     cluster: str
     key: str
     /// This node. It has no number until the leader gives it one.
@@ -159,7 +157,7 @@ fn Plan.read(mut p: Plan, text: str) fails { firecrest.store.Error } {
         if w[0].is_empty() || p.saved.state.read(line) { continue }
         if w.len() != 2 { fail .Corrupt("cluster.txt has a line that makes no sense: ${w[0]}") }
         match w[0] {
-            "format" => { p.format = number(w[1])?; if p.format != FORMAT { fail .Sql("cluster.txt is of ${if p.format > FORMAT { "a later" } else { "an older" }} version") } }
+            "format" => firecrest.store.check_format("cluster.txt", number(w[1])?)?
             "cluster" => p.cluster = w[1].clone()
             "key" => p.key = w[1].clone()
             "node" => p.node = number(w[1])?
@@ -170,8 +168,6 @@ fn Plan.read(mut p: Plan, text: str) fails { firecrest.store.Error } {
             "arbiter" => p.saved.state.arbiter = w[1].clone()
             "stopped" => p.stopped = number(w[1])?
             "sure" => p.sure = number(w[1])?
-            // The version before wrote it, and it was always yes.
-            "replaces" => {}
             "wary" => p.saved.wary.push(number(w[1])?)
             "waits" => p.saved.waits = w[1] == "yes"
             _ => fail .Corrupt("cluster.txt has an unknown line: ${w[0]}")
@@ -181,14 +177,14 @@ fn Plan.read(mut p: Plan, text: str) fails { firecrest.store.Error } {
 
 fn load(folder: str) -> Option<Plan> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !std.sys.Fs.exists(file_of(folder))? { return .None }
-    let p = Plan { format: 1, cluster: "", key: "", node: 0, id: "", address: "", keep: KEEP, term: 0, stopped: 0, sure: 0, saved: no_saved() }
+    let p = Plan { cluster: "", key: "", node: 0, id: "", address: "", keep: KEEP, term: 0, stopped: 0, sure: 0, saved: no_saved() }
     p.read(std.bytes.Bytes.from_vec(std.sys.Fs.read(file_of(folder))?).to_str() ?? "")?
-    if p.cluster.is_empty() || p.key.len() != 64 { fail .Corrupt("cluster.txt lacks the cluster or its key") }
+    if p.cluster.len() != 32 || p.key.len() != 64 { fail .Corrupt("cluster.txt lacks the cluster or its key") }
     .Some(move p)
 }
 
 fn Plan.save(p: Plan, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = "format $FORMAT\ncluster ${p.cluster}\nkey ${p.key}\nnode ${p.node}\nid ${p.id}\naddress ${p.address}\nterm ${p.term}\nstopped ${p.stopped}\nsure ${p.sure}\nwaits ${if p.saved.waits { "yes" } else { "no" }}\n"
+    let text = "format ${firecrest.store.FORMAT}\ncluster ${p.cluster}\nkey ${p.key}\nnode ${p.node}\nid ${p.id}\naddress ${p.address}\nterm ${p.term}\nstopped ${p.stopped}\nsure ${p.sure}\nwaits ${if p.saved.waits { "yes" } else { "no" }}\n"
     for n in p.saved.wary { text.push("wary $n\n") }
     text.push(shared_text(p))
     write_private(folder, file_of(folder), text)?
@@ -242,8 +238,9 @@ pub fn token(folder: str, address: str) -> str needs { std.sys.Fs, std.sys.Net, 
     }
     let here = own_address(address)?
     let id = random_hex(8)?
+    let history = if firecrest.wal.history_of("$folder/log")? is .Some(h) { firecrest.seal.hex(h) } else { random_hex(16)? }
     let p = Plan {
-        format: FORMAT, cluster: random_hex(8)?, key: random_hex(32)?, node: 1, id: id.clone(), address: here.clone(), keep: KEEP, term: next_term(0, 1), stopped: 0, sure: 0,
+        cluster: history, key: random_hex(32)?, node: 1, id: id.clone(), address: here.clone(), keep: KEEP, term: next_term(0, 1), stopped: 0, sure: 0,
         saved: firecrest.decide.Saved { state: firecrest.decide.State { epoch: 1, leader: 1, in_sync: [1], members: [firecrest.decide.Member { node: 1, id: move id, address: here.clone() }], arbiter: "" }, wary: [], waits: false },
     }
     p.save(folder)?
@@ -254,7 +251,7 @@ pub fn token(folder: str, address: str) -> str needs { std.sys.Fs, std.sys.Net, 
 /// that has anything else is refused and not touched.
 pub fn join(folder: str, token: str, address: str) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, firecrest.store.Error } {
     let parts = token.trim().split("/")
-    if parts.len() != 3 || parts[1].len() != 16 || parts[2].len() != 64 { fail .Sql("that is not a token; ask for one with: firecrest FOLDER --token") }
+    if parts.len() != 3 || parts[1].len() != 32 || parts[2].len() != 64 { fail .Sql("that is not a token; ask for one with: firecrest FOLDER --token") }
     let leader = std.sys.SocketAddr.parse(parts[0]) catch { _ => fail firecrest.store.Error.Sql("that is not a token; ask for one with: firecrest FOLDER --token") }
     if std.sys.Fs.exists(folder)? {
         if load(folder)? is .Some(p) {
@@ -266,7 +263,7 @@ pub fn join(folder: str, token: str, address: str) needs { std.sys.Fs, std.sys.N
     let here = if !address.is_empty() { own_address(address)? } else if parts[0].starts_with("127.") { "127.0.0.1:${free_port()?}" } else { nearest(leader)? }
     std.sys.Fs.make_dir_all(folder)?
     let p = Plan {
-        format: FORMAT, cluster: parts[1].clone(), key: parts[2].clone(), node: 0, id: random_hex(8)?, address: move here, keep: KEEP, term: 0, stopped: 0, sure: 0,
+        cluster: parts[1].clone(), key: parts[2].clone(), node: 0, id: random_hex(8)?, address: move here, keep: KEEP, term: 0, stopped: 0, sure: 0,
         saved: firecrest.decide.Saved { state: firecrest.decide.State { epoch: 0, leader: 1, in_sync: [1], members: [firecrest.decide.Member { node: 1, id: "?", address: parts[0].clone() }], arbiter: "" }, wary: [], waits: false },
     }
     p.save(folder)?
@@ -363,6 +360,9 @@ pub fn Cluster.close(move c: Cluster) {
 }
 
 fn Cluster.plan(c: Cluster) -> Option<Plan> { c.state.with { mut s => s.plan.clone() } }
+
+/// The history of the log of the cluster, or nothing for a server alone.
+pub fn Cluster.history(c: Cluster) -> Option<[u8; 16]> { if c.plan() is .Some(p) { firecrest.seal.mark_of(p.cluster) } else { .None } }
 
 pub fn Cluster.role(c: Cluster) -> firecrest.databases.Role {
     c.state.with { mut s => if s.plan is .Some(p) { if p.leads() { .Leads } else { .Follows } } else { .Alone } }

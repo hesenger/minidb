@@ -273,12 +273,12 @@ test "a damaged page is reported, not returned" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
         let bytes = std.sys.Fs.read("/t.db")?
-        bytes[2 * firecrest.page.SIZE + 100] = 7
+        bytes[3 * firecrest.page.SIZE + 100] = 7
         std.sys.Fs.write("/t.db", bytes)?
         let again = firecrest.store.open("/t.db")?
         let msg = try { all(again, "SELECT * FROM a")? } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
         firecrest.store.close(move again)
-        assert msg == "bad checksum in page 2"
+        assert msg == "bad checksum in page 3"
     }
 }
 
@@ -430,9 +430,9 @@ test "a file with another page size is refused" {
         defer std.sys.Fs.close_quiet(move f)
         let other = std.bytes.Bytes.new()
         other.push_u32_le(if firecrest.page.SIZE == 8192 { 16_384 } else { 8192 })
-        let _ = std.sys.Fs.write_at(f, 20, other.view_of())?
+        let _ = std.sys.Fs.write_at(f, 40, other.view_of())?
         let msg = try { firecrest.store.close(firecrest.store.open("/t.db")?); "" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" }
-        assert msg.starts_with("the file has pages of ")
+        assert msg.starts_with("/t.db has pages of ")
     }
 }
 
@@ -487,7 +487,7 @@ test "a statement keeps seeing the pages as they were, in any amount of memory" 
             defer pool.close()
             let log = firecrest.wal.open("/log")?
             defer log.close()
-            log.begin(1)?
+            log.begin(1, [7; 16])?
             let status = firecrest.status.new("")
             defer status.close()
             let db = firecrest.store.open_in("/t.db", "t", log, status, pool, 7)?
@@ -532,7 +532,7 @@ test "clients commit while others make checkpoints, and nothing is lost" {
             defer pool.close()
             let log = firecrest.wal.open("/log")?
             defer log.close()
-            log.begin(1)?
+            log.begin(1, [7; 16])?
             let status = firecrest.status.new("")
             defer status.close()
             let db = firecrest.store.open_in("/t.db", "t", log, status, pool, 7)?
@@ -568,8 +568,12 @@ test "a file put in the place of another is refused" {
         std.sys.Fs.make_dir_all("/other")?
         firecrest.store.close(firecrest.store.open("/other/t.db")?)
         std.sys.Fs.write("/other/t.db", std.sys.Fs.read("/t.db")?)?
-        let msg = try { firecrest.store.close(firecrest.store.open("/other/t.db")?); "" } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
-        assert msg.starts_with("/other/t.db is not from this server")
+        let msg = try { firecrest.store.close(firecrest.store.open("/other/t.db")?); "" } catch { firecrest.store.Error.Sql(m) => m, _ => "other" }
+        assert msg == "/other/t.db goes with another log, so it is of another folder; bring it in with CREATE DATABASE ... FROM"
+        // In its folder with the name of another.
+        std.sys.Fs.write("/u.db", std.sys.Fs.read("/t.db")?)?
+        let said = try { firecrest.store.close(firecrest.store.open("/u.db")?); "" } catch { firecrest.store.Error.Sql(m) => m, _ => "other" }
+        assert said == "/u.db is the database t, and its name says u; give it its name back, or bring it in with CREATE DATABASE ... FROM"
     }
 }
 
@@ -611,19 +615,30 @@ test "files of another version are refused and not touched" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
         let data = std.sys.Fs.read("/t.db")?
-        // What the next version would write in the first page.
-        let later = std.bytes.Bytes.from_vec(data.clone())
-        later.put_u32_le(20, (firecrest.page.SIZE | 3 << 24).to_u32())
-        let crc = std.hash.crc32c(later.view_range(4, firecrest.page.SIZE))
-        later.put_u32_le(0, crc)
-        std.sys.Fs.write("/t.db", later.view_of().to_vec())?
-        assert summary() == "/t.db is of a later version than this program, ${firecrest.status.VERSION}"
-        assert std.sys.Fs.read("/t.db")? == later.view_of().to_vec()
+        let early = "is of an earlier version, which this one, ${firecrest.status.VERSION}, does not read; load its data again from where it came"
+        // What the next version would write in the first page, what the one before did, and something encrypted.
+        for c in [(36u64, 11u32, "/t.db is of a later version than this program, ${firecrest.status.VERSION}"), (36, 9, "/t.db $early"), (160, 1, "/t.db has something that this version, ${firecrest.status.VERSION}, does not know, such as being encrypted")] {
+            let other = std.bytes.Bytes.from_vec(data.clone())
+            other.put_u32_le(c.0, c.1)
+            firecrest.page.seal(mut other, 0)
+            std.sys.Fs.write("/t.db", other.view_of().to_vec())?
+            assert summary() == c.2
+            assert std.sys.Fs.read("/t.db")? == other.view_of().to_vec()
+        }
+        // The files of before had this in another place.
+        let old = firecrest.page.blank()
+        old.put_u32_le(4, 0x3152_4346)
+        std.sys.Fs.write("/t.db", old.view_of().to_vec())?
+        assert summary() == "/t.db $early"
         std.sys.Fs.write("/t.db", data)?
-        // And the first ones left.
-        std.sys.Fs.write("/t.db.log", [1, 2, 3])?
-        assert summary().starts_with("/t.db is of an older version")
-        assert std.sys.Fs.read("/t.db.log")? == [1, 2, 3]
+        // And the log.
+        let log = std.sys.Fs.read("/log/00000000000000000001.log")?
+        for c in [(11u8, "is of a later version than this program, ${firecrest.status.VERSION}"), (1u8, early)] {
+            let other = log.clone()
+            other[4] = c.0
+            std.sys.Fs.write("/log/00000000000000000001.log", other)?
+            assert summary() == "/log/00000000000000000001.log ${c.1}"
+        }
     }
 }
 
@@ -633,15 +648,15 @@ fn taken(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if said == "taken" { said } else { "$said, and ${if std.sys.Fs.read("/f/version.txt")? == std.bytes.of_str(text) { "not touched" } else { "touched" }}" }
 }
 
-test "a folder that a later version used is refused" {
+test "a folder that another version used is refused" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        // The version before did not write it.
         firecrest.folder.take("/f")?
         let own = std.bytes.Bytes.from_vec(std.sys.Fs.read("/f/version.txt")?).to_str() ?? ""
-        assert own == "format 2\nprogram ${firecrest.status.VERSION}\n"
+        assert own == "format 10\nprogram ${firecrest.status.VERSION}\n"
         assert taken(own)? == "taken"
-        assert taken("format 3\nprogram 9.1.0\n")? == "/f was used by a later version, program 9.1.0, and this is ${firecrest.status.VERSION}, which could damage it; use that one or a later one, and not touched"
-        assert taken("format 3\nprogram 9.1.0\nmore\n")?.ends_with("not touched")
+        assert taken("format 11\nprogram 9.1.0\n")? == "/f, which was used by program 9.1.0, is of a later version than this program, ${firecrest.status.VERSION}, and not touched"
+        assert taken("format 2\nprogram 0.4.0\n")? == "/f, which was used by program 0.4.0, is of an earlier version, which this one, ${firecrest.status.VERSION}, does not read; load its data again from where it came, and not touched"
+        assert taken("format 11\nprogram 9.1.0\nmore\n")?.ends_with("not touched")
         for bad in ["", "format\n", "format x\nprogram 1\n", "format 0\nprogram 1\n"] { assert taken(bad)? == "/f/version.txt makes no sense, and not touched" }
     }
 }
@@ -669,7 +684,7 @@ test "segments stay while a database lacks something in them, and closed ones mu
         {
             let log = firecrest.wal.open("/log")?
             defer log.close()
-            log.begin(1)?
+            log.begin(1, [7; 16])?
             for name in ["a", "b", "b", "b", "b", "b", "b"] { log.flush(log.add(firecrest.wal.CHANGES, name, std.bytes.of_str(big).view_of()))? }
             assert segments()? == "1 4 7"
             log.trim()?

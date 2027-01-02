@@ -5,14 +5,15 @@
 /// numbers from `INDEX` on.
 ///
 /// The first page: `[crc u32]["IDX1"][version u32][pages u32][free u32][last commit u64][crc of the
-/// first page of the data u32]`. `free` is the first page of the list in `free_pages.blood`.
+/// first page of the data u32]`. `free` is the first page of a list of the ones that no one uses any more, each
+/// with the next one at byte 4. Who still reads one as it was before finds the old version in memory.
 namespace firecrest.store
 
 /// Added to the numbers of the pages of this file.
 pub const INDEX: u64 = 1 << 31
 const INDEX_MAGIC: u64 = 0x3158_4449
 /// Changes with the layout of the pages and of the entries, and with how keys compare.
-const INDEX_VERSION: u64 = 3
+const INDEX_VERSION: u64 = FORMAT
 
 /// Where the indexes of the database at `path` are.
 pub fn index_path(path: str) -> str { if path.ends_with(".db") { "${path[0..path.len() - 3]}.idx" } else { "${path}.idx" } }
@@ -39,7 +40,7 @@ fn open_index(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoErr
     let _ = put(mut db, INDEX, move head, true)
     build_all(mut db, mut catalog)?
     db.planned = [catalog.clone()]
-    show(mut db, saved)?
+    show(mut db, saved, 0)?
     discard(mut db)
     let some = false
     for t in catalog.tables { if !t.indexes.is_empty() { some = true } }
@@ -52,16 +53,29 @@ fn open_index(mut db: Db, saved: u64) needs { std.sys.Fs } fails { std.sys.IoErr
 fn write_index(db: Db, saved: u64, sync: bool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let .Some(fd) = db.index else { return }
     let numbers = Shared.with_mutex(db.common) { mut c => c.take_unsaved() }
-    for n in numbers { if n != INDEX { let p = view(db, n) { p => p.clone() }?; seal(mut p); let _ = std.sys.Fs.write_at(fd, (n - INDEX) * firecrest.page.SIZE, p.view_of())? } }
+    for n in numbers { if n != INDEX { let p = view(db, n) { p => p.clone() }?; firecrest.page.seal(mut p, n); let _ = std.sys.Fs.write_at(fd, (n - INDEX) * firecrest.page.SIZE, p.view_of())? } }
     if sync { std.sys.Fs.sync(fd, .Stable)? }
     // The first page goes last, because it says that the others are there.
     let head = view(db, INDEX) { p => p.clone() }?
     head.put_u64_le(20, saved)
     head.put_u32_le(28, firecrest.page.u32_at(std.sys.Fs.read_exact_at(db.data, 0, 4)?.view_of(), 0).to_u32())
-    seal(mut head)
+    firecrest.page.seal(mut head, INDEX)
     let _ = std.sys.Fs.write_at(fd, 0, head.view_of())?
     if sync { std.sys.Fs.sync(fd, .Stable)? }
     for n in numbers { db.pool.saved(n, firecrest.pool.NEWEST) }
+}
+
+/// Makes the index file at `path` go with a first page of the data that changed from checksum `was` to `now`.
+fn follow_head(path: str, was: u64, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? || std.sys.Fs.stat(path)?.len < firecrest.page.SIZE { return }
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let p = std.bytes.Bytes.from_vec(std.sys.Fs.read_exact_at(file, 0, firecrest.page.SIZE)?)
+    if firecrest.page.u32_at(p.view_of(), 28) != was || !firecrest.page.is_sound(p.view_of(), INDEX) { return }
+    p.put_u32_le(28, now.to_u32())
+    firecrest.page.seal(mut p, INDEX)
+    let _ = std.sys.Fs.write_at(file, 0, p.view_of())?
+    std.sys.Fs.sync(file, .Stable)?
 }
 
 /// What is wrong with the index file, or empty. Reads all of it.
@@ -74,7 +88,7 @@ fn index_fault(db: Db, saved: u64) -> str needs { std.sys.Fs } fails { std.sys.I
     let h = head.view_of()
     if firecrest.page.u32_at(h, 4) != INDEX_MAGIC { return "it is not an index file" }
     if firecrest.page.u32_at(h, 8) != INDEX_VERSION { return "it is of another version" }
-    if !firecrest.page.is_sound(h) { return "the first page is damaged" }
+    if !firecrest.page.is_sound(h, INDEX) { return "the first page is damaged" }
     let data = std.sys.Fs.read_exact_at(db.data, 0, 4)?
     if std.bytes.load_u64_le(h, 20) != saved || firecrest.page.u32_at(h, 28) != firecrest.page.u32_at(data.view_of(), 0) { return "it does not belong to the data as it is" }
     let pages = firecrest.page.u32_at(h, 12)
@@ -84,7 +98,7 @@ fn index_fault(db: Db, saved: u64) -> str needs { std.sys.Fs } fails { std.sys.I
         let some = std.num.min(pages - at, 256)
         let lot = std.sys.Fs.read_exact_at(fd, at * firecrest.page.SIZE, some * firecrest.page.SIZE)?
         for i in 0..some {
-            if !firecrest.page.is_sound(lot.view_range(i * firecrest.page.SIZE, (i + 1) * firecrest.page.SIZE)) { return "page ${at + i} is damaged" }
+            if !firecrest.page.is_sound(lot.view_range(i * firecrest.page.SIZE, (i + 1) * firecrest.page.SIZE), INDEX + at + i) { return "page ${at + i} is damaged" }
         }
         at += some
     }
@@ -112,4 +126,29 @@ pub fn write_past(mut db: Db, n: u64, pages: [u8]) needs { std.sys.Fs } fails { 
 /// Makes `end` the new end of the index file.
 pub fn keep_past(mut db: Db, end: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     edit(mut db, INDEX) { mut p => p.put_u32_le(12, (end - INDEX).to_u32()) }?
+}
+
+/// Puts a page in the index file, where one is free or at the end, and answers its number.
+pub fn take_node(mut db: Db, move page: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let n = view(db, INDEX) { p => firecrest.page.u32_at(p.view_of(), 16) }?
+    if n == 0 {
+        n = index_end(mut db)?
+        keep_past(mut db, n + 1)?
+        let _ = put(mut db, n, move page, true)
+        return n
+    }
+    let next = view(db, n) { p => firecrest.page.u32_at(p.view_of(), 4) }?
+    edit(mut db, INDEX) { mut p => p.put_u32_le(16, next.to_u32()) }?
+    let i = own(mut db, n)?
+    db.changed[i].bytes = move page
+    n
+}
+
+/// Lets a page of the index file be used again.
+pub fn give_node(mut db: Db, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let next = view(db, INDEX) { p => firecrest.page.u32_at(p.view_of(), 16) }?
+    let fresh = firecrest.page.blank()
+    fresh.put_u32_le(4, next.to_u32())
+    edit(mut db, n) { mut p => p = fresh.clone() }?
+    edit(mut db, INDEX) { mut p => p.put_u32_le(16, n.to_u32()) }?
 }

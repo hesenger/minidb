@@ -74,10 +74,10 @@ fn work(part: u64, folder: str, cluster: firecrest.cluster.Cluster, dbs: firecre
 /// in its own place, macOS may end a write of before a moment later, and only then lets go of it.
 const SOON: u64 = 3000
 
-fn open(folder: str, limits: firecrest.memory.Limits, role: firecrest.databases.Role) -> firecrest.databases.Databases needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error } {
+fn open(folder: str, limits: firecrest.memory.Limits, role: firecrest.databases.Role, history: [u8; 16]) -> firecrest.databases.Databases needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error } {
     let until = firecrest.databases.clock() + SOON
     loop {
-        try { return firecrest.databases.open(folder, limits, role)? } catch {
+        try { return firecrest.databases.open(folder, limits, role, .Some(history))? } catch {
             std.sys.IoError { path, kind } => if !(kind is .WouldBlock) || firecrest.databases.clock() > until { fail std.sys.IoError { path, kind } }
             e => fail e
         }
@@ -120,7 +120,7 @@ pub fn serve(folder: str, port: u16, limits: firecrest.memory.Limits, door: fire
     let cluster = firecrest.cluster.open(folder)?
     defer cluster.close()
     let role = cluster.role()
-    let dbs = open(folder, limits, role)?
+    let dbs = open(folder, limits, role, cluster.history() ?? firecrest.store.new_history()?)?
     defer dbs.close()
     dbs.status.set_seed(std.sys.Random.bytes(32) catch { _ => fail .Sql("this machine gives no random numbers") })
     firecrest.backup.prepare(folder, dbs)

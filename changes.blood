@@ -1,0 +1,325 @@
+/// What a commit does to the data file, for the log: each change says in which page and in which slot. Who makes
+/// it again, in a node that follows or after a crash, decides nothing. A place that is not free, or a page of
+/// another table, is damage, and it stops there.
+///
+/// A change is `[kind u8][size u32]` and then, in so many bytes:
+///
+///     PAGE   [page u32][table u32][kind u8][after u32][first u16][first part][second part]
+///     ROWS   [page u32][table u32] and for each row [slot u16][size u16][row], without a row for a deleted one
+///     MOVE   [table u32][page u32][slot u16][page u32][slot u16][row]
+///     GIVE   [table u32] and runs of pages, [first u32][how many u32]
+///     EMPTY  the same, for all that a table has; its first page stays, without rows, unless it is in them
+///     END    [pages u32]
+///
+/// A page that no one used before the commit goes whole, in two parts, without the zeros in the middle. It comes
+/// after page `after` of its table, or of its long value. Others go by their rows, in the order in which they
+/// changed, which makes the bytes of the page the same. Rows of the catalog say what the next ones are, so they
+/// do not wait for those of other tables. `MOVE` is one that left its page, for those tables.
+namespace firecrest.store
+
+const PAGE: u8 = 1
+const ROWS: u8 = 2
+const MOVE: u8 = 3
+const GIVE: u8 = 4
+const EMPTY: u8 = 5
+const END: u8 = 6
+/// Kind and size.
+const CHANGE_HEADER: u64 = 5
+const PAGE_HEADER: u64 = 15
+
+/// The changes of the rows of one page that are not in `changes` yet.
+struct Pending { page: u64, rows: std.bytes.Bytes }
+
+/// Begins a change, and answers where it begins for `close_change`.
+fn open_change(mut db: Db, kind: u8) -> u64 {
+    let at = db.changes.len()
+    db.changes.push_byte(kind)
+    db.changes.push_u32_le(0)
+    at
+}
+
+fn close_change(mut db: Db, at: u64) { let size = db.changes.len() - at - CHANGE_HEADER; db.changes.put_u32_le(at + 1, size.to_u32()) }
+
+fn push_row(mut to: std.bytes.Bytes, slot: u64, row: [u8]) {
+    to.push_u16_le(slot.to_u16())
+    to.push_u16_le(row.len.to_u16())
+    to.push_bytes(row)
+}
+
+fn push_runs(mut to: std.bytes.Bytes, pages: Vec<u64>) {
+    let i: u64 = 0
+    while i < pages.len() {
+        let first = i
+        i += 1
+        while i < pages.len() && pages[i] == pages[i - 1] + 1 { i += 1 }
+        to.push_u32_le(pages[first].to_u32())
+        to.push_u32_le((i - first).to_u32())
+    }
+}
+
+/// Puts a row in a slot of its page, or takes out the one there.
+fn put_row(mut db: Db, page: u64, slot: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let i = own(mut db, page)?
+    if !firecrest.page.put(mut db.changed[i].bytes, slot, row) { fail .Corrupt("row $slot of page $page cannot be changed") }
+    if row.len == 0 { db.changed[i].cut = true }
+    if db.changed[i].whole { return }
+    let at = db.pending_at.lookup(page) ?? db.pending.len()
+    if at == db.pending.len() {
+        db.pending.push(Pending { page, rows: std.bytes.Bytes.new() })
+        db.pending_at.insert(page, at)
+    }
+    push_row(mut db.pending[at].rows, slot, row)
+}
+
+/// Takes a page for a table, after page `after` of it.
+fn add_page(mut db: Db, move page: std.bytes.Bytes, after: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let n = take_page(mut db)?
+    let i = put(mut db, n, move page, true)
+    db.changed[i].whole = true
+    db.whole.push(n)
+    link_page(mut db, n, after)?
+    n
+}
+
+/// Links a new page after another one of the same table or of the same long value, if there is one.
+fn link_page(mut db: Db, n: u64, after: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if after == 0 { return }
+    let (kind, table) = view(db, n) { p => (firecrest.page.kind(p.view_of()), firecrest.page.table(p.view_of())) }?
+    let fits = view(db, after) { p => firecrest.page.kind(p.view_of()) == kind && firecrest.page.table(p.view_of()) == table && firecrest.page.next(p.view_of()) == 0 }?
+    if !fits || n == after { fail .Corrupt("page $n cannot come after page $after in the table of page $table") }
+    edit(mut db, after) { mut p => firecrest.page.set_next(mut p, n) }?
+    edit(mut db, n) { mut p => firecrest.page.set_previous(mut p, after) }?
+    if kind == firecrest.page.ROWS { edit(mut db, table) { mut p => firecrest.page.set_previous(mut p, n) }? }
+}
+
+/// Puts what is pending in `changes`, each thing after the ones that it needs.
+fn flush_changes(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let whole = std.mem.replace(mut db.whole, [])
+    for n in whole { push_page(mut db, n, firecrest.page.LONG) }
+    let pending = std.mem.replace(mut db.pending, [])
+    db.pending_at = Map.new()
+    for p in pending {
+        let at = open_change(mut db, ROWS)
+        db.changes.push_u32_le(p.page.to_u32())
+        db.changes.push_u32_le(view(db, p.page) { b => firecrest.page.table(b.view_of()) }?.to_u32())
+        db.changes.push_bytes(p.rows.view_of())
+        close_change(mut db, at)
+    }
+    for n in whole { push_page(mut db, n, firecrest.page.ROWS) }
+    // Rows that left still say where their long values were, so their pages go back after them.
+    let giving = std.mem.replace(mut db.giving, [])
+    let i: u64 = 0
+    while i < giving.len() {
+        let table = giving[i].0
+        let pages: Vec<u64> = []
+        while i < giving.len() && giving[i].0 == table { pages.push(giving[i].1); i += 1 }
+        let at = open_change(mut db, GIVE)
+        db.changes.push_u32_le(table.to_u32())
+        push_runs(mut db.changes, pages)
+        close_change(mut db, at)
+    }
+}
+
+fn push_page(mut db: Db, n: u64, kind: u64) {
+    let i = db.places.lookup(n) ?? return
+    if firecrest.page.kind(db.changed[i].bytes.view_of()) != kind { return }
+    db.changed[i].whole = false
+    let p = db.changed[i].bytes.view_of()
+    let (first, second) = firecrest.page.parts(p)
+    let table = firecrest.page.table(p)
+    let at = db.changes.len()
+    db.changes.push_byte(PAGE)
+    db.changes.push_u32_le((PAGE_HEADER + first - firecrest.page.HEADER + firecrest.page.SIZE - second).to_u32())
+    db.changes.push_u32_le(n.to_u32())
+    db.changes.push_u32_le(table.to_u32())
+    db.changes.push_byte(kind.to_u8())
+    db.changes.push_u32_le((if n == table { 0 } else { firecrest.page.previous(p) }).to_u32())
+    db.changes.push_u16_le((first - firecrest.page.HEADER).to_u16())
+    db.changes.push_bytes(p[firecrest.page.HEADER..first])
+    db.changes.push_bytes(p[second..firecrest.page.SIZE])
+    close_change(mut db, at)
+}
+
+/// Gives back a page of a table, which the next commits can use.
+fn give_page(mut db: Db, table: u64, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    // The log has to say that it was taken first.
+    if db.places.lookup(n) is .Some(i) { if db.changed[i].whole { flush_changes(mut db)? } }
+    take_back(mut db, table, n)?
+    db.giving.push((table, n))
+}
+
+/// Notes that no one uses a page of a table any more, and takes it out of the list of its pages.
+fn take_back(mut db: Db, table: u64, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let (kind, of, next, previous) = view(db, n) { b => let p = b.view_of(); (firecrest.page.kind(p), firecrest.page.table(p), firecrest.page.next(p), firecrest.page.previous(p)) }?
+    if of != table || !(kind == firecrest.page.ROWS || kind == firecrest.page.LONG) || db.is_given.contains(n) { fail .Corrupt("page $n is not of the table of page $table") }
+    if kind == firecrest.page.ROWS {
+        let has_rows = view(db, n) { p => firecrest.page.has_rows(p.view_of()) }?
+        if n == table || next == 0 || has_rows { fail .Corrupt("page $n of the table of page $table cannot go back") }
+        edit(mut db, previous) { mut p => firecrest.page.set_next(mut p, next) }?
+        edit(mut db, next) { mut p => firecrest.page.set_previous(mut p, previous) }?
+    }
+    db.given.push(n)
+    db.is_given.insert(n, true)
+}
+
+/// Gives back pages whose rows other commits deleted. No statement that runs may still look for a row there.
+fn give_back(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let some = Shared.with_mutex(db.common) { mut c =>
+        c.space.skip_old()
+        c.space.gone[c.space.next..std.num.min(c.space.next + BACK, c.space.gone.len())].to_vec()
+    }
+    for n in some {
+        let e = noted(db, n)?
+        if e.kind != firecrest.page.ROWS || e.room != GONE || db.is_given.contains(n) { continue }
+        let (next, commit) = view(db, n) { p => (firecrest.page.next(p.view_of()), firecrest.page.commit(p.view_of())) }?
+        // The last page of a table stays. It gets here again when it is not the last any more.
+        if next == 0 { Shared.with_mutex(db.common) { mut c => if c.space.places.lookup(n) is .Some(w) { c.space.leave(n, w) } }; continue }
+        if commit > db.oldest { return }
+        give_page(mut db, e.table, n)?
+    }
+}
+
+/// Where a new row of `size` bytes goes: the last page of the table, one with room, or a new one.
+fn find_place(mut db: Db, table: u64, size: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if db.filling.table != table {
+        let last = view(db, table) { p => firecrest.page.previous(p.view_of()) }?
+        db.filling = Filling { table, page: last, slot: 0, room: STEPS - 1, next: 0 }
+    }
+    while true {
+        let f = db.filling
+        let i = own_place(db, f.page)
+        let is_cut = if i is .Some(k) { db.changed[k].cut } else { false }
+        let (slot, fits) = view(db, f.page) { b =>
+            let p = b.view_of()
+            // A statement that began before the row of a slot left may still look for it there.
+            let slot = if is_cut || firecrest.page.commit(p) > db.oldest { firecrest.page.nslots(p) } else { firecrest.page.free_slot(p, f.slot) }
+            (slot, firecrest.page.fits(p, slot, size))
+        }?
+        if fits && !db.is_given.contains(f.page) { db.filling.slot = slot; return (f.page, slot) }
+        // Only pages with surely enough room, so that none is looked at in vain time after time.
+        let least = std.num.max((size + SLOT_SIZE + STEP - 1) / STEP, if db.is_large { 2 } else { 1 })
+        let found: Option<u64> = .None
+        while db.filling.room >= least && found is .None {
+            let (room, next) = (db.filling.room, db.filling.next)
+            found = Shared.with_mutex(db.common) { mut c => c.space.with_room(table, room, next) }
+            if found is .None { db.filling.room -= 1; db.filling.next = 0 } else { db.filling.next += 1 }
+        }
+        if found is .Some(n) { db.filling.page = n; db.filling.slot = 0; continue }
+        let last = view(db, table) { p => firecrest.page.previous(p.view_of()) }?
+        db.filling.page = add_page(mut db, firecrest.page.new(firecrest.page.ROWS, table), last)?
+        db.filling.slot = 0
+    }
+    (0, 0)
+}
+
+fn own_place(db: Db, n: u64) -> Option<u64> { db.places.lookup(n) }
+
+/// What a slot takes.
+const SLOT_SIZE: u64 = 4
+
+/// The page that the commit in progress fills, and where it looks for the next one.
+@derive(Copy)
+struct Filling { table: u64, page: u64, slot: u64, room: u64, next: u64 }
+
+fn no_filling() -> Filling { Filling { table: 0, page: 0, slot: 0, room: 0, next: 0 } }
+
+/// Takes all the rows out of a table, whose pages are these besides the first one. With the first one, the
+/// table itself goes.
+fn take_all(mut db: Db, table: u64, pages: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    for n in pages {
+        if noted(db, n)?.table != table || db.is_given.contains(n) { fail .Corrupt("page $n is not of the table of page $table") }
+        db.given.push(n)
+        db.is_given.insert(n, true)
+    }
+    if db.is_given.contains(table) {
+        // Another table can begin in this page, with its own numbers.
+        Shared.with_mutex(db.common) { mut c => let _ = c.counters.remove(table) }
+        return
+    }
+    let fresh = firecrest.page.new(firecrest.page.ROWS, table)
+    firecrest.page.set_previous(mut fresh, table)
+    edit(mut db, table) { mut p => p = fresh.clone() }?
+    if db.index is .None { return }
+    table_now(mut db, table)?
+    let .Some(t) = db.table else { return }
+    for x in t.indexes { if x.until == firecrest.indexes.ALWAYS { firecrest.tree.clear(mut db, x.root)? } }
+}
+
+/// Makes the change that begins at `c` again.
+fn redo(mut db: Db, kind: u8, c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let least: u64 = match kind { PAGE => PAGE_HEADER, ROWS => 8, MOVE => 17, GIVE | EMPTY | END => 4, _ => fail .Corrupt("the log has a change of kind $kind, which this version does not know") }
+    if c.len < least { fail .Corrupt("a change in the log is not whole") }
+    match kind {
+        PAGE => redo_page(mut db, c)?
+        ROWS => redo_rows(mut db, c)?
+        MOVE => {
+            let (table, page, slot) = (firecrest.page.u32_at(c, 0), firecrest.page.u32_at(c, 4), std.bytes.load_u16_le(c, 8).to_u64())
+            let (to, new_slot) = (firecrest.page.u32_at(c, 10), std.bytes.load_u16_le(c, 14).to_u64())
+            check_rows(db, page, table)?
+            check_rows(db, to, table)?
+            move_row(mut db, table, page, slot, to, new_slot, c[16..c.len])?
+        }
+        GIVE => { let table = firecrest.page.u32_at(c, 0); for n in runs_in(c[4..c.len])? { take_back(mut db, table, n)? } }
+        EMPTY => take_all(mut db, firecrest.page.u32_at(c, 0), runs_in(c[4..c.len])?)?
+        _ => shorten(mut db, firecrest.page.u32_at(c, 0))?
+    }
+}
+
+fn runs_in(c: [u8]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    if c.len % 8 != 0 { fail .Corrupt("a list of pages in the log is not whole") }
+    for i in 0..c.len / 8 { let first = firecrest.page.u32_at(c, i * 8); for n in first..first + firecrest.page.u32_at(c, i * 8 + 4) { out.push(n) } }
+    out
+}
+
+/// Fails when a page is not one of the rows of a table.
+fn check_rows(db: Db, n: u64, table: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let is_one = n > 0 && n < pages_in(db)? && !db.is_given.contains(n)
+    if is_one { is_one = view(db, n) { p => firecrest.page.kind(p.view_of()) == firecrest.page.ROWS && firecrest.page.table(p.view_of()) == table }? }
+    if !is_one { fail .Corrupt("the log changes page $n, which is not of the table of page $table") }
+}
+
+fn redo_page(mut db: Db, c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let (n, table, after) = (firecrest.page.u32_at(c, 0), firecrest.page.u32_at(c, 4), firecrest.page.u32_at(c, 9))
+    let kind = c[8].to_u64()
+    let cut = PAGE_HEADER + std.bytes.load_u16_le(c, 13).to_u64()
+    if kind != firecrest.page.ROWS && kind != firecrest.page.LONG { fail .Corrupt("the log has a page of kind $kind, which this version does not know") }
+    if cut > c.len { fail .Corrupt("page $n in the log is not whole") }
+    let page = firecrest.page.of_parts(kind, table, c[PAGE_HEADER..cut], c[cut..c.len]) ?? fail .Corrupt("page $n in the log makes no sense")
+    if n >= pages_in(db)? { if lengthen(mut db)? != n { fail .Corrupt("the log goes on in page $n, which is not the next one of the file") } } else if noted(db, n)?.kind != firecrest.page.EMPTY || db.places.contains(n) { fail .Corrupt("the log puts page $n where there is one in use") }
+    if n == table { firecrest.page.set_previous(mut page, n) }
+    let rows: Vec<(u64, Vec<u8>)> = []
+    if kind == firecrest.page.ROWS { for i in 0..firecrest.page.nslots(page.view_of()) { if firecrest.page.row(page.view_of(), i) is .Some(row) { rows.push((i, row.to_vec())) } } }
+    let _ = put(mut db, n, page.clone(), true)
+    link_page(mut db, n, after)?
+    for r in rows { note_entries(mut db, table, [], 0, r.1.view_of(), firecrest.locks.row(n, r.0))? }
+}
+
+fn redo_rows(mut db: Db, c: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let (n, table) = (firecrest.page.u32_at(c, 0), firecrest.page.u32_at(c, 4))
+    check_rows(db, n, table)?
+    let at: u64 = 8
+    while at < c.len {
+        if at + 4 > c.len { fail .Corrupt("the rows of page $n in the log are not whole") }
+        let slot = std.bytes.load_u16_le(c, at).to_u64()
+        let end = at + 4 + std.bytes.load_u16_le(c, at + 2).to_u64()
+        if end > c.len { fail .Corrupt("the rows of page $n in the log are not whole") }
+        let was = row_at(db, n, slot)?
+        let place = firecrest.locks.row(n, slot)
+        note_entries(mut db, table, was.view_of(), place, c[at + 4..end], place)?
+        let i = own(mut db, n)?
+        if !firecrest.page.put(mut db.changed[i].bytes, slot, c[at + 4..end]) { fail .Corrupt("the log changes row $slot of page $n, which cannot be there") }
+        at = end
+    }
+}
+
+/// Moves a row to another page.
+fn move_row(mut db: Db, table: u64, page: u64, slot: u64, to: u64, new_slot: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let was = row_at(db, page, slot)?
+    let i = own(mut db, page)?
+    if !firecrest.page.put(mut db.changed[i].bytes, slot, []) { fail .Corrupt("row $slot of page $page is not there to move") }
+    db.changed[i].cut = true
+    let k = own(mut db, to)?
+    if !firecrest.page.put(mut db.changed[k].bytes, new_slot, row) { fail .Corrupt("row $new_slot of page $to cannot be there") }
+    note_entries(mut db, table, was.view_of(), firecrest.locks.row(page, slot), row, firecrest.locks.row(to, new_slot))?
+}

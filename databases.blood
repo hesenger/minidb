@@ -82,8 +82,8 @@ pub struct Place { slot: u64, owner: u64 }
 pub enum Role { Alone, Leads, Follows }
 
 /// Opens the folder, creating it and `main` when they are not there. `limits` is the memory it may use.
-/// Clients enter after `ready`.
-pub fn open(folder: str, limits: firecrest.memory.Limits, role: Role) -> Databases needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+/// Clients enter after `ready`. A log that begins here is of this `history`, and one of a cluster has to be.
+pub fn open(folder: str, limits: firecrest.memory.Limits, role: Role, history: Option<[u8; 16]> = .None) -> Databases needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) {
         fail .Sql("$folder is a file, and firecrest serves a folder")
     }
@@ -102,9 +102,9 @@ pub fn open(folder: str, limits: firecrest.memory.Limits, role: Role) -> Databas
     errdefer d.close()
     firecrest.memory.clean(folder)?
     if d.log.is_new() {
-        if role != .Follows && std.sys.Fs.exists(d.path(MAIN))? { fail .Sql("$folder has databases and no log: it is of an older version, to update one version at a time, or its log was removed") }
-        d.log.begin(1)?
-    }
+        if role != .Follows && std.sys.Fs.exists(d.path(MAIN))? { fail .Sql("$folder has databases and no log: its log was removed") }
+        d.log.begin(1, history ?? [0; 16])?
+    } else if history is .Some(h) { if role != .Alone && d.log.history() != h { fail .Sql("the log in $folder is not of the cluster that this node is in") } }
     // What the other nodes may not have waits until it is known.
     if role != .Alone { d.log.doubt() }
     d.registry.with { mut r => d.start(mut r, 0, MAIN)? }
@@ -211,7 +211,7 @@ fn Databases.follow_create(d: Databases, e: firecrest.wal.Entry) needs { std.sys
     remove_files("${path}.new")?
     // Its pages come next.
     if how == 2 { return }
-    firecrest.store.write_empty("${path}.new", e.lsn)?
+    firecrest.store.write_empty("${path}.new", e.name, d.log.history(), e.lsn)?
     finish(path)?
 }
 
@@ -245,7 +245,7 @@ fn Databases.load(d: Databases, name: str, path: str, begins: u64) needs { std.s
         rest.push_u64_le(at)
         rest.push_byte(if at + some == pages { 1 } else { 0 })
         rest.push_bytes(std.sys.Fs.read_exact_at(file, at * firecrest.page.SIZE, some * firecrest.page.SIZE)?.view_of())
-        let lsn = d.log.add(firecrest.wal.LOAD, name, rest.view_of())
+        let lsn = d.log.add(firecrest.wal.LOAD, name, rest.view_of())?
         // No faster than the other disks take it, so that commits do not wait for all of it.
         d.log.flush(lsn)?
         d.log.settle(lsn)?
@@ -643,11 +643,11 @@ pub fn Databases.create(d: Databases, p: Place, mut client: firecrest.store.Db, 
     remove_files(fresh)?
     if from is .Some(source) { if !firecrest.store.is_database(source)? { fail Refused { number: 5171, msg: "$source is not a firecrest file" } } }
     // The file is whole on the disk before `main` can have it.
-    let begins = d.log.add(firecrest.wal.CREATE, name, [if goes { 2 } else if from is .Some(_) { 1 } else { 0 }])
-    if from is .Some(source) { firecrest.store.copy(source, fresh, begins, d.log, d.status, d.pages)? } else { firecrest.store.write_empty(fresh, begins)? }
+    let begins = d.log.add(firecrest.wal.CREATE, name, [if goes { 2 } else if from is .Some(_) { 1 } else { 0 }])?
+    if from is .Some(source) { firecrest.store.copy(source, fresh, name, begins, d.log, d.status, d.pages)? } else { firecrest.store.write_empty(fresh, name, d.log.history(), begins)? }
     // The nodes that follow make the file when they see the entry.
     let listed = false
-    errdefer { if !listed { let _ = d.log.add(firecrest.wal.DROP, name, []) } }
+    errdefer { if !listed { let _ = d.log.add(firecrest.wal.DROP, name, []) catch { _ => 0 } } }
     if goes { d.load(name, fresh, begins)? }
     let today = std.time.format_date(std.time.at_offset(std.sys.Clock.wall(), 0).date)
     let _ = firecrest.exec(mut client, firecrest.sql.parse("INSERT INTO sys_databases VALUES (?, ?)", [.Text(name.clone()), .Text(today)])?, true)?
@@ -701,7 +701,7 @@ pub fn Databases.drop(d: Databases, p: Place, mut client: firecrest.store.Db, na
     let _ = firecrest.exec(mut client, firecrest.sql.parse("DELETE FROM sys_databases WHERE name = ?", [.Text(name.clone())])?, true) catch {
         e => { d.registry.with { mut r => r.known.push(name.clone()) }; fail e }
     }
-    let _ = d.log.add(firecrest.wal.DROP, name, [])
+    let _ = d.log.add(firecrest.wal.DROP, name, [])?
     let path = d.path(name)
     d.log.shelf.let_go(path)
     remove_files("${path}.new")?

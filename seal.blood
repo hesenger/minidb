@@ -7,21 +7,16 @@
 /// make. So a key never seals two things, also when another version packs the same in another way, no
 /// number has to be remembered, and a file that was cut, changed or renamed does not open.
 ///
-/// The first bytes: `"firecrest backup 4\n"[how u8][size u64][checksum of what is sealed 16]`. `how` is 0
-/// for as it is and 1 for zstd, and `size` is what comes out. Format 3 is sealed in the same way, and its
-/// rows have all their values in them.
+/// The first bytes: `"firecrest backup "[the format in two digits]"\n"[how u8][size u64][checksum of what is sealed 16]`. `how` is 0
+/// for as it is and 1 for zstd, and `size` is what comes out.
 ///
 /// The log goes in pieces, and each entry has a mark that comes from its bytes and the mark of the one
 /// before. So the mark at the end of a piece says everything that happened until there, however it was
 /// cut in pieces, and two logs that once differed never have the same mark again.
 namespace firecrest.seal
 
-/// The format of what is in a backup: how files are sealed and named, and the pages and the entries of
-/// the log in them. It goes up by one when any of it changes, and the first line of every file says it.
-pub const FORMAT: u64 = 4
-
-/// Whether this program reads a format: its own, and the one before.
-pub fn can_read(format: u64) -> bool { format == FORMAT || format + 1 == FORMAT }
+/// Whether this program reads a format, which the first line of every file says.
+pub fn can_read(format: u64) -> bool { format == firecrest.store.FORMAT }
 
 /// The format of a file, or 0 when it is not of a backup.
 pub fn format_of(sealed: [u8]) -> u64 {
@@ -33,9 +28,9 @@ pub fn format_of(sealed: [u8]) -> u64 {
     if start.byte(i) == '\n' { n } else { 0 }
 }
 
-const BEFORE: str = "firecrest backup 3\n"
-const MAGIC: str = "firecrest backup 4\n"
-const HEADER: u64 = 44
+/// How a file of this program begins. The format has two digits.
+fn magic() -> str { "firecrest backup ${firecrest.store.FORMAT}\n" }
+const HEADER: u64 = 45
 /// How much longer a sealed file is, at most.
 pub const MORE: u64 = HEADER + 16
 const AS_IT_IS: u8 = 0
@@ -111,7 +106,7 @@ pub fn Key.close(k: Key, name: str, plain: [u8]) -> std.bytes.Bytes {
     let small = packed(plain)
     let body = if small.is_empty() { plain } else { small.view_of() }
     let out = std.bytes.Bytes.with_capacity(body.len + MORE)
-    out.push_str(MAGIC)
+    out.push_str(magic())
     out.push_byte(if small.is_empty() { AS_IT_IS } else { ZSTD })
     out.push_u64_le(plain.len)
     out.push_bytes(k.sum(body))
@@ -125,13 +120,12 @@ pub fn Key.close(k: Key, name: str, plain: [u8]) -> std.bytes.Bytes {
 pub fn Key.open(k: Key, name: str, sealed: [u8], most: u64) -> Option<std.bytes.Bytes> {
     let out = std.bytes.Bytes.with_capacity(sealed.len)
     if sealed.len < MORE { return .None }
-    let start = sealed[0..MAGIC.len()]
-    if start != std.bytes.of_str(MAGIC).view_of() && start != std.bytes.of_str(BEFORE).view_of() { return .None }
+    if !std.bytes.starts_with(sealed, std.bytes.of_str(magic()).view_of()) { return .None }
     let header = sealed[0..HEADER]
     std.crypto.aes_gcm_open(k.of_file("file $name ${std.text.to_hex(header.to_vec())}").view_of(), NO_NUMBER, header, sealed[HEADER..sealed.len], mut out) catch { _ => return .None }
     // From here on it is what someone with the key wrote. It still takes no more room than it may.
-    let size = std.bytes.load_u64_le(header, 20)
+    let size = std.bytes.load_u64_le(header, HEADER - 24)
     if size > most { return .None }
-    if header[19] == ZSTD { out = std.bytes.Bytes.from_vec(std.compress.zstd.decompress(out.view_of(), size) catch { _ => return .None }) } else if header[19] != AS_IT_IS { return .None }
+    if header[HEADER - 25] == ZSTD { out = std.bytes.Bytes.from_vec(std.compress.zstd.decompress(out.view_of(), size) catch { _ => return .None }) } else if header[HEADER - 25] != AS_IT_IS { return .None }
     if out.len() == size { .Some(move out) } else { .None }
 }

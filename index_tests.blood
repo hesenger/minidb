@@ -13,7 +13,8 @@ fn all(db: firecrest.store.Db, text: str, sorted: bool = false) -> str needs { s
 }
 
 fn problems(db: firecrest.store.Db) -> str needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    std.text.join(["${c.index} of ${c.table}: ${c.problem}" for c in firecrest.store.check_indexes(db)? if !c.problem.is_empty()], "; ")
+    let wrong = std.text.join(["${c.index} of ${c.table}: ${c.problem}" for c in firecrest.store.check_indexes(db)? if !c.problem.is_empty()], "; ")
+    "$wrong${firecrest.store.audit(db)?}"
 }
 
 fn outcome(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {

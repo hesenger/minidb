@@ -1,0 +1,244 @@
+/// What each page of the data file is, and where there is room.
+///
+/// The file says it itself, in pages that are maps. Each one is about `GROUP` pages and is the first of them,
+/// except the one of the first group, which comes after the first page of the file. An entry is
+/// `[table u32][kind u8][room u8]`, and it only depends on what is in its page, so it is the same in every
+/// node and a crash loses none. `Space` has the same in memory, in the order in which it is asked for. It only
+/// says where to look: whoever puts something in a page looks at the page.
+///
+/// Who still reads a page as it was before someone else took it finds the old version in memory.
+namespace firecrest.store
+
+/// What an entry takes, and how many a page has.
+const ENTRY: u64 = 6
+const GROUP: u64 = (firecrest.page.SIZE - firecrest.page.HEADER) / ENTRY
+/// The steps in which the free bytes of a page are noted. With less than one it is as good as full.
+const STEP: u64 = firecrest.page.SIZE / 8
+const STEPS: u64 = 8
+/// The room of a page whose rows are all gone, which its table can give back.
+const GONE: u64 = 255
+/// How many of those go back in one commit, so that none takes long because of what others deleted.
+const BACK: u64 = 256
+/// The file gets shorter when its last so many pages are empty.
+const TAIL: u64 = 256
+
+@derive(Copy, Eq)
+struct Noted { table: u64, kind: u64, room: u64 }
+
+/// Where the entry of page `n` is.
+fn place_in_map(n: u64) -> (u64, u64) {
+    let first = n / GROUP * GROUP
+    (std.num.max(first, 1), firecrest.page.HEADER + (n - first) * ENTRY)
+}
+
+fn is_map(n: u64) -> bool { n == 1 || n > 0 && n % GROUP == 0 }
+
+fn noted_at(p: [u8], at: u64) -> Noted { Noted { table: firecrest.page.u32_at(p, at), kind: p[at + 4].to_u64(), room: p[at + 5].to_u64() } }
+
+fn set_noted(mut p: std.bytes.Bytes, at: u64, e: Noted) {
+    p.put_u32_le(at, e.table.to_u32())
+    p.set(at + 4, e.kind.to_u8())
+    p.set(at + 5, e.room.to_u8())
+}
+
+/// The entry of a page with these bytes.
+fn noted_of(p: [u8], n: u64) -> Noted {
+    let kind = firecrest.page.kind(p)
+    let room: u64 = if kind != firecrest.page.ROWS { 0 } else if n != firecrest.page.table(p) && !firecrest.page.has_rows(p) { GONE } else { firecrest.page.free(p) / STEP }
+    Noted { table: firecrest.page.table(p), kind, room }
+}
+
+/// The map that is page `n`, about pages that no one uses.
+fn new_map(n: u64) -> std.bytes.Bytes {
+    let p = firecrest.page.new(firecrest.page.MAP, 0)
+    if n == 1 { set_noted(mut p, place_in_map(0).1, Noted { table: 0, kind: firecrest.page.HEAD, room: 0 }) }
+    set_noted(mut p, place_in_map(n).1, Noted { table: 0, kind: firecrest.page.MAP, room: 0 })
+    p
+}
+
+/// The pages of a table with room, by how much.
+struct Rooms { table: u64, pages: Vec<Vec<u64>> }
+
+struct Space {
+    /// A bit for each page that no one uses, and the first word that may have one.
+    empty: Vec<u64>
+    lowest: u64
+    rooms: Vec<Rooms>
+    /// Where a table is in `rooms`, and where a page is among the ones of its table.
+    tables: Map<u64, u64>
+    places: Map<u64, (u64, u64)>
+    /// The ones whose rows are gone, the oldest first, from `next` on.
+    gone: Vec<u64>
+    next: u64
+}
+
+fn no_space() -> Space { Space { empty: [], lowest: 0, rooms: [], tables: Map.new(), places: Map.new(), gone: [], next: 0 } }
+
+fn Space.is_empty(s: Space, n: u64) -> bool { n / 64 < s.empty.len() && s.empty[n / 64] >> (n % 64).to_u32() & 1 == 1 }
+
+/// The first page that no one uses from `n` on.
+fn Space.empty_from(mut s: Space, n: u64) -> Option<u64> {
+    while s.lowest < s.empty.len() && s.empty[s.lowest] == 0 { s.lowest += 1 }
+    let word = std.num.max(n / 64, s.lowest)
+    let bits = if word < s.empty.len() { if word == n / 64 { s.empty[word] >> (n % 64).to_u32() << (n % 64).to_u32() } else { s.empty[word] } } else { 0 }
+    while bits == 0 {
+        word += 1
+        if word >= s.empty.len() { return .None }
+        bits = s.empty[word]
+    }
+    .Some(word * 64 + bits.trailing_zeros())
+}
+
+/// The pages of a table with this room.
+fn Space.with_room(s: Space, table: u64, room: u64, i: u64) -> Option<u64> {
+    let at = s.tables.lookup(table) ?? return .None
+    if i < s.rooms[at].pages[room].len() { .Some(s.rooms[at].pages[room][i]) } else { .None }
+}
+
+/// Takes in what page `n` is from now on.
+fn Space.note(mut s: Space, n: u64, e: Noted) {
+    let was = s.places.lookup(n)
+    if was is .Some(w) {
+        // One whose rows are still gone keeps its turn.
+        if w.0 == GONE && e.room == GONE { return }
+        s.leave(n, w)
+    }
+    while s.empty.len() <= n / 64 { s.empty.push(0) }
+    let bit = 1u64 << (n % 64).to_u32()
+    if e.kind == firecrest.page.EMPTY { s.empty[n / 64] |= bit; s.lowest = std.num.min(s.lowest, n / 64) } else { s.empty[n / 64] = s.empty[n / 64] & (bit ^ std.u64.MAX) }
+    if e.kind != firecrest.page.ROWS || e.room == 0 { return }
+    if e.room == GONE {
+        s.gone.push(n)
+        s.places.insert(n, (GONE, 0))
+        return
+    }
+    let at = s.tables.lookup(e.table) ?? s.rooms.len()
+    if at == s.rooms.len() {
+        s.rooms.push(Rooms { table: e.table, pages: Vec.filled(STEPS, []) })
+        s.tables.insert(e.table, at)
+    }
+    s.places.insert(n, (at * STEPS + e.room, s.rooms[at].pages[e.room].len()))
+    s.rooms[at].pages[e.room].push(n)
+}
+
+/// Takes a page out of where it was.
+fn Space.leave(mut s: Space, n: u64, was: (u64, u64)) {
+    let _ = s.places.remove(n)
+    if was.0 == GONE { s.skip_old(); return }
+    let (at, room) = (was.0 / STEPS, was.0 % STEPS)
+    let _ = s.rooms[at].pages[room].swap_remove(was.1) catch { _ => 0 }
+    if was.1 < s.rooms[at].pages[room].len() { s.places.insert(s.rooms[at].pages[room][was.1], was) }
+}
+
+/// Goes over the pages that were among the ones without rows and are not any more.
+fn Space.skip_old(mut s: Space) {
+    while s.next < s.gone.len() && !s.is_gone(s.gone[s.next]) { s.next += 1 }
+    if s.next > 1024 && s.next * 2 > s.gone.len() { s.gone = s.gone[s.next..s.gone.len()].to_vec(); s.next = 0 }
+}
+
+fn Space.is_gone(s: Space, n: u64) -> bool { if s.places.lookup(n) is .Some(w) { w.0 == GONE } else { false } }
+
+/// Reads the maps of a database that opens.
+fn read_space(db: Db) -> Space needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let out = no_space()
+    let pages = pages_in(db)?
+    let n: u64 = 0
+    while n < pages {
+        let map = place_in_map(n).0
+        let p = load(db, map)?
+        if firecrest.page.kind(p.view_of()) != firecrest.page.MAP { fail .Corrupt("page $map is not a map") }
+        for i in n..std.num.min(n + GROUP, pages) {
+            let e = noted_at(p.view_of(), place_in_map(i).1)
+            if e.kind > firecrest.page.LONG { fail .Corrupt("page $i is of kind ${e.kind}, which this version does not know") }
+            out.note(i, e)
+        }
+        n += GROUP
+    }
+    out
+}
+
+/// How many pages the data file has.
+fn pages_in(db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } { view(db, 0) { p => firecrest.page.u32_at(p.view_of(), PAGES) }? }
+
+fn noted(db: Db, n: u64) -> Noted needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let (map, at) = place_in_map(n)
+    view(db, map) { p => noted_at(p.view_of(), at) }?
+}
+
+/// Makes the file a page longer, and one more when it needs a map, and answers the number of the page.
+fn lengthen(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let n = pages_in(db)?
+    if is_map(n) { let _ = put(mut db, n, new_map(n), true); n += 1 }
+    if n >= INDEX - 1 { fail .Sql("the database has as many pages as one can have") }
+    edit(mut db, 0) { mut p => p.put_u32_le(PAGES, (n + 1).to_u32()) }?
+    n
+}
+
+/// A page that no one uses, or a new one at the end of the file. The ones that this commit gave back are not
+/// among them yet.
+fn take_page(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let from = db.taken
+    let found = Shared.with_mutex(db.common) { mut c => c.space.empty_from(from) }
+    let .Some(n) = found else { return lengthen(mut db)? }
+    if noted(db, n)?.kind != firecrest.page.EMPTY { fail .Corrupt("page $n is in use, and was taken for an empty one") }
+    db.taken = n + 1
+    n
+}
+
+/// Brings the maps up to date with the pages that the commit in progress changed.
+fn settle_maps(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let all: Vec<(u64, Noted)> = []
+    for c in db.changed {
+        if c.n >= INDEX { continue }
+        let kind = firecrest.page.kind(c.bytes.view_of())
+        if kind == firecrest.page.ROWS || kind == firecrest.page.LONG { all.push((c.n, noted_of(c.bytes.view_of(), c.n))) }
+    }
+    for n in db.given { all.push((n, Noted { table: 0, kind: firecrest.page.EMPTY, room: 0 })) }
+    for e in all {
+        let (map, at) = place_in_map(e.0)
+        let was = view(db, map) { p => noted_at(p.view_of(), at) }?
+        if was != e.1 { edit(mut db, map) { mut p => set_noted(mut p, at, e.1) }? }
+    }
+    db.noted = move all
+}
+
+/// The same in memory, once the commit is sure to be.
+fn settle_space(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let pages = pages_in(db)?
+    let noted = std.mem.replace(mut db.noted, [])
+    Shared.with_mutex(db.common) { mut c =>
+        for e in noted { if e.0 < pages { c.space.note(e.0, e.1) } }
+        if !db.given.is_empty() { c.gave = lsn }
+        if db.shorter { c.space.shorten(pages); c.cut = lsn }
+    }
+}
+
+/// Forgets the pages from `end` on.
+fn Space.shorten(mut s: Space, end: u64) {
+    let word = end / 64
+    if word >= s.empty.len() { return }
+    s.empty.truncate(word + 1)
+    s.empty[word] = s.empty[word] & ((1u64 << (end % 64).to_u32()) - 1)
+}
+
+/// Where the file could end, when what is after that is empty and enough to be worth it.
+fn shorter_end(db: Db) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let pages = pages_in(db)?
+    let end = Shared.with_mutex(db.common) { mut c =>
+        let n = pages
+        // A map goes with all that it is about.
+        while n > 2 && (c.space.is_empty(n - 1) && !db.places.contains(n - 1) || is_map(n - 1)) { n -= 1 }
+        n
+    }
+    // The ones that are in use again since need their map.
+    if end + TAIL > pages { .None } else { .Some(end) }
+}
+
+/// Makes the file end at page `end`. Nothing after it may be in use.
+fn shorten(mut db: Db, end: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let pages = pages_in(db)?
+    if end < 2 || end > pages { fail .Corrupt("the file has $pages pages, and the log makes it end at $end") }
+    for n in end..pages { if !is_map(n) && noted(db, n)?.kind != firecrest.page.EMPTY { fail .Corrupt("the log takes page $n off the end of the file, and it is in use") } }
+    edit(mut db, 0) { mut p => p.put_u32_le(PAGES, end.to_u32()) }?
+    db.shorter = true
+}

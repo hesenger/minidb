@@ -37,7 +37,7 @@ fn follow(most: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError
         let feed = firecrest.wal.feed_from(d.log.last() + 1)
         let .Some(batch) = from.read(mut feed, true)? else { return }
         let end: u64 = 0
-        for _ in 0..most { if end < batch.bytes.len() { end += 40 + std.bytes.load_u64_le(batch.bytes.view_of(), end + 32) } }
+        for _ in 0..most { if end < batch.bytes.len() { end = (firecrest.wal.record_at(batch.bytes.view_of(), end) ?? return).next } }
         d.log.flush(d.log.take(batch.bytes.view_range(0, end))?)?
         d.log.confirm_to(d.log.durable())
         d.follow(mut reader)?

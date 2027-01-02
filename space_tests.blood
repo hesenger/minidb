@@ -1,0 +1,73 @@
+/// What the file and the memory say about each page, against what the tables have.
+namespace firecrest.store
+
+/// What is wrong with the pages of the data file, or empty. Every one has to be of one table, of a long value
+/// of one of its rows, a map, or empty, and its map and the lists in memory have to say so.
+pub fn audit(db: Db) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let pages = pages_in(db)?
+    let uses: Map<u64, Noted> = Map.new()
+    let wrong = ""
+    let firsts: Vec<u64> = [CATALOG]
+    walk_rows(db, CATALOG) { _, row => if listed_first(row) is .Some(n) { firsts.push(n) } }?
+    for first in firsts {
+        let n = first
+        let before = 0u64
+        while n != 0 {
+            if uses.contains(n) { return "page $n is used twice" }
+            let longs: Vec<u64> = []
+            let (e, next, previous) = view(db, n) { b =>
+                let p = b.view_of()
+                for i in 0..firecrest.page.nslots(p) { if firecrest.page.row(p, i) is .Some(row) { for v in firecrest.row.list(row) { longs.push(v.page) } } }
+                (noted_of(p, n), firecrest.page.next(p), firecrest.page.previous(p))
+            }?
+            if e.table != first || e.kind != firecrest.page.ROWS { wrong = "$wrong; page $n is not of table $first" }
+            if n != first && previous != before { wrong = "$wrong; page $n comes after $before and says $previous" }
+            uses.insert(n, e)
+            before = n
+            n = next
+            for v in longs {
+                let at = v
+                while at != 0 {
+                    if uses.contains(at) { return "page $at is used twice" }
+                    let (e, next) = view(db, at) { p => (noted_of(p.view_of(), at), firecrest.page.next(p.view_of())) }?
+                    if e.table != first || e.kind != firecrest.page.LONG { wrong = "$wrong; page $at is not a long value of table $first" }
+                    uses.insert(at, e)
+                    at = next
+                }
+            }
+        }
+        let last = view(db, first) { p => firecrest.page.previous(p.view_of()) }?
+        if last != before { wrong = "$wrong; the last page of table $first is $before and not $last" }
+    }
+    for n in 0..pages {
+        let want = uses.lookup(n) ?? Noted { table: 0, kind: if n == 0 { firecrest.page.HEAD } else if is_map(n) { firecrest.page.MAP } else { firecrest.page.EMPTY }, room: 0 }
+        let e = noted(db, n)?
+        if e != want { wrong = "$wrong; the map says ${e.table} ${e.kind} ${e.room} of page $n, which is ${want.table} ${want.kind} ${want.room}" }
+        let listed = Shared.with_mutex(db.common) { mut c =>
+            let s = c.space.is_empty(n) == (e.kind == firecrest.page.EMPTY)
+            let w = c.space.places.lookup(n)
+            if e.kind != firecrest.page.ROWS || e.room == 0 { return s && w is .None }
+            if e.room == GONE { return s && (w is .None || c.space.gone[c.space.next..c.space.gone.len()].to_vec().contains(n)) }
+            let .Some(at) = w else { return false }
+            s && c.space.rooms[at.0 / STEPS].table == e.table && at.0 % STEPS == e.room && c.space.rooms[at.0 / STEPS].pages[e.room][at.1] == n
+        }
+        if !listed { wrong = "$wrong; page $n is not in the list where it goes" }
+    }
+    for n in uses.keys() { if n >= pages { wrong = "$wrong; page $n is after the end" } }
+    wrong
+}
+
+/// How many pages the data file has, and how many of them are empty.
+pub fn sizes(db: Db) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let empty: u64 = 0
+    let pages = pages_in(db)?
+    for n in 0..pages { if noted(db, n)?.kind == firecrest.page.EMPTY { empty += 1 } }
+    (pages, empty)
+}
+
+/// How many values of all tables are in pages of their own.
+pub fn long_values(db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let n: u64 = 0
+    for p in 0..pages_in(db)? { if noted(db, p)?.kind == firecrest.page.LONG { if view(db, p, { b => firecrest.page.previous(b.view_of()) })? == 0 { n += 1 } } }
+    n
+}

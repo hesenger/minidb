@@ -15,7 +15,7 @@ const KEY: str = "01234567890123456789012345678901234567890123456789012345678901
 fn prepare() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/n/log")?
     std.sys.Fs.make_dir_all("/n/copy/log")?
-    write("/n/cluster.txt", "format 3\ncluster c\nkey $KEY\nnode 2\nid b2\naddress 127.0.0.1:1\nsure 9\n")?
+    write("/n/cluster.txt", "format 10\ncluster 00112233445566778899aabbccddeeff\nkey $KEY\nnode 2\nid b2\naddress 127.0.0.1:1\nsure 9\n")?
     for f in ["main.db", "main.idx", "gone.db", "gone.db.pages", "log/00000000000000000001.log", "log/00000000000000000007.log", "events.txt"] { write("/n/$f", "old")? }
     for f in ["main.db", "x.db", "log/00000000000000000005.log"] { write("/n/copy/$f", "new")? }
     write("/n/copy/whole", "before-9\n")?

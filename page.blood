@@ -1,35 +1,67 @@
-/// Slotted pages: slots grow right, rows grow left, and the page is full when they meet.
+/// The pages of the data file. Each one says what it is, so that one in the wrong place is found out.
 ///
-/// `[crc u32][next u32][last u32][nslots u16][free_end u16][slot 0][slot 1]..  free  ..[row 1][row 0]`
+/// `[crc u32][commit u64][table u32][next u32][previous u32][kind u8][0 u8][slots u16][end u16][free u16]`
 ///
-/// `next` links the pages of one table (0 ends the list). `last` counts only in the table's first
-/// page. A slot is `(offset u16, size u16)`; size 0 marks a deleted row, so slot numbers never move.
+/// `commit` is the last one that changed the page. `table` is the first page of the table it belongs to.
+/// The number of the page is not there, but the checksum covers it.
+///
+/// In a page of rows the slots grow right, rows grow left, and it is full when they meet: `[slot 0][slot 1]..
+/// zeros ..[row 1][row 0]`. `end` is where the rows begin, and `free` what is not taken by slots or rows,
+/// with the holes among them. A slot is `(offset u16, size u16)`; size 0 marks a deleted row, so slot numbers
+/// never move. `next` and `previous` link the pages of one table: 0 ends the list, and the `previous` of the
+/// first page is the last one.
+///
+/// The others are in `space.blood`, which says what each page of the file is, and `long_values.blood`.
 namespace firecrest.page
 
 /// 4096, 8192 or 16384. A database only opens with the size it was created with.
 pub const SIZE: u64 = 4096
-const HEADER: u64 = 16
+pub const HEADER: u64 = 32
 const SLOT: u64 = 4
 /// The longest row one page can hold.
 pub const MAX_ROW: u64 = SIZE - HEADER - SLOT
 
+/// What a page is. No one uses an `EMPTY` one, whatever is in it.
+pub const EMPTY: u64 = 0
+/// The first one of the file, and the ones that say what the others are.
+pub const HEAD: u64 = 1
+pub const MAP: u64 = 2
+pub const ROWS: u64 = 3
+/// A piece of a long value.
+pub const LONG: u64 = 4
+
 pub fn blank() -> std.bytes.Bytes { std.bytes.Bytes.from_vec(Vec.filled(SIZE, 0)) }
 
-pub fn new() -> std.bytes.Bytes {
+/// An empty page of this kind, of a table.
+pub fn new(kind: u64, table: u64) -> std.bytes.Bytes {
     let p = blank()
-    p.put_u16_le(14, SIZE.to_u16())
+    p.put_u32_le(12, table.to_u32())
+    p.set(24, kind.to_u8())
+    if kind == ROWS { p.put_u16_le(28, SIZE.to_u16()); p.put_u16_le(30, (SIZE - HEADER).to_u16()) }
     p
 }
 
 pub fn u32_at(p: [u8], at: u64) -> u64 { std.bytes.load_u32_le(p, at).to_u64() }
 fn u16_at(p: [u8], at: u64) -> u64 { std.bytes.load_u16_le(p, at).to_u64() }
 
-pub fn next(p: [u8]) -> u64 { u32_at(p, 4) }
-pub fn set_next(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(4, n.to_u32()) }
-pub fn last(p: [u8]) -> u64 { u32_at(p, 8) }
-pub fn set_last(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(8, n.to_u32()) }
-pub fn nslots(p: [u8]) -> u64 { u16_at(p, 12) }
-fn free_end(p: [u8]) -> u64 { u16_at(p, 14) }
+/// The last commit that changed it.
+pub fn commit(p: [u8]) -> u64 { std.bytes.load_u64_le(p, 4) }
+pub fn set_commit(mut p: std.bytes.Bytes, lsn: u64) { p.put_u64_le(4, lsn) }
+pub fn table(p: [u8]) -> u64 { u32_at(p, 12) }
+pub fn next(p: [u8]) -> u64 { u32_at(p, 16) }
+pub fn set_next(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(16, n.to_u32()) }
+pub fn previous(p: [u8]) -> u64 { u32_at(p, 20) }
+pub fn set_previous(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(20, n.to_u32()) }
+pub fn kind(p: [u8]) -> u64 { p[24].to_u64() }
+pub fn nslots(p: [u8]) -> u64 { u16_at(p, 26) }
+/// Where the rows begin, or where a piece of a long value ends.
+pub fn end(p: [u8]) -> u64 { u16_at(p, 28) }
+pub fn set_end(mut p: std.bytes.Bytes, at: u64) { p.put_u16_le(28, at.to_u16()) }
+pub fn free(p: [u8]) -> u64 { u16_at(p, 30) }
+/// Where the slots end.
+pub fn slots_end(p: [u8]) -> u64 { HEADER + nslots(p) * SLOT }
+/// Whether there is a row in it.
+pub fn has_rows(p: [u8]) -> bool { free(p) != SIZE - slots_end(p) }
 
 /// Brings the whole page near the processor at once. Without it a scan waits for the memory at
 /// each row.
@@ -40,9 +72,12 @@ pub fn warm(p: [u8]) {
     let _ = std.u64.black_box(all)
 }
 
-pub fn is_sound(p: [u8]) -> bool {
-    p.len == SIZE && std.bytes.load_u32_le(p, 0) == std.hash.crc32c(p[4..SIZE])
-}
+/// The checksum of page `n`. The same bytes as another page do not have it.
+pub fn sum(p: [u8], n: u64) -> u32 { std.hash.crc32c(p[4..SIZE]) ^ n.to_u32() }
+
+pub fn seal(mut p: std.bytes.Bytes, n: u64) { let crc = sum(p.view_of(), n); p.put_u32_le(0, crc) }
+
+pub fn is_sound(p: [u8], n: u64) -> bool { p.len == SIZE && std.bytes.load_u32_le(p, 0) == sum(p, n) }
 
 fn slot(p: [u8], i: u64) -> (u64, u64) {
     let at = HEADER + i * SLOT
@@ -61,48 +96,103 @@ pub fn row(p: [u8], i: u64) -> Option<[u8]> {
     if size == 0 { .None } else { .Some(p[off..off + size]) }
 }
 
-pub fn delete(mut p: std.bytes.Bytes, i: u64) { set_slot(mut p, i, 0, 0) }
-
-fn room(p: std.bytes.Bytes) -> u64 { free_end(p.view_of()) - (HEADER + nslots(p.view_of()) * SLOT) }
-
-/// Copies `bytes` below the other rows and answers their offset. The caller checked `room`.
-fn place(mut p: std.bytes.Bytes, bytes: [u8]) -> u64 {
-    let off = free_end(p.view_of()) - bytes.len()
-    let _ = std.slice.copy_bytes(mut p.slice_mut(off, off + bytes.len()), bytes)
-    p.put_u16_le(14, off.to_u16())
-    off
+/// The first slot from `i` on without a row, or the next one after all of them.
+pub fn free_slot(p: [u8], i: u64) -> u64 {
+    let n = nslots(p)
+    let at = i
+    while at < n && slot(p, at).1 != 0 { at += 1 }
+    at
 }
 
-/// Rewrites the rows side by side, so the holes left by deletes and updates become free space.
+/// Whether a row of `size` bytes fits in slot `i`, in the place of what is there.
+pub fn fits(p: [u8], i: u64, size: u64) -> bool {
+    let n = nslots(p)
+    if !has_rows(p) { return size + SLOT * (i + 1) <= SIZE - HEADER }
+    if i < n { size <= free(p) + slot(p, i).1 } else { size + SLOT <= free(p) }
+}
+
+/// Puts a row in slot `i`, or takes out the one there when `bytes` is empty. The slot is one that there is, or
+/// the next. Answers `false`, and changes nothing, when it cannot be.
+///
+/// The same calls leave the same bytes, which is what makes the files of two nodes equal.
+pub fn put(mut p: std.bytes.Bytes, i: u64, bytes: [u8]) -> bool {
+    let n = nslots(p.view_of())
+    let was = if i < n { slot(p.view_of(), i).1 } else { 0 }
+    if bytes.len == 0 {
+        if was == 0 { return false }
+        set_slot(mut p, i, 0, 0)
+        set_free(mut p, free(p.view_of()) + was)
+        return true
+    }
+    if i > n || i >= 0xffff || !fits(p.view_of(), i, bytes.len) { return false }
+    if !has_rows(p.view_of()) {
+        // It begins again, without the slots after this one.
+        p.resize(HEADER, 0)
+        p.resize(SIZE, 0)
+        n = i + 1
+        p.put_u16_le(26, n.to_u16())
+        set_end(mut p, SIZE)
+        set_free(mut p, SIZE - HEADER - n * SLOT)
+    } else {
+        // The next slot takes the place of zeros, or of a row that moves.
+        if i == n {
+            if end(p.view_of()) < slots_end(p.view_of()) + SLOT { compact(mut p) }
+            n += 1
+            p.put_u16_le(26, n.to_u16())
+            set_free(mut p, free(p.view_of()) - SLOT)
+        }
+        set_slot(mut p, i, 0, 0)
+        set_free(mut p, free(p.view_of()) + was)
+    }
+    if end(p.view_of()) < slots_end(p.view_of()) + bytes.len { compact(mut p) }
+    let off = end(p.view_of()) - bytes.len
+    let _ = std.slice.copy_bytes(mut p.slice_mut(off, off + bytes.len), bytes)
+    set_end(mut p, off)
+    set_slot(mut p, i, off, bytes.len)
+    set_free(mut p, free(p.view_of()) - bytes.len)
+    true
+}
+
+fn set_free(mut p: std.bytes.Bytes, n: u64) { p.put_u16_le(30, n.to_u16()) }
+
+/// Rewrites the rows side by side, so the holes left by deletes and updates are zeros before them.
 fn compact(mut p: std.bytes.Bytes) {
     let old = p.clone()
-    p.put_u16_le(14, SIZE.to_u16())
+    let from = slots_end(p.view_of())
+    p.resize(from, 0)
+    p.resize(SIZE, 0)
+    let at = SIZE
     for i in 0..nslots(old.view_of()) {
         if row(old.view_of(), i) is .Some(bytes) {
-            let off = place(mut p, bytes)
-            set_slot(mut p, i, off, bytes.len())
+            at -= bytes.len
+            let _ = std.slice.copy_bytes(mut p.slice_mut(at, at + bytes.len), bytes)
+            set_slot(mut p, i, at, bytes.len)
         }
     }
+    set_end(mut p, at)
 }
 
-/// Adds a row, or answers `false` when it does not fit.
-pub fn insert(mut p: std.bytes.Bytes, bytes: [u8]) -> bool {
-    let need = bytes.len() + SLOT
-    if room(p) < need { compact(mut p) }
-    if room(p) < need { return false }
-    let i = nslots(p.view_of())
-    let off = place(mut p, bytes)
-    set_slot(mut p, i, off, bytes.len())
-    p.put_u16_le(12, (i + 1).to_u16())
-    true
-}
+/// What is in a page, without its header and the zeros in the middle: where the first part ends and where
+/// the second one begins.
+pub fn parts(p: [u8]) -> (u64, u64) { if kind(p) == LONG { (end(p), SIZE) } else { (slots_end(p), end(p)) } }
 
-/// Replaces row `i` in this page. On `false` the row is gone and belongs in another page.
-pub fn update(mut p: std.bytes.Bytes, i: u64, bytes: [u8]) -> bool {
-    delete(mut p, i)
-    if room(p) < bytes.len() { compact(mut p) }
-    if room(p) < bytes.len() { return false }
-    let off = place(mut p, bytes)
-    set_slot(mut p, i, off, bytes.len())
-    true
+/// A page of a table made again from its parts, or nothing when they cannot be one.
+pub fn of_parts(kind: u64, table: u64, first: [u8], second: [u8]) -> Option<std.bytes.Bytes> {
+    if first.len + second.len > SIZE - HEADER { return .None }
+    let p = new(kind, table)
+    let _ = std.slice.copy_bytes(mut p.slice_mut(HEADER, HEADER + first.len), first)
+    let _ = std.slice.copy_bytes(mut p.slice_mut(SIZE - second.len, SIZE), second)
+    if kind == LONG { set_end(mut p, HEADER + first.len); return .Some(move p) }
+    if kind != ROWS || first.len % SLOT != 0 { return .None }
+    p.put_u16_le(26, (first.len / SLOT).to_u16())
+    set_end(mut p, SIZE - second.len)
+    let used: u64 = 0
+    for i in 0..first.len / SLOT {
+        let (off, size) = slot(p.view_of(), i)
+        if size > 0 && (off < SIZE - second.len || off + size > SIZE) { return .None }
+        used += size
+    }
+    if used > second.len { return .None }
+    set_free(mut p, SIZE - HEADER - first.len - used)
+    .Some(move p)
 }

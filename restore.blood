@@ -214,7 +214,7 @@ fn Source.choose(s: Source, wanted: str) -> (str, firecrest.backup.Full) needs {
 
 /// Whether a version after this one wrote in a history.
 fn Source.has_newer(s: Source, history: str) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
-    for name in firecrest.backup.fulls(s.place, history)? { if firecrest.backup.maker_of(name).format > firecrest.seal.FORMAT { return true } }
+    for name in firecrest.backup.fulls(s.place, history)? { if firecrest.backup.maker_of(name).format > firecrest.store.FORMAT { return true } }
     false
 }
 
@@ -330,7 +330,7 @@ fn Source.how_far(s: Source, full: firecrest.backup.Full, now: Progress) -> str 
 }
 
 /// Restores into a folder that is empty, or that has a restore of the same that stopped.
-pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
+pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
     let asked = "from ${s.text}\nuntil ${s.until}\nwanted $wanted\n"
     let here = "$folder/restore"
     let goes_on = std.sys.Fs.exists(plan_file(folder)) catch { _ => false }
@@ -375,7 +375,7 @@ pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, s
 
 /// Restores with one full backup. When that one is damaged, answers the one before it.
 fn Source.bring(s: Source, folder: str, asked: str, history: str, full: firecrest.backup.Full) -> Option<firecrest.backup.Full>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
     let here = "$folder/restore"
     let data = "$here/data"
     if !std.sys.Fs.exists(plan_file(folder))? || !read(plan_file(folder))?.contains("full ${full.name}\n") {
@@ -402,7 +402,8 @@ fn Source.bring(s: Source, folder: str, asked: str, history: str, full: firecres
     {
         let log = firecrest.wal.open("$data/log")?
         defer log.close()
-        if log.is_new() { log.begin(full.from)? }
+        // While it is being restored it is still the log of the backup, as the files are.
+        if log.is_new() { log.begin(full.from, firecrest.store.pages_of("$data/${firecrest.databases.MAIN}.db")?.1)? }
     }
     let now = {
         let dbs = firecrest.databases.open(data, firecrest.memory.limits(firecrest.memory.USUAL)?, .Follows)?
@@ -412,7 +413,7 @@ fn Source.bring(s: Source, folder: str, asked: str, history: str, full: firecres
         dbs.end_alone()?
         got
     }
-    firecrest.cluster.write_private(here, done_file(folder), "history $history\nentry ${now.lsn}\ntime ${now.time}\n")?
+    firecrest.cluster.write_private(here, done_file(folder), "history $history\nentry ${now.lsn}\ntime ${now.time}\nlog ${firecrest.seal.hex(firecrest.store.new_history()?)}\n")?
     .None
 }
 
@@ -422,6 +423,7 @@ fn finish(folder: str, place: str) -> str needs { std.sys.Fs, std.sys.Clock } fa
     let lines = read(done_file(folder))?.split("\n")
     let entry = std.num.parse_u64(firecrest.backup.word(lines, 1)) catch { _ => fail firecrest.store.Error.Corrupt("${done_file(folder)} makes no sense") }
     let time = std.num.parse_u64(firecrest.backup.word(lines, 2)) catch { _ => 0 }
+    let history = firecrest.seal.mark_of(firecrest.backup.word(lines, 3)) ?? fail firecrest.store.Error.Corrupt("${done_file(folder)} makes no sense")
     let count: u64 = 0
     // The log goes last, so when it is there everything is.
     if !std.sys.Fs.exists("$folder/log")? {
@@ -429,8 +431,10 @@ fn finish(folder: str, place: str) -> str needs { std.sys.Fs, std.sys.Clock } fa
         {
             let log = firecrest.wal.open("$data/log")?
             defer log.close()
-            log.begin(entry + 1)?
+            log.begin(entry + 1, history)?
         }
+        // The server of the backup may go on, and nothing of it is of this one from here on.
+        for e in std.sys.Fs.list(data)? { if e.name.ends_with(".db") { firecrest.store.rename_file("$data/${e.name}", firecrest.store.name_of(e.name), history)? } }
         for e in std.sys.Fs.list(data)? { if e.name.ends_with(".db") || e.name.ends_with(".idx") { std.sys.Fs.rename("$data/${e.name}", "$folder/${e.name}")? } }
         // What happened while restoring, such as the indexes that were made and how long it took.
         if std.sys.Fs.exists("$data/events.txt")? { std.sys.Fs.rename("$data/events.txt", "$folder/events.txt")? }

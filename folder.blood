@@ -1,29 +1,21 @@
-/// Which version the files of a folder are of, in `version.txt`. A folder without it is of the
-/// version before this one, which did not write it.
+/// Which format the files of a folder are of, in `version.txt`.
 ///
-/// The number goes up when a version changes any file of the folder in a way that the one before
-/// does not read. It is raised before anything else is written, so that an older program refuses
-/// the folder from then on, and does not miss what it cannot see.
+/// It is written before anything else, so a folder that has files and no `version.txt`, or another number in
+/// it, is of another version and is refused before anything of it is read.
 namespace firecrest.folder
 
-const FORMAT: u64 = 2
-
-/// Refuses a folder that is not of this version or of the one before, and says that it is of this
-/// one from now on.
+/// Refuses a folder that is not of this version, and says that a new one is.
 pub fn take(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let path = "$folder/version.txt"
-    let format: u64 = 0
     if std.sys.Fs.exists(path)? {
         let lines = (std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?).to_str() ?? "").split("\n")
         let word = lines[0].split(" ")
-        format = if word.len() == 2 && word[0] == "format" { std.num.parse_u64(word[1]) catch { _ => 0 } } else { 0 }
-        let program = if lines.len() > 1 { lines[1].clone() } else { "" }
+        let format = if word.len() == 2 && word[0] == "format" { std.num.parse_u64(word[1]) catch { _ => 0 } } else { 0 }
         if format == 0 || lines.len() < 2 { fail .Corrupt("$path makes no sense") }
-        if format > FORMAT { fail .Sql("$folder was used by a later version, $program, and this is ${firecrest.status.VERSION}, which could damage it; use that one or a later one") }
-        if format + 1 < FORMAT { fail .Sql("$folder is of version $program, which is too old for this one, ${firecrest.status.VERSION}; update it one version at a time") }
+        firecrest.store.check_format("$folder, which was used by ${lines[1]},", format)?
+        return
     }
-    if format < FORMAT {
-        std.sys.Fs.make_dir_all(folder)?
-        firecrest.cluster.write_private(folder, path, "format $FORMAT\nprogram ${firecrest.status.VERSION}\n")?
-    }
+    if std.sys.Fs.exists("$folder/main.db")? || std.sys.Fs.exists("$folder/log")? { firecrest.store.check_format(folder, 1)? }
+    std.sys.Fs.make_dir_all(folder)?
+    firecrest.cluster.write_private(folder, path, "format ${firecrest.store.FORMAT}\nprogram ${firecrest.status.VERSION}\n")?
 }

@@ -84,7 +84,7 @@ test "a tree is as a sorted list through any changes" (seed: u64) {
         firecrest.tree.drop(mut db, other)?
         let end = firecrest.store.index_end(mut db)?
         // All but the first page and the directory.
-        for _ in 0..end - firecrest.store.INDEX - 2 { let _ = firecrest.store.take_page(mut db, firecrest.node.new(0))? }
+        for _ in 0..end - firecrest.store.INDEX - 2 { let _ = firecrest.store.take_node(mut db, firecrest.node.new(0))? }
         assert firecrest.store.index_end(mut db)? == end
     }
 }

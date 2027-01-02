@@ -17,56 +17,13 @@ fn said(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs, std.sy
     try { "${run(mut db, text)?}" } catch { firecrest.store.Error.Sql(m) => "error: $m", firecrest.store.Error.Duplicate { msg, .. } => "twice: $msg", _ => "other" }
 }
 
-/// What each page of the data file is for. Every one must be for one thing.
+/// How many values are in pages of their own, or what is wrong with the pages.
 fn pages(db: firecrest.store.Db) -> str needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let uses: Set<u64> = Set.new()
-    let _ = uses.insert(0)
-    let firsts: Vec<u64> = [firecrest.store.CATALOG]
-    {
-        let rows = firecrest.select(db, firecrest.sql.parse("SELECT first_page FROM sys_tables")?)?
-        defer rows.close()
-        while rows.next(db)? is .Some(v) { if v[0] is .Int(n) { firsts.push(n.to_u64()) } }
-    }
-    let twice = ""
-    let values: u64 = 0
-    for first in firsts {
-        let n = first
-        while n != 0 {
-            if !uses.insert(n) { twice = "$twice $n" }
-            let longs: Vec<u64> = []
-            n = firecrest.store.view(db, n) { p =>
-                for i in 0..firecrest.page.nslots(p.view_of()) { if firecrest.page.row(p.view_of(), i) is .Some(row) { for v in firecrest.row.list(row) { longs.push(v.page) } } }
-                firecrest.page.next(p.view_of())
-            }?
-            for v in longs {
-                values += 1
-                let at = v
-                while at != 0 {
-                    if !uses.insert(at) { twice = "$twice $at" }
-                    at = firecrest.store.view(db, at) { p => firecrest.page.next(p.view_of()) }?
-                }
-            }
-        }
-    }
-    let (count, list) = firecrest.store.view(db, 0) { p => (firecrest.page.u32_at(p.view_of(), 8), firecrest.page.u32_at(p.view_of(), 24)) }?
-    while list != 0 {
-        if !uses.insert(list) { twice = "$twice $list" }
-        let free: Vec<u64> = []
-        list = firecrest.store.view(db, list) { p =>
-            for i in 0..firecrest.page.u32_at(p.view_of(), 8) { free.push(firecrest.page.u32_at(p.view_of(), 12 + i * 4)) }
-            firecrest.page.next(p.view_of())
-        }?
-        for f in free { if !uses.insert(f) { twice = "$twice $f" } }
-    }
-    if !twice.is_empty() { "pages used twice:$twice" } else if uses.len() != count { "$count pages and ${uses.len()} used" } else { "$values apart" }
+    let wrong = firecrest.store.audit(db)?
+    if wrong.is_empty() { "${firecrest.store.long_values(db)?} apart" } else { wrong }
 }
 
-fn free_pages(db: firecrest.store.Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    let list = firecrest.store.view(db, 0) { p => firecrest.page.u32_at(p.view_of(), 24) }?
-    let count: u64 = 0
-    while list != 0 { list = firecrest.store.view(db, list) { p => count += 1 + firecrest.page.u32_at(p.view_of(), 8); firecrest.page.next(p.view_of()) }? }
-    count
-}
+fn free_pages(db: firecrest.store.Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } { firecrest.store.sizes(db)?.1 }
 
 test "a long value goes to pages of its own, comes back whole and leaves them" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
@@ -109,7 +66,7 @@ test "the largest values go apart when the row would not fit, and only them" {
         assert pages(db)? == "1 apart"
         assert all(db, "SELECT t3, t7 FROM wide WHERE id = 2") == "${"3".repeat(700)}|${"7".repeat(560)}"
         run(mut db, "CREATE TABLE ints (${std.text.join(["a$i BIGINT" for i in 0u64..600], ", ")})")?
-        assert said(mut db, "INSERT INTO ints VALUES (${std.text.join(["1" for _ in 0u64..600], ", ")})") == "error: row of 4877 bytes; the limit is 4076"
+        assert said(mut db, "INSERT INTO ints VALUES (${std.text.join(["1" for _ in 0u64..600], ", ")})") == "error: row of 4877 bytes; the limit is 4060"
         // The definition of a table is a long value too.
         assert all(db, "SELECT LEN(columns) FROM sys_tables WHERE name = 'ints'") == "7688"
     }

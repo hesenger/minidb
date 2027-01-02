@@ -21,7 +21,6 @@
 /// owner can read it. `backup-state-N.txt` is where each place is; without it the server finds out.
 namespace firecrest.backup
 
-const FORMAT: u64 = 1
 /// Pages in each file of a full backup, and bytes of the log in each piece, unless one entry has more.
 pub const PART: u64 = 8 * 1_048_576
 const PIECE: u64 = 16 * 1_048_576
@@ -61,7 +60,7 @@ fn read_config(text: str) -> Option<Config> {
         let rest = line[at + 1..line.len()].clone()
         let n = std.num.parse_u64(rest) catch { _ => 0 }
         match line[0..at] {
-            "format" => if n == 0 || n > FORMAT { return .None }
+            "format" => if n != firecrest.store.FORMAT { return .None }
             "key" => c.key = move rest
             "stored" => c.stored = rest == "yes"
             "every" => c.every = n
@@ -87,7 +86,7 @@ fn load(folder: str) -> Option<Config> needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 fn Config.text(c: Config) -> str {
-    let text = "format $FORMAT\nkey ${c.key}\nstored ${if c.stored { "yes" } else { "no" }}\nevery ${c.every}\nfull ${c.full}\nkeep ${c.keep}\nold ${c.old}\n"
+    let text = "format ${firecrest.store.FORMAT}\nkey ${c.key}\nstored ${if c.stored { "yes" } else { "no" }}\nevery ${c.every}\nfull ${c.full}\nkeep ${c.keep}\nold ${c.old}\n"
     for p in c.places { text.push("to ${p.text}\n${if p.access.is_empty() { "" } else { "endpoint ${p.endpoint}\nregion ${p.zone}\naccess ${p.access}\nsecret ${p.secret}\n" }}") }
     text
 }
@@ -192,15 +191,13 @@ pub struct Maker { pub at: u64, pub format: u64, pub program: str }
 
 pub fn maker_of(name: str) -> Maker {
     let w = name.split("-")
-    // The first version said nothing.
-    if w.len() == 3 { return Maker { at: 0, format: 1, program: "0.3.0" } }
     if w.len() != 6 { return Maker { at: 0, format: 0, program: "another program" } }
     Maker { at: number(w[3]), format: number(w[4]), program: w[5].clone() }
 }
 
 /// Why this program does not read what another made.
 fn other(what: str, format: u64, program: str) -> firecrest.vault.Error {
-    .Other("$what was made ${if program.is_empty() { "" } else { "by firecrest $program, " }}with format $format of the backups, and this is firecrest ${firecrest.status.VERSION}, which reads formats ${firecrest.seal.FORMAT - 1} and ${firecrest.seal.FORMAT}. Restore it with the version that made it, and then update one version at a time")
+    .Other("$what was made ${if program.is_empty() { "" } else { "by firecrest $program, " }}with format $format of the backups, and this is firecrest ${firecrest.status.VERSION}, which reads format ${firecrest.store.FORMAT}. Only the version that made it can restore it")
 }
 
 /// Fails when this program does not read a full backup.
@@ -211,7 +208,7 @@ pub fn check_maker(name: str) fails { firecrest.vault.Error } {
 
 /// The folder with the data files of a full backup. Each format has its own, so that one that stopped
 /// before an update does not go on with another.
-pub fn data_folder(history: str, from: u64, format: u64) -> str { "$history/data/${digits(from)}${if format == 1 { "" } else { "-$format" }}" }
+pub fn data_folder(history: str, from: u64, format: u64) -> str { "$history/data/${digits(from)}-$format" }
 
 /// What a full backup has. `at` is the time of the entry `to`, and `made` the time when it was done.
 pub struct Full { pub name: str, pub from: u64, pub to: firecrest.seal.Spot, pub at: u64, pub made: u64, pub databases: Vec<Table> }
@@ -572,7 +569,7 @@ fn Work.is_full_due(w: Work, dbs: firecrest.databases.Databases, c: Config) -> b
     let .Some(f) = w.full else { return true }
     if w.filling > 0 { return true }
     // After an update, so that there is soon one that the next version reads too.
-    if maker_of(f.name).format != firecrest.seal.FORMAT { return true }
+    if maker_of(f.name).format != firecrest.store.FORMAT { return true }
     let now = firecrest.databases.wall()
     if now > f.made + c.full * 1000 { return true }
     if w.logged < ENOUGH { return false }
@@ -593,7 +590,7 @@ fn Work.fill(mut w: Work, dbs: firecrest.databases.Databases, c: Config) needs {
         if w.filling < w.begins { let first = w.filling; w.filling = 0; fail .Corrupt("the databases still need entry $first of the log, from before the history began; see sys_alerts") }
         w.save()?
     }
-    let folder = data_folder(w.history, w.filling, firecrest.seal.FORMAT)
+    let folder = data_folder(w.history, w.filling, firecrest.store.FORMAT)
     let there: Map<str, bool> = Map.new()
     for f in w.place.list(folder, "")? { there.insert(f.name.clone(), true) }
     let databases: Vec<Table> = []
@@ -635,7 +632,7 @@ fn Work.fill(mut w: Work, dbs: firecrest.databases.Databases, c: Config) needs {
     w.send_log(dbs, dbs.log.confirmed())?
     let f = Full { name: "", from: w.filling, to: w.at, at: w.at_time, made: firecrest.databases.wall(), databases: move databases }
     let text = f.text()
-    f.name = "${digits(f.from)}-${digits(f.to.lsn)}-${firecrest.seal.hex(w.key.sum(std.bytes.of_str(text).view_of()))}-${f.at}-${firecrest.seal.FORMAT}-${firecrest.status.VERSION}"
+    f.name = "${digits(f.from)}-${digits(f.to.lsn)}-${firecrest.seal.hex(w.key.sum(std.bytes.of_str(text).view_of()))}-${f.at}-${firecrest.store.FORMAT}-${firecrest.status.VERSION}"
     if f.databases.is_empty() || f.databases[0].name != firecrest.databases.MAIN || read_full(f.name, text) is .None { fail firecrest.store.Error.Corrupt("the full backup would not be whole, and was not written") }
     w.put("${w.history}/full/${f.name}", std.bytes.of_str(text).view_of())?
     dbs.status.note("full backup", "${w.text}: ${f.databases.len()} databases, ${size / 1_048_576} MB, in ${w.history} from entry ${f.from} to ${f.to.lsn}, in ${(clock() - began) / 1000} s")

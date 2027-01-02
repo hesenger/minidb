@@ -18,7 +18,7 @@ struct Step { page: u64, at: u64 }
 
 /// Makes an empty tree and answers its root.
 pub fn create(mut db: firecrest.store.Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    firecrest.store.take_page(mut db, firecrest.node.new(0))?
+    firecrest.store.take_node(mut db, firecrest.node.new(0))?
 }
 
 /// The way from the root to the leaf where `wanted` belongs, and its place there, which may be past
@@ -67,7 +67,7 @@ fn add(mut db: firecrest.store.Db, mut way: Vec<Step>, at: u64, record: [u8]) ne
     let level = firecrest.node.level(old.view_of())
     if way.len() == 1 {
         // The root keeps its number: what it had goes to a new page under it.
-        let below = firecrest.store.take_page(mut db, old.clone())?
+        let below = firecrest.store.take_node(mut db, old.clone())?
         let top = firecrest.node.new(level + 1)
         let _ = firecrest.node.insert(mut top, 0, firecrest.node.of_child([], below).view_of())
         firecrest.store.edit(mut db, page) { mut p => p = top.clone() }?
@@ -93,7 +93,7 @@ fn add(mut db: firecrest.store.Db, mut way: Vec<Step>, at: u64, record: [u8]) ne
     }
     let here = way[way.len() - 1].page
     firecrest.store.edit(mut db, here) { mut p => p = a.clone() }?
-    let right = firecrest.store.take_page(mut db, move b)?
+    let right = firecrest.store.take_node(mut db, move b)?
     way.truncate(way.len() - 1)
     let above = way[way.len() - 1].at + 1
     add(mut db, mut way, above, firecrest.node.of_child(low.view_of(), right).view_of())?
@@ -148,7 +148,7 @@ fn take_out(mut db: firecrest.store.Db, mut way: Vec<Step>, at: u64) needs { std
             } else { let _ = firecrest.node.insert(mut p, start + i, firecrest.node.record(right.view_of(), i)) }
         }
     }?
-    firecrest.store.give_page(mut db, b)?
+    firecrest.store.give_node(mut db, b)?
     take_out(mut db, mut way, second)?
 }
 
@@ -159,12 +159,18 @@ fn lower_root(mut db: firecrest.store.Db, root: u64) needs { std.sys.Fs } fails 
         if only == 0 { return }
         let below = firecrest.store.view(db, only) { p => p.clone() }?
         firecrest.store.edit(mut db, root) { mut p => p = below.clone() }?
-        firecrest.store.give_page(mut db, only)?
+        firecrest.store.give_node(mut db, only)?
     }
 }
 
-/// Gives back every page of a tree, the root too.
-pub fn drop(mut db: firecrest.store.Db, root: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+/// Takes every entry out of a tree, which keeps its root.
+pub fn clear(mut db: firecrest.store.Db, root: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    drop(mut db, root, true)?
+    firecrest.store.edit(mut db, root) { mut p => p = firecrest.node.new(0) }?
+}
+
+/// Gives back every page of a tree, the root too unless it stays.
+pub fn drop(mut db: firecrest.store.Db, root: u64, stays: bool = false) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let open: Vec<(u64, u64)> = [(root, firecrest.store.view(db, root) { p => firecrest.node.level(p.view_of()) }?)]
     while (try open.pop()).ok() is .Some(n) {
         // The leaves are not even read.
@@ -176,7 +182,7 @@ pub fn drop(mut db: firecrest.store.Db, root: u64) needs { std.sys.Fs } fails { 
             }?
             for c in under { open.push((c, n.1 - 1)) }
         }
-        firecrest.store.give_page(mut db, n.0)?
+        if n.0 != root || !stays { firecrest.store.give_node(mut db, n.0)? }
     }
 }
 
@@ -319,7 +325,7 @@ fn Builder.put(mut b: Builder, mut db: firecrest.store.Db, level: u64, low: Vec<
 fn Builder.finish_page(mut b: Builder, mut db: firecrest.store.Db, level: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let n = b.first + b.ready.len() / firecrest.page.SIZE
     let page = std.mem.replace(mut b.pages[level], firecrest.node.new(level))
-    firecrest.store.seal(mut page)
+    firecrest.page.seal(mut page, n)
     b.ready.push_bytes(page.view_of())
     if b.ready.len() >= LOT * firecrest.page.SIZE { b.write(mut db)? }
     if level + 1 == b.pages.len() { b.pages.push(firecrest.node.new(level + 1)); b.lows.push([]) }
@@ -339,5 +345,5 @@ pub fn Builder.finish(mut b: Builder, mut db: firecrest.store.Db) -> u64 needs {
     while level + 1 < b.pages.len() { b.finish_page(mut db, level)?; level += 1 }
     b.write(mut db)?
     firecrest.store.keep_past(mut db, b.first)?
-    firecrest.store.take_page(mut db, b.pages[level].clone())?
+    firecrest.store.take_node(mut db, b.pages[level].clone())?
 }

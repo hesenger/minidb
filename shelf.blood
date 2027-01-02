@@ -69,6 +69,9 @@ pub fn Shelf.end(s: Shelf, reader: u64) needs { std.sys.Fs } {
 /// The file at `path` was removed, and another may take its name. Who reads it still can.
 pub fn Shelf.let_go(s: Shelf, path: str) { Shared.with_mutex(s.state) { mut t => for i in 0..READERS { if t[i].path == path { t[i].path = "removed" } } } }
 
+/// Whether someone still has pages of the data file at `path` to read.
+pub fn Shelf.is_read(s: Shelf, path: str) -> bool { Shared.with_mutex(s.state) { mut t => (t.find_index { r => r.path == path && r.next < r.pages }) is .Some(_) } }
+
 /// Call it before writing `pages`, each after its number, over the data file.
 pub fn Shelf.keep(s: Shelf, path: str, data: std.os.Fd, pages: [u8]) needs { std.sys.Fs } {
     Shared.with_mutex(s.state) { mut t => for i in 0..READERS { if t[i].path == path { t[i].keep(data, pages) } } }
@@ -102,7 +105,7 @@ fn State.keep(mut t: State, data: std.os.Fd, pages: [u8]) needs { std.sys.Fs } {
 pub fn Shelf.read(s: Shelf, reader: u64, data: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let (first, bytes) = Shared.with_mutex(s.state) { mut all => all[reader].read(data)? }
     for i in 0..bytes.len() / firecrest.page.SIZE {
-        if !firecrest.page.is_sound(bytes.view_range(i * firecrest.page.SIZE, (i + 1) * firecrest.page.SIZE)) { fail .Corrupt("page ${first + i} is damaged") }
+        if !firecrest.page.is_sound(bytes.view_range(i * firecrest.page.SIZE, (i + 1) * firecrest.page.SIZE), first + i) { fail .Corrupt("page ${first + i} is damaged") }
     }
     bytes
 }
