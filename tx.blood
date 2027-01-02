@@ -32,8 +32,9 @@ pub struct Temp { pub table: firecrest.indexes.Table, pub depth: u64, pub next: 
 pub struct NewTable { pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [] }
 
 /// The table that begins in page `table` is another from now on. `indexes` as in a new one,
-/// and `gone` are the names of the ones that it loses.
-pub struct Altered { pub table: u64, pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [], pub gone: Vec<str> = [] }
+/// and `gone` are the names of the ones that it loses. In `renamed` are
+/// the table and the name that an index had in the list, and its new row there.
+pub struct Altered { pub table: u64, pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [], pub gone: Vec<str> = [], pub renamed: Vec<(str, str, Vec<u8>)> = [] }
 
 pub enum IndexChange {
     /// With its row in the list of indexes, and the columns of that list, which the first one creates.
@@ -45,7 +46,7 @@ pub enum IndexChange {
 
 /// Indexes change alone, in a transaction without anything else.
 pub struct Tx {
-    pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange>, pub altered: Option<Altered>
+    pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange>, pub altered: Vec<Altered>
     /// The table that goes away, by its first page and its name.
     pub dropped: Option<(u64, str)>
     /// They stay after the transaction.
@@ -80,10 +81,10 @@ enum Before {
     Next { was: Option<i64> }
 }
 
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: .None, dropped: .None, temps: [], again: [], numbered: 0, journal: [], marked: 0 } }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], dropped: .None, temps: [], again: [], numbered: 0, journal: [], marked: 0 } }
 
 pub fn Tx.is_empty(t: Tx) -> bool {
-    if !t.created.is_empty() || t.index is .Some(_) || t.altered is .Some(_) || t.dropped is .Some(_) || !t.again.is_empty() { return false }
+    if !t.created.is_empty() || t.index is .Some(_) || !t.altered.is_empty() || t.dropped is .Some(_) || !t.again.is_empty() { return false }
     for w in t.tables { if w.table < TEMP && (!w.changes.is_empty() || !w.added.is_empty()) { return false } }
     true
 }

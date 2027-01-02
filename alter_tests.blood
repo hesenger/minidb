@@ -261,3 +261,40 @@ test "a column gets another type, with the values that it has" {
         }
     }
 }
+
+fn renamed(mut db: firecrest.store.Db, of: str, to: str, kind: str = "") -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { let _ = firecrest.exec(mut db, firecrest.sql.renaming(of, to, kind)?)?; "ok" } catch { std.sys.IoError { .. } => "io", e => said_of(e) }
+}
+
+test "a table, a column and an index get another name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for n in 0..3u64 {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            db.status.set_seed([1])
+            if n == 0 {
+                run(mut db, "CREATE TABLE shop (id INT PRIMARY KEY, up INT REFERENCES shop (id), code INT CONSTRAINT one_code UNIQUE, ok BIT CHECK (ok = 1), last TEXT)")?
+                run(mut db, "CREATE TABLE sale (id INT PRIMARY KEY, shop INT CONSTRAINT fk_shop REFERENCES shop (code))")?
+                run(mut db, "CREATE INDEX some ON shop (last DESC, code) INCLUDE (up, last) WHERE up > 0")?
+                run(mut db, "INSERT INTO shop VALUES (1, NULL, 5, 1, 'a'), (2, 1, 6, 1, 'b')")?
+                run(mut db, "INSERT INTO sale VALUES (1, 5)")?
+                for c in [
+                    ("shop", "sale", "", "15335: the name sale is already in use"), ("none", "x", "", "missing: no table none"), ("shop.none", "x", "COLUMN", "15248: there is no none to give another name"),
+                    ("shop.ok", "fine", "COLUMN", "15336: column ok cannot get another name: ck_shop has it in its text"), ("shop.up", "x", "COLUMN", "15336: column up cannot get another name: index some has it in its text"),
+                    ("shop.code", "last", "COLUMN", "15335: the name last is already in use"), ("shop.some", "one_code", "INDEX", "15335: the name one_code is already in use"), ("shop", "x", "TYPE", "error: sp_rename only changes the name of a table, a COLUMN or an INDEX"),
+                    ("[dbo].[shop].[code]", "Number", "COLUMN", "ok"), ("dbo.shop", "store", "OBJECT", "ok"), ("store.some", "a few", "index", "ok"), ("store.last", "final", "COLUMN", "ok"),
+                ] { let got = renamed(mut db, c.0, c.1, c.2); assert "${c.0} ${c.1}: $got" == "${c.0} ${c.1}: ${c.3}" }
+            }
+            assert problems(db)? == ""
+            assert all(db, "SELECT columns FROM sys_tables WHERE name = 'store' OR name = 'sale' ORDER BY name") == "id INTEGER PRIMARY KEY, shop INTEGER, CONSTRAINT fk_shop FOREIGN KEY (shop) REFERENCES store (number);id INTEGER PRIMARY KEY, up INTEGER, number INTEGER, ok BIT, final TEXT, CONSTRAINT fk_shop_up FOREIGN KEY (up) REFERENCES store (id), CONSTRAINT ck_shop CHECK ( ok = 1 )"
+            assert all(db, "SELECT name, table_name, columns, included FROM sys_indexes ORDER BY name") == "a few,store,final DESC, number WHERE ( up > 0 ),up, final;one_code,store,number,NULL"
+            assert all(db, "SELECT number, final FROM store WHERE up > 0 AND final = 'b'") == "6,b"
+            assert all(db, "SELECT * FROM shop") == "missing: no table shop"
+            assert said(mut db, "INSERT INTO sale VALUES (2, 7)") == "547: fk_shop: shop 7 of sale is not in store"
+            assert said(mut db, "UPDATE store SET number = 50 WHERE id = 1") == "547: fk_shop: sale has rows of number 5 of store"
+            assert said(mut db, "INSERT INTO store (id, number) VALUES (${n + 3}, 5)") == "2601: number 5 already exists in store"
+            run(mut db, "INSERT INTO store (id, number, up, final) VALUES (${n + 3}, ${n + 10}, 1, 'c')")?
+            if n == 1 { firecrest.store.checkpoint(mut db)? }
+        }
+    }
+}

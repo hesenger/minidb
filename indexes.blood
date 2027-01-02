@@ -39,6 +39,19 @@ pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails {
     }
 }
 
+/// Puts a table in the place of what it was, maybe with another name.
+pub fn Catalog.put(mut c: Catalog, at: u64, move t: Table) {
+    let _ = c.names.remove(c.tables[at].name)
+    c.names.insert(t.name.clone(), at)
+    c.tables[at] = move t
+}
+
+/// The name of the index that a row of the list is about.
+pub fn name_in(row: [u8]) -> str {
+    let values = (try firecrest.row.decode(row, list_columns(), [true, false, false, false, false])).ok() ?? return ""
+    if values[0] is .Text(s) { s.clone() } else { "" }
+}
+
 pub fn Catalog.remove(mut c: Catalog, at: u64) {
     let all = std.mem.replace(mut c, new())
     for i in 0..all.tables.len() { if i != at { c.add(all.tables[i].clone()) } }

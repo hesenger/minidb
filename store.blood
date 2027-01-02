@@ -675,9 +675,15 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
         for row in t.indexes { make_index(mut db, .New { row: row.clone(), list: firecrest.indexes.list_table() })? }
     }
     if tx.dropped is .Some(t) { drop_listed(mut db, t.0, t.1)? }
-    if tx.altered is .Some(a) {
+    for a in tx.altered {
         for name in a.gone { make_index(mut db, .Gone { table: a.name.clone(), name: name.clone() })? }
         alter_listed(mut db, a)?
+        for r in a.renamed {
+            let list = system_table(db, firecrest.indexes.LIST)
+            let wanted: Vec<u64> = []
+            walk_rows(db, list) { at, row => if firecrest.indexes.is_row_of(row, r.0, .Some(r.1.clone())) { wanted.push(at) } }?
+            for at in wanted { let (page, slot) = firecrest.locks.place(at); update(mut db, list, page, slot, r.2.view_of())? }
+        }
     }
     // Before the rows, whose numbers are kept with them. No one sees it until the commit except who takes
     // a number, and that row waits for the key of the one that had it.
@@ -690,12 +696,12 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
         for a in w.added { if a is .Some(row) { insert(mut db, w.table, row.view_of())? } }
         if !w.added.is_empty() { keep_counter(mut db, w.table)? }
     }
-    if tx.altered is .Some(a) { keep_counter(mut db, a.table)? }
+    for a in tx.altered { keep_counter(mut db, a.table)? }
     for a in tx.again { keep_counter(mut db, a.table)? }
     settle_entries(mut db, true)?
     if tx.index is .Some(change) { make_index(mut db, change)? }
     // Once the rows have their new values.
-    if tx.altered is .Some(a) { for row in a.indexes { make_index(mut db, .New { row: row.clone(), list: firecrest.indexes.list_table() })? } }
+    for a in tx.altered { for row in a.indexes { make_index(mut db, .New { row: row.clone(), list: firecrest.indexes.list_table() })? } }
 }
 
 fn reveal(db: Db, last: u64) {

@@ -159,6 +159,8 @@ pub enum Stmt {
     Truncate { table: str }
     /// The rest of `ALTER TABLE`.
     Reshape { table: str, act: Reshape }
+    /// `sp_rename` of a table, or of a column or an index of it, whose name is in `of`.
+    Rename { table: str, of: Option<(bool, str)>, to: str }
     /// Of a table that is not temporary.
     DropTable { table: str, lenient: bool }
 }

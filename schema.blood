@@ -70,6 +70,21 @@ pub fn key_of_text(text: str) -> str fails { firecrest.store.Error } {
     }
 }
 
+/// What `sp_rename` is asked. `kind` is empty when it does not say.
+pub fn renaming(text: str, to: str, kind: str) -> Stmt fails { firecrest.store.Error } {
+    let to = std.text.ascii_lower_str(to)
+    let kind = std.text.ascii_lower_str(kind)
+    if to.is_empty() { fail bad("sp_rename needs a new name") }
+    if kind is "" | "object" { return .Rename { table: key_of_text(text)?, of: .None, to: move to } }
+    if !(kind is "column" | "index") { fail bad("sp_rename only changes the name of a table, a COLUMN or an INDEX") }
+    let parts = parts_of(std.text.ascii_lower_str(text))
+    if parts.len() is 2 | 3 {
+        let name = parts[parts.len() - 1].clone()
+        return .Rename { table: key_named(if parts.len() == 3 { parts[0] } else { "" }, parts[parts.len() - 2]), of: .Some((kind == "index", move name)), to: move to }
+    }
+    fail bad("$text has to be table.$kind")
+}
+
 /// The name of a table: as the catalog has it, and without its schema.
 fn Parser.table_and_name(mut p: Parser) -> (str, str) fails { firecrest.store.Error } {
     if p.peek() is .Param(n) { if p.batch is .Some(b) {

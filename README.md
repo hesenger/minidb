@@ -103,6 +103,7 @@ ALTER TABLE sale DROP CONSTRAINT ck_qty, COLUMN note;
 - The rows that are there have to pass the new constraints, or nothing changes. `WITH NOCHECK ADD` does not look at them
 - `DROP COLUMN` also changes only the definition, and the room of the old values comes back when their rows change. What uses the column has to go first, also its default: the error 5074 says its name
 - `ALTER COLUMN` writes only the rows whose value changes, and none to give a text more room. A value that the new type cannot have whole is an error, and nothing changes. A column in an index keeps its type, but can get a larger size
+- `EXEC sp_rename 'sale', 'sold'`, `'sale.qty', 'units', 'COLUMN'` and `'sale.by_day', 'by_date', 'INDEX'`. The foreign keys of other tables follow the new name. A view or a procedure does not, and a column that a `CHECK`, another column or the condition of an index uses keeps its name
 - `DROP TABLE [IF EXISTS] sale` gives its pages back for other tables. One that a foreign key of another table refers to is the error 3726
 - All of these wait for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
 

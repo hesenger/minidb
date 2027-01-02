@@ -433,6 +433,15 @@ fn execute(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fir
         }
         "sp_getapplock" => (get_named_lock(s, mut db, sent)?, Vec.filled(sent.len(), .None))
         "sp_releaseapplock" => (release_named_lock(s, mut db, sent)?, Vec.filled(sent.len(), .None))
+        "sp_rename" => {
+            if s.open > 0 { fail outside() }
+            let (.Text(text), .Text(to)) = (sent_as(sent, "objname", 0), sent_as(sent, "newname", 1)) else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "sp_rename needs @objname and @newname" } }
+            let kind = if sent_as(sent, "objtype", 2) is .Text(k) { k } else { "" }
+            if dbs.is_shared() { dbs.wait_to_answer()? }
+            let _ = firecrest.save(mut db, firecrest.sql.renaming(text, to, kind)?)?
+            dbs.tidy()?
+            (0, Vec.filled(sent.len(), .None))
+        }
         "sp_sequence_get_range" => {
             let .Text(text) = sent_as(sent, "sequence_name", 0) else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "sp_sequence_get_range needs @sequence_name" } }
             let .Int(count) = sent_as(sent, "range_size", 1) else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "sp_sequence_get_range needs @range_size" } }

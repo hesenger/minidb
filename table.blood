@@ -1250,7 +1250,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .CreateIndex(x) => x.table.clone()
         .DropIndex { table, .. } => table.clone()
         .Reindex(table) | .Truncate(table) => table.clone()
-        .Reshape { table, .. } => table.clone()
+        .Reshape { table, .. } | .Rename { table, .. } => table.clone()
         .DropTable { table, .. } => table.clone()
         _ => ""
     }
@@ -1272,6 +1272,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .Create { table, design } => touched(create(mut db, table, design)?)
         .AddToTable { table, add, trust } => touched(add_to_table(mut db, table, add, trust)?)
         .Reshape { table, act } => touched(reshape(mut db, table, act)?)
+        .Rename { table, of, to } => touched(rename(mut db, table, of, to)?)
         .DropTable { table, lenient } => touched(drop_table(mut db, table, lenient)?)
         .CreateIndex(x) => touched(create_index(mut db, x)?)
         .DropIndex { name, table, lenient } => {
