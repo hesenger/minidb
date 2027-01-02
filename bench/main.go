@@ -6,6 +6,7 @@
 //	go run . shop [SCALE]                     # reports on a small shop with made-up data
 //	go run . indexes [ROWS]                   # what an index gives and costs, 500000 rows by default
 //	go run . like [ROWS]                      # LIKE beside =, 125000 rows by default
+//	go run . tables                           # many CREATE TABLE and ALTER TABLE in one batch
 //	go run . backup [MEGABYTES]               # what the backups cost to commits, their size, and a restore
 //	go run . cluster [MEGABYTES]              # two nodes: commits, joining, and how long changes stop them
 //	go run . compare_pages NEW_FOLDER         # pages of 4, 8 and 16 KB
@@ -327,6 +328,8 @@ func main() {
 			check(err)
 		}
 		like(*program, max(count, 1000))
+	case command == "tables" && flag.NArg() == 1:
+		tables(*program)
 	case command == "cluster" && flag.NArg() <= 2:
 		megabytes := 300
 		if flag.NArg() == 2 {

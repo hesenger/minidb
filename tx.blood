@@ -89,6 +89,9 @@ pub fn Tx.is_empty(t: Tx) -> bool {
     true
 }
 
+/// Whether it changes what the tables are, and not only their rows.
+pub fn Tx.defines(t: Tx) -> bool { !t.created.is_empty() || t.index is .Some(_) || !t.altered.is_empty() || t.dropped is .Some(_) }
+
 /// What the commit makes permanent. The temporary tables stay as they are.
 pub fn Tx.take(mut t: Tx) -> Tx {
     t.settle()

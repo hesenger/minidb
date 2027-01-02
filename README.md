@@ -106,6 +106,7 @@ ALTER TABLE sale DROP CONSTRAINT ck_qty, COLUMN note;
 - `EXEC sp_rename 'sale', 'sold'`, `'sale.qty', 'units', 'COLUMN'` and `'sale.by_day', 'by_date', 'INDEX'`. The foreign keys of other tables follow the new name. A view or a procedure does not, and a column that a `CHECK`, another column or the condition of an index uses keeps its name
 - `DROP TABLE [IF EXISTS] sale` gives its pages back for other tables. One that a foreign key of another table refers to is the error 3726
 - All of these wait for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
+- A batch that creates or changes many tables through the protocol of SQL Server waits for the disk once, before it answers, and not at each statement. No client gets an answer that a crash could undo; a batch cut by a crash leaves its first statements done and the others not
 
 ### One behaviour
 

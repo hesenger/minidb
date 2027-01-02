@@ -171,6 +171,12 @@ fn send(sock: std.os.Fd, mut s: Session, last: bool) needs { std.sys.Net, std.ta
     }
 }
 
+/// Sends what the statements of the client did, once the disk has all that they saw.
+fn reply(sock: std.os.Fd, mut s: Session, db: firecrest.store.Db, last: bool) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { Left } {
+    firecrest.store.confirm_shown(db) catch { _ => fail Left {} }
+    send(sock, mut s, last)?
+}
+
 /// Until the login of the client, which says the database.
 fn greet(sock: std.os.Fd, mut s: Session) -> Login needs { std.sys.Net, std.tasks.Tasks } fails { Left, Fault } {
     let hello = read_message(sock, mut s, MAX_LOGIN)?
@@ -314,7 +320,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fi
         .DropDatabase(name) => dbs.drop(place, mut db, name)?
         .SetIdentityInsert { table, on } => firecrest.give_numbers(mut db, table, on)?
         _ => {
-            let done = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; firecrest.touched(0) } else if s.open > 0 { firecrest.changed(mut db, stmt)? } else { let done = firecrest.save(mut db, stmt)?; dbs.tidy()?; done }
+            let done = if stmt is .Sequence(x) { firecrest.sequence(mut db, x)?; firecrest.touched(0) } else if s.open > 0 { firecrest.changed(mut db, stmt)? } else { let done = firecrest.save(mut db, stmt, false, true)?; dbs.tidy()?; done }
             given = done.given.clone()
             if !done.columns.is_empty() { let _ = send_rows(sock, mut s, db, firecrest.answered(db, done)?)? }
             command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, .Merge { .. } => MERGE, _ => 0 }
@@ -344,7 +350,7 @@ fn send_rows(sock: std.os.Fd, mut s: Session, db: firecrest.store.Db, move rows:
         let at = s.output.len()
         push_row(mut s.output, values, rows.kinds, rows.named) catch { e => { s.output.truncate(at); fail e } }
         n += 1
-        if s.output.len() >= GATHER { send(sock, mut s, false)? }
+        if s.output.len() >= GATHER { reply(sock, mut s, db, false)? }
     }
     n
 }
@@ -579,7 +585,7 @@ fn talk(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecr
                 _ => fail .Broken("the message ${m.kind} goes before the login")
             }
         }
-        send(sock, mut s, true)?
+        reply(sock, mut s, db, true)?
     }
 }
 

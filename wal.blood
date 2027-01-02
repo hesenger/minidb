@@ -84,6 +84,8 @@ struct State {
     backed: Vec<u64>
     /// Bytes to keep, at most, for nodes and backups that do not have them.
     keep: u64
+    /// The last entry that statements see before it is confirmed. What they answer waits for it.
+    shown: u64
     /// After a failed write the state of the files is unknown.
     broken: bool
 }
@@ -123,7 +125,7 @@ pub fn open(folder: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, fi
     let lock = std.sys.Fs.open("$folder/lock", .ReadWriteCreate)?
     let state = State {
         waiting: std.bytes.Bytes.new(), last: 0, written: 0, durable: 0, confirmed: 0, epoch: 0, epochs: [], segments: [], since: 0, grown: 0,
-        pending: Map.new(), latest: Map.new(), leads: true, makes: false, held: false, followers: [], floor: std.u64.MAX, backed: Vec.filled(firecrest.vault.MOST, std.u64.MAX), keep: std.u64.MAX, broken: false,
+        pending: Map.new(), latest: Map.new(), leads: true, makes: false, held: false, followers: [], floor: std.u64.MAX, backed: Vec.filled(firecrest.vault.MOST, std.u64.MAX), keep: std.u64.MAX, shown: 0, broken: false,
     }
     let files = Files { folder: folder.clone(), lock: move lock, file: .None, size: 0 }
     errdefer files.close()
@@ -418,6 +420,19 @@ pub fn Log.settle(l: Log, lsn: u64) fails { firecrest.store.Error } {
         l.sure.wait(lsn, 1000) { => if l.is_broken() { std.u64.MAX } else { l.confirmed() } }
     }
 }
+
+/// Says that statements can see entry `lsn` from now on.
+pub fn Log.show_early(l: Log, lsn: u64) { Shared.with_mutex(l.state) { mut s => s.shown = std.num.max(s.shown, lsn) } }
+
+/// Waits until all that statements could see is on this disk, and answers its last entry.
+pub fn Log.flush_shown(l: Log) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let (shown, durable) = Shared.with_mutex(l.state) { mut s => (s.shown, s.durable) }
+    if shown > durable { l.flush(shown)? }
+    shown
+}
+
+/// Waits until all that statements could see is confirmed. Nothing is told to a client before this.
+pub fn Log.confirm_shown(l: Log) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } { l.settle(l.flush_shown()?)? }
 
 /// Writes records at the end of the last segment.
 fn Files.write(mut f: Files, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {

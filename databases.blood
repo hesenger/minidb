@@ -403,6 +403,8 @@ fn Databases.stop_named(d: Databases, mut r: Registry, name: str) needs { std.sy
 
 /// Keeps the alerts as things are. Call it from time to time.
 pub fn Databases.look_after(d: Databases) needs { std.sys.Fs, std.sys.Clock } {
+    // A batch that goes on for long does not keep what it did only in memory.
+    try { let _ = d.log.flush_shown()? } catch { _ => {} }
     d.status.alert("write", if d.log.is_broken() { .Some("the log could not be written; nothing can change until the server starts again") } else { .None })
     let (size, _) = d.log.size()
     d.status.alert("log", if size > LONG { .Some("it has ${size / 1_048_576} MB, because these databases could not be saved: ${std.text.join(d.log.unsaved(), ", ")}") } else { .None })

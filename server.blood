@@ -64,6 +64,13 @@ fn flush(sock: std.os.Fd, mut c: Client) needs { std.sys.Net, std.tasks.Tasks } 
     c.output.clear()
 }
 
+/// The same with what the statements of the client did, once the disk has all that they saw.
+fn reply(sock: std.os.Fd, mut c: Client, db: firecrest.store.Db) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } fails { Gone } {
+    if c.output.is_empty() { return }
+    firecrest.store.confirm_shown(db) catch { _ => fail Gone {} }
+    flush(sock, mut c)?
+}
+
 /// Waits for `n` bytes and takes them out of the input.
 fn take(sock: std.os.Fd, mut c: Client, n: u64) -> firecrest.wire.Fields needs { std.sys.Net } fails { Gone } {
     while c.input.len() < n { receive(sock, mut c)? }
@@ -179,7 +186,7 @@ fn send_rows(sock: std.os.Fd, mut c: Client, db: firecrest.store.Db, move rows: 
         if named != rows.named { firecrest.wire.check_sizes(values, named)? }
         firecrest.wire.push_row(mut c.output, values, named, p.formats)
         count += 1
-        if c.output.len() >= BATCH { flush(sock, mut c)? }
+        if c.output.len() >= BATCH { reply(sock, mut c, db)? }
     }
     count
 }
@@ -366,10 +373,10 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecre
         if kind == 'S' {
             skipping = false
             push_ready(mut c)
-            flush(sock, mut c)?
+            reply(sock, mut c, db)?
             continue
         }
-        if kind == 'H' { flush(sock, mut c)?; continue }
+        if kind == 'H' { reply(sock, mut c, db)?; continue }
         if skipping { continue }
         let failed: Option<(str, str)> = try {
             answer(sock, mut c, mut db, dbs, place, kind, mut body)?
@@ -399,9 +406,9 @@ fn talk(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecre
         }
         if kind == 'Q' {
             push_ready(mut c)
-            flush(sock, mut c)?
+            reply(sock, mut c, db)?
         } else if failed is .Some(_) { skipping = true }
-        if c.output.len() >= BATCH { flush(sock, mut c)? }
+        if c.output.len() >= BATCH { reply(sock, mut c, db)? }
     }
 }
 

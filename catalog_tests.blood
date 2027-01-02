@@ -1,0 +1,40 @@
+/// The copy of the catalog that the next commit begins with is the same as the catalog.
+namespace firecrest.store
+
+fn said(c: firecrest.indexes.Catalog) -> str {
+    let out: Vec<str> = []
+    for i in 0..c.tables.len() {
+        let t = c.tables[i].clone()
+        let indexes = [if x.until == firecrest.indexes.ALWAYS { "${x.show()} ${firecrest.sql.show_key(x.said(t).columns)} ${x.only} ${x.root} ${x.since}" } else { "" } for x in t.indexes]
+        indexes.retain { x => !x.is_empty() }
+        out.push("${t.name} ${t.first} ${t.since} ${c.named(t.name) == .Some(i)} ${c.at(t.first) == .Some(i)} ${firecrest.sql.show_table(t.columns, t.rules)} ${std.text.join(indexes, ", ")}")
+    }
+    std.text.join(out, "\n")
+}
+
+test "a commit that changes the tables begins with the catalog as it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = open("/t.db")?
+        defer close(move db)
+        db.status.set_seed([1])
+        let followed: u64 = 0
+        for q in [
+            "CREATE TABLE shop (id INT PRIMARY KEY, code INT)", "CREATE TABLE item (id INT PRIMARY KEY, shop INT, name TEXT)", "INSERT INTO shop VALUES (1, 1), (2, 2)", "INSERT INTO item VALUES (1, 1, 'a'), (2, 2, 'b')", "CREATE INDEX by_shop ON item (shop)",
+            "ALTER TABLE item ADD price INT NOT NULL DEFAULT 3", "ALTER TABLE item ADD CONSTRAINT one_name UNIQUE (name), CONSTRAINT fk_shop FOREIGN KEY (shop) REFERENCES shop (id)", "CREATE INDEX wrong ON item (nothing)", "CREATE UNIQUE INDEX wrong ON item (price)",
+            "sp_rename shop store", "sp_rename item.by_shop by_store", "REINDEX item", "ALTER TABLE item ALTER COLUMN price DECIMAL(9,2)", "ALTER TABLE item DROP CONSTRAINT one_name", "DROP INDEX by_store ON item", "CREATE TABLE last (id INT)", "DROP TABLE item", "ALTER TABLE last ADD b INT", "CREATE TABLE item (id INT)", "ALTER TABLE store ADD c INT", "ALTER TABLE item ADD c INT",
+        ] {
+            let words = q.split(" ")
+            let parts = if words.len() > 1 { words[1].split(".") } else { [] }
+            let stmt: firecrest.sql.Stmt = if words[0] == "sp_rename" { firecrest.sql.renaming(words[1], words[2], if parts.len() > 1 { "index" } else { "" })? } else { firecrest.sql.parse(q)? }
+            let failed: Option<u64> = try { firecrest.exec(mut db, stmt)? }
+            assert (failed is .None) == q.contains("wrong")
+            let (now, next) = Shared.with_mutex(db.common) { mut c =>
+                let before = c.before.clone()
+                if before.is_empty() || !before[0].follow(c.catalog) { before = [c.catalog.clone()] } else { followed += 1 }
+                (said(c.catalog), said(before[0]))
+            }
+            assert "$q\n$next" == "$q\n$now"
+        }
+        assert followed > 12
+    }
+}

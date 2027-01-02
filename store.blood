@@ -73,6 +73,8 @@ struct Changed { n: u64, fresh: bool, bytes: std.bytes.Bytes }
 struct Common {
     /// The tables and their indexes, as the last commit left them.
     catalog: firecrest.indexes.Catalog
+    /// What it was before the last commit that changed it, for the next one to begin with, or nothing.
+    before: Vec<firecrest.indexes.Catalog>
     /// The next number of each `IDENTITY` that was used, by the first page of its table.
     counters: Map<u64, i64>
     /// Pages committed since the last checkpoint, which the data file does not have.
@@ -179,7 +181,7 @@ pub fn open_in(path: str, name: str, log: firecrest.wal.Log, status: firecrest.s
     }
     let data = std.sys.Fs.open(path, .ReadWrite)?
     let index = index_fd(path, owner != COPYING) catch { e => { std.sys.Fs.close_quiet(move data); fail e } }
-    let common = Shared.new_mutex(Common { catalog: firecrest.indexes.new(), counters: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
+    let common = Shared.new_mutex(Common { catalog: firecrest.indexes.new(), before: [], counters: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
     let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), Shared.new(firecrest.queue.new()), firecrest.locks.new())
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
@@ -587,16 +589,24 @@ fn break_off(db: Db) { Shared.with_mutex(db.common) { mut c => c.broken = true }
 /// Only putting them in the pages needs the turn. Waiting for the disk does not, so one sync serves
 /// the commits that arrived during the last. Nor does a checkpoint, and who makes one gives back its
 /// locks before.
-pub fn commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+///
+/// With `later`, a change of what a table is does not wait for the disk: the next statements see it, and what
+/// any client is told waits, in `confirm_shown`. So a batch that makes many tables waits once.
+pub fn commit(mut db: Db, later: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
     defer rollback(mut db)
     if db.tx.is_empty() { db.tx.settle(); return }
+    let soon = later && db.tx.defines()
     let lsn = stage(mut db)?
-    db.log.flush(lsn)?
-    db.log.settle(lsn)?
+    if soon { db.log.show_early(lsn) } else {
+        db.log.flush(lsn)?
+        db.log.settle(lsn)?
+    }
     reveal(db, lsn)
     rollback(mut db)
     if is_trim_due(db) { trim(mut db)? }
 }
+
+pub fn confirm_shown(db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } { db.log.confirm_shown()? }
 
 /// Puts the changes in the pages, in the order of the log, and answers the number of the commit.
 /// The next commit builds on it, but no one sees it and a crash would undo it.
@@ -722,7 +732,11 @@ fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Erro
     }
     let planned = std.mem.replace(mut db.planned, [])
     Shared.with_mutex(db.common) { mut c =>
-        for next in planned { c.catalog = next.clone(); c.catalog.stamp(lsn) }
+        if !planned.is_empty() {
+            c.before = std.mem.replace(mut planned, [])
+            std.mem.swap(mut c.before[0], mut c.catalog)
+            c.catalog.stamp(lsn)
+        }
         for n in numbers { c.unsaved.insert(n, true) }
         c.last = lsn
         c.logged += db.changes.len()

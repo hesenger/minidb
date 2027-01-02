@@ -1224,8 +1224,8 @@ fn advance(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo
 /// `system` allows changing the tables that begin with `sys_`.
 pub fn exec(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } { save(mut db, stmt, system)?.count }
 
-/// The same, with what it answers.
-pub fn save(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false) -> Changed needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+/// The same, with what it answers. For `later`, see `commit`.
+pub fn save(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false, later: bool = false) -> Changed needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if stmt is .CreateView { name, view, text, act } { return touched(create_view(mut db, name, view, text, act)?) }
     if stmt is .DropView { name, lenient } { return touched(drop_view(mut db, name, lenient)?) }
     if stmt is .CreateSchema { name, lenient } { return touched(create_schema(mut db, name, lenient)?) }
@@ -1233,7 +1233,7 @@ pub fn save(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool =
     errdefer firecrest.store.rollback(mut db)
     if stmt is .Sequence(s) { sequence(mut db, s)?; return touched(0) }
     let out = changed(mut db, stmt, system)?
-    firecrest.store.commit(mut db)?
+    firecrest.store.commit(mut db, later)?
     out
 }
 

@@ -32,6 +32,7 @@ pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails {
             let (by, only) = firecrest.sql.parse_key(columns)?
             let x = of_table(c.tables[t], firecrest.sql.IndexOf { name: name.clone(), table: table.clone(), columns: move by, unique: unique == 1, included: [], only: move only })?
             x.since = since
+            c.touch(t)
             c.tables[t].indexes.push(move x)
             (t, c.tables[t].indexes.len() - 1)
         }
@@ -41,6 +42,7 @@ pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails {
 
 /// Puts a table in the place of what it was, maybe with another name.
 pub fn Catalog.put(mut c: Catalog, at: u64, move t: Table) {
+    c.touch(at)
     let _ = c.names.remove(c.tables[at].name)
     c.names.insert(t.name.clone(), at)
     c.tables[at] = move t
@@ -206,11 +208,28 @@ pub struct Catalog {
     /// Where each table is in `tables`, by name and by first page.
     priv names: Map<str, u64>
     priv firsts: Map<u64, u64>
+    /// The places of the tables that the commit in progress changed or added, or `.None` when any can be other.
+    priv touched: Option<Vec<u64>>
 }
 
-pub fn new() -> Catalog { Catalog { tables: [], names: Map.new(), firsts: Map.new() } }
+pub fn new() -> Catalog { Catalog { tables: [], names: Map.new(), firsts: Map.new(), touched: .None } }
+
+/// From now on it notes what changes in it.
+pub fn Catalog.begin(mut c: Catalog) { c.touched = .Some([]) }
+
+pub fn Catalog.touch(mut c: Catalog, at: u64) { if c.touched is .Some(t) { if !t.contains(at) { let all = t.clone(); all.push(at); c.touched = .Some(move all) } } }
+
+/// Makes `c`, which was the catalog before `now`, the same as it, and answers whether it could. A commit that
+/// changes one table of many does not copy the others.
+pub fn Catalog.follow(mut c: Catalog, now: Catalog) -> bool {
+    let .Some(changed) = now.touched else { return false }
+    changed.sort()
+    for at in changed { if at < c.tables.len() { c.put(at, now.tables[at].clone()) } else { c.add(now.tables[at].clone()) } }
+    true
+}
 
 pub fn Catalog.add(mut c: Catalog, move t: Table) {
+    c.touch(c.tables.len())
     c.names.insert(t.name.clone(), c.tables.len())
     c.firsts.insert(t.first, c.tables.len())
     c.tables.push(move t)

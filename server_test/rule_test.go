@@ -320,3 +320,61 @@ func TestFirstAndLastDates(t *testing.T) {
 	// Without a name of its own, a column takes the type of what it comes from.
 	tdsIs(t, ask(t, db, "SELECT b, DATEADD(DAY, 1, b) AS c INTO #kept FROM day WHERE id = 1; SELECT * FROM #kept"), "0001-01-01 00:00:00|0001-01-02 00:00:00")
 }
+
+// A batch that makes many tables waits for the disk once, at its end. Who sees one of them before that, in any
+// connection, can count on it: it is there after the server dies.
+func TestTablesThatWereSeenStay(t *testing.T) {
+	s, db := freshTDS(t)
+	made := 0
+	for round := range 8 {
+		var b strings.Builder
+		for i := range 300 {
+			fmt.Fprintf(&b, "CREATE TABLE t%d_%d (id INT PRIMARY KEY); ALTER TABLE t%[1]d_%[2]d ADD a INT NULL;\n", round, i)
+		}
+		p := s.pool(t, 1)
+		var readers, maker sync.WaitGroup
+		done := make(chan error, 1)
+		maker.Go(func() { _, err := db.Exec(b.String()); done <- err })
+		seen := make([]int, 2)
+		for i := range seen {
+			readers.Go(func() {
+				for {
+					var n int
+					var err error
+					if i == 0 {
+						err = db.QueryRow("SELECT COUNT(*) FROM sys.tables").Scan(&n)
+					} else {
+						err = p.QueryRow(ctx, "SELECT COUNT(*) FROM sys.tables").Scan(&n)
+					}
+					if err != nil {
+						return
+					}
+					seen[i] = max(seen[i], n)
+				}
+			})
+		}
+		if round == 7 {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+			made += 300
+		} else {
+			time.Sleep(time.Duration(5+rand.IntN(60)) * time.Millisecond)
+		}
+		s.kill()
+		readers.Wait()
+		maker.Wait()
+		s = start(t, s.folder, "--tds", "0")
+		db = s.tdsDB(t, "")
+		var n int
+		if err := db.QueryRow("SELECT COUNT(*) FROM sys.tables").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("seen %v, and %d after", seen, n)
+		if n < max(seen[0], seen[1], made) {
+			t.Errorf("there are %d tables, and %v were seen", n, seen)
+		}
+		made = n
+	}
+	sound(t, s, "x")
+}
