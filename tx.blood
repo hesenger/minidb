@@ -31,8 +31,9 @@ pub struct Temp { pub table: firecrest.indexes.Table, pub depth: u64, pub next: 
 /// `indexes` are the rows of its `UNIQUE` constraints in the list of indexes.
 pub struct NewTable { pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [] }
 
-/// The table that begins in page `table` is another from now on. `indexes` as in a new one.
-pub struct Altered { pub table: u64, pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [] }
+/// The table that begins in page `table` is another from now on. `indexes` as in a new one,
+/// and `gone` are the names of the ones that it loses.
+pub struct Altered { pub table: u64, pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [], pub gone: Vec<str> = [] }
 
 pub enum IndexChange {
     /// With its row in the list of indexes, and the columns of that list, which the first one creates.

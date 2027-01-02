@@ -1250,6 +1250,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .CreateIndex(x) => x.table.clone()
         .DropIndex { table, .. } => table.clone()
         .Reindex(table) | .Truncate(table) => table.clone()
+        .Reshape { table, .. } => table.clone()
         .DropTable { table, .. } => table.clone()
         _ => ""
     }
@@ -1270,12 +1271,14 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
     match stmt {
         .Create { table, design } => touched(create(mut db, table, design)?)
         .AddToTable { table, add, trust } => touched(add_to_table(mut db, table, add, trust)?)
+        .Reshape { table, act } => touched(reshape(mut db, table, act)?)
         .DropTable { table, lenient } => touched(drop_table(mut db, table, lenient)?)
         .CreateIndex(x) => touched(create_index(mut db, x)?)
         .DropIndex { name, table, lenient } => {
             let t = open_table(db, table)?
             let at = t.indexes.find_index { x => x.name == name }
             if at is .None { if lenient { return touched(0) }; fail .Numbered { number: 3701, code: "42704", msg: "no index $name on $table" } }
+            fail_if_referred(db, t, name, "index $name")?
             db.tx.index = .Some(.Gone { table: table.clone(), name: name.clone() })
             touched(0)
         }

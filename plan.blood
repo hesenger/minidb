@@ -172,6 +172,7 @@ pub fn answers(mut b: firecrest.expr.Binder, asked: Vec<firecrest.sql.Output>, s
                 found = true
                 for i in 0..scope[t].columns.len() {
                     let c = scope[t].columns[i].clone()
+                    if c.gone { continue }
                     names.push(c.name.clone())
                     titles.push(if written[t].is_empty() { c.shown() } else { written[t][i].clone() })
                     let all = firecrest.expr.column(scope[t].offset + i, c)

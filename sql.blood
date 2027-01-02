@@ -24,6 +24,8 @@ pub struct Column {
     pub counter: Option<Counter> = .None
     /// The expression that it is worked out from, or empty.
     pub worked: str = ""
+    /// It was taken out of its table. The rows still have its place, and no statement sees it.
+    pub gone: bool = false
 }
 
 @derive(Copy, Eq)
@@ -155,6 +157,8 @@ pub enum Stmt {
     SetLockTimeout(u64)
     SetIdentityInsert { table: str, on: bool }
     Truncate { table: str }
+    /// The rest of `ALTER TABLE`.
+    Reshape { table: str, act: Reshape }
     /// Of a table that is not temporary.
     DropTable { table: str, lenient: bool }
 }

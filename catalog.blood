@@ -162,6 +162,7 @@ fn system_rows(db: firecrest.store.Db, table: str, conds: Vec<firecrest.sql.Expr
                 let columns = columns_of_thing(db, t)?
                 for i in 0..columns.len() {
                     let c = columns[i].clone()
+                    if c.gone { continue }
                     let (kind, bytes, digits, scale) = firecrest.system.described(c.kind, c.named)
                     let nullable = c.key == 0 && !c.required
                     let place = i.to_i64() + 1

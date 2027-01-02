@@ -100,6 +100,21 @@ pub fn of_table(t: Table, x: firecrest.sql.IndexOf) -> Index fails { firecrest.s
     out
 }
 
+/// The same tree, when the columns of its table have other types.
+pub fn Index.over(x: Index, t: Table) -> Index fails { firecrest.store.Error } {
+    if x.only.is_empty() { return x.clone() }
+    let out = of_table(t, x.said(t))?
+    out.root = x.root
+    out.since = x.since
+    out.until = x.until
+    out
+}
+
+/// What would make it.
+pub fn Index.said(x: Index, t: Table) -> firecrest.sql.IndexOf {
+    firecrest.sql.IndexOf { name: x.name.clone(), table: t.name.clone(), columns: [(t.columns[c.0].name.clone(), c.1) for c in x.columns], unique: x.unique, included: [], only: x.only.clone() }
+}
+
 /// Whether the index has an entry for this stored row.
 @inline
 pub fn Index.has(x: Index, row: [u8]) -> bool { x.gates.is_empty() || x.gates[0].pass(row) }
@@ -148,6 +163,8 @@ pub struct Table {
     pub first: u64
     pub since: u64
     pub indexes: Vec<Index>
+    /// While a commit gives a column another type, the table as its rows were before.
+    pub before: Vec<Table> = []
 }
 
 /// Whether it has a foreign key to the table called `name`.
@@ -195,6 +212,7 @@ pub fn Catalog.stamp(mut c: Catalog, lsn: u64) {
             if c.tables[i].indexes[k].since == NOW { c.tables[i].indexes[k].since = lsn }
             if c.tables[i].indexes[k].until == NOW { c.tables[i].indexes[k].until = lsn }
         }
+        c.tables[i].before = []
     }
 }
 

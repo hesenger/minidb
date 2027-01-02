@@ -220,14 +220,24 @@ fn changed_listed(mut db: Db, row: [u8]) needs { std.sys.Fs } fails { std.sys.Io
     let at = db.planned[0].at(t.first) ?? fail .Corrupt("${t.name} changed, and is not in the catalog")
     let old = db.planned[0].tables[at].clone()
     t.since = old.since
+    for i in 0..old.columns.len() {
+        if t.columns[i].kind == old.columns[i].kind { continue }
+        // Who still sees the rows as they were cannot read them by this definition.
+        t.since = firecrest.indexes.NOW
+        t.before = [old.as_of(firecrest.pool.NEWEST)]
+    }
     let keyed = old.indexes.find_index { x => x.name.is_empty() && x.until == firecrest.indexes.ALWAYS }
     // A new primary key.
     let fresh = if keyed is .None { t.indexes.clone() } else { [] }
-    t.indexes = old.indexes.clone()
+    if keyed is .Some(x) { if firecrest.sql.key_of(t.columns).is_empty() { end_index(mut db, at, x)? } }
+    t.indexes = db.planned[0].tables[at].indexes.clone()
+    if !t.before.is_empty() { for x in 0..t.indexes.len() { t.indexes[x] = t.indexes[x].over(t)? } }
     for x in fresh {
         let made = x.clone()
         made.since = firecrest.indexes.NOW
-        made.root = build(mut db, t, x, true)?
+        // The rows get their values of a new column after this, and then it is that which looks for equals.
+        let later = (x.columns.find_index { c => c.0 >= old.columns.len() }) is .Some(_)
+        made.root = build(mut db, t, x, !later)?
         t.indexes.push(move made)
     }
     db.planned[0].tables[at] = move t
@@ -284,12 +294,14 @@ fn note_entries(mut db: Db, table: u64, was: [u8], from: u64, now: [u8], to: u64
     }
     if t.indexes.is_empty() { return }
     // The ones with a condition that the row passes, before and after.
-    let had: Vec<bool> = [was.len > 0 && x.has(was) for x in t.indexes]
+    let had: Vec<bool> = if t.before.is_empty() { [was.len > 0 && x.has(was) for x in t.indexes] } else { [was.len > 0 && x.has(was) for x in t.before[0].indexes] }
     let has: Vec<bool> = [now.len > 0 && x.has(now) for x in t.indexes]
     let (old, new): (Vec<u8>, Vec<u8>) = ([], [])
     let was = if was.len > 0 && firecrest.row.has_list(was) { old = with_keys(db, t, was)?; old.view_of() } else { was }
     let now = if now.len > 0 && firecrest.row.has_list(now) { new = with_keys(db, t, now)?; new.view_of() } else { now }
-    let before = if was.len > 0 { firecrest.entries.starts(was, t.columns) } else { [] }
+    // Another type can have another size.
+    let old_columns = if t.before.is_empty() { [] } else { t.before[0].columns.clone() }
+    let before = if was.len > 0 { firecrest.entries.starts(was, if old_columns.is_empty() { t.columns } else { old_columns }) } else { [] }
     let after = if now.len > 0 { firecrest.entries.starts(now, t.columns) } else { [] }
     for i in 0..t.indexes.len() {
         let x = t.indexes[i].clone()

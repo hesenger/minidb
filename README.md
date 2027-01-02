@@ -95,12 +95,16 @@ A table that is there gets more columns and constraints with `ALTER TABLE`:
 ALTER TABLE sale ADD note NVARCHAR(200) NULL, paid BIT NOT NULL DEFAULT 0;
 ALTER TABLE sale ADD CONSTRAINT fk_sale_shop FOREIGN KEY (shop_id) REFERENCES shop (id);
 ALTER TABLE sale ADD CONSTRAINT df_price DEFAULT 0 FOR price;
+ALTER TABLE sale ALTER COLUMN note NVARCHAR(400) NULL;
+ALTER TABLE sale DROP CONSTRAINT ck_qty, COLUMN note;
 ```
 
 - A new column that can be `NULL` changes no row, however many there are: the old ones have `NULL`, also when it has a default, unless it says `WITH VALUES`. One that is `NOT NULL` with a default, an `IDENTITY` or worked out from others writes all the rows, in one transaction; `NOT NULL` without any of these is an error when there are rows
 - The rows that are there have to pass the new constraints, or nothing changes. `WITH NOCHECK ADD` does not look at them
+- `DROP COLUMN` also changes only the definition, and the room of the old values comes back when their rows change. What uses the column has to go first, also its default: the error 5074 says its name
+- `ALTER COLUMN` writes only the rows whose value changes, and none to give a text more room. A value that the new type cannot have whole is an error, and nothing changes. A column in an index keeps its type, but can get a larger size
 - `DROP TABLE [IF EXISTS] sale` gives its pages back for other tables. One that a foreign key of another table refers to is the error 3726
-- Both wait for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
+- All of these wait for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
 
 ### One behaviour
 
@@ -311,7 +315,7 @@ What is not supported is an error that says its name, and is never ignored. Wher
 - `DECIMAL` has 18 digits instead of 38. So `/` and `*` can give fewer decimals, never less than 6, and a result with more than 18 digits is an error
 - Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
 
-Not there yet: `ALTER TABLE` to change or remove a column, `CUBE`, `GROUPING SETS`, users.
+Not there yet: `CUBE`, `GROUPING SETS`, users.
 
 ## Speed
 

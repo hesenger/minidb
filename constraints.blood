@@ -18,6 +18,7 @@ fn rules_of(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Rules fails {
     let out = Rules { presets: [], worked: [], checks: [], counted: t.columns.find_index { c => c.counter is .Some(_) }, row: firecrest.cells.new([], []) }
     for c in t.columns { let _ = out.row.compute(c.kind) }
     for i in 0..t.columns.len() {
+        if t.columns[i].gone { out.worked.push((i, firecrest.expr.constant(.Null, t.columns[i].kind))) }
         if t.columns[i].preset is .Some(d) { out.presets.push((i, kept_value(db, [], d.text)?)) }
         if !t.columns[i].worked.is_empty() { out.worked.push((i, kept_value(db, scope_of(t), t.columns[i].worked)?)) }
     }
@@ -38,7 +39,7 @@ fn refusal(db: firecrest.store.Db, t: firecrest.indexes.Table, text: str) -> fir
 }
 
 /// The columns that an `INSERT` without a list gives values to.
-fn given_columns(t: firecrest.indexes.Table) -> Vec<u64> { [i for i in 0..t.columns.len() if t.columns[i].counter is .None && t.columns[i].worked.is_empty()] }
+fn given_columns(t: firecrest.indexes.Table) -> Vec<u64> { [i for i in 0..t.columns.len() if !t.columns[i].gone && t.columns[i].counter is .None && t.columns[i].worked.is_empty()] }
 
 /// Refuses a statement that gives a value to a column that makes its own.
 fn check_targets(t: firecrest.indexes.Table, targets: Vec<u64>, inserting: bool) fails { firecrest.store.Error } {

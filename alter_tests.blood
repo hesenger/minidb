@@ -186,3 +186,78 @@ test "a table that was dropped is not there after opening again" {
         }
     }
 }
+
+test "a column leaves, and the others stay as they are" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for n in 0..3u64 {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            db.status.set_seed([1])
+            if n == 0 {
+                run(mut db, "CREATE TABLE shop (id INT CONSTRAINT pk_shop PRIMARY KEY)")?
+                run(mut db, "INSERT INTO shop VALUES (1), (2)")?
+                run(mut db, "CREATE TABLE item (id INT IDENTITY(5,1) CONSTRAINT pk_item PRIMARY KEY, note TEXT, a INT, b INT CONSTRAINT df_b DEFAULT 3, c AS (a + 1), shop INT CONSTRAINT fk_shop REFERENCES shop (id), CONSTRAINT ck_a CHECK (a > 0), CONSTRAINT one_b UNIQUE (b, a))")?
+                run(mut db, "INSERT INTO item (note, a, shop) VALUES ('${"n".repeat(2000)}', 1, 1), ('x', 2, NULL)")?
+                for c in [
+                    ("DROP COLUMN a", "5074: index one_b depends on column a of item"), ("DROP COLUMN id", "5074: the primary key depends on column id of item"), ("DROP COLUMN shop", "5074: fk_shop depends on column shop of item"),
+                    ("DROP COLUMN b", "5074: index one_b depends on column b of item"), ("DROP COLUMN none", "4924: no column none in item"), ("DROP CONSTRAINT none", "3728: none is not a constraint of item"),
+                    ("DROP CONSTRAINT one_b", "ok"), ("DROP COLUMN a", "5074: column c depends on column a of item"), ("DROP COLUMN c", "ok"), ("DROP COLUMN a", "5074: ck_a depends on column a of item"),
+                    ("DROP COLUMN b", "5074: df_b depends on column b of item"), ("DROP CONSTRAINT df_b, ck_a, COLUMN a, b", "ok"), ("DROP CONSTRAINT IF EXISTS df_b", "ok"), ("DROP COLUMN IF EXISTS a", "ok"),
+                    ("DROP COLUMN note", "ok"), ("CHECK CONSTRAINT fk_shop", "ok"), ("CHECK CONSTRAINT ck_a", "3728: ck_a is not a constraint of item"),
+                ] { let got = said(mut db, "ALTER TABLE item ${c.0}"); assert "${c.0}: $got" == "${c.0}: ${c.1}" }
+                assert said(mut db, "ALTER TABLE shop DROP CONSTRAINT pk_shop") == "3725: pk_shop of shop is needed by fk_shop of item"
+                assert said(mut db, "ALTER TABLE item DROP COLUMN id, shop") == "5074: the primary key depends on column id of item"
+                assert all(db, "SELECT * FROM item ORDER BY id") == "5,1;6,NULL"
+                assert all(db, "SELECT note FROM item") == "missing: no column note"
+                // The same name again is another column.
+                assert said(mut db, "ALTER TABLE item ADD note INT, a TEXT NOT NULL DEFAULT 'new'") == "ok"
+                run(mut db, "INSERT INTO item VALUES (2, 7, 'y')")?
+                run(mut db, "UPDATE item SET note = 1 WHERE id = 5")?
+            }
+            assert all(db, "SELECT * FROM item ORDER BY id") == "5,1,1,new;6,NULL,NULL,new;7,2,7,y"
+            assert problems(db)? == ""
+            if n == 1 { firecrest.store.checkpoint(mut db)? }
+            if n < 2 { continue }
+            assert said(mut db, "ALTER TABLE item DROP CONSTRAINT fk_shop, pk_item") == "ok"
+            assert said(mut db, "ALTER TABLE shop DROP CONSTRAINT pk_shop") == "ok"
+            run(mut db, "INSERT INTO shop VALUES (1)")?
+            assert said(mut db, "INSERT INTO shop VALUES (NULL)") == "515: column id of shop cannot be null"
+            assert said(mut db, "ALTER TABLE shop DROP COLUMN id") == "4923: a table has one column at least"
+            assert said(mut db, "ALTER TABLE shop ADD CONSTRAINT pk_shop PRIMARY KEY (id)") == "2601: shop has rows that are equal for the primary key"
+            // Its numbers begin again with another column.
+            assert said(mut db, "ALTER TABLE item DROP COLUMN id") == "ok"
+            assert said(mut db, "ALTER TABLE item ADD id INT IDENTITY(1,1) CONSTRAINT pk_item PRIMARY KEY") == "ok"
+            run(mut db, "INSERT INTO item (shop) VALUES (9)")?
+            assert all(db, "SELECT * FROM item ORDER BY id") == "1,1,new,1;NULL,NULL,new,2;2,7,y,3;9,NULL,new,4"
+            assert problems(db)? == ""
+        }
+    }
+}
+
+test "a column gets another type, with the values that it has" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for n in 0..3u64 {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            db.status.set_seed([1])
+            if n == 0 {
+                run(mut db, "CREATE TABLE item (id INT PRIMARY KEY, day DATE, price DECIMAL(9,2), name VARCHAR(10), qty INT, big BIGINT, tail TEXT)")?
+                for i in 0..60u64 { run(mut db, "INSERT INTO item VALUES ($i, '2026-01-0${i % 9 + 1}', ${i}.25, 'n${i % 7}', $i, $i, '${"t".repeat(if i % 9 == 0 { 2000 } else { 100 })}')")? }
+                run(mut db, "INSERT INTO item (id) VALUES (60)")?
+                run(mut db, "CREATE INDEX by_qty ON item (qty DESC, name)")?
+                run(mut db, "CREATE INDEX some ON item (name) WHERE big > 50")?
+                for c in [
+                    // The size of a date is not the one of a moment, so all that comes after it moves.
+                    ("day DATETIME2", "ok"), ("price DECIMAL(12,4) NULL", "ok"), ("name NVARCHAR(80) NULL", "ok"), ("qty BIGINT", "ok"), ("qty SMALLINT", "ok"), ("qty TINYINT NULL", "ok"),
+                    ("qty DECIMAL(9,2)", "5074: index by_qty depends on column qty of item"), ("price INT", "8115: 0.2500 does not fit column price"), ("day DATETIME2 NOT NULL", "515: column day of item cannot be null"), ("name VARCHAR(1)", "error: n0 does not fit column name, which is VARCHAR(1)"),
+                    ("tail VARCHAR(50)", "error: ${"t".repeat(2000)} does not fit column tail, which is VARCHAR(50)"), ("none INT", "4924: no column none in item"), ("tail INT", "error: ${"t".repeat(2000)} does not fit column tail"),
+                    ("id BIGINT NOT NULL", "ok"),
+                ] { let got = said(mut db, "ALTER TABLE item ALTER COLUMN ${c.0}"); assert "${c.0}: $got" == "${c.0}: ${c.1}" }
+            }
+            assert all(db, "SELECT id, day, price, name, qty, LEN(tail) FROM item WHERE id IN (9, 59, 60) ORDER BY id") == "9,2026-01-01 00:00:00,9.2500,n2,9,2000;59,2026-01-06 00:00:00,59.2500,n3,59,100;60,NULL,NULL,NULL,NULL,NULL"
+            assert all(db, "SELECT COUNT(*), SUM(price), SUM(LEN(tail)) FROM item WHERE big > 50 AND name LIKE 'n%'") == "9,497.2500,2800"
+            assert problems(db)? == ""
+            if n == 1 { firecrest.store.checkpoint(mut db)? }
+        }
+    }
+}
