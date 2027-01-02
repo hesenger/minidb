@@ -330,6 +330,8 @@ fn tried(phase: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError
         run(mut db, "REINDEX a")?
         run(mut db, "ALTER TABLE a ADD n INT NOT NULL DEFAULT 7, CONSTRAINT one_t UNIQUE (n, id)")?
         run(mut db, "UPDATE a SET id = 99 WHERE id = 7")?
+        run(mut db, "DROP TABLE b")?
+        run(mut db, "CREATE TABLE b (id INT PRIMARY KEY)")?
         firecrest.store.checkpoint(mut db)?
     } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, _ => fail std.sys.IoError { kind: .Invalid, path: "firecrest" } }
 }

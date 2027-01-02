@@ -127,3 +127,62 @@ test "constraints come after the data" {
         }
     }
 }
+
+test "a table that is dropped leaves its pages and its name" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        db.status.set_seed([1])
+        run(mut db, "CREATE TABLE shop (id INT PRIMARY KEY)")?
+        run(mut db, "INSERT INTO shop VALUES (1)")?
+        let size: u64 = 0
+        for n in 0..4u64 {
+            run(mut db, "CREATE TABLE item (id INT IDENTITY PRIMARY KEY, up INT REFERENCES item (id), shop INT REFERENCES shop (id), name TEXT UNIQUE)")?
+            run(mut db, "CREATE INDEX by_shop ON item (shop) WHERE up > 0")?
+            for i in 0..30u64 { run(mut db, "INSERT INTO item (shop, name) VALUES (1, '$i${"n".repeat(if i % 7 == 0 { 9000 } else { 700 })}')")? }
+            run(mut db, "UPDATE item SET up = 1 WHERE id > 5")?
+            // The numbers are of the new table.
+            assert all(db, "SELECT COUNT(*), MIN(id), MAX(id) FROM item") == "30,1,30"
+            assert said(mut db, "DROP TABLE shop") == "3726: the table shop cannot be dropped: fk_item_shop of item refers to it"
+            let rows = firecrest.select(db, firecrest.sql.parse("SELECT id FROM item WHERE id = 3")?)?
+            assert said(mut db, "DROP TABLE item") == "ok"
+            rows.close()
+            assert all(db, "SELECT * FROM item") == "missing: no table item"
+            assert all(db, "SELECT COUNT(*) FROM sys_indexes") == "0"
+            assert all(db, "SELECT COUNT(*) FROM sys_tables WHERE name = 'item'") == "0"
+            assert problems(db)? == ""
+            firecrest.store.checkpoint(mut db)?
+            if n == 1 { size = std.sys.Fs.stat("/t.db")?.len }
+        }
+        assert std.sys.Fs.stat("/t.db")?.len == size
+        assert said(mut db, "DROP TABLE item") == "3701: there is no table item to drop"
+        assert said(mut db, "DROP TABLE IF EXISTS item") == "ok"
+        assert said(mut db, "DROP TABLE sys_indexes") == "error: sys_indexes is read-only"
+        run(mut db, "CREATE VIEW v AS SELECT id FROM shop")?
+        assert said(mut db, "DROP TABLE v") == "error: v is a view, and only tables can change"
+        assert said(mut db, "DROP TABLE shop") == "ok"
+    }
+}
+
+test "a table that was dropped is not there after opening again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for n in 0..3u64 {
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            db.status.set_seed([1])
+            if n > 0 {
+                assert all(db, "SELECT name FROM sys_tables WHERE name = 'item' OR name = 'sale'") == "sale"
+                assert all(db, "SELECT COUNT(*), MAX(id) FROM sale") == "${n},${n}"
+                assert problems(db)? == ""
+            } else {
+                run(mut db, "CREATE TABLE item (id INT IDENTITY PRIMARY KEY, name TEXT)")?
+                run(mut db, "CREATE INDEX by_name ON item (name)")?
+                for i in 0..20u64 { run(mut db, "INSERT INTO item (name) VALUES ('$i${"n".repeat(3000)}')")? }
+                run(mut db, "DROP TABLE item")?
+                run(mut db, "CREATE TABLE sale (id INT IDENTITY PRIMARY KEY)")?
+            }
+            run(mut db, "INSERT INTO sale DEFAULT VALUES")?
+            if n == 1 { firecrest.store.checkpoint(mut db)? }
+        }
+    }
+}

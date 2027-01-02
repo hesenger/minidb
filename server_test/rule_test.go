@@ -227,3 +227,48 @@ func TestAlterWhileClientsWrite(t *testing.T) {
 	tdsIs(t, ask(t, db, "SELECT COUNT(*), SUM(id), SUM(b11), MAX(name) FROM item"), want)
 	sound(t, s, "x")
 }
+
+// Some clients make and drop a table while others use it. What they get is a row or that there is no table,
+// and never one of the table before.
+func TestDropWhileClientsWork(t *testing.T) {
+	s, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE kept (id INT IDENTITY PRIMARY KEY, name NVARCHAR(MAX))")
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for c := range 6 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				var n sql.NullInt64
+				var err error
+				if c%2 == 0 {
+					_, err = db.Exec("INSERT INTO item (name) VALUES (@p1); INSERT INTO kept (name) VALUES (@p1)", strings.Repeat("n", 2500))
+				} else if err = db.QueryRow("SELECT COUNT(*) - COUNT(CASE WHEN LEN(name) = 2500 THEN 1 END) FROM item").Scan(&n); err == nil && n.Int64 != 0 {
+					t.Errorf("%d rows of another table", n.Int64)
+				}
+				if err != nil && number(err) != 208 {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	for i := range 60 {
+		tdsDo(t, db, fmt.Sprintf("IF OBJECT_ID(N'item', N'U') IS NULL CREATE TABLE item (id INT IDENTITY PRIMARY KEY, a%d INT, name NVARCHAR(MAX)); CREATE INDEX by_a ON item (a%[1]d)", i%3))
+		tdsDo(t, db, "INSERT INTO item (name) VALUES (@p1)", strings.Repeat("m", 2500))
+		tdsDo(t, db, "DROP TABLE item")
+	}
+	tdsRefused(t, db, 3701, "DROP TABLE item")
+	tdsDo(t, db, "DROP TABLE IF EXISTS item, #none")
+	close(stop)
+	wg.Wait()
+	want := ask(t, db, "SELECT COUNT(*), SUM(LEN(name)) FROM kept")
+	sound(t, s, "x")
+	s.kill()
+	s = start(t, s.folder, "--tds", "0")
+	tdsIs(t, ask(t, s.tdsDB(t, ""), "SELECT COUNT(*), SUM(LEN(name)) FROM kept"), want)
+	sound(t, s, "x")
+}

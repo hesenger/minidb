@@ -39,10 +39,15 @@ pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails {
     }
 }
 
-/// Whether a row of the list is of this index.
-pub fn is_row_of(row: [u8], table: str, name: str) -> bool {
+pub fn Catalog.remove(mut c: Catalog, at: u64) {
+    let all = std.mem.replace(mut c, new())
+    for i in 0..all.tables.len() { if i != at { c.add(all.tables[i].clone()) } }
+}
+
+/// Whether a row of the list is of this index, or of any one of the table.
+pub fn is_row_of(row: [u8], table: str, name: Option<str> = .None) -> bool {
     let values = (try firecrest.row.decode(row, list_columns(), [true, true, false, false, false])).ok() ?? return false
-    match (values[0], values[1]) { (.Text(a), .Text(b)) => a == name && b == table, _ => false }
+    match (values[0], values[1]) { (.Text(a), .Text(b)) => b == table && (name is .None || name == .Some(a.clone())), _ => false }
 }
 
 /// Where the index of a row of the list is, in the table and in its indexes.

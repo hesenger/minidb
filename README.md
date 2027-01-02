@@ -99,7 +99,8 @@ ALTER TABLE sale ADD CONSTRAINT df_price DEFAULT 0 FOR price;
 
 - A new column that can be `NULL` changes no row, however many there are: the old ones have `NULL`, also when it has a default, unless it says `WITH VALUES`. One that is `NOT NULL` with a default, an `IDENTITY` or worked out from others writes all the rows, in one transaction; `NOT NULL` without any of these is an error when there are rows
 - The rows that are there have to pass the new constraints, or nothing changes. `WITH NOCHECK ADD` does not look at them
-- It waits for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
+- `DROP TABLE [IF EXISTS] sale` gives its pages back for other tables. One that a foreign key of another table refers to is the error 3726
+- Both wait for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
 
 ### One behaviour
 
@@ -307,7 +308,7 @@ What is not supported is an error that says its name, and is never ignored. Wher
 - `DECIMAL` has 18 digits instead of 38. So `/` and `*` can give fewer decimals, never less than 6, and a result with more than 18 digits is an error
 - Every date with time is in whole seconds, and as a text it is `2026-12-31 10:20:30`
 
-Not there yet: `ALTER TABLE` to change or remove a column, `DROP TABLE` of one that is not temporary, `CUBE`, `GROUPING SETS`, users.
+Not there yet: `ALTER TABLE` to change or remove a column, `CUBE`, `GROUPING SETS`, users.
 
 ## Speed
 

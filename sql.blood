@@ -153,6 +153,8 @@ pub enum Stmt {
     SetLockTimeout(u64)
     SetIdentityInsert { table: str, on: bool }
     Truncate { table: str }
+    /// Of a table that is not temporary.
+    DropTable { table: str, lenient: bool }
 }
 
 @derive(Eq)
@@ -1006,6 +1008,11 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
             let name = p.name()?
             p.expect("on")?
             return .DropIndex { name: move name, table: p.table()? }
+        }
+        if p.take("table") {
+            let lenient = p.take("if")
+            if lenient { p.expect("exists")? }
+            return .DropTable { table: p.table()?, lenient }
         }
         if p.take("view") { return .DropView(p.table()?) }
         if p.take("schema") { return p.old_schema()? }

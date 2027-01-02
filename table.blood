@@ -1229,6 +1229,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         .CreateIndex(x) => x.table.clone()
         .DropIndex { table, .. } => table.clone()
         .Reindex(table) | .Truncate(table) => table.clone()
+        .DropTable { table, .. } => table.clone()
         _ => ""
     }
     // These names are the system's, whether the table exists or not.
@@ -1248,6 +1249,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
     match stmt {
         .Create { table, design } => touched(create(mut db, table, design)?)
         .AddToTable { table, add, trust } => touched(add_to_table(mut db, table, add, trust)?)
+        .DropTable { table, lenient } => touched(drop_table(mut db, table, lenient)?)
         .CreateIndex(x) => touched(create_index(mut db, x)?)
         .DropIndex { name, table } => {
             let t = open_table(db, table)?
@@ -1299,7 +1301,7 @@ fn targets_of(t: firecrest.indexes.Table, columns: Vec<str>) -> Vec<u64> fails {
 
 fn insert(mut db: firecrest.store.Db, name: str, alias: str, columns: Vec<str>, given: Vec<Vec<firecrest.row.Value>>, source: Option<firecrest.sql.Query>, answer: firecrest.sql.Answer) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, name)?
-    let targets = targets_of(t, columns)?
+    let targets = if given.len() == 1 && given[0].is_empty() { [] } else { targets_of(t, columns)? }
     let tell = told(t, alias, answer, false, true, goes_to(db, answer)?)?
     let out = tell.begin()
     // All of it is read before the first row is written, which may be of the same table.

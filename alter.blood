@@ -1,4 +1,4 @@
-/// `ALTER TABLE`: a table that is there, with its rows, becomes another.
+/// `ALTER TABLE`, where a table that is there, with its rows, becomes another, and `DROP TABLE`.
 namespace firecrest
 
 /// The lock that who writes in a table shares, and who changes what the table is has alone.
@@ -14,16 +14,30 @@ fn hold_tables(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, target: str
             // Nobody removes the rows that will be referred to.
             for r in add.rules { if r is .Reference { table, .. } { let _ = db.locks.take(table_lock(table))? } }
         }
+        .DropTable { .. } => if !is_temp(target) { let _ = db.locks.take(table_lock(target))? }
         .Insert { answer, .. } => share_tables(mut db, target, answer.into)?
         .Update(w) | .Delete(w) => share_tables(mut db, target, w.answer.into)?
         .Merge(m) => share_tables(mut db, target, m.answer.into)?
-        .CreateIndex(_) => share_tables(mut db, target, "")?
+        .CreateIndex(_) | .Truncate(_) => share_tables(mut db, target, "")?
         _ => {}
     }
 }
 
 fn share_tables(mut db: firecrest.store.Db, target: str, into: str) fails { firecrest.store.Error } {
     for name in [target.clone(), into.clone()] { if !name.is_empty() && !is_temp(name) { db.locks.share_in(table_lock(name))? } }
+}
+
+fn drop_table(mut db: firecrest.store.Db, name: str, lenient: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if is_temp(name) { drop_temps(mut db, [name.clone()], lenient)?; return 0 }
+    if !has_table(db, name)? && view_named(db, name, 0)? is .None {
+        if lenient { return 0 }
+        fail .Numbered { number: 3701, code: "42P01", msg: "there is no table $name to drop" }
+    }
+    let t = open_writable(db, name)?
+    for r in referring_to(db, t)? { if r.table.name != name { fail .Numbered { number: 3726, code: "2BP01", msg: "the table $name cannot be dropped: ${r.rule} of ${r.table.name} refers to it" } } }
+    if db.numbers.given == t.first { db.numbers.given = 0 }
+    db.tx.dropped = .Some((t.first, name.clone()))
+    0
 }
 
 fn add_to_table(mut db: firecrest.store.Db, name: str, add: firecrest.sql.Design, trust: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {

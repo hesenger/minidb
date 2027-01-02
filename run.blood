@@ -203,7 +203,11 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
                 s.done(token, more | (if s.nocount { 0 } else { COUNT }), SELECT, if s.nocount { 0 } else { s.rows })
             }
             .DropTables { names, lenient } => {
-                firecrest.drop_temps(mut db, names, lenient)?
+                let kept = names.find_index { n => !firecrest.is_temp(n) } is .Some(_)
+                if kept && s.open > 0 { fail outside() }
+                if kept && dbs.is_shared() { dbs.wait_to_answer()? }
+                for name in names { if firecrest.is_temp(name) { firecrest.drop_temps(mut db, [name.clone()], lenient)? } else { let _ = firecrest.save(mut db, .DropTable { table: name.clone(), lenient })? } }
+                if kept { dbs.tidy()? }
                 if s.open == 0 { db.tx.settle() }
                 s.done(token, more, 0, 0)
             }

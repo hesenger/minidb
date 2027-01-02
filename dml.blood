@@ -76,7 +76,9 @@ fn Parser.insert(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     p.answer(mut answer, "output")?
     let rows: Vec<Vec<firecrest.row.Value>> = []
     let source: Option<Query> = .None
-    if p.take("values") {
+    // One row that gives nothing.
+    if columns.is_empty() && p.pair("default", "values") { rows.push([]) }
+    else if p.take("values") {
         let worked_out: Vec<Query> = []
         while true {
             let from = p.at

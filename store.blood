@@ -506,6 +506,7 @@ fn delete(mut db: Db, table: u64, page: u64, slot: u64) needs { std.sys.Fs } fai
     note_entries(mut db, table, was.view_of(), firecrest.locks.row(page, slot), [], 0)?
     let i = own(mut db, page)?
     firecrest.page.delete(mut db.changed[i].bytes, slot)
+    if table == CATALOG { free_table(mut db, listed_first(whole(db, was.view_of())?.view_of()) ?? fail .Corrupt("bad catalog row"))? }
     free_long(mut db, was.view_of(), [])?
 }
 
@@ -624,11 +625,46 @@ fn add_table(mut db: Db, t: firecrest.tx.NewTable) -> u64 needs { std.sys.Fs } f
     first
 }
 
+/// Where the row of a table is in the catalog.
+fn place_in_catalog(db: Db, table: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let there: Option<u64> = .None
+    walk_rows(db, CATALOG) { at, row => if listed_first(row) == .Some(table) { there = .Some(at) } }?
+    firecrest.locks.place(there ?? fail .Corrupt("the table of page $table is not in the catalog"))
+}
+
+/// Takes a table out, with all that is about it in the tables of the system. Taking its row out of the
+/// catalog gives back its pages, also when it is the log that says so.
+fn drop_listed(mut db: Db, table: u64, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let list = system_table(db, firecrest.indexes.LIST)
+    let wanted: Vec<u64> = []
+    if list != 0 { walk_rows(db, list) { at, row => if firecrest.indexes.is_row_of(row, name) { wanted.push(at) } }? }
+    for at in wanted { let (page, slot) = firecrest.locks.place(at); delete(mut db, list, page, slot)? }
+    if kept_counter(db, table)? is .Some(k) { let (page, slot) = firecrest.locks.place(k.0); delete(mut db, system_table(db, COUNTERS), page, slot)? }
+    let (page, slot) = place_in_catalog(db, table)?
+    delete(mut db, CATALOG, page, slot)?
+}
+
+/// Gives back the pages of a table, with the ones of its long values.
+fn free_table(mut db: Db, table: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let n = table
+    while n != 0 {
+        let long: Vec<Vec<u8>> = []
+        let next = view(db, n) { p =>
+            let b = p.view_of()
+            for slot in 0..firecrest.page.nslots(b) { if firecrest.page.row(b, slot) is .Some(row) { if firecrest.row.has_list(row) { long.push(row.to_vec()) } } }
+            firecrest.page.next(b)
+        }?
+        for row in long { free_long(mut db, row.view_of(), [])? }
+        give_page(mut db, n)?
+        n = next
+    }
+    // Another table can begin in this page, with its own numbers.
+    Shared.with_mutex(db.common) { mut c => let _ = c.counters.remove(table) }
+}
+
 /// Changes the row of a table in the catalog.
 fn alter_listed(mut db: Db, a: firecrest.tx.Altered) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let there: Option<u64> = .None
-    walk_rows(db, CATALOG) { at, row => if listed_first(row) == .Some(a.table) { there = .Some(at) } }?
-    let (page, slot) = firecrest.locks.place(there ?? fail .Corrupt("${a.name} is not in the catalog"))
+    let (page, slot) = place_in_catalog(db, a.table)?
     let row: Vec<firecrest.row.Value> = [.Text(a.name.clone()), .Text(a.columns.clone()), .Int(a.table.to_i64())]
     update(mut db, CATALOG, page, slot, firecrest.row.encode(row).view_of())?
 }
@@ -638,6 +674,7 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
         let _ = add_table(mut db, t)?
         for row in t.indexes { make_index(mut db, .New { row: row.clone(), list: firecrest.indexes.list_table() })? }
     }
+    if tx.dropped is .Some(t) { drop_listed(mut db, t.0, t.1)? }
     if tx.altered is .Some(a) { alter_listed(mut db, a)? }
     // Before the rows, whose numbers are kept with them. No one sees it until the commit except who takes
     // a number, and that row waits for the key of the one that had it.
