@@ -12,6 +12,7 @@ pub fn create_temp(mut db: firecrest.store.Db, name: str, design: firecrest.sql.
     let t = firecrest.indexes.table(name, firecrest.sql.show_table(d.columns, d.rules), 0, 0)?
     for x in d.uniques { t.indexes.push(firecrest.indexes.of_table(t, x)?) }
     db.tx.add_temp(move t, depth)
+    firecrest.store.count(mut db)?
 }
 
 /// The rows of a variable that is a table, to give them to a procedure.

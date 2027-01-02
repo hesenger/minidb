@@ -270,6 +270,7 @@ fn run_at(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
             .Print(q) => {
                 let text = match values_of(mut db, dbs, q)?[0] { .Text(t) => t.clone(), .Null => " ", v => firecrest.row.show(v) }
                 push_error(mut s.output, 0, 0, text)
+                if s.output.len() >= GATHER { reply(sock, mut s, db, false)? }
             }
             .Raise(what) => {
                 let t = raised(values_of(mut db, dbs, what)?)?
@@ -278,6 +279,7 @@ fn run_at(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
                 // Out of a TRY what follows runs, as in SQL Server.
                 push_error(mut s.output, t.number, t.severity, t.msg, t.state, g.code[at].line, s.procedure)
                 if is_error { s.error = t.number; s.done(token, more | ERROR, 0, 0) }
+                if s.output.len() >= GATHER { reply(sock, mut s, db, false)? }
             }
             .Throw(what) => {
                 let t = if what is .Some(q) { thrown(values_of(mut db, dbs, q)?)? } else if s.caught.is_empty() { fail Fault.Refused { number: NOTHING_TO_THROW, msg: "THROW without values goes inside CATCH" } } else { s.caught[s.caught.len() - 1].clone() }

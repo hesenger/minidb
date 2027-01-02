@@ -1213,7 +1213,7 @@ pub fn Cluster.repeat(c: Cluster, dbs: firecrest.databases.Databases) needs { st
             ""
         } catch {
             std.sys.IoError { path, kind } => "$path: $kind"
-            firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) => move m
+            firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) | firecrest.store.Error.Numbered { msg: m, .. } => move m
             _ => "a write failed; start the server again"
         }
         dbs.status.alert("following", if problem.is_empty() { .None } else { .Some("the databases of this node stopped: $problem") })

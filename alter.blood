@@ -135,7 +135,7 @@ fn fill_rows(mut db: firecrest.store.Db, t: firecrest.indexes.Table, next: firec
         rules.check(next, rows[0])?
         for c in key { if rows[0][c] is .Null { fail .Numbered { number: 8111, msg: "the primary key ${next.columns[c].name} cannot be null" } } }
         for k in 0..asked.len() { asked[k].add(next, rows[0]) }
-        if !filled.is_empty() { db.tx.set(t.first, f.page_no, f.slot, .Some(encode(rows[0], if scan.long { [k.clone() for k in apart_at(db, t.first, f.page_no, f.slot)? if !(rows[0][k.column] is .Null)] } else { [] })?), db.memory)? }
+        if !filled.is_empty() { db.tx.set(t.first, f.page_no, f.slot, .Some(encode(rows[0], if scan.long { [k.clone() for k in apart_at(db, t.first, f.page_no, f.slot)? if !(rows[0][k.column] is .Null)] } else { [] })?), db.memory)?; firecrest.store.count(mut db)? }
     }
     db.numbers.last = last
     db.numbers.scope = scope
@@ -270,6 +270,7 @@ fn change_column(mut db: firecrest.store.Db, t: firecrest.indexes.Table, to: fir
             values[i] = move value
             let apart = if scan.long { [k.clone() for k in apart_at(db, t.first, f.page_no, f.slot)? if k.column != i] } else { [] }
             db.tx.set(t.first, f.page_no, f.slot, .Some(encode(values, apart)?), db.memory)?
+            firecrest.store.count(mut db)?
         }
     }
     become(mut db, t, next, [])?

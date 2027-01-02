@@ -81,16 +81,18 @@ pub struct Tx {
     /// What the rows and keys take, and what was in `gone`.
     priv live: u64
     priv past: u64
+    /// What the definitions of the temporary tables take.
+    priv defined: u64
 }
 
 /// The numbers of a table that this transaction truncated. Until the commit, `next` is only for it, and they
 /// are `was` again if it is undone.
 pub struct Again { pub table: u64, pub next: i64, pub was: i64 }
 
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], switched: [], dropped: .None, temps: [], again: [], numbered: 0, journal: journal(), gone: [], marked: 0, marks: [], saved: [], live: 0, past: 0 } }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: [], switched: [], dropped: .None, temps: [], again: [], numbered: 0, journal: journal(), gone: [], marked: 0, marks: [], saved: [], live: 0, past: 0, defined: 0 } }
 
 /// What it takes in memory.
-pub fn Tx.size(t: Tx) -> u64 { t.live + t.past + t.journal.size }
+pub fn Tx.size(t: Tx) -> u64 { t.live + t.past + t.defined + t.journal.size }
 
 /// The part of it that a commit takes.
 pub fn Tx.committed(t: Tx) -> u64 {
@@ -152,6 +154,7 @@ pub fn Tx.take(mut t: Tx, a: firecrest.memory.Account) -> Tx needs { std.sys.Fs 
     let all = std.mem.replace(mut t, new())
     t.numbered = all.numbered
     t.temps = std.mem.replace(mut all.temps, [])
+    t.define()
     if t.temps.is_empty() { return all }
     let (kept, rest): (Vec<Writes>, Vec<Writes>) = ([], [])
     let written = std.mem.replace(mut all.tables, [])
@@ -207,6 +210,16 @@ fn Tx.lose(mut t: Tx, table: u64, a: firecrest.memory.Account) needs { std.sys.F
     w.added.free(a)
 }
 
+/// What a temporary table takes without its rows: with no column, for each column, and for each index or rule.
+const TEMP_SIZE: u64 = 1024
+const COLUMN_SIZE: u64 = 256
+
+/// Works out again what the definitions of the temporary tables take.
+fn Tx.define(mut t: Tx) {
+    t.defined = 0
+    for x in t.temps { t.defined += TEMP_SIZE + (x.table.columns.len() + x.table.indexes.len() + x.table.rules.len()) * COLUMN_SIZE }
+}
+
 /// The last temporary table with this name.
 pub fn Tx.temp(t: Tx, name: str) -> Option<u64> {
     let i = t.temps.len()
@@ -222,10 +235,12 @@ pub fn Tx.add_temp(mut t: Tx, move table: firecrest.indexes.Table, depth: u64) {
     let born = t.journal.turn
     t.tables[i].added.born = born
     t.temps.push(Temp { table: move table, depth, next: .None, born })
+    t.define()
 }
 
 pub fn Tx.drop_temp(mut t: Tx, i: u64) {
     let temp = t.temps.try_remove(i) ?? return
+    t.define()
     let table = temp.table.first
     let rows = t.forget(table) ?? return
     t.past += rows.whole()
@@ -263,6 +278,7 @@ pub fn Tx.end_temps(mut t: Tx, depth: u64, a: firecrest.memory.Account) needs { 
     while t.temps.len() > 0 {
         let i = t.temps.find_index { o => o.depth >= depth } ?? return
         let temp = t.temps.try_remove(i) ?? return
+        t.define()
         t.lose(temp.table.first, a)
         // Nobody goes back to what it was.
         if !t.is_needed(temp.born) { t.strike(temp.table.first, temp.born, true, a) }
@@ -363,14 +379,14 @@ fn Tx.undo_line(mut t: Tx, u: Undo, variables: bool, a: firecrest.memory.Account
     // One that went with its program does not come back.
     let lost = table >= TEMP && at is .None
     match u.was {
-        .Made => if at is .Some(k) { let _ = t.temps.try_remove(k); t.lose(table, a) }
+        .Made => if at is .Some(k) { let _ = t.temps.try_remove(k); t.define(); t.lose(table, a) }
         .Dropped | .Emptied | .Cleared => {
             let g = (try t.gone.pop()).ok() ?? return
             t.past -= g.rows.whole()
             if u.was is .Emptied && lost { g.rows.added.free(a); return }
             t.lose(table, a)
             t.live += g.rows.whole()
-            if g.temp is .Some(temp) { t.temps.push(temp.clone()) }
+            if g.temp is .Some(temp) { t.temps.push(temp.clone()); t.define() }
             t.tables.push(g.rows.clone())
         }
         .Again { was } => {
