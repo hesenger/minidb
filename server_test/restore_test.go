@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -55,27 +56,45 @@ func wasDone(folder string) bool {
 	return os.IsNotExist(err) && strings.Contains(string(b), "\trestored\t")
 }
 
-// sameFiles fails unless the databases of two folders are the same byte by byte.
+// sameFiles fails unless the databases of two folders are the same byte by byte, except for the log that they
+// go with.
 func sameFiles(t *testing.T, a, b string) {
 	t.Helper()
-	count := 0
-	for _, n := range names(t, a) {
-		if strings.HasSuffix(n, ".db") {
-			count++
-			x, _ := os.ReadFile(filepath.Join(a, n))
-			y, err := os.ReadFile(filepath.Join(b, n))
-			if err != nil || !bytes.Equal(x, y) {
-				t.Errorf("%s is not the same: %d and %d bytes, %v", n, len(x), len(y), err)
+	dbs := func(folder string) (out []string) {
+		for _, n := range names(t, folder) {
+			if strings.HasSuffix(n, ".db") {
+				out = append(out, n)
 			}
 		}
+		return out
 	}
-	for _, n := range names(t, b) {
-		if strings.HasSuffix(n, ".db") {
-			count--
-		}
-	}
-	if count != 0 {
+	if !slices.Equal(dbs(a), dbs(b)) {
 		t.Errorf("they do not have the same databases: %v and %v", names(t, a), names(t, b))
+	}
+	for _, n := range dbs(a) {
+		x, _ := os.ReadFile(filepath.Join(a, n))
+		y, _ := os.ReadFile(filepath.Join(b, n))
+		if len(x) < 4096 || len(y) < 4096 {
+			t.Errorf("%s has %d and %d bytes", n, len(x), len(y))
+			continue
+		}
+		last := func(page []byte) uint64 { return binary.LittleEndian.Uint64(page[48:]) }
+		pages, other := int(binary.LittleEndian.Uint32(x[44:])), int(binary.LittleEndian.Uint32(y[44:]))
+		if pages != other || last(x) != last(y) {
+			t.Errorf("%s has %d pages at commit %d, and %d at commit %d", n, pages, last(x), other, last(y))
+			continue
+		}
+		wrong := 0
+		for at := 4096; at < pages*4096; at += 4096 {
+			if p, q := x[at:at+4096], y[at:at+4096]; !bytes.Equal(p, q) {
+				if wrong++; wrong < 5 {
+					t.Errorf("page %d of %s is not the same: kinds %d and %d, commits %d and %d", at/4096, n, p[24], q[24], binary.LittleEndian.Uint64(p[4:]), binary.LittleEndian.Uint64(q[4:]))
+				}
+			}
+		}
+		if wrong > 0 {
+			t.Errorf("%s: %d of %d pages are not the same", n, wrong, pages)
+		}
 	}
 }
 

@@ -82,11 +82,13 @@ func pagesOf(t *testing.T, file string) space {
 	return s
 }
 
-// settled stops a server and leaves in its data files all that the log has.
-func settled(t *testing.T, s *server) *server {
+// settled stops a server and leaves in the data file of a database all that the log has of it, as opening it
+// does.
+func settled(t *testing.T, s *server, database string) *server {
 	t.Helper()
 	s.kill()
 	s = restart(t, s)
+	values(t, s.on(t, database), "SELECT 1")
 	s.kill()
 	return s
 }
@@ -178,43 +180,11 @@ func TestNodesHaveTheSamePages(t *testing.T) {
 	a.kill()
 	b.kill()
 	restored := restore(t, k, place)
-	one, two := settled(t, alone(t, a.folder)), settled(t, alone(t, b.folder))
-	samePages(t, one.folder, two.folder)
-	samePages(t, one.folder, restored)
+	one, two := settled(t, alone(t, a.folder), "x"), settled(t, alone(t, b.folder), "x")
+	sameFiles(t, one.folder, two.folder)
+	sameFiles(t, one.folder, restored)
 	s := pagesOf(t, filepath.Join(one.folder, "x.db"))
 	t.Logf("%+v", s)
-}
-
-// samePages compares the databases of two folders page by page, besides which log they go with.
-func samePages(t *testing.T, a, b string) {
-	t.Helper()
-	for _, n := range names(t, a) {
-		if !strings.HasSuffix(n, ".db") {
-			continue
-		}
-		x, _ := os.ReadFile(filepath.Join(a, n))
-		y, _ := os.ReadFile(filepath.Join(b, n))
-		if len(x) < 4096 || len(y) < 4096 {
-			t.Fatalf("%s is not in both", n)
-		}
-		pages := int(binary.LittleEndian.Uint32(x[44:]))
-		if other := int(binary.LittleEndian.Uint32(y[44:])); other != pages {
-			t.Errorf("%s has %d pages and %d", n, pages, other)
-			continue
-		}
-		wrong := 0
-		for p := 1; p < pages; p++ {
-			if string(x[p*4096:(p+1)*4096]) != string(y[p*4096:(p+1)*4096]) {
-				wrong++
-				if wrong < 5 {
-					t.Errorf("page %d of %s is not the same: kinds %d and %d, commits %d and %d", p, n, x[p*4096+24], y[p*4096+24], binary.LittleEndian.Uint64(x[p*4096+4:]), binary.LittleEndian.Uint64(y[p*4096+4:]))
-				}
-			}
-		}
-		if wrong > 0 {
-			t.Errorf("%s: %d of %d pages are not the same", n, wrong, pages)
-		}
-	}
 }
 
 // Rows come in at one end of a table and go at the other, with many clients. The file stops growing.
@@ -235,7 +205,8 @@ func TestAQueueStopsGrowing(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					if _, err := c.ExecContext(ctx, "DELETE TOP (2) FROM job WITH (READPAST)"); err != nil {
+					// Two that take the first ones may wait for each other, and one of them is told.
+					if _, err := c.ExecContext(ctx, "DELETE TOP (2) FROM job"); err != nil && !strings.Contains(err.Error(), "wait for each other") {
 						t.Error(err)
 						return
 					}
@@ -247,7 +218,7 @@ func TestAQueueStopsGrowing(t *testing.T) {
 	sizes := []space{}
 	for range 3 {
 		work(400)
-		s = settled(t, s)
+		s = settled(t, s, "x")
 		sizes = append(sizes, pagesOf(t, filepath.Join(s.folder, "x.db")))
 		s = restart(t, s)
 	}
@@ -275,7 +246,7 @@ func TestPagesWithoutRowsAfterACrash(t *testing.T) {
 	}
 	tdsDo(t, c, "DELETE FROM item WHERE id < 1900")
 	file := filepath.Join(s.folder, "x.db")
-	s = settled(t, s)
+	s = settled(t, s, "x")
 	was := pagesOf(t, file)
 	if was.gone < 300 {
 		t.Fatalf("the crash came too late: %+v", was)
@@ -284,7 +255,7 @@ func TestPagesWithoutRowsAfterACrash(t *testing.T) {
 	for i := range 4 {
 		exec1(t, s, "x", fmt.Sprintf("INSERT INTO other VALUES (%d)", i))
 	}
-	s = settled(t, s)
+	s = settled(t, s, "x")
 	now := pagesOf(t, file)
 	t.Logf("%+v and then %+v", was, now)
 	if now.gone > 1 || now.pages > was.pages {
