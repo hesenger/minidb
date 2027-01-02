@@ -84,17 +84,31 @@ test "a follower makes the same databases" {
     }
 }
 
-/// Power loss at any point of that, and then it goes on.
-priv layer FollowCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
-    fn setup() fails { std.sys.IoError } {
-        try { lead()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, firecrest.databases.Refused { msg, .. } => fail std.sys.IoError { path: move msg, kind: .Invalid }, e => fail io(e) }
+/// The log of the leader. Writing these files takes much less than leading again before each of the many
+/// times that the power is lost.
+fn log_of_leader() -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } { [("/a/log/${e.name}", std.sys.Fs.read("/a/log/${e.name}")?) for e in std.sys.Fs.list("/a/log")?] }
+
+fn put_log(files: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/a/log")?
+    for f in files {
+        let fd = std.sys.Fs.open(f.0, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, 0, f.1.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
     }
+    for folder in ["/a/log", "/a", "/"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+}
+
+/// Power loss at any point of that, and then it goes on.
+priv layer FollowCut(log: Vec<(str, Vec<u8>)>): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { put_log(log)? }
     fn run() fails { std.sys.IoError } { try { follow(2)? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) } }
     fn verify() -> bool fails { std.sys.IoError } { found() == WHOLE }
 }
 
 test "a follower that loses power at any moment goes on from there" {
-    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, FollowCut } { std.sim.sim_fs_cut_sweep()? }
+    let log = provide { std.sys.MemFs, std.sys.Clock.Fixed } { lead()?; log_of_leader()? }
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, FollowCut(log) } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.first_bad() == (0, false)
     assert sweep.passed()
@@ -183,16 +197,15 @@ fn lead_with_file() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError,
     d.create(p, mut db, "x", .Some("/old/x.db"))?
 }
 
-priv layer LoadCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
-    fn setup() fails { std.sys.IoError } {
-        try { lead_with_file()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, firecrest.databases.Refused { msg, .. } => fail std.sys.IoError { path: move msg, kind: .Invalid }, e => fail io(e) }
-    }
+priv layer LoadCut(log: Vec<(str, Vec<u8>)>): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { put_log(log)? }
     fn run() fails { std.sys.IoError } { try { follow(2)? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) } }
     fn verify() -> bool fails { std.sys.IoError } { found() == WHOLE }
 }
 
 test "a follower that loses power while a file comes through the log goes on from there" {
-    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, LoadCut } { std.sim.sim_fs_cut_sweep()? }
+    let log = provide { std.sys.MemFs, std.sys.Clock.Fixed } { lead_with_file()?; log_of_leader()? }
+    let sweep: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, LoadCut(log) } { std.sim.sim_fs_cut_sweep()? }
     assert sweep.baseline()
     assert sweep.first_bad() == (0, false)
     assert sweep.passed()
