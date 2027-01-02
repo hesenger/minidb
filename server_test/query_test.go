@@ -265,3 +265,27 @@ func TestQueryDatesAndValues(t *testing.T) {
 	tdsIs(t, ask(t, db, "DECLARE @v DECIMAL(9, 2) = 1.5, @w DECIMAL(9, 2) = 2; SELECT @v * 2, 2 * @v, @w / 4, COALESCE(@v, 1); SELECT COUNT(*) FROM item WHERE id > @v; SELECT id FROM item WHERE id = @w"), "3.00|3.00|0.500000|1.50\n--\n2\n--\n2")
 	tdsRefused(t, db, 102, "SELECT * FROM (VALUES (1), (2, 3)) v(a)")
 }
+
+// Values of the rows before and after, with their types and with parameters.
+func TestOtherRows(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE sale (id INT PRIMARY KEY, shop VARCHAR(20), sold DATETIME, total DECIMAL(10,2))")
+	tdsDo(t, db, "INSERT INTO sale VALUES (1, 'north', '2026-01-01', 10.50), (2, 'north', '2026-01-03', 12), (3, 'south', '2026-01-04', 7), (4, 'north', '2026-01-08', 3)")
+	tdsIs(t, ask(t, db, "SELECT id, total - LAG(total, 1, 0) OVER (PARTITION BY shop ORDER BY sold), DATEDIFF(DAY, LAG(sold) OVER (PARTITION BY shop ORDER BY sold), sold) FROM sale ORDER BY id"), "1|10.50|<nil>\n2|1.50|2\n3|7.00|<nil>\n4|-9.00|5")
+	tdsIs(t, ask(t, db, "SELECT id, LEAD(shop, @p1, @p2) OVER (ORDER BY id), LAST_VALUE(sold) OVER (PARTITION BY shop ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM sale ORDER BY id", 2, "none"), "1|south|2026-01-08 00:00:00\n2|north|2026-01-08 00:00:00\n3|none|2026-01-04 00:00:00\n4|none|2026-01-08 00:00:00")
+	rows, err := db.Query("SELECT LAG(id) OVER (ORDER BY id), FIRST_VALUE(shop) OVER (ORDER BY id), LEAD(total) OVER (ORDER BY id), shop FROM sale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	types, _ := rows.ColumnTypes()
+	for i, want := range []string{"INT", types[3].DatabaseTypeName(), "DECIMAL"} {
+		if got := types[i].DatabaseTypeName(); got != want {
+			t.Errorf("column %d is %s and not %s", i, got, want)
+		}
+	}
+	tdsIs(t, ask(t, db, "DECLARE @n INT = 5000; SELECT DATEADD(MILLISECOND, @n, sold) FROM sale WHERE id = 1"), "2026-01-01 00:00:05")
+	if _, err := tryAsk(db, "SELECT DATEADD(MILLISECOND, -3, sold) FROM sale"); err == nil || !strings.Contains(err.Error(), "whole seconds") {
+		t.Error(err)
+	}
+}

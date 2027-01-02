@@ -18,6 +18,8 @@ pub enum Function {
     /// A text with the day first as one with the year first, which is how dates are read.
     DayFirst
     DateAdd { part: firecrest.dates.Part }
+    /// The seconds of so many thousandths, which must be a whole number.
+    WholeSeconds
     DateDiff { part: firecrest.dates.Part }
     DatePart { part: firecrest.dates.Part }
     DateFromParts
@@ -109,7 +111,7 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
         .Substring | .Left | .Right | .Replicate | .Round | .Power => i > 0
         .Stuff => i == 1 || i == 2
         .CharIndex => i == 2
-        .Char | .NChar | .DateFromParts | .DateAdd(_) => true
+        .Char | .NChar | .DateFromParts | .DateAdd(_) | .WholeSeconds => true
         _ => false
     }
     if number { .Int } else { .Text }
@@ -117,7 +119,7 @@ pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
 
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
 pub fn gives(f: Function) -> firecrest.sql.Type {
-    match f { .Len | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
+    match f { .WholeSeconds | .Len | .IsNumeric | .IsJson | .CharIndex | .PatIndex | .DataLength { .. } | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, .FromHex { .. } | .HashBytes { .. } => .Binary, _ => .Text }
 }
 
 fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
@@ -206,6 +208,11 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         .DayFirst => .Text(if s.len() >= 10 && s.byte(2) == '/' && s.byte(5) == '/' { "${s[6..10]}-${s[3..5]}-${s[0..2]}${s[10..s.len()]}" } else { "$s, as dd/MM/yyyy," })
         .Format => .Text(formatted(args[0], text(args[1]), if args.len() == 3 { text(args[2]) } else { "en-us" })?)
         .TableKey => .Text(firecrest.sql.key_of_text(s)?)
+        .WholeSeconds => {
+            let n = int(args[0])
+            if n % 1000 != 0 { fail .Sql("DATEADD(MILLISECOND, $n, ..) leaves a part of a second, and dates have whole seconds here; for all of a day use < and the day after it") }
+            .Int(n / 1000)
+        }
         .DateAdd(part) => {
             let t = firecrest.dates.add(part, int(args[0]), moment(args[1])) ?? fail .Sql("DATEADD leaves the years 1 to 9999")
             if args[1] is .Date(_) { .Date(firecrest.dates.day_of(t)) } else { .DateTime(t) }

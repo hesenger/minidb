@@ -59,6 +59,7 @@ pub fn name_of(e: firecrest.sql.Expr) -> firecrest.sql.Alias {
         .Total(.Min) | .Total(.Max) | .Window { of: .Total(.Min), .. } | .Window { of: .Total(.Max), .. } => name_of(e.args[0])
         .Window { of: .Total(.Sum), .. } => firecrest.sql.calculated(names_of([e.args[0].clone()], e.kind), e.kind)
         .Window { of: .Total(.Count), .. } | .Total(.Count) | .Total(.CountDistinct) => .Int
+        .Window { of: .Lag, .. } | .Window { of: .Lead, .. } | .Window { of: .First, .. } | .Window { of: .Last { .. }, .. } => name_of(e.args[0])
         .Window { .. } => .BigInt
         .Total(.Sum) | .Total(.SumDistinct) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) | .Call(.Round) | .Call(.Ceiling) | .Call(.Floor) | .Call(.Power) => firecrest.sql.calculated(names_of(e.args, e.kind), e.kind)
         .Call(_) => if e.kind is .Int { .Int } else { .Plain }
@@ -649,13 +650,21 @@ fn Binder.window(mut b: Binder, e: firecrest.sql.Expr, of: firecrest.sql.Ranked,
             }
             continue
         }
-        let a = b.value(e.args[i])?
+        // After the value, how far the row is and what there is without one.
+        let a = if i == 0 || i >= first { b.value(e.args[i])? } else { b.param(e.args[i], if i == 1 { .Int } else { args[0].kind })? }
+        if i == 1 && i < first && a.kind != .Int { fail .Sql("how many rows LAG and LEAD go is a whole number, not ${firecrest.sql.show_type(a.kind)}") }
+        if i == 2 && i < first {
+            let (of, to) = (a.kind, args[0].kind)
+            let fits = is_null(a) || match (of, to) { (.Decimal { scale: s, .. }, .Decimal { scale: t, .. }) => s <= t, (.Int, .Decimal { .. }) | (.Text, .Date) | (.Text, .DateTime) | (.Date, .DateTime) => true, _ => of == to }
+            if !fits { fail .Sql("what LAG and LEAD give without a row must fit in the type of the value, and ${firecrest.sql.show_type(of)} does not fit in ${firecrest.sql.show_type(to)}; use CAST") }
+            a = converted(move a, to)
+        }
         if has(a, { w => w is .Window { .. } }) { fail .Sql("OVER cannot be inside another") }
         if i >= first && is_constant(a) { continue }
         if i >= first { kept += 1 }
         args.push(move a)
     }
-    let kind: firecrest.sql.Type = if of is .Total(total) { if first == 0 { .Int } else { total_kind(total, args[0].kind)? } } else { .Int }
+    let kind: firecrest.sql.Type = if of is .Total(total) { if first == 0 { .Int } else { total_kind(total, args[0].kind)? } } else if of is .Lag | .Lead | .First | .Last(_) { args[0].kind } else { .Int }
     make(.Window { of, parts: kept, down: move sorted, rows }, move args, kind)
 }
 

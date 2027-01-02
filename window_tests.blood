@@ -53,7 +53,7 @@ test "numbers and totals over several rows" {
             ("SELECT id, SUM(id) OVER (ORDER BY id) FROM city", "1|1;2|3;3|6"), ("SELECT id, COUNT(*) OVER (ORDER BY city) FROM customer ORDER BY id", "1|3;2|4;3|1;4|3"), ("SELECT id, COUNT(*) OVER (ORDER BY city ROWS UNBOUNDED PRECEDING) FROM customer ORDER BY id", "1|2;2|4;3|1;4|3"), ("SELECT id, SUM(units) OVER (PARTITION BY customer ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM sale ORDER BY id", "1|3;2|3;3|2;4|0;5|7")
             // With subqueries, and inside them.
             ("SELECT id, ROW_NUMBER() OVER (ORDER BY (SELECT name FROM city x WHERE x.id = c.city), id), (SELECT name FROM city x WHERE x.id = c.city) FROM customer c ORDER BY id", "1|2|Lisbon;2|4|Porto;3|1|NULL;4|3|Lisbon"), ("SELECT id, (SELECT COUNT(*) OVER () FROM sale s WHERE s.customer = c.id ORDER BY s.id OFFSET 1 ROWS) FROM customer c", "1|2;2|NULL;3|NULL;4|NULL")
-            ("SELECT id FROM sale WHERE ROW_NUMBER() OVER (ORDER BY id) = 1", "error: OVER cannot be in WHERE"), ("SELECT SUM(COUNT(*) OVER ()) FROM sale", "error: OVER cannot be in another total"), ("SELECT RANK() FROM sale", "error: expected OVER, found FROM"), ("SELECT SUM(id) OVER (ORDER BY id ROWS 2 PRECEDING) FROM sale", "error: a window only goes from UNBOUNDED PRECEDING to CURRENT ROW"), ("SELECT COUNT(*) FROM sale HAVING COUNT(*) OVER () > 1", "error: OVER cannot be in HAVING")
+            ("SELECT id FROM sale WHERE ROW_NUMBER() OVER (ORDER BY id) = 1", "error: OVER cannot be in WHERE"), ("SELECT SUM(COUNT(*) OVER ()) FROM sale", "error: OVER cannot be in another total"), ("SELECT RANK() FROM sale", "error: expected OVER, found FROM"), ("SELECT SUM(id) OVER (ORDER BY id ROWS 2 PRECEDING) FROM sale", "error: a window only goes from UNBOUNDED PRECEDING to CURRENT ROW or UNBOUNDED FOLLOWING"), ("SELECT COUNT(*) FROM sale HAVING COUNT(*) OVER () > 1", "error: OVER cannot be in HAVING")
         ]) == ""
     }
 }
@@ -127,5 +127,28 @@ test "texts go in the order of the letters, and capitals and accents decide at t
             let got = all(db, c.0)
             assert "${c.0}: $got" == "${c.0}: ${c.1}"
         }
+    }
+}
+
+test "values of other rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
+        assert wrong(db, [
+            ("SELECT id, LAG(units) OVER (ORDER BY id), LEAD(units) OVER (ORDER BY id) FROM sale ORDER BY id", "1|NULL|NULL;2|3|2;3|NULL|0;4|2|7;5|0|NULL"), ("SELECT id, LAG(units, 2, -1) OVER (ORDER BY id), LEAD(id, 0) OVER (ORDER BY id) FROM sale ORDER BY id", "1|-1|1;2|-1|2;3|3|3;4|NULL|4;5|2|5")
+            ("SELECT id, LAG(id) OVER (PARTITION BY customer ORDER BY id), LEAD(id, 1, 0) OVER (PARTITION BY customer ORDER BY id) FROM sale ORDER BY id", "1|NULL|2;2|1|0;3|NULL|0;4|NULL|0;5|NULL|0"), ("SELECT id, LAG(amount, 1, 0) OVER (ORDER BY id) FROM sale WHERE id < 3 ORDER BY id", "1|0.00;2|10.00")
+            // How far and what else can be of the row.
+            ("SELECT id, LEAD(id, units, id * 10) OVER (ORDER BY id) FROM sale WHERE id <> 2 ORDER BY id", "1|5;3|5;4|4;5|50"), ("SELECT id, amount - LAG(amount) OVER (ORDER BY id) FROM sale WHERE id < 4 ORDER BY id DESC", "3|-25.55;2|10.55;1|NULL"), ("SELECT id, LAG(id, 9000000000) OVER (ORDER BY id) FROM city", "1|NULL;2|NULL;3|NULL")
+            ("SELECT id FROM (SELECT id, LAG(customer) OVER (ORDER BY id) AS was, customer FROM sale) q WHERE was = customer", "2"), ("SELECT customer, LAG(COUNT(*)) OVER (ORDER BY customer) FROM sale GROUP BY customer ORDER BY customer", "1|NULL;2|2;4|1;9|1")
+            ("SELECT id, FIRST_VALUE(name) OVER (ORDER BY name), LAST_VALUE(id) OVER (ORDER BY name) FROM city ORDER BY id", "1|Braga|1;2|Braga|2;3|Braga|3"), ("SELECT id, FIRST_VALUE(units) OVER (PARTITION BY customer ORDER BY id DESC) FROM sale ORDER BY id", "1|NULL;2|NULL;3|2;4|0;5|7")
+            // The last one until the equals of the row, until the row, or of the part.
+            ("SELECT id, LAST_VALUE(city) OVER (ORDER BY city), LAST_VALUE(id) OVER (ORDER BY city, id ROWS UNBOUNDED PRECEDING) FROM customer ORDER BY id", "1|1|1;2|2|2;3|NULL|3;4|1|4"), ("SELECT id, LAST_VALUE(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LAST_VALUE(id) OVER (PARTITION BY customer ORDER BY id RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM sale ORDER BY id", "1|5|2;2|5|2;3|5|3;4|5|4;5|5|5")
+            ("SELECT id, SUM(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM city ORDER BY id", "1|6;2|6;3|6")
+            // All of them in one sort, where some wait for the equals and others for the part.
+            ("SELECT id, COUNT(*) OVER (ORDER BY city), LAG(id) OVER (ORDER BY city, id), RANK() OVER (ORDER BY city), SUM(id) OVER (ORDER BY city), LEAD(city) OVER (ORDER BY city), FIRST_VALUE(city) OVER (ORDER BY city DESC) FROM customer ORDER BY id", "1|3|3|2|8|1|2;2|4|4|4|10|NULL|2;3|1|NULL|1|3|1|2;4|3|1|2|8|2|2")
+            ("SELECT LAG(id, -1) OVER (ORDER BY id) FROM city", "error: how many rows LAG and LEAD go cannot be negative"), ("SELECT LAG(id, units) OVER (ORDER BY id) FROM sale", "error: how many rows LAG and LEAD go cannot be NULL"), ("SELECT LAG(id, 1, 0.5) OVER (ORDER BY id) FROM city", "error: what LAG and LEAD give without a row must fit in the type of the value, and DECIMAL(1,1) does not fit in INT; use CAST")
+            ("SELECT LAG(id) OVER () FROM city", "error: LAG, LEAD, FIRST_VALUE and LAST_VALUE need ORDER BY in OVER"), ("SELECT LAG(id) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM city", "error: LAG and LEAD do not go with ROWS or RANGE"), ("SELECT LAG(id) IGNORE NULLS OVER (ORDER BY id) FROM city", "error: IGNORE NULLS is not supported"), ("SELECT FIRST_VALUE(id) FROM city", "error: expected over, found FROM")
+            ("SELECT DATEADD(MILLISECOND, 2000, CAST('2026-01-31 23:59:59' AS DATETIME)), DATEADD(ms, -60000, CAST('2026-01-01' AS DATETIME)), DATEADD(MILLISECOND, NULL, CAST('2026-01-01' AS DATETIME))", "2026-02-01 00:00:01|2025-12-31 23:59:00|NULL"), ("SELECT DATEADD(MILLISECOND, -3, CAST('2026-01-01' AS DATETIME))", "error: DATEADD(MILLISECOND, -3, ..) leaves a part of a second, and dates have whole seconds here; for all of a day use < and the day after it")
+        ]) == ""
     }
 }

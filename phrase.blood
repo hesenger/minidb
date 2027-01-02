@@ -13,7 +13,14 @@ pub enum Total {
 
 /// What `OVER` goes with.
 @derive(Copy, Eq)
-pub enum Ranked { Number, Rank, DenseRank, Total { total: Total } }
+pub enum Ranked {
+    Number, Rank, DenseRank, Total { total: Total }
+    /// The value of the row so many before or after this one in its part, or else another one.
+    Lag, Lead
+    /// The value of the first row, and of the last one until the equals of this row, or with `whole` of
+    /// the part.
+    First, Last { whole: bool }
+}
 
 /// What is asked of a subquery: its only value, whether it has rows, whether one of them is a value,
 /// or all the rows, as a table.
@@ -385,10 +392,13 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
     }
     if name == "dateadd" || name == "datediff" || name == "datediff_big" || name == "datepart" {
         let word = p.name()?
-        let part = firecrest.dates.part_named(word) ?? fail bad("$name does not support $word")
+        // Moments have whole seconds here, so an amount that is not would leave something out.
+        let thousandths = name == "dateadd" && word is "millisecond" | "ms"
+        let part = if thousandths { firecrest.dates.Part.Second } else { firecrest.dates.part_named(word) ?? fail bad("$name does not support $word") }
         p.expect(",")?
         let args = p.exprs()?
         p.expect(")")?
+        if thousandths { args[0] = expr(.Call(.WholeSeconds), [args[0].clone()]) }
         let .Some(c) = firecrest.calls.named_with_part(name, part) else { fail bad("$name does not support $word") }
         if args.len() != c.1 { fail bad("$name with ${args.len() + 1} arguments") }
         return expr(.Call(c.0), move args)
@@ -405,6 +415,16 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error 
         p.expect(")")?
         if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "over") { return p.over(match name { "rank" => .Rank, "dense_rank" => .DenseRank, _ => .Number }, [])? } }
         fail p.fail_at("OVER")
+    }
+    if name is "lag" | "lead" | "first_value" | "last_value" {
+        let near = name is "lag" | "lead"
+        let args = p.exprs()?
+        p.expect(")")?
+        if args.is_empty() || args.len() > (if near { 3 } else { 1 }) { fail bad("${std.text.ascii_upper_str(name)} with ${args.len()} arguments") }
+        if near && args.len() == 1 { args.push(expr(.Value(.Int(1)), [])) }
+        if p.take("respect") { p.expect("nulls")? }
+        if p.at_word("ignore") { fail bad("IGNORE NULLS is not supported") }
+        return p.over(match name { "lag" => .Lag, "lead" => .Lead, "first_value" => .First, _ => .Last { whole: false } }, move args)?
     }
     if name is "exp" | "log" | "log10" | "ln" | "sqrt" { fail bad("${std.text.ascii_upper_str(name)} is not supported: its result cannot be exact") }
     if name == "checksum" { fail bad("CHECKSUM is not supported: what it gives may not be what SQL Server does") }
@@ -622,6 +642,7 @@ fn Parser.over(mut p: Parser, of: Ranked, move args: Vec<Expr>) -> Expr fails { 
         p.expect("by")?
         for e in p.exprs()? { args.push(e.clone()); parts += 1 }
     }
+    let what = of
     let down: Vec<bool> = []
     if p.take("order") {
         p.expect("by")?
@@ -629,14 +650,27 @@ fn Parser.over(mut p: Parser, of: Ranked, move args: Vec<Expr>) -> Expr fails { 
     }
     let rows = p.take("rows")
     if rows || p.take("range") {
-        // The only frame is from the first row until this one.
+        // A frame is from the first row until this one or until the last.
+        let only = "a window only goes from UNBOUNDED PRECEDING to CURRENT ROW or UNBOUNDED FOLLOWING"
         let between = p.take("between")
-        if !p.take("unbounded") || !p.take("preceding") { fail bad("a window only goes from UNBOUNDED PRECEDING to CURRENT ROW") }
-        if between && !(p.take("and") && p.take("current") && p.take("row")) { fail bad("a window only goes from UNBOUNDED PRECEDING to CURRENT ROW") }
+        if !p.take("unbounded") || !p.take("preceding") { fail bad(only) }
+        let whole = false
+        if between {
+            p.expect("and")?
+            whole = p.take("unbounded")
+            if !(if whole { p.take("following") } else { p.take("current") && p.take("row") }) { fail bad(only) }
+        }
         if down.is_empty() { fail bad("a window with ROWS or RANGE needs ORDER BY") }
+        if of is .Lag | .Lead { fail bad("LAG and LEAD do not go with ROWS or RANGE") }
+        if whole {
+            if of is .Last(_) { what = .Last { whole: true } }
+            // Of all the part, so its order says nothing.
+            if of is .Total(_) { args.truncate(args.len() - down.len()); down = []; rows = false }
+        }
     }
+    if of is .Lag | .Lead | .First | .Last(_) { if down.is_empty() { fail bad("LAG, LEAD, FIRST_VALUE and LAST_VALUE need ORDER BY in OVER") } }
     p.expect(")")?
-    expr(.Window { of, parts, down: move down, rows }, move args)
+    expr(.Window { of: what, parts, down: move down, rows }, move args)
 }
 
 /// The time of the statement.
