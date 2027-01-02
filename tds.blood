@@ -453,9 +453,10 @@ fn from_float(text: str) -> firecrest.row.Value fails { Fault } {
 /// A call of a procedure: its name, or its number when it has one, and what it is given.
 pub struct Call { pub name: str, pub number: u64, pub given: Vec<Sent> }
 
-/// A parameter as it came. `output` is whether the client wants it back.
+/// A parameter as it came. `output` is whether the client wants it back, with its name as it was `written`:
+/// SqlClient looks for that one exactly, and without it leaves the value of the parameter empty.
 /// `missing` is for `DEFAULT`, in place of a value, and `rows` are the ones of a table.
-pub struct Sent { pub name: str, pub output: bool, pub missing: bool = false, pub rows: Option<Vec<Vec<firecrest.row.Value>>> = .None, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type>, pub zoned: bool = false }
+pub struct Sent { pub name: str, pub output: bool, pub missing: bool = false, pub rows: Option<Vec<Vec<firecrest.row.Value>>> = .None, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type>, pub zoned: bool = false, pub written: str = "" }
 
 /// The rows of a parameter that is a table, from its type on. What the client says of the columns is how
 /// to read them; what they are is for the type of the same name.
@@ -518,7 +519,8 @@ pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
             if chars == 0xFF { break }
             if chars == 0xFE { fail unsupported("calls that are not to run") }
             if chars > 128 { fail .Broken("the name of a parameter is too long") }
-            let name = std.text.ascii_lower_str(f.utf16(chars.to_u64())?)
+            let written = f.utf16(chars.to_u64())?
+            let name = std.text.ascii_lower_str(written)
             let flags = f.u8()?
             if flags & 8 != 0 { fail unsupported("encrypted parameters") }
             if call.given.len() == MAX_PARAMS { fail .Refused { number: 8003, msg: "there are more than $MAX_PARAMS parameters" } }
@@ -527,7 +529,7 @@ pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
             let kind = read_kind(mut f)?
             let (value, offset) = read_value(mut f, kind)?
             let local: firecrest.row.Value = match value { .DateTime(t) => .DateTime(t + offset * 60), v => v.clone() }
-            call.given.push(Sent { name: move plain, output: flags & 1 != 0, missing: flags & 2 != 0, value: move value, local: move local, kind: kind.of(), zoned: kind.id == 0x2B })
+            call.given.push(Sent { name: move plain, output: flags & 1 != 0, missing: flags & 2 != 0, value: move value, local: move local, kind: kind.of(), zoned: kind.id == 0x2B, written: move written })
         }
         out.push(move call)
     }
@@ -685,11 +687,11 @@ pub fn push_done(mut out: std.bytes.Bytes, token: u8, status: u64, command: u64,
 /// What a procedure returns, which is 0 when nothing failed.
 pub fn push_returned(mut out: std.bytes.Bytes, n: u32) { out.push_byte(0x79); out.push_u32_le(n) }
 
-/// What a call gives back in its parameter `i`.
+/// What a call gives back in its parameter `i`, by the name that the client gave it.
 pub fn push_output(mut out: std.bytes.Bytes, i: u64, name: str, o: Out) fails { firecrest.store.Error } {
     out.push_byte(0xAC)
     out.push_u16_le(i.to_u16())
-    push_short(mut out, if name.is_empty() { "" } else { "@$name" })
+    push_short(mut out, name)
     out.push_byte(1)
     out.push_u32_le(0)
     out.push_u16_le(1)

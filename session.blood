@@ -615,7 +615,7 @@ fn answer(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
         for k in 0..outs.len() {
             if outs[k] is .Some(o) {
                 let at = s.output.len()
-                push_output(mut s.output, k, calls[i].given[k].name, o) catch { e => { s.output.truncate(at); let t = told_of(e); push_error(mut s.output, t.number, t.severity, t.msg) } }
+                push_output(mut s.output, k, calls[i].given[k].written, o) catch { e => { s.output.truncate(at); let t = told_of(e); push_error(mut s.output, t.number, t.severity, t.msg) } }
             }
         }
         push_done(mut s.output, 0xFE, s.status(more), 0, 0)

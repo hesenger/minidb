@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -224,4 +227,38 @@ func TestProcedureTables(t *testing.T) {
 	tdsRefused(t, db, 102, "CREATE PROCEDURE q @a dbo.id_list AS SELECT 1")
 	tdsDo(t, db, "DROP PROCEDURE sum_of; DROP TYPE dbo.id_list")
 	tdsRefused(t, db, 2715, "DECLARE @l dbo.id_list")
+}
+
+// The names of the parameters are found without looking at capitals, and go back as the client wrote them.
+func TestProcedureNames(t *testing.T) {
+	s, db := freshTDS(t)
+	tdsDo(t, db, "CREATE PROCEDURE split_sale @saleId INT, @First INT OUTPUT, @SECOND NVARCHAR(50) OUTPUT AS SET @first = @saleId * 2; SET @second = 'two'; RETURN 7")
+	for _, names := range [][3]string{{"saleId", "First", "SECOND"}, {"SALEID", "FIRST", "second"}, {"saleid", "first", "Second"}} {
+		var first int64
+		var second string
+		var status mssql.ReturnStatus
+		if _, err := db.Exec("split_sale", sql.Named(names[0], 21), sql.Named(names[2], sql.Out{Dest: &second}), sql.Named(names[1], sql.Out{Dest: &first}), &status); err != nil || first != 42 || second != "two" || status != 7 {
+			t.Error(names, first, second, status, err)
+		}
+		if _, err := db.Exec("SET @FIRST = @saleID * 3; SET @second = 'six'", sql.Named(names[0], 5), sql.Named(names[2], sql.Out{Dest: &second}), sql.Named(names[1], sql.Out{Dest: &first})); err != nil || first != 15 || second != "six" {
+			t.Error(names, first, second, err)
+		}
+	}
+	// What goes by, because this driver does not look at capitals either.
+	c, err := net.Dial("tcp", s.tds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	tdsHello(t, c)
+	call := append(slices.Clone(tdsHeaders), 10, 0)
+	call = append(append(call, utf16le("split_sale")...), 0, 0)
+	for name, flags := range map[string]byte{"@SaleID": 0, "@FIRST": 1, "@second": 1} {
+		call = append(append(append(call, byte(len(name))), utf16le(name)...), flags, 0x26, 4, 4, 7, 0, 0, 0)
+	}
+	c.Write(packet(3, 1, call))
+	b, err := tdsAnswer(c)
+	if err != nil || !bytes.Contains(b, utf16le("@FIRST")) || !bytes.Contains(b, utf16le("@second")) {
+		t.Errorf("%q %v", b, err)
+	}
 }

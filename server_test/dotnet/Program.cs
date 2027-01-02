@@ -224,6 +224,34 @@ Part("errors", () =>
     }
 });
 
+Part("output parameters", () =>
+{
+    using var c = Open();
+    Command(c, "CREATE PROCEDURE split_sale @saleId INT, @First INT OUTPUT, @SECOND NVARCHAR(50) OUTPUT, @third DECIMAL(9,2) = NULL OUTPUT AS SET @first = @saleId * 2; SET @second = N'sale ' + CAST(@saleId AS NVARCHAR(10)); SET @third = @third + 1; RETURN 7").ExecuteNonQuery();
+    // SqlClient looks for the names exactly as it sent them, and only leaves the values out when it does not find them.
+    foreach (var (id, first, second, third) in new[] { ("@saleId", "@First", "@SECOND", "@third"), ("@SALEID", "@FIRST", "@second", "@THIRD"), ("@saleid", "@first", "@Second", "@Third"), ("saleId", "First", "SECOND", "third") })
+    {
+        using var q = new SqlCommand("split_sale", c) { CommandType = CommandType.StoredProcedure };
+        q.Parameters.Add(P(id, SqlDbType.Int, 21));
+        q.Parameters.Add(new SqlParameter(second, SqlDbType.NVarChar, 50) { Direction = ParameterDirection.Output });
+        q.Parameters.Add(new SqlParameter(first, SqlDbType.Int) { Direction = ParameterDirection.Output });
+        q.Parameters.Add(new SqlParameter(third, SqlDbType.Decimal) { Direction = ParameterDirection.InputOutput, Precision = 9, Scale = 2, Value = 1.5m });
+        q.Parameters.Add(new SqlParameter("@RETURN_VALUE", SqlDbType.Int) { Direction = ParameterDirection.ReturnValue });
+        q.ExecuteNonQuery();
+        Same((q.Parameters[first].Value, q.Parameters[second].Value, q.Parameters[third].Value, q.Parameters["@RETURN_VALUE"].Value), ((object)42, (object)"sale 21", (object)2.5m, (object)7), "a procedure with " + first);
+
+        // With parameters a text goes through sp_executesql.
+        using var text = new SqlCommand("SET @FIRST = @saleID * 3; SET @second = N'é'; SELECT @first", c);
+        foreach (var name in new[] { id, first, second }) text.Parameters.Add(name == id ? P(name, SqlDbType.Int, 5) : new SqlParameter(name, name == first ? SqlDbType.Int : SqlDbType.NVarChar, 50) { Direction = ParameterDirection.Output });
+        Same((text.ExecuteScalar(), text.Parameters[first].Value, text.Parameters[second].Value), ((object)15, (object)15, (object)"é"), "a text with " + first);
+    }
+    // By hand, with the values going from the one inside to the one outside.
+    using var inside = new SqlCommand("EXEC sp_executesql N'SET @Inner = @Value + 1', N'@INNER INT OUTPUT, @value INT', @inner = @Outer OUTPUT, @VALUE = 4", c);
+    inside.Parameters.Add(new SqlParameter("@OUTER", SqlDbType.Int) { Direction = ParameterDirection.Output });
+    inside.ExecuteNonQuery();
+    Same(inside.Parameters["@OUTER"].Value, 5, "sp_executesql");
+});
+
 Part("pool", () =>
 {
     object? spid;
