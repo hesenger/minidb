@@ -357,7 +357,7 @@ fn start_scan(db: firecrest.store.Db, t: firecrest.indexes.Table, move conds: fi
     let gates = filter.take_gates(t.columns)?
     let added = if own is .Some(i) { db.tx.tables[i].added.count } else { 0 }
     Scan {
-        reads_texts: gates.read_texts(), gates: move gates, filter: move filter, keep: false, marks: false, row: firecrest.cells.new(t.columns, needed), needed: needed.clone(), long: false,
+        reads_texts: gates.read_texts(), gates: move gates, filter: move filter, keep: false, marks: false, row: firecrest.cells.new(t.columns, needed, db.memory.part()), needed: needed.clone(), long: false,
         page_no: 0, found: [], at: 0, next: if !path.is_empty() { FOUND } else if !only_own { t.first } else if added > 0 { firecrest.tx.OWN } else { 0 }, own, added, passed_own: 0,
         path: move path, change: 0, changes: if own is .Some(i) { db.tx.tables[i].changes.len() } else { 0 },
         rows: firecrest.memory.pile_of(rows, db.memory)?, reader: firecrest.memory.reader(), passed: 0,
@@ -662,7 +662,7 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let source = read_tables(db, subs, mut memo, p, outer)?
     source.scan.row.outer = outer.clone()
     let inputs = p.inputs()
-    let groups = firecrest.report.new(p.keys, p.totals, p.rolled)
+    let groups = firecrest.report.new(p.keys, p.totals, db.memory.part(), p.rolled)
     groups.row.outer = outer.clone()
     if p.grouped {
         if inputs.is_empty() && source.sides.is_empty() && source.scan.filter.parts.is_empty() && source.first.parts.is_empty() && source.scan.own is .None && source.scan.path.is_empty() && source.scan.next != STATUS {
@@ -694,7 +694,7 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     if sorts { for o in p.order { wanted.push(o.0.clone()) } }
     let added = wanted.len()
     for t in p.wholes { for a in t.args { wanted.push(a.clone()) } }
-    let last = firecrest.cells.new([], [])
+    let last = firecrest.cells.new([], [], db.memory.part())
     last.outer = outer.clone()
     let number: Option<u64> = .None
     let answers = firecrest.plan.shape(mut last, [])
@@ -723,7 +723,7 @@ fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     let stage: Stage = if sorts || late { .Unsorted } else { .Streaming }
     Reading {
         source: move source, grouped: p.grouped, groups: move groups, having: p.having.clone(), windowed, windows: move windows, inputs: move inputs, shape: shape.clone(), distinct: p.distinct, different: different(if p.distinct { [e.kind for e in wanted] } else { [] }, sorts || p.limit is .None), stage, sorter: move sorter, tie
-        wholes: firecrest.report.new([], p.wholes), added: shape.columns.slice(added, shape.columns.len()), late, last: move last, answers: move answers, number, count: 0, skips, left, columns: move columns, asks
+        wholes: firecrest.report.new([], p.wholes, db.memory.part()), added: shape.columns.slice(added, shape.columns.len()), late, last: move last, answers: move answers, number, count: 0, skips, left, columns: move columns, asks
     }
 }
 
@@ -1076,7 +1076,7 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
         let used = needed.slice(start, start + tables[t].table.columns.len())
         if tables[t].lateral {
             plans.push("${scope[t].alias}: a subquery, for the rows before it")
-            r.scan.row.join(firecrest.cells.new(tables[t].table.columns, used))
+            r.scan.row.join(firecrest.cells.new(tables[t].table.columns, used, db.memory.part()))
             r.sides.push(move side)
             continue
         }
@@ -1499,14 +1499,14 @@ fn insert(mut db: firecrest.store.Db, name: str, alias: str, columns: Vec<str>, 
     let t = open_writable(db, name)?
     // Before the query is read, so that what is wrong with its columns is said first.
     let targets = if given.len() == 1 && given[0].is_empty() { [] } else { targets_of(t, columns)? }
-    let _ = told(t, alias, answer, false, true, goes_to(db, answer)?)?
+    let _ = told(db.memory.part(), t, alias, answer, false, true, goes_to(db, answer)?)?
     // All of it is read before the first row is written, which may be of the same table.
     insert_from(mut db, t, alias, columns, if source is .Some(q) { rows_from(db, q, [t.columns[i].clone() for i in targets])? } else { given_rows(given) }, answer)?
 }
 
 fn insert_from(mut db: firecrest.store.Db, t: firecrest.indexes.Table, alias: str, columns: Vec<str>, move given: Incoming, answer: firecrest.sql.Answer) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let targets = if given.rows.len() == 1 && given.rows[0].is_empty() { [] } else { targets_of(t, columns)? }
-    let tell = told(t, alias, answer, false, true, goes_to(db, answer)?)?
+    let tell = told(db.memory.part(), t, alias, answer, false, true, goes_to(db, answer)?)?
     let out = tell.begin()
     let ready = firecrest.memory.pile()
     let held: u64 = 0

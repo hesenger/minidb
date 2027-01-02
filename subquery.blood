@@ -104,7 +104,7 @@ fn answer(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
         key.clear()
         let equal = true
         if subs[n].tied is .Some(t) {
-            let row = firecrest.cells.new([], [])
+            let row = firecrest.cells.new([], [], db.memory.part())
             row.outer = outer.clone()
             for e in t.by {
                 let v = firecrest.expr.value(e, row)?
@@ -298,7 +298,7 @@ fn work_out_all(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo:
 /// `plans` is for how each table inside is read, and `wish` says that only some of the rows are of use.
 fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr, outer: Vec<firecrest.row.Value>, mut conds: Vec<firecrest.sql.Expr>, wanted: Vec<firecrest.sql.Expr>, needed: Vec<bool>, mut plans: Vec<str>, wish: Option<firecrest.window.Wish>) -> firecrest.memory.Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if e.what is .Listed(of) {
-        let row = firecrest.cells.new([], [])
+        let row = firecrest.cells.new([], [], db.memory.part())
         row.outer = outer.clone()
         let args: Vec<firecrest.row.Value> = []
         for a in e.args { args.push(firecrest.expr.value(a, row) catch { firecrest.store.Error.Unanswered { .. } => fail .Sql("a subquery cannot be an argument of a function in FROM"), e => fail e }) }
@@ -320,7 +320,7 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
     if !inside && memo.seen[n].rows is .Some(_) { return memo.lend(n, db.memory)? }
     let used = needed.clone()
     for c in conds { need(mut used, c) }
-    let row = firecrest.cells.new([], [])
+    let row = firecrest.cells.new([], [], db.memory.part())
     row.outer = outer.clone()
     let values: Vec<firecrest.row.Value> = []
     for a in e.args { values.push(firecrest.expr.value(a, row)?) }
@@ -415,7 +415,7 @@ fn Memo.lend(mut m: Memo, n: u64, a: firecrest.memory.Account) -> firecrest.memo
 fn read_again(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr, itself: u64, outer: Vec<firecrest.row.Value>, mut plans: Vec<str>) -> firecrest.memory.Pile needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let .Answer { n, .. } = e.what else { fail firecrest.store.Error.Sql("a table was not prepared") }
     if memo.seen[n].rows is .Some(_) { return memo.lend(n, db.memory)? }
-    let row = firecrest.cells.new([], [])
+    let row = firecrest.cells.new([], [], db.memory.part())
     row.outer = outer.clone()
     let values: Vec<firecrest.row.Value> = []
     for a in e.args { values.push(firecrest.expr.value(a, row)?) }

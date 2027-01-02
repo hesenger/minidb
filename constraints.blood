@@ -16,10 +16,10 @@ struct Rules {
     row: firecrest.cells.Row
 }
 
-fn no_rules() -> Rules { Rules { presets: [], drawing: [], worked: [], checks: [], counted: .None, row: firecrest.cells.new([], []) } }
+fn no_rules(most: u64) -> Rules { Rules { presets: [], drawing: [], worked: [], checks: [], counted: .None, row: firecrest.cells.new([], [], most) } }
 
 fn rules_of(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Rules fails { firecrest.store.Error } {
-    let out = no_rules()
+    let out = no_rules(db.memory.part())
     out.counted = t.columns.find_index { c => c.counter is .Some(_) }
     for c in t.columns { let _ = out.row.compute(c.kind) }
     for i in 0..t.columns.len() {
@@ -166,7 +166,7 @@ fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design, kno
                 continue
             }
             // What can never be stored is noticed now.
-            let _ = stored(c, firecrest.expr.value(kept_value(db, [], p.text)?, firecrest.cells.new([], []))?)?
+            let _ = stored(c, firecrest.expr.value(kept_value(db, [], p.text)?, firecrest.cells.new([], [], db.memory.part()))?)?
         }
     }
     t.columns = d.columns.clone()

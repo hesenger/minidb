@@ -26,9 +26,9 @@ pub fn answered(db: firecrest.store.Db, mut c: Changed) -> Rows needs { std.sys.
 /// `OUTPUT` has them twice: as they are, and then as they were.
 struct Told { columns: Vec<firecrest.sql.Column>, titles: Vec<str>, row: firecrest.cells.Row, shape: firecrest.plan.Shape, width: u64, twice: bool }
 
-/// `goes` are the columns that take it. `merges` adds what happened to each row, and then it can lack
+/// `most` is for a text that it makes. `goes` are the columns that take it. `merges` adds what happened to each row, and then it can lack
 /// one of the two.
-fn told(t: firecrest.indexes.Table, alias: str, a: firecrest.sql.Answer, old: bool, new: bool, goes: Vec<Option<firecrest.sql.Column>>, merges: bool = false) -> Told fails { firecrest.store.Error } {
+fn told(most: u64, t: firecrest.indexes.Table, alias: str, a: firecrest.sql.Answer, old: bool, new: bool, goes: Vec<Option<firecrest.sql.Column>>, merges: bool = false) -> Told fails { firecrest.store.Error } {
     let scope: Vec<firecrest.filter.Source> = []
     let width = t.columns.len()
     let twice = old && new
@@ -37,7 +37,7 @@ fn told(t: firecrest.indexes.Table, alias: str, a: firecrest.sql.Answer, old: bo
     if merges { scope.push(firecrest.filter.Source { alias: "", columns: [firecrest.sql.Column { name: ACTION.clone(), kind: .Text, named: .NVarChar(10) }], offset: 2 * width }) }
     let b = firecrest.expr.binder(scope, "OUTPUT")
     let (names, titles, outputs) = firecrest.plan.answers(mut b, a.outputs, scope, [[] for s in scope], goes)?
-    let row = firecrest.cells.new([], [])
+    let row = firecrest.cells.new([], [], most)
     for s in scope { for c in s.columns { let _ = row.compute(c.kind) } }
     let shape = firecrest.plan.shape(mut row, outputs)
     let columns = [firecrest.sql.Column { name: names[i].clone(), kind: outputs[i].kind, named: firecrest.expr.name_of(outputs[i]) } for i in 0..names.len()]
@@ -77,11 +77,11 @@ fn Told.begin(t: Told) -> Changed { Changed { count: 0, columns: t.columns.clone
 fn answer_of(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if stmt is .Insert { answer, .. } { if !answer.into.is_empty() { return [] } }
     if stmt is .Update(w) | .Delete(w) { if !w.answer.into.is_empty() { return [] } }
-    if stmt is .Merge(m) { return if m.answer.into.is_empty() { told(open_table(db, m.table)?, m.alias, m.answer, true, true, [], true)?.columns.clone() } else { [] } }
+    if stmt is .Merge(m) { return if m.answer.into.is_empty() { told(db.memory.part(), open_table(db, m.table)?, m.alias, m.answer, true, true, [], true)?.columns.clone() } else { [] } }
     match stmt {
-        .Insert { table, alias, answer, .. } => told(open_table(db, table)?, alias, answer, false, true, [])?.columns.clone()
-        .Update(w) => told(open_table(db, w.table)?, w.alias, w.answer, true, true, [])?.columns.clone()
-        .Delete(w) => told(open_table(db, w.table)?, w.alias, w.answer, true, false, [])?.columns.clone()
+        .Insert { table, alias, answer, .. } => told(db.memory.part(), open_table(db, table)?, alias, answer, false, true, [])?.columns.clone()
+        .Update(w) => told(db.memory.part(), open_table(db, w.table)?, w.alias, w.answer, true, true, [])?.columns.clone()
+        .Delete(w) => told(db.memory.part(), open_table(db, w.table)?, w.alias, w.answer, true, false, [])?.columns.clone()
         _ => []
     }
 }
@@ -228,7 +228,7 @@ fn Finding.claim(f: Finding, mut db: firecrest.store.Db, bytes: [u8], kinds: Vec
 fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let f = finding(db, w)?
     let t = f.t.clone()
-    let tell = told(t, w.alias, w.answer, true, true, goes_to(db, w.answer)?)?
+    let tell = told(db.memory.part(), t, w.alias, w.answer, true, true, goes_to(db, w.answer)?)?
     let out = tell.begin()
     let kinds = columns_of(f.plan)
     let rows = f.all(db)?
@@ -278,7 +278,7 @@ fn upkeep(db: firecrest.store.Db, t: firecrest.indexes.Table, changed: Vec<u64>)
 fn leaving(db: firecrest.store.Db, t: firecrest.indexes.Table) -> Upkeep fails { firecrest.store.Error } {
     let keys = new_keys(t)
     let referring = if keys.is_empty() { [] } else { referring_to(db, t)? }
-    Upkeep { rules: no_rules(), keys: move keys, asked: [], referring: move referring, targets: [] }
+    Upkeep { rules: no_rules(db.memory.part()), keys: move keys, asked: [], referring: move referring, targets: [] }
 }
 
 fn Upkeep.size(u: Upkeep) -> u64 { size_of_keys(u.keys) + size_of_asked(u.asked) + size_of_referring(u.referring) }
@@ -330,7 +330,7 @@ fn Upkeep.finish(u: Upkeep, mut db: firecrest.store.Db, t: firecrest.indexes.Tab
 fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let f = finding(db, w)?
     let t = f.t.clone()
-    let tell = told(t, w.alias, w.answer, true, false, goes_to(db, w.answer)?)?
+    let tell = told(db.memory.part(), t, w.alias, w.answer, true, false, goes_to(db, w.answer)?)?
     let out = tell.begin()
     let keep = leaving(db, t)?
     // Only the keys are needed of each row, unless it is answered.

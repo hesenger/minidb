@@ -253,7 +253,7 @@ pub fn inputs(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Expr> {
 
 pub fn start(path: str, p: firecrest.plan.Plan, memory: firecrest.memory.Account) -> Windows {
     let given = inputs(p)
-    let row = firecrest.cells.new([], [])
+    let row = firecrest.cells.new([], [], memory.part())
     let columns: Vec<firecrest.sql.Column> = []
     for e in given { let _ = row.compute(e.kind); columns.push(firecrest.sql.Column { name: "", kind: e.kind }) }
     let windows: Vec<firecrest.sql.Expr> = []

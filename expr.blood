@@ -441,7 +441,7 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         for i in 1..args.len() {
             if args[i].what is .Value(v) { samples.push(v.clone()) } else { fail .Sql("FORMAT needs its pattern and culture written in the statement") }
         }
-        let _ = firecrest.calls.run(f, samples)?
+        let _ = firecrest.calls.run(f, samples, firecrest.cells.CONSTANT)?
         return make(.Call(f), move args, .Text)
     }
     if f is .DateAdd(part) && e.args[1].what is .AtZone(_) {
@@ -770,7 +770,7 @@ fn settled(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
 fn folded(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
     if e.args.is_empty() || e.what is .Total(_) | .Window { .. } | .Call(.NewId) { return e }
     for a in e.args { if !(a.what is .Value(_) | .Known(_)) { return e } }
-    let none = firecrest.cells.new([], [])
+    let none = firecrest.cells.new([], [], firecrest.cells.CONSTANT)
     let out = try {
         if is_condition(e) { make(.Known(truth(e, none)?), []) } else { let c = constant(value(e, none)?, e.kind); c.named = name_of(e); if c.named is .Plain && c.kind is .Text { if is_wide(e) is .Some(wide) { c.named = if wide { .NVarChar(0) } else { .VarChar(0) } } }; c }
     } catch { _ => return e }
@@ -909,7 +909,7 @@ pub fn value(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> firecrest.row.V
             _ => fail not_ready()
         }
         .Append => match (value(e.args[0], row)?, value(e.args[1], row)?) {
-            (.Text(a), .Text(b)) => .Text("$a$b")
+            (.Text(a), .Text(b)) => { if a.len() + b.len() > row.most { fail firecrest.calls.too_long(row.most) }; .Text("$a$b") }
             _ => .Null
         }
         .Case => {
@@ -922,8 +922,13 @@ pub fn value(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> firecrest.row.V
         }
         .Call(f) => {
             let args: Vec<firecrest.row.Value> = []
-            for a in e.args { args.push(value(a, row)?) }
-            firecrest.calls.run(f, args)?
+            let size: u64 = 0
+            for a in e.args {
+                let v = value(a, row)?
+                if v is .Text(s) { size += s.len(); if size > row.most { fail firecrest.calls.too_long(row.most) } }
+                args.push(move v)
+            }
+            firecrest.calls.run(f, args, row.most)?
         }
         .Coalesce | .Isnull => {
             for a in e.args {

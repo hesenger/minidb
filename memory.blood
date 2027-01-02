@@ -173,7 +173,7 @@ pub fn Memory.check(m: Memory) needs { std.sys.Fs } fails { firecrest.store.Erro
     if real == 0 || really() <= real { return }
     let _ = std.mem.trim_heap()
     let has = really()
-    if has > real { fail .Numbered { number: 701, code: "53200", msg: "the server has ${size(has)} of memory and may have ${size(real)}; this waits until there is less" } }
+    if has > real { fail .Numbered { number: 701, msg: "the server has ${size(has)} of memory and may have ${size(real)}; this waits until there is less" } }
 }
 
 struct Own {
@@ -423,7 +423,7 @@ fn Account.look_well(a: Account) needs { std.sys.Fs } fails { firecrest.store.Er
     let _ = std.mem.trim_heap()
     if really() <= real { return }
     let _ = Shared.with(a.total) { t => t.refused.fetch_add(1, .Relaxed) }
-    fail .Numbered { number: 701, code: "53200", msg: "the server has ${size(has)} of memory and may have ${size(real)}, and this is what grew. It used memory that is not counted, which is a fault of Firecrest: please report what ran" }
+    fail .Numbered { number: 701, msg: "the server has ${size(has)} of memory and may have ${size(real)}, and this is what grew. It used memory that is not counted, which is a fault of Firecrest: please report what ran" }
 }
 
 /// Gives back `n` bytes of the ones that the statement took.
@@ -517,7 +517,7 @@ fn Account.refusal(a: Account, kept: Option<Kept>) -> firecrest.store.Error {
     .Numbered { number: 701, msg: move msg }
 }
 
-fn size(bytes: u64) -> str { if bytes >= 1_048_576 { "${bytes / 1_048_576} MB" } else { "${bytes / 1024} KB" } }
+pub fn size(bytes: u64) -> str { if bytes >= 1_048_576 { "${bytes / 1_048_576} MB" } else { "${bytes / 1024} KB" } }
 
 /// Notes that the temporary files will have `n` more bytes.
 pub fn Account.write_more(a: Account, n: u64) fails { firecrest.store.Error } {

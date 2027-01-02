@@ -174,7 +174,7 @@ fn holds_for(own: firecrest.sql.Expr, conds: Vec<firecrest.sql.Expr>) -> bool {
         if values.is_empty() { continue }
         let .Column(at) = e.args[0].what else { continue }
         if (used.find_index { c => c != at }) is .Some(_) { continue }
-        let fails_for = values.find_index { v => (try firecrest.expr.truth(firecrest.expr.replaced(own, [], Vec.filled(at + 1, v.clone())), firecrest.cells.new([], []))).ok() != .Some(.Some(true)) }
+        let fails_for = values.find_index { v => (try firecrest.expr.truth(firecrest.expr.replaced(own, [], Vec.filled(at + 1, v.clone())), firecrest.cells.new([], [], firecrest.cells.CONSTANT))).ok() != .Some(.Some(true)) }
         if fails_for is .None { return true }
     }
     false

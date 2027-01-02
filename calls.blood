@@ -165,9 +165,13 @@ fn checksum(values: Vec<firecrest.row.Value>) -> i64 {
     if half > 0x7FFF_FFFF { half - 0x1_0000_0000 } else { half }
 }
 
-/// What `f` gives for these arguments, which have the types it wants.
-pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value fails { firecrest.store.Error } {
-    if f is .Concat | .ConcatWs { return joined(f, args) }
+/// A text that is too long to be made, where one may have `most` bytes.
+pub fn too_long(most: u64) -> firecrest.store.Error { .Numbered { number: 701, msg: "a text of the statement needs more than the ${firecrest.memory.size(most)} of memory that a request can have; --memory of the server sets it" } }
+
+/// What `f` gives for these arguments, which have the types it wants. One that can give a much longer text than it
+/// got works out the size first, and fails when it is over `most`.
+pub fn run(f: Function, args: Vec<firecrest.row.Value>, most: u64) -> firecrest.row.Value fails { firecrest.store.Error } {
+    if f is .Concat | .ConcatWs { return joined(f, args, most)? }
     if f is .Checksum { return .Int(checksum(args)) }
     if f is .JsonPair { raw, nulls, truth } {
         if args[1] is .Null && !nulls { return .Null }
@@ -178,7 +182,7 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         return if inside && pairs.is_empty() { .Null } else { .Text("{${std.text.join(pairs, ",")}}") }
     }
     // Without a new text, the old one only goes away.
-    if f is .Stuff { if args[3] is .Null { return run(f, [args[0].clone(), args[1].clone(), args[2].clone(), .Text("")])? } }
+    if f is .Stuff { if args[3] is .Null { return run(f, [args[0].clone(), args[1].clone(), args[2].clone(), .Text("")], most)? } }
     for a in args { if a is .Null { return .Null } }
     let s = text(args[0])
     match f {
@@ -190,7 +194,17 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
             .Text(if n >= length { s } else { firecrest.texts.slice(s, (length - n).to_i64() + 1, n) })
         }
         .Len => .Int(firecrest.texts.length(firecrest.texts.trimmed(s, false, true)).to_i64())
-        .Replace => { let what = text(args[1]); .Text(if what.is_empty() { s } else { s.replace(what, text(args[2])) }) }
+        .Replace => {
+            let (what, by) = (text(args[1]), text(args[2]))
+            if what.is_empty() { return .Text(move s) }
+            if by.len() > what.len() && s.len() / what.len() * by.len() > most {
+                // It can be too long, so they are counted.
+                let (size, at): (u64, u64) = (s.len(), 0)
+                while (try s[at..s.len()].find(what)).ok() is .Some(i) { at += i + what.len(); size += by.len() - what.len() }
+                if size > most { fail too_long(most) }
+            }
+            .Text(s.replace(what, by))
+        }
         .Ltrim => .Text(firecrest.texts.trimmed(s, true, false))
         .Rtrim => .Text(firecrest.texts.trimmed(s, false, true))
         .Trim => .Text(firecrest.texts.trimmed(s, true, true))
@@ -346,9 +360,13 @@ fn found(s: str, path: str, whole: bool) -> firecrest.row.Value fails { firecres
 }
 
 /// `CONCAT` takes `NULL` as an empty text, and `CONCAT_WS` leaves it out, with its separator.
-fn joined(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value {
+fn joined(f: Function, args: Vec<firecrest.row.Value>, most: u64) -> firecrest.row.Value fails { firecrest.store.Error } {
     if f is .Concat { return .Text(std.text.join([text(a) for a in args], "")) }
     let parts: Vec<str> = []
     for i in 1..args.len() { if !(args[i] is .Null) { parts.push(text(args[i])) } }
-    .Text(std.text.join(parts, text(args[0])))
+    let between = text(args[0])
+    let size = between.len() * parts.len()
+    for p in parts { size += p.len() }
+    if size > most { fail too_long(most) }
+    .Text(std.text.join(parts, between))
 }

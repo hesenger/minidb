@@ -37,10 +37,15 @@ pub struct Row { priv places: Vec<Place>, priv batches: Vec<Batch>, pub at: Vec<
     /// Where each row is stored: by the place of its batch, or in a cell, when the rows of several tables
     /// were put together in one.
     priv stored: Vec<Place>
+    /// The most bytes that a text made from this row may have: it is made before anything can count it.
+    pub most: u64
 }
 
+/// The same for a value of a statement that does not depend on any row. A longer one waits for a row.
+pub const CONSTANT: u64 = 65_536
+
 /// A row of one table, which only has the `needed` columns; the others read as `NULL`.
-pub fn new(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>) -> Row {
+pub fn new(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>, most: u64) -> Row {
     let places: Vec<Place> = []
     let steps: Vec<Step> = []
     let width: u64 = 0
@@ -55,15 +60,15 @@ pub fn new(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>) -> Row {
     // Nothing after the last used column needs reading.
     steps.truncate(used)
     let batch = Batch { steps: move steps, width, len: 0, cells: [], nulls: [], text: std.bytes.Bytes.new(), places: [] }
-    Row { places: move places, batches: [move batch], at: [NONE], computed: [], outer: [], answers: [], stored: [Place { table: 0, cell: NONE, kind: .Int }] }
+    Row { places: move places, batches: [move batch], at: [NONE], computed: [], outer: [], answers: [], stored: [Place { table: 0, cell: NONE, kind: .Int }], most }
 }
 
 /// A row of one table that takes the place of several. After their columns, it has where the rows
 /// of the `marked` ones are stored.
-pub fn together(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>, marked: Vec<bool>) -> Row {
+pub fn together(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>, marked: Vec<bool>, most: u64) -> Row {
     let (all, used) = (columns.clone(), needed.clone())
     for m in marked { if m { all.push(firecrest.sql.Column { name: "", kind: .Int }); used.push(true) } }
-    let r = new(all, used)
+    let r = new(all, used, most)
     let at = columns.len()
     r.stored = []
     for m in marked {

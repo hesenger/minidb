@@ -56,9 +56,9 @@ struct More { met: Set<Vec<u8>>, texts: Vec<Piece> }
 
 struct Piece { order: Vec<u8>, at: u64, before: str, text: str }
 
-pub fn new(keys: Vec<firecrest.sql.Expr>, totals: Vec<firecrest.sql.Expr>, rolled: u64 = 0) -> Groups {
+pub fn new(keys: Vec<firecrest.sql.Expr>, totals: Vec<firecrest.sql.Expr>, most: u64, rolled: u64 = 0) -> Groups {
     let g = Groups {
-        keys: keys.len(), rolled, totals: [], inputs: [], columns: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0, spaced: false, more: [], held: 0, size: 0, met: 0, full: false,
+        keys: keys.len(), rolled, totals: [], inputs: [], columns: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], [], most), at: 0, spaced: false, more: [], held: 0, size: 0, met: 0, full: false,
         rows: firecrest.memory.nothing_waits(.Groups), values: firecrest.memory.nothing_waits(.Groups), texts: firecrest.memory.nothing_waits(.Groups), whole: false, ready: [], read: 0, done: []
     }
     for k in keys { let _ = g.row.compute(k.kind); g.columns.push(column_of(k)) }
@@ -276,7 +276,7 @@ fn Groups.begin_round(mut g: Groups, memory: firecrest.memory.Account) -> bool n
     g.texts.free(memory)
     memory.give(g.held)
     g.held = 0
-    let row = firecrest.cells.new([], [])
+    let row = firecrest.cells.new([], [], firecrest.cells.CONSTANT)
     for c in g.columns { let _ = row.compute(c.kind) }
     let all: Vec<u64> = [i for i in 0..g.columns.len()]
     while g.rows.move_on(memory)? {

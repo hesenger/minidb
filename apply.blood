@@ -56,7 +56,7 @@ fn apply(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, 
     let .Some(tied) = subs[n].tied else { return firecrest.cells.NONE }
     key.clear()
     let equal = true
-    let row = firecrest.cells.new([], [])
+    let row = firecrest.cells.new([], [], db.memory.part())
     row.outer = outer.clone()
     for e in tied.by {
         let v = firecrest.expr.value(e, row)?
@@ -132,7 +132,7 @@ fn work_out_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo
     memo.depth += 1
     if subs[n].parts.len() == 1 && only_answers(subs[n].parts[0]) {
         // `(SELECT a * b AS total)` is only a name for what it answers.
-        let row = firecrest.cells.new([], [])
+        let row = firecrest.cells.new([], [], db.memory.part())
         row.outer = outer.clone()
         let values: Vec<firecrest.row.Value> = []
         for e in subs[n].parts[0].outputs { values.push(firecrest.expr.value(e, row)?) }

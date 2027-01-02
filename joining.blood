@@ -94,9 +94,9 @@ fn Joined.divide(mut r: Joined, db: firecrest.store.Db, subs: Vec<firecrest.plan
     let outer = r.scan.row.outer.clone()
     r.scan = start_scan(db, firecrest.plan.listing([]), everything(), [])?
     r.scan.next = 0
-    r.scan.row = firecrest.cells.together(columns, needed.slice(0, start), [marked.contains(i) for i in 0..t])
+    r.scan.row = firecrest.cells.together(columns, needed.slice(0, start), [marked.contains(i) for i in 0..t], r.scan.row.most)
     r.scan.row.outer = move outer
-    r.scan.row.join(firecrest.cells.together(scope[t].columns, needed.slice(start, start + scope[t].columns.len()), [marked.contains(t)]))
+    r.scan.row.join(firecrest.cells.together(scope[t].columns, needed.slice(start, start + scope[t].columns.len()), [marked.contains(t)], r.scan.row.most))
     r.sides = [move side]
     r.parted = not_parted()
     r.parted.used = true

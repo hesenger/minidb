@@ -20,7 +20,7 @@ struct Filed {
 linear struct Filing { sorter: firecrest.sort.Sorter, row: firecrest.cells.Row, columns: Vec<firecrest.sql.Column> }
 
 fn filing(db: firecrest.store.Db, kinds: Vec<firecrest.sql.Type>) -> Filing {
-    let row = firecrest.cells.new([], [])
+    let row = firecrest.cells.new([], [], firecrest.cells.CONSTANT)
     let columns: Vec<firecrest.sql.Column> = [firecrest.sql.Column { name: "", kind: .Binary }]
     for k in kinds { columns.push(firecrest.sql.Column { name: "", kind: k }) }
     for c in columns { let _ = row.compute(c.kind) }
