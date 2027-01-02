@@ -51,6 +51,9 @@ struct Side {
     before: Vec<u64>
     own: Vec<u64>
     left: bool
+    /// Which of its rows matched, when the others are answered too, and empty otherwise.
+    right: bool
+    matched: Vec<bool>
     /// What else `ON` asks of the tables so far.
     also: firecrest.filter.Filter
     /// The first row for each hash, and the next one after each row, or `NONE`.
@@ -78,6 +81,9 @@ struct Joined {
     /// The first table is also in memory, and this is the next row of it.
     held: bool
     next: u64
+    /// The table that goes around the others. First it is the first, and then each one whose rows
+    /// without a match are answered.
+    around: u64
     /// How each table is read, for `EXPLAIN`.
     plans: Vec<str>
 }
@@ -806,7 +812,7 @@ struct Table { rows: Vec<Vec<u8>>, plans: Vec<str>, read_whole: bool }
 /// theirs in the other tables.
 fn first_alone(p: firecrest.plan.Plan) -> Option<firecrest.plan.Plan> fails { firecrest.store.Error } {
     if p.from.len() == 1 || p.limit is .None || p.grouped || p.distinct || !p.windows.is_empty() || !p.wholes.is_empty() { return .None }
-    for f in p.from.slice(1, p.from.len()) { if !f.left { return .None } }
+    for f in p.from.slice(1, p.from.len()) { if !f.left || f.right { return .None } }
     let width = p.scope[0].columns.len()
     let used: Vec<u64> = []
     for e in p.conds.parts { firecrest.expr.columns(e, mut used) }
@@ -859,10 +865,10 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
             // Of no table at all, or only of the first.
             let used: Vec<u64> = []
             firecrest.expr.columns(e, mut used)
-            if t is .Some(0) || used.is_empty() { first_asks.parts.push(e.clone()) } else { rest.parts.push(e.clone()) }
+            if (t is .Some(0) || used.is_empty()) && !firecrest.plan.may_be_missing(tables, 0) { first_asks.parts.push(e.clone()) } else { rest.parts.push(e.clone()) }
             continue
         }
-        if !(t is .Some(0)) && !(t is .Some(i) && !tables[i].left) { rest.parts.push(e.clone()); need(mut needed, e); continue }
+        if t is .None || (t is .Some(i) && firecrest.plan.may_be_missing(tables, i)) { rest.parts.push(e.clone()); need(mut needed, e); continue }
         set_early(mut early, mut needed, scope, t ?? 0, e)
     }
 
@@ -870,10 +876,10 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
     // conditions of its ON. The ones on the new table alone only choose what there is to match.
     let sides: Vec<Side> = []
     for j in 0..p.on.len() {
-        let side = new_side(tables[j + 1].left)
+        let side = new_side(tables[j + 1].left, tables[j + 1].right)
         for e in p.on[j] {
             if firecrest.expr.asks(e) { asks = true; need(mut needed, e); side.also.parts.push(e.clone()); continue }
-            if only_table(scope, e) == .Some(j + 1) { set_early(mut early, mut needed, scope, j + 1, e); continue }
+            if only_table(scope, e) == .Some(j + 1) && !side.right { set_early(mut early, mut needed, scope, j + 1, e); continue }
             need(mut needed, e)
             let start = scope[j + 1].offset
             if linked(e, start) is .Some(pair) { side.before.push(pair.0); side.own.push(pair.1); continue }
@@ -955,12 +961,14 @@ fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: 
         scan.row.join(move row)
         sides[t - 1].index(mut scan.row, t)
     }
-    Joined { scan: move scan, sides: move sides, rest: move rest, first: move first_asks, asks, read_whole, started: false, held, next: 0, plans: move plans }
+    Joined { scan: move scan, sides: move sides, rest: move rest, first: move first_asks, asks, read_whole, started: false, held, next: 0, around: 0, plans: move plans }
 }
 
 /// Whether some index of the table begins with a column that the join looks for. Inside a subquery
 /// there may be one.
 fn can_seek(f: firecrest.plan.From, start: u64, s: Side) -> bool {
+    // The rows without a match are needed too.
+    if s.right { return false }
     if !f.derived.is_empty() { return !s.own.is_empty() }
     for x in f.table.indexes { if s.own.contains(start + x.columns[0].0) { return true } }
     false
@@ -1017,14 +1025,14 @@ fn set_early(mut early: Vec<Vec<firecrest.sql.Expr>>, mut needed: Vec<bool>, sco
     early[t].push(move own)
 }
 
-fn new_side(left: bool) -> Side { Side { before: [], own: [], left, also: everything(), heads: [], after: [], either: [] } }
+fn new_side(left: bool, right: bool) -> Side { Side { before: [], own: [], left, right, matched: [], also: everything(), heads: [], after: [], either: [] } }
 
 /// For an `OR` that is true only with one of some equalities, all of them.
 fn one_of(e: firecrest.sql.Expr, start: u64) -> Vec<Side> {
     let out: Vec<Side> = []
     if !(e.what is .Or) { return out }
     for a in e.args {
-        let side = new_side(false)
+        let side = new_side(false, false)
         let parts: Vec<firecrest.sql.Expr> = if a.what is .And { a.args.clone() } else { [a.clone()] }
         for part in parts {
             if linked(part, start) is .Some(pair) { side.before.push(pair.0); side.own.push(pair.1) }
@@ -1049,6 +1057,7 @@ fn linked(e: firecrest.sql.Expr, start: u64) -> Option<(u64, u64)> {
 /// Chains the rows of table `t` by the hash of their key.
 fn Side.index(mut s: Side, mut row: firecrest.cells.Row, t: u64) {
     let count = row.count(t)
+    if s.right { s.matched = Vec.filled(count, false) }
     if !s.either.is_empty() {
         for k in 0..s.either.len() { s.either[k].index(mut row, t) }
         s.after = Vec.filled(count, firecrest.cells.NONE)
@@ -1081,7 +1090,10 @@ fn match_from(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: M
         for k in 0..r.sides[t - 1].own.len() {
             if !r.scan.row.same(r.sides[t - 1].before[k], r.sides[t - 1].own[k])? { all = false; break }
         }
-        if all && (if r.asks { holds(db, subs, mut memo, r.sides[t - 1].also, mut r.scan.row)? } else { r.sides[t - 1].also.passes(r.scan.row)? }) { return true }
+        if all && (if r.asks { holds(db, subs, mut memo, r.sides[t - 1].also, mut r.scan.row)? } else { r.sides[t - 1].also.passes(r.scan.row)? }) {
+            if r.sides[t - 1].right { r.sides[t - 1].matched[i] = true }
+            return true
+        }
         i = r.sides[t - 1].after[i]
     }
     false
@@ -1118,6 +1130,29 @@ fn enter(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, 
     r.sides[t - 1].left
 }
 
+/// Moves the table that goes around the others to its next row.
+fn move_around(db: firecrest.store.Db, mut r: Joined) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if r.around == 0 && !r.held { return next_match(db, mut r.scan)? is .Some(_) }
+    if r.around > 0 { while r.next < r.sides[r.around - 1].matched.len() && r.sides[r.around - 1].matched[r.next] { r.next += 1 } }
+    if r.next == r.scan.row.count(r.around) { return false }
+    r.scan.row.at[r.around] = r.next
+    r.next += 1
+    true
+}
+
+/// Goes on to the next table whose rows without a match are answered, with `NULL` in all before it.
+/// Only after all the tables before is it known which ones are left.
+fn Joined.start_unmatched(mut r: Joined) -> bool {
+    for t in r.around + 1..r.sides.len() + 1 {
+        if !r.sides[t - 1].right { continue }
+        for i in 0..t { r.scan.row.at[i] = firecrest.cells.NONE }
+        r.around = t
+        r.next = 0
+        return true
+    }
+    false
+}
+
 /// Moves to the next joined row: the last table goes first, and when it has no more matches the
 /// one before it moves.
 fn advance(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
@@ -1125,12 +1160,12 @@ fn advance(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo
     let t: u64 = if r.started { last } else { 0 }
     r.started = true
     while true {
-        if t == 0 && r.held {
-            if r.next == r.scan.row.count(0) { return false }
-            r.scan.row.at[0] = r.next
-            r.next += 1
-        } else if t == 0 {
-            if next_match(db, mut r.scan)? is .None { return false }
+        if t == r.around {
+            if !move_around(db, mut r)? {
+                if !r.start_unmatched() { return false }
+                t = r.around
+                continue
+            }
         } else {
             let at = r.scan.row.at[t]
             let next = if at == firecrest.cells.NONE { at } else { r.sides[t - 1].after[at] }

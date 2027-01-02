@@ -241,6 +241,23 @@ fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo,
             met = Set.new()
             for bytes in before { if met.insert(key_of_row(r.columns, bytes)?) { out.push(bytes.clone()) } }
         }
+        if i < subs[n].meets.len() && subs[n].meets[i] != .Union {
+            let here: Set<Vec<u8>> = Set.new()
+            let key = std.bytes.Bytes.new()
+            while r.next(db, subs, mut memo)? is .Some(found) {
+                key.clear()
+                for v in found { firecrest.row.push_key(mut key, v) }
+                here.insert(key.view_of().to_vec())
+            }
+            let before = move out
+            out = []
+            met = Set.new()
+            for bytes in before {
+                let of = key_of_row(r.columns, bytes)?
+                if here.contains(of) == (subs[n].meets[i] == .Intersect) { met.insert(move of); out.push(bytes.clone()) }
+            }
+            continue
+        }
         while r.next(db, subs, mut memo)? is .Some(found) {
             for v in found { if v is .Text(s) { if s.len() > firecrest.row.LONGEST { fail .Sql("a text of ${s.len()} bytes in a subquery of FROM; the limit is ${firecrest.row.LONGEST}") } } }
             if once {

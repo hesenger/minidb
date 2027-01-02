@@ -38,6 +38,8 @@ pub struct Plan {
 pub struct From { pub table: firecrest.indexes.Table, pub left: bool, pub derived: Vec<firecrest.sql.Expr>
     /// The names of its columns as they were written, when it is a subquery.
     pub titles: Vec<str> = []
+    /// Whether its rows without a match stay, as the ones before with `left`.
+    pub right: bool = false
 }
 
 /// A table that the statement names, or the query of a view, or a function of the program.
@@ -48,6 +50,8 @@ pub struct Known { pub name: str, pub table: Vec<firecrest.indexes.Table>, pub v
 pub struct Sub { pub how: firecrest.sql.How, pub parts: Vec<Plan>, pub all: Vec<bool>, pub tied: Option<Tied>
     /// A function instead, and how many others it is inside of.
     pub own: Option<(firecrest.sql.Module, u64)> = .None
+    /// What `all` says of each part is only for `UNION`. Empty is `UNION` for every one.
+    pub meets: Vec<firecrest.sql.Meets> = []
 }
 
 /// A subquery that only reads the row outside to say that some of its own values are equal to
@@ -68,7 +72,7 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     b.levels.push(firecrest.expr.Level { scope: [], outer: move outer })
     // A subquery in FROM does not see the tables next to it.
     let from: Vec<From> = [table_of(mut b, q.from, false)?]
-    for j in q.joins { from.push(table_of(mut b, j.source, j.left)?) }
+    for j in q.joins { from.push(table_of(mut b, j.source, j.left)?); from[from.len() - 1].right = j.right }
     let scope: Vec<firecrest.filter.Source> = []
     let width: u64 = 0
     for i in 0..from.len() {
@@ -87,7 +91,7 @@ pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<
     for j in 0..q.joins.len() {
         b.levels[level].scope = scope.slice(0, j + 2)
         let parts = firecrest.expr.parts(b.condition(q.joins[j].on)?)
-        if !q.joins[j].left { for e in parts { if firecrest.expr.is_tied(e) { conds.push(e.clone()) } }; parts.retain { e => !firecrest.expr.is_tied(e) } }
+        if !q.joins[j].right && !may_be_missing(from, j + 1) { for e in parts { if firecrest.expr.is_tied(e) { conds.push(e.clone()) } }; parts.retain { e => !firecrest.expr.is_tied(e) } }
         on.push(move parts)
     }
     b.levels[level].scope = scope.clone()
@@ -168,6 +172,14 @@ pub fn answers(mut b: firecrest.expr.Binder, asked: Vec<firecrest.sql.Output>, s
 
 fn target(targets: Vec<Option<firecrest.sql.Column>>, i: u64) -> Option<firecrest.sql.Column> { if i < targets.len() { targets[i].clone() } else { .None } }
 
+/// Whether the rows of a table, or of the ones before it, may be missing from a joined row, which then
+/// has `NULL` in their place. What `WHERE` says of them has to see that row.
+pub fn may_be_missing(from: Vec<From>, t: u64) -> bool {
+    if from[t].left { return true }
+    for i in t + 1..from.len() { if from[i].right { return true } }
+    false
+}
+
 /// Moves to the `ON` of a table what `WHERE` says that it has equal to the ones before, as in
 /// `FROM a, b WHERE a.id = b.id`, so that its rows are looked for and not tried one by one.
 fn link(from: Vec<From>, scope: Vec<firecrest.filter.Source>, mut on: Vec<Vec<firecrest.sql.Expr>>, mut conds: Vec<firecrest.sql.Expr>) {
@@ -182,7 +194,7 @@ fn link(from: Vec<From>, scope: Vec<firecrest.filter.Source>, mut on: Vec<Vec<fi
                 if x != y { t = std.num.max(x, y) }
             }
         }
-        if t > 0 && !from[t].left { on[t - 1].push(e.clone()) } else { rest.push(e.clone()) }
+        if t > 0 && !from[t].right && !may_be_missing(from, t) { on[t - 1].push(e.clone()) } else { rest.push(e.clone()) }
     }
     conds = move rest
 }
@@ -243,9 +255,10 @@ fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) ->
         let (p, all) = of(mut b, part.q, move outer)?
         outer = move all
         if !p.is_cut() && !p.numbered { p.order = [] }
-        if !sub.parts.is_empty() && p.outputs.len() != sub.parts[0].outputs.len() { fail .Sql("UNION of ${sub.parts[0].outputs.len()} columns with ${p.outputs.len()}") }
+        if !sub.parts.is_empty() && p.outputs.len() != sub.parts[0].outputs.len() { fail .Sql("${match part.meets { .Union => "UNION", .Except => "EXCEPT", .Intersect => "INTERSECT" }} of ${sub.parts[0].outputs.len()} columns with ${p.outputs.len()}") }
         sub.parts.push(move p)
         sub.all.push(part.all)
+        sub.meets.push(part.meets)
     }
     let columns: Vec<firecrest.sql.Column> = []
     for i in 0..sub.parts[0].outputs.len() {

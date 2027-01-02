@@ -49,11 +49,16 @@ pub struct Source {
 
 /// `all` is whether `UNION ALL` comes before it, which keeps the repeated rows.
 @derive(Eq)
-pub struct Part { pub q: Query, pub all: bool }
+pub struct Part { pub q: Query, pub all: bool, pub meets: Meets = .Union }
 
-/// `[LEFT] JOIN source ON ..`
+/// What is done with the rows of a query and the ones of those before it.
+@derive(Copy, Eq)
+pub enum Meets { Union, Except, Intersect }
+
+/// `[LEFT] JOIN source ON ..`. With `right`, the rows of `source` without a match stay too, and with
+/// both the ones of each side do.
 @derive(Eq)
-pub struct Join { pub source: Source, pub left: bool, pub on: Expr }
+pub struct Join { pub source: Source, pub left: bool, pub on: Expr, pub right: bool = false }
 
 /// One answered column and its title.
 @derive(Eq)
@@ -597,16 +602,17 @@ fn Parser.query(mut p: Parser, value: bool = false) -> Query fails { firecrest.s
     p.inside += 1
     if p.inside > MAX_INSIDE { fail bad("more than $MAX_INSIDE queries one inside another") }
     let q = p.one_select()?
-    if p.peek() is .Word(s) {
-        if std.text.eq_ignore_ascii_case(s, "union") {
-            let parts: Vec<Part> = [Part { q: move q, all: true }]
-            while p.take("union") {
-                let all = p.take("all")
-                p.expect("select")?
-                parts.push(Part { q: p.one_select()?, all })
-            }
-            q = everything_of(Source { table: "", alias: "", parts: move parts })
+    q = p.with_both(move q)?
+    if p.at_word("union") || p.at_word("except") {
+        let parts: Vec<Part> = [Part { q: move q, all: true }]
+        while true {
+            let meets: Meets = if p.take("union") { .Union } else if p.take("except") { .Except } else { break }
+            let all = p.keeps_all(meets)?
+            p.expect("select")?
+            let other = p.one_select()?
+            parts.push(Part { q: p.with_both(move other)?, all, meets })
         }
+        q = everything_of(Source { table: "", alias: "", parts: move parts })
     }
     if p.take("order") {
         p.expect("by")?
@@ -614,7 +620,7 @@ fn Parser.query(mut p: Parser, value: bool = false) -> Query fails { firecrest.s
     }
     p.page(mut q)?
     p.options()?
-    if p.take("union") { fail bad("ORDER BY and LIMIT go after the last UNION") }
+    for word in ["union", "except", "intersect"] { if p.take(word) { fail bad("ORDER BY and LIMIT go after the last ${std.text.ascii_upper_str(word)}") } }
     if p.take("for") {
         if p.take("xml") {
             if !value { fail bad("FOR XML is only supported in a subquery that is a value") }
@@ -627,9 +633,26 @@ fn Parser.query(mut p: Parser, value: bool = false) -> Query fails { firecrest.s
         q.from.lock = .Rows
         p.locks += 1
     }
-    for word in ["except", "intersect"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
     p.inside -= 1
     q
+}
+
+/// The query with the ones that `INTERSECT` puts after it, which go together before any `UNION`.
+fn Parser.with_both(mut p: Parser, move q: Query) -> Query fails { firecrest.store.Error } {
+    if !p.at_word("intersect") { return q }
+    let parts: Vec<Part> = [Part { q: move q, all: true }]
+    while p.take("intersect") {
+        let all = p.keeps_all(.Intersect)?
+        p.expect("select")?
+        parts.push(Part { q: p.one_select()?, all, meets: .Intersect })
+    }
+    everything_of(Source { table: "", alias: "", parts: move parts })
+}
+
+fn Parser.keeps_all(mut p: Parser, meets: Meets) -> bool fails { firecrest.store.Error } {
+    if !p.take("all") { return false }
+    if meets != .Union { fail bad("EXCEPT ALL and INTERSECT ALL are not supported") }
+    true
 }
 
 /// `LIMIT 20 OFFSET 40`, in any order, or `OFFSET 40 ROWS FETCH NEXT 20 ROWS ONLY`.
@@ -807,19 +830,21 @@ fn Parser.listed(mut p: Parser, name: str) -> Expr fails { firecrest.store.Error
 fn Parser.joins(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {
     let out: Vec<Join> = []
     while true {
-        for word in ["right", "full", "outer"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} ${std.text.ascii_upper_str(p.peek().show())} is not supported") } }
+        for word in ["outer"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} ${std.text.ascii_upper_str(p.peek().show())} is not supported") } }
         let every = p.take("cross")
         if every && p.at_word("apply") { fail bad("CROSS APPLY is not supported") }
         if every { p.expect("join")? }
         if every || p.take(",") { out.push(Join { source: p.source()?, left: false, on: always() }); continue }
-        let left = p.take("left")
-        if left { let _ = p.take("outer"); p.how_to_join(); p.expect("join")? }
+        let both = p.take("full")
+        let right = both || p.take("right")
+        let left = both || (!right && p.take("left"))
+        if left || right { let _ = p.take("outer"); p.how_to_join(); p.expect("join")? }
         else if p.take("inner") { p.how_to_join(); p.expect("join")? }
         else if !p.take("join") { break }
         let source = p.source()?
         p.expect("on")?
         let on = p.expr()?
-        out.push(Join { source: move source, left, on: move on })
+        out.push(Join { source: move source, left, on: move on, right })
     }
     out
 }
