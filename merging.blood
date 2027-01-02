@@ -139,26 +139,34 @@ fn firecrest.sql.Merge.added(m: firecrest.sql.Merge, mut db: firecrest.store.Db,
 /// want to add the same one, the second finds the row of the first.
 fn hold_merged(mut db: firecrest.store.Db, m: firecrest.sql.Merge) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if m.lock != .Keys || is_temp(m.table) { return }
+    hold_sought(mut db, m.table) { columns => m.sought(columns) }?
+}
+
+/// Locks the keys whose values are the rows of the query that `sought` gives for the columns of a unique key.
+fn hold_sought(mut db: firecrest.store.Db, table: str, sought: |Vec<str>| -> Option<firecrest.sql.Query>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let locks: Vec<u64> = []
     {
         firecrest.store.begin(mut db)
         defer firecrest.store.end(mut db)
-        let t = open_writable(db, m.table)?
-        let .Some(x) = t.indexes.find { x => x.unique && m.sought([t.columns[c.0].name.clone() for c in x.columns]) is .Some(_) } else { fail .Sql("HOLDLOCK needs conditions that give every column of a unique key of ${t.name}, because only that key can be kept from others") }
+        let t = open_writable(db, table)?
+        let .Some(x) = t.indexes.find { x => x.unique && x.only.is_empty() && sought([t.columns[c.0].name.clone() for c in x.columns]) is .Some(_) } else { fail no_key_to_hold(t.name) }
         let of = [t.columns[c.0].clone() for c in x.columns]
-        let q = m.sought([c.name.clone() for c in of]) ?? return
+        let q = sought([c.name.clone() for c in of]) ?? return
         let rows = rows_from(db, q, of)?
+        // A text is compared with a number as a number, and then many texts are equal to it.
+        for i in 0..of.len() { if of[i].kind is .Text && !(rows.columns[i].kind is .Text) { fail no_key_to_hold(t.name) } }
         while true {
-        let lot = rows.next(db)?
-        if lot.is_empty() { break }
-        for row in lot {
-            let full: Vec<firecrest.row.Value> = Vec.filled(t.columns.len(), .Null)
-            for i in 0..of.len() { full[x.columns[i].0] = stored(of[i], row[i])? }
-            locks.push(firecrest.locks.key(x.id(t.first), firecrest.locks.hash(firecrest.entries.key_of_values(full, x.columns).view_of())))
-        }
+            let lot = rows.next(db)?
+            if lot.is_empty() { break }
+            for row in lot {
+                let full: Vec<firecrest.row.Value> = Vec.filled(t.columns.len(), .Null)
+                // What the column could not have is in no row of it.
+                try { for i in 0..of.len() { full[x.columns[i].0] = stored(of[i], row[i])? } } catch { firecrest.store.Error.Sql(_) | firecrest.store.Error.Numbered { .. } => continue, e => fail e }
+                locks.push(firecrest.locks.key(x.id(t.first), firecrest.locks.hash(firecrest.entries.key_of_values(full, x.columns).view_of())))
+            }
         }
     }
     // Always in the same order, so that two of them do not wait for each other.
     locks.sort()
-    for l in locks { let _ = lock_in(mut db, m.table, l)? }
+    for l in locks { let _ = lock_in(mut db, table, l)? }
 }

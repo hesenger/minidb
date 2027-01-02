@@ -63,6 +63,52 @@ func TestHints(t *testing.T) {
 	tx.Rollback()
 }
 
+// A statement that joins keeps the keys that the other tables say, also the ones that are not there.
+func TestHoldlockInAJoin(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (name NVARCHAR(10), shop INT, n INT, PRIMARY KEY (name, shop))")
+	tdsDo(t, db, "INSERT INTO item VALUES ('cup', 1, 0), ('cup', 2, 0), ('jar', 1, 0)")
+	tdsDo(t, db, "CREATE TABLE sale (name NVARCHAR(50), shop INT, n INT)")
+	tdsDo(t, db, "INSERT INTO sale VALUES ('cup', 1, 5), ('pan', 1, 6), ('a name that no item can have', 1, 7), (NULL, 1, 8)")
+	tdsDo(t, db, "CREATE TYPE list AS TABLE (name NVARCHAR(10), shop INT, n INT)")
+	tdsDo(t, db, "CREATE PROCEDURE change @list list READONLY AS UPDATE t SET t.name = e.name, t.n = e.n FROM @list e JOIN item t WITH (ROWLOCK, HOLDLOCK, FORCESEEK) ON t.name = e.name AND t.shop = e.shop")
+	tdsDo(t, db, "DECLARE @l list; INSERT INTO @l VALUES ('cup', 2, 3), ('pan', 2, 3); EXEC change @l")
+	tdsIs(t, ask(t, db, "SELECT name, shop, n FROM item ORDER BY name, shop"), "cup|1|0\ncup|2|3\njar|1|0")
+
+	for _, q := range []string{
+		"UPDATE t SET t.name = e.name, t.n = e.n FROM sale e JOIN item t WITH (ROWLOCK, HOLDLOCK, FORCESEEK) ON t.name = e.name AND t.shop = e.shop",
+		"UPDATE t SET n = e.n FROM item t WITH (HOLDLOCK) INNER JOIN sale e ON e.name = t.name WHERE t.shop = 1 AND e.n < 10 AND t.n >= 0",
+		"UPDATE item WITH (HOLDLOCK) SET n = e.n FROM sale e WHERE item.name = e.name AND item.shop = e.shop",
+		"DELETE t FROM item t WITH (UPDLOCK, HOLDLOCK) JOIN (SELECT name, MAX(shop) AS shop FROM sale GROUP BY name) e ON t.name = e.name AND t.shop = e.shop",
+	} {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := tdsDo(t, tx, q); n != 1 {
+			t.Errorf("%s changed %d rows", q, n)
+		}
+		// Nobody else adds what it looked for and did not find, and the other keys are free.
+		tdsRefused(t, db, 1222, "SET LOCK_TIMEOUT 100; INSERT INTO item VALUES ('pan', 1, 0)")
+		tdsDo(t, db, "SET LOCK_TIMEOUT 1000; INSERT INTO item VALUES ('pot', 1, 0); DELETE FROM item WHERE name = 'pot'")
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		tdsDo(t, db, "SET LOCK_TIMEOUT 1000; INSERT INTO item VALUES ('pan', 1, 0); DELETE FROM item WHERE name = 'pan'")
+	}
+	for _, q := range []string{
+		"UPDATE t SET n = e.n FROM sale e JOIN item t WITH (HOLDLOCK) ON t.name = e.name",
+		"UPDATE t SET n = e.n FROM sale e JOIN item t WITH (HOLDLOCK) ON t.name = e.name AND t.shop > e.shop",
+		"UPDATE t SET n = e.n FROM sale e JOIN item t WITH (HOLDLOCK) ON t.name = e.name OR t.shop = e.shop",
+		"UPDATE t SET n = e.n FROM item t WITH (HOLDLOCK) LEFT JOIN sale e ON t.name = e.name AND t.shop = e.shop",
+		"UPDATE t SET n = e.n FROM item t WITH (HOLDLOCK) CROSS APPLY (SELECT TOP (1) s.* FROM sale s WHERE s.n > t.n) e WHERE t.name = e.name AND t.shop = e.shop",
+		"UPDATE t SET n = e.n FROM sale e JOIN item t WITH (HOLDLOCK) ON t.name = e.n AND t.shop = e.shop",
+	} {
+		tdsRefused(t, db, 50000, q)
+	}
+	tdsIs(t, ask(t, db, "SELECT name, shop, n FROM item ORDER BY name, shop"), "cup|1|0\ncup|2|3\njar|1|0")
+}
+
 // A value read with UPDLOCK stays as it was read until the commit, so none of the additions is lost,
 // and a key read with HOLDLOCK is not added by two.
 func TestReadToWrite(t *testing.T) {

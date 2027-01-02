@@ -128,8 +128,12 @@ fn finding_of(db: firecrest.store.Db, move t: firecrest.indexes.Table, q: firecr
 /// Locks the key that the conditions of a statement with `HOLDLOCK` say.
 fn hold_written(mut db: firecrest.store.Db, w: firecrest.sql.Write) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if w.lock != .Keys { return }
+    if !w.q.joins.is_empty() {
+        if !is_temp(w.table) { hold_sought(mut db, w.table) { columns => w.sought(columns) }? }
+        return
+    }
     let f = finding(db, w)?
-    if f.plan.from.len() > 1 { fail .Sql("HOLDLOCK is only supported when the statement reads one table") }
+    if f.plan.from.len() > 1 { fail no_key_to_hold(f.t.name) }
     let _ = hold_key(mut db, f.t, f.plan.conds)?
 }
 

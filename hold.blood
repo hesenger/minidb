@@ -39,5 +39,7 @@ fn hold_key(mut db: firecrest.store.Db, t: firecrest.indexes.Table, conds: firec
         if !x.unique || !x.only.is_empty() { continue }
         if firecrest.paths.whole_key(x, conds.parts) is .Some(key) { return lock_in(mut db, t.name, firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key.view_of())))? }
     }
-    fail .Sql("HOLDLOCK needs conditions that give every column of a unique key of ${t.name}, because only that key can be kept from others")
+    fail no_key_to_hold(t.name)
 }
+
+fn no_key_to_hold(table: str) -> firecrest.store.Error { .Sql("HOLDLOCK needs conditions that give every column of a unique key of $table, because only that key can be kept from others") }

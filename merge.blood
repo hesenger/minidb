@@ -90,29 +90,62 @@ fn without(of: Source, other: Source, on: Expr) -> Query {
 pub fn Merge.sought(m: Merge, columns: Vec<str>) -> Option<Query> {
     let q = m.missing.clone()
     q.conds = .None
-    q.outputs = []
-    let parts: Vec<Expr> = [m.on.clone()]
+    sought_in(all_of([m.on.clone()]), m.alias, columns, move q)
+}
+
+/// The same for an `UPDATE` or a `DELETE` that joins its table with others. The values come from the others
+/// alone, so there may be more of them than rows that change, and never less.
+pub fn Write.sought(w: Write, columns: Vec<str>) -> Option<Query> {
+    let sources: Vec<Join> = [Join { source: w.q.from.clone(), left: false, on: always() }]
+    for j in w.q.joins { sources.push(j.clone()) }
+    let conds: Vec<Expr> = if w.q.conds is .Some(e) { [e.clone()] } else { [] }
+    let q = w.q.clone()
+    q.joins = []
+    q.limit = .None
+    let first = true
+    for i in 0..sources.len() {
+        // A row without its pair would not say the key, and a source that reads the table needs it.
+        if sources[i].left || sources[i].right || sources[i].source.lateral { return .None }
+        conds.push(sources[i].on.clone())
+        if i == w.at { continue }
+        if first { q.from = sources[i].source.clone(); first = false } else { q.joins.push(Join { source: sources[i].source.clone(), left: false, on: always() }) }
+    }
+    let parts = all_of(move conds)
+    q.conds = .None
+    for e in parts { if !(e.what is .Known(_)) && !names_table(e, w.alias) { q.conds = .Some(if q.conds is .Some(c) { expr(.And, [c.clone(), e.clone()]) } else { e.clone() }) } }
+    sought_in(parts, w.alias, columns, move q)
+}
+
+/// The conditions that all have to be true.
+fn all_of(move parts: Vec<Expr>) -> Vec<Expr> {
     while (parts.find_index { e => e.what is .And }) is .Some(i) {
         let e = parts[i].clone()
         parts[i] = expr(.Known(.Some(true)), [])
         for a in e.args { parts.push(a.clone()) }
     }
+    parts
+}
+
+/// `q` with what `parts` say that each of the columns of the table `alias` is equal to.
+fn sought_in(parts: Vec<Expr>, alias: str, columns: Vec<str>, move q: Query) -> Option<Query> {
+    q.outputs = []
     for c in columns {
         let value: Option<Expr> = .None
         for e in parts {
             if !(e.what is .Compare(.Eq)) { continue }
-            for k in 0..2 { if m.is_column(e.args[k], c) && !m.names_table(e.args[1 - k]) { value = .Some(e.args[1 - k].clone()) } }
+            for k in 0..2 { if is_column(e.args[k], alias, c) && !names_table(e.args[1 - k], alias) { value = .Some(e.args[1 - k].clone()) } }
         }
         q.outputs.push(Output { item: value ?? return .None, name: "" })
     }
     .Some(move q)
 }
 
-fn Merge.is_column(m: Merge, e: Expr, name: str) -> bool { if e.what is .Name(c) { c.name == name && c.table == m.alias } else { false } }
+fn is_column(e: Expr, alias: str, name: str) -> bool { if e.what is .Name(c) { c.name == name && c.table == alias } else { false } }
 
-fn Merge.names_table(m: Merge, e: Expr) -> bool {
-    if e.what is .Name(c) { return c.table.is_empty() || c.table == m.alias }
+/// Whether it reads the table `alias`, or may.
+fn names_table(e: Expr, alias: str) -> bool {
+    if e.what is .Name(c) { return c.table.is_empty() || c.table == alias }
     if e.what is .Subquery { .. } { return true }
-    for a in e.args { if m.names_table(a) { return true } }
+    for a in e.args { if names_table(a, alias) { return true } }
     false
 }
