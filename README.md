@@ -12,7 +12,7 @@ A small SQL database written in [Blood](https://github.com/anomalyco/blood), to 
 
 ## Try it
 
-Needs Blood 0.0.28 and a C compiler.
+Needs Blood 0.0.30 and a C compiler.
 
 ```sh
 blood build -o firecrest

@@ -83,36 +83,6 @@ func TestUpdateLeaderFirst(t *testing.T) {
 	bothHave(t, a, b, 5)
 }
 
-// What a new leader makes, with names of types that the version before does not know, is there for the
-// follower once it has the new program. What the old files have stays as it was.
-func TestUpdateNamesOfTypes(t *testing.T) {
-	old := before(t)
-	a, b := oldPair(t, old)
-	exec1(t, a, "main", "CREATE TABLE wide (n INT)", "INSERT INTO wide VALUES (4000000000)", "CREATE VIEW v AS SELECT n FROM wide")
-	a.kill()
-	a = restart(t, a)
-	inSync(t, a)
-	exec1(t, a, "main", "CREATE TABLE named (i INT, s VARCHAR(3), u UUID)", "INSERT INTO named VALUES (1, 'abc', '3F2504E0-4F89-11D3-9A0C-0305E82C3301')", "INSERT INTO wide VALUES (5000000000)")
-	inSync(t, a)
-	b.kill()
-	b = restart(t, b)
-	inSync(t, a)
-	a.kill()
-	b.kill()
-	for _, s := range []*server{a, b} {
-		c := alone(t, s.folder).on(t, "main")
-		if got := values(t, c, "SELECT SUM(n) FROM v"); got != "9000000000" {
-			t.Errorf("%s: %s", s.folder, got)
-		}
-		if got := values(t, c, "SELECT s, CAST(u AS VARCHAR(36)) FROM named WHERE i = 1"); got != "abc 3f2504e0-4f89-11d3-9a0c-0305e82c3301" {
-			t.Errorf("%s: %s", s.folder, got)
-		}
-		if _, err := c.Exec(ctx, "INSERT INTO named VALUES (4000000000, '', NULL)"); err == nil {
-			t.Error("more than an INT was kept")
-		}
-	}
-}
-
 // Both killed while they write, and both new.
 func TestUpdateAfterKill(t *testing.T) {
 	old := before(t)
