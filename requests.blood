@@ -1,14 +1,12 @@
 /// The requests of the clients: which of them may use much memory at once, and for how long each runs.
 ///
 /// A request is what a client sends at once, with everything that it runs. It begins at once, with a
-/// little memory, and most of them never need more. One that does, or that comes when the ones without a
-/// slot already take all that they may together, asks for a slot, which has a fixed
-/// budget. There are few slots, and who asks for one when all are taken waits, in order of arrival. So what
-/// all the clients take together has a limit, and a short request never waits for the long ones.
+/// little memory, and most of them never need more. One that does asks for a slot, which has a fixed
+/// budget. There are few slots, and who asks for one when all are taken waits, in order of arrival. So
+/// a short request never waits for the long ones. `memory.blood` keeps all of them together in their part.
 ///
 /// Who has locks does not wait here, because the ones that have the slots may be waiting for it. It goes on
-/// without a slot, and what it takes leaves that much less for the pages. So does one that waited for a
-/// lock, as it gives its slot back while it waits.
+/// without a slot. So does one that waited for a lock, as it gives its slot back while it waits.
 namespace firecrest.requests
 
 /// The most handles of databases there can be, among them the clients.
@@ -48,7 +46,6 @@ struct Seat {
     waited: std.sync.Atomic<u64>
     /// What it takes in memory, how much of that is not in a slot, and what it has in files.
     memory: std.sync.Atomic<u64>
-    extra: std.sync.Atomic<u64>
     files: std.sync.Atomic<u64>
 }
 
@@ -56,9 +53,6 @@ struct All {
     slots: u64
     budget: u64
     small: u64
-    /// How much all of them may take out of the slots, and what they do.
-    spare: u64
-    extra: std.sync.Atomic<u64>
     seats: Vec<Seat>
 }
 
@@ -75,15 +69,15 @@ fn All.seat<R>(a: All, i: u64, use: |Seat| -> R from { use }) -> R { use(a.seats
 fn new_seat() -> Seat {
     Seat {
         bed: std.sync.Semaphore.new(0), how: std.sync.Atomic.new(NONE), stop: std.sync.Atomic.new(0u64), locks: std.sync.Atomic.new(0u64), asleep: std.sync.Atomic.new(false),
-        client: std.sync.Atomic.new(0u64), since: std.sync.Atomic.new(0u64), limit: std.sync.Atomic.new(0u64), waited: std.sync.Atomic.new(0u64), memory: std.sync.Atomic.new(0u64), extra: std.sync.Atomic.new(0u64), files: std.sync.Atomic.new(0u64),
+        client: std.sync.Atomic.new(0u64), since: std.sync.Atomic.new(0u64), limit: std.sync.Atomic.new(0u64), waited: std.sync.Atomic.new(0u64), memory: std.sync.Atomic.new(0u64), files: std.sync.Atomic.new(0u64),
     }
 }
 
-pub fn new(slots: u64, budget: u64, spare: u64) -> Gate {
+pub fn new(slots: u64, budget: u64) -> Gate {
     let seats: Vec<Seat> = []
     let free: Vec<u64> = []
     for i in 0..SEATS { seats.push(new_seat()); if i > 0 { free.push(SEATS - i) } }
-    Gate { all: Shared.new(All { slots, budget, small: std.num.max(budget / FIRST, LEAST), spare, extra: std.sync.Atomic.new(0u64), seats: move seats }), line: Shared.new_mutex(Line { taken: 0, waiting: [], free: move free }), me: 0 }
+    Gate { all: Shared.new(All { slots, budget, small: std.num.max(budget / FIRST, LEAST), seats: move seats }), line: Shared.new_mutex(Line { taken: 0, waiting: [], free: move free }), me: 0 }
 }
 
 /// A place for another handle.
@@ -129,10 +123,6 @@ pub fn Gate.end_in(g: Gate, who: u64) {
     Shared.with(g.all) { a => a.seat(who) { s =>
         s.since.store(0, .Relaxed)
         if s.how.swap(NONE, .Relaxed) != SLOT { return }
-        // Something may be left, to send.
-        let left = s.memory.load(.Relaxed)
-        let _ = a.extra.fetch_add(left - std.num.min(left, s.extra.load(.Relaxed)), .Relaxed)
-        s.extra.store(left, .Relaxed)
         g.pass_on()
     } }
 }
@@ -262,9 +252,7 @@ pub fn Gate.sleeps(g: Gate) {
         if had { s.how.store(LOCKED, .Relaxed) }
         had
     } }
-    if !had { return }
-    let _ = g.claim(g.memory(), true)
-    g.pass_on()
+    if had { g.pass_on() }
 }
 
 pub fn Gate.wakes(g: Gate) { Shared.with(g.all) { a => a.seat(g.me) { s => s.asleep.store(false, .Relaxed) } } }
@@ -292,8 +280,8 @@ pub fn Gate.state(g: Gate, now: u64) -> Vec<Vec<u8>> {
 /// The slots that are taken, for the tests.
 fn Gate.taken(g: Gate) -> (u64, u64) { Shared.with_mutex(g.line) { mut l => (l.taken, l.waiting.len()) } }
 
-test "a slot passes on, and what is out of the slots is counted and given back" {
-    let door = new(1, 1_048_576, 2_097_152)
+test "a slot passes on, and who has locks needs none" {
+    let door = new(1, 1_048_576)
     defer door.close()
     let (a, b, c) = (door.enter()?, door.enter()?, door.enter()?)
     defer a.leave()
@@ -301,42 +289,24 @@ test "a slot passes on, and what is out of the slots is counted and given back" 
     defer c.leave()
     for g in [a.number(), b.number(), c.number()] { door.begin_in(g, g, 1, 1000) }
     // A little needs no slot, and the first one that needs more has it.
-    assert a.claim(65_536, false) && b.claim(65_536, false) && door.taken() == (0, 0) && door.extra() == 131_072
-    assert a.claim(1_048_576, false) && door.taken() == (1, 0) && door.extra() == 65_536
-    // One with locks goes on without one, up to what there is for those.
+    assert a.claim(65_536, false) && b.claim(65_536, false) && door.taken() == (0, 0)
+    assert a.claim(1_048_576, false) && door.taken() == (1, 0)
+    // One with locks goes on without one.
     b.has_locks(1)
-    assert b.claim(1_048_576, false) && door.taken() == (1, 0) && door.extra() == 1_048_576
-    assert !b.claim(2_097_153, false) && door.extra() == 1_048_576
+    assert b.claim(1_048_576, false) && door.taken() == (1, 0)
     // Who waits leaves the line when it has to stop, and gets nothing.
     c.look_at(c.number(), 500)
     assert !c.is_stopped()
     c.stop(c.number())
     assert !c.claim(262_144, false) && door.taken() == (1, 0) && c.why() is .Cancelled
     c.go()
-    // Who waits for a lock gives its slot back and keeps its memory.
+    // Who waits for a lock gives its slot back.
     a.sleeps()
-    assert door.taken() == (0, 0) && door.extra() == 2_097_152
+    assert door.taken() == (0, 0)
     a.wakes()
     assert c.claim(262_144, false) && door.taken() == (1, 0)
     c.look_at(c.number(), 1001)
     assert c.is_stopped() && c.why() is .Numbered { number: 8649, .. }
     for g in [a.number(), b.number(), c.number()] { door.end_in(g) }
     assert door.taken() == (0, 0)
-    for always in [a.claim(0, true), b.claim(0, true), c.claim(0, true)] { assert always }
-    assert door.extra() == 0
-}
-
-test "the short ones together have a limit, and then they wait for a slot" {
-    let door = new(1, 1_048_576, 100_000)
-    defer door.close()
-    let (a, b, c) = (door.enter()?, door.enter()?, door.enter()?)
-    defer a.leave()
-    defer b.leave()
-    defer c.leave()
-    for g in [a.number(), b.number(), c.number()] { door.begin_in(g, g, 1, 0) }
-    assert a.claim(60_000, false) && b.claim(60_000, false)
-    assert door.taken() == (1, 0) && door.extra() == 60_000
-    c.stop(c.number())
-    assert !c.claim(60_000, false) && door.taken() == (1, 0) && door.extra() == 60_000
-    for always in [a.claim(0, true), b.claim(0, true)] { assert always }
 }

@@ -123,7 +123,7 @@ func TestMemoryOfATransaction(t *testing.T) {
 		givenBack(t, db, q)
 	}
 	_, err := db.ExecContext(ctx, "DELETE FROM item")
-	if err == nil || !regexp.MustCompile(`the connection has (9|10|11) MB, and needs more than the 12 MB that one may have.* more --memory for the server`).MatchString(err.Error()) {
+	if err == nil || !regexp.MustCompile(`one connection may have 12 MB for that, and it has (9|10|11) MB; more --memory for the server`).MatchString(err.Error()) {
 		t.Error(err)
 	}
 	// Inside TRY only the program ends it, and until then it cannot write.

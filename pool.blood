@@ -58,26 +58,62 @@ linear struct Shard {
     left: Vec<u64>, counts: Map<u64, Count>, memory: firecrest.memory.Memory
 }
 
-/// One handle, for one database. The pages live until the last handle is closed.
-pub linear struct Pool { priv owner: u64, priv shards: Vec<Shared<Mutex<Shard>>>, pub memory: firecrest.memory.Memory }
+/// The pages of all databases. They are in the memory that they count in, so that a request can make them leave.
+pub linear struct Shards { priv all: Vec<Mutex<Shard>> }
+
+/// One handle, for one database. The pages live until the last handle of the memory is closed.
+pub linear struct Pool { priv owner: u64, pub memory: firecrest.memory.Memory }
+
+/// For up to `most` bytes of pages.
+pub fn shards(most: u64) -> Shards {
+    let all = Vec.new_linear<Mutex<Shard>>()
+    let left = std.num.max(most / firecrest.page.SIZE / SHARDS / LEFT / 2, 1) * 2
+    for _ in 0..SHARDS {
+        all.push_linear(Mutex.new(Shard { places: Map.new(), frames: Vec.new_linear<Frame>(), turn: 0, count: 0, once: 0, reads: 1, left: Vec.filled(left, 0u64), counts: [] }))
+    }
+    Shards { all: move all }
+}
+
+pub fn Shards.close(move s: Shards) {
+    let Shards { all } = move s
+    Vec.drain_with(move all) { move m => let Shard { frames, .. } = Mutex.into_inner(move m); Vec.drain_with(move frames) { move f => f.release() } }
+}
+
+/// Lends a shard, and answers also how many pages more or less it has after that.
+@inline
+fn Shards.lend<R>(s: Shards, i: u64, use: |mut Shard| -> R fails E) -> (R, u64, u64) fails E {
+    s.all[i].with { mut shard =>
+        let was = shard.count
+        let out = use(mut shard)?
+        (move out, was, shard.count)
+    }
+}
+
+/// Lets pages leave until no shard has more than `room`, where they can. Answers how many left.
+pub fn Shards.trim(s: Shards, room: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..SHARDS {
+        let (_, was, now) = s.lend(i) { mut shard => while shard.count > room { if !shard.drop_one() { break } } }
+        n += was - now
+    }
+    n
+}
+
+/// How many pages each shard has when all of them have this many bytes.
+pub fn room(bytes: u64) -> u64 { std.num.max(bytes / firecrest.page.SIZE / SHARDS, 2) }
 
 /// Keeps the pages in their part of `memory`. The ones not saved yet and the old versions still in
 /// use stay even above it.
-pub fn new(memory: firecrest.memory.Memory) -> Pool {
-    let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
-    let left = std.num.max(memory.pages() / firecrest.page.SIZE / SHARDS / LEFT / 2, 1) * 2
-    for _ in 0..SHARDS {
-        shards.push_linear(Shared.new_mutex(Shard {
-            places: Map.new(), frames: Vec.new_linear<Frame>(), turn: 0, count: 0, once: 0, reads: 1, left: Vec.filled(left, 0u64), counts: Map.new(), memory: memory.share()
-        }))
-    }
-    Pool { owner: 0, shards: move shards, memory: memory.share() }
-}
+pub fn new(memory: firecrest.memory.Memory) -> Pool { Pool { owner: 0, memory: memory.share() } }
+
+/// Lends the shard `i`, and counts the pages that it got or lost.
+@inline
+fn Pool.shard<R>(p: Pool, i: u64, use: |mut Shard| -> R fails E) -> R fails E { p.memory.shard(i, use)? }
 
 /// Another handle, for the database `name`, numbered `owner`, from 1 and in 32 bits.
 pub fn Pool.open(p: Pool, owner: u64, name: str) -> Pool {
     for i in 0..SHARDS {
-        Shared.with_mutex(p.shards[i]) { mut s => s.counts.insert(owner, Count { name: name.clone(), reads: 0, loads: 0 }) }
+        p.shard(i) { mut s => s.counts.insert(owner, Count { name: name.clone(), reads: 0, loads: 0 }) }
     }
     p.share(owner)
 }
@@ -85,49 +121,27 @@ pub fn Pool.open(p: Pool, owner: u64, name: str) -> Pool {
 fn Pool.share(p: Pool, owner: u64) -> Pool {
     // Databases that shared a number would share pages.
     assert owner >> 32 == 0
-    let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
-    for i in 0..SHARDS { shards.push_linear(p.shards[i].share()) }
-    Pool { owner, shards: move shards, memory: p.memory.share() }
+    Pool { owner, memory: p.memory.share() }
 }
 
 /// Another handle for the same database.
 pub fn Pool.again(p: Pool) -> Pool { p.share(p.owner) }
 
-/// What the pages may take now.
-pub fn Pool.limit(p: Pool) -> u64 { p.room() * SHARDS * firecrest.page.SIZE }
+/// How many pages each shard may have now.
+fn Pool.room(p: Pool) -> u64 { room(p.memory.pages()) }
 
-/// The same for each lock, in pages.
-fn Pool.room(p: Pool) -> u64 { std.num.max(p.memory.pages() / firecrest.page.SIZE / SHARDS, 2) }
-
-/// Lets pages go until the others fit, where they can.
-pub fn Pool.trim(p: Pool) {
-    let room = p.room()
-    for i in 0..SHARDS { Shared.with_mutex(p.shards[i]) { mut s => while s.count > room { if !s.drop_one() { break } } } }
-}
-
-pub fn Pool.close(move p: Pool) {
-    let Pool { shards, memory, .. } = move p
-    memory.close()
-    Vec.drain_with(move shards) { move s =>
-        Shared.release_mutex_with(move s) { move shard =>
-            let Shard { frames, count, memory, .. } = move shard
-            memory.drop_pages(count * firecrest.page.SIZE)
-            memory.close()
-            Vec.drain_with(move frames) { move f => f.release() }
-        }
-    }
-}
+pub fn Pool.close(move p: Pool) { let Pool { memory, .. } = move p; memory.close() }
 
 /// Drops every page of this database, saved or not. No one may be reading it.
 pub fn Pool.forget(p: Pool) {
     p.forget_from(0)
-    for i in 0..SHARDS { Shared.with_mutex(p.shards[i]) { mut s => let _ = s.counts.remove(p.owner) } }
+    for i in 0..SHARDS { p.shard(i) { mut s => let _ = s.counts.remove(p.owner) } }
 }
 
 /// The same from page `first` on.
 pub fn Pool.forget_from(p: Pool, first: u64) {
     for i in 0..SHARDS {
-        Shared.with_mutex(p.shards[i]) { mut s =>
+        p.shard(i) { mut s =>
             let at: u64 = 0
             while at < s.frames.len() {
                 if s.frames[at].key >> 32 == p.owner && s.frames[at].key & 0xffff_ffff >= first { s.remove(at) } else { at += 1 }
@@ -147,11 +161,6 @@ fn Older.release(move o: Older) {
     Shared.release(move page)
 }
 
-/// Notes that there are `n` more pages.
-fn Shard.grow(mut s: Shard, n: u64) { s.count += n; s.memory.add_pages(n * firecrest.page.SIZE) }
-
-fn Shard.shrink(mut s: Shard, n: u64) { s.count -= n; s.memory.drop_pages(n * firecrest.page.SIZE) }
-
 /// Takes out frame `at`; the last one goes to its place.
 /// Adds to what is known of a database that is open.
 fn Shard.tell(mut s: Shard, owner: u64, reads: u64, loads: u64) {
@@ -160,7 +169,7 @@ fn Shard.tell(mut s: Shard, owner: u64, reads: u64, loads: u64) {
 }
 
 fn Shard.remove(mut s: Shard, at: u64) {
-    s.shrink(1 + s.frames[at].older.len())
+    s.count -= 1 + s.frames[at].older.len()
     s.tell(s.frames[at].key >> 32, s.frames[at].reads, 0)
     let _ = s.places.remove(s.frames[at].key)
     if s.frames[at].came > 0 { s.once -= 1 }
@@ -219,7 +228,7 @@ fn Shard.add(mut s: Shard, key: u64, room: u64, move page: std.bytes.Bytes) -> u
     if came > 0 { s.once += 1 }
     s.frames.push_linear(Frame { key, since: 0, page: Shared.new(move page), older: Vec.new_linear<Older>(), unsaved: false, recent: false, came, reads: 0 })
     s.places.insert(key, at)
-    s.grow(1)
+    s.count += 1
     at
 }
 
@@ -230,7 +239,7 @@ fn Pool.key(p: Pool, n: u64) -> u64 { p.owner << 32 | n }
 /// change or save the page in the meantime.
 pub fn Pool.get(p: Pool, n: u64, at: u64, load: || -> std.bytes.Bytes fails E) -> Shared<std.bytes.Bytes> fails E {
     let key = p.key(n)
-    let page = Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+    let page = p.shard(n % SHARDS) { mut s =>
         let found = (try s.places.get(key)).ok()
         if found is .None { let fresh = load()?; s.tell(p.owner, 0, 1); let _ = s.add(key, p.room(), move fresh) }
         s.version(key, at)
@@ -260,7 +269,7 @@ fn Frame.before(f: Frame, at: u64) -> Shared<std.bytes.Bytes> {
 /// which `load` answers no bytes.
 pub fn Pool.put(p: Pool, n: u64, since: u64, move page: std.bytes.Bytes, load: || -> std.bytes.Bytes fails E) -> u64 fails E {
     let key = p.key(n)
-    Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+    p.shard(n % SHARDS) { mut s =>
         let place = match (try s.places.get(key)).ok() {
             .Some(i) => i
             .None => { let before = load()?; if before.len() > 0 { s.tell(p.owner, 0, 1) }; s.add(key, p.room(), move before) }
@@ -268,7 +277,7 @@ pub fn Pool.put(p: Pool, n: u64, since: u64, move page: std.bytes.Bytes, load: |
         let before = s.frames[place].since
         let old = std.mem.replace(mut s.frames[place].page, Shared.new(move page))
         s.frames[place].older.push_linear(Older { since: before, page: move old })
-        s.grow(1)
+        s.count += 1
         s.frames[place].since = since
         s.frames[place].unsaved = true
         // It cannot leave, so it takes no room from the ones read once.
@@ -279,20 +288,20 @@ pub fn Pool.put(p: Pool, n: u64, since: u64, move page: std.bytes.Bytes, load: |
 
 /// The commit that wrote the newest version of page `n`, or 0 when the data file has it.
 pub fn Pool.since(p: Pool, n: u64) -> u64 {
-    Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+    p.shard(n % SHARDS) { mut s =>
         if (try s.places.get(p.key(n))).ok() is .Some(place) { s.frames[place].since } else { 0 }
     }
 }
 
 /// Drops the version of page `n` that commit `since` wrote and another one replaced.
 pub fn Pool.drop_older(p: Pool, n: u64, since: u64) {
-    Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+    p.shard(n % SHARDS) { mut s =>
         let .Some(place) = (try s.places.get(p.key(n))).ok() else { return }
         for i in 0..s.frames[place].older.len() {
             if s.frames[place].older[i].since == since {
                 let old = s.frames[place].older.remove(i) catch { _ => return }
                 old.release()
-                s.shrink(1)
+                s.count -= 1
                 return
             }
         }
@@ -301,14 +310,14 @@ pub fn Pool.drop_older(p: Pool, n: u64, since: u64) {
 
 /// Drops page `n`, which was written by other means and no one reads.
 pub fn Pool.lose(p: Pool, n: u64) {
-    Shared.with_mutex(p.shards[n % SHARDS]) { mut s => if (try s.places.get(p.key(n))).ok() is .Some(at) { s.remove(at) } }
+    p.shard(n % SHARDS) { mut s => if (try s.places.get(p.key(n))).ok() is .Some(at) { s.remove(at) } }
 }
 
 /// The rows of `sys_cache`, for each database that is open.
 pub fn Pool.state(p: Pool) -> Vec<Vec<u8>> {
     let all: Map<u64, Use> = Map.new()
     for i in 0..SHARDS {
-        Shared.with_mutex(p.shards[i]) { mut s =>
+        p.shard(i) { mut s =>
             for owner in s.counts.keys() {
                 let c = s.counts.get(owner) ?? continue
                 let u = all.remove(owner) ?? Use { name: c.name.clone(), pages: 0, unsaved: 0, reads: 0, loads: 0 }
@@ -331,7 +340,7 @@ pub fn Pool.state(p: Pool) -> Vec<Vec<u8>> {
 
 /// Notes that the data file has page `n` as commit `at` left it.
 pub fn Pool.saved(p: Pool, n: u64, at: u64) {
-    Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
+    p.shard(n % SHARDS) { mut s =>
         if (try s.places.get(p.key(n))).ok() is .Some(place) { if s.frames[place].since <= at { s.frames[place].unsaved = false } }
     }
 }

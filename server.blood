@@ -130,6 +130,7 @@ pub fn serve(folder: str, port: u16, limits: firecrest.memory.Limits, door: fire
     // When it loses the lead it starts again, in the same place.
     let args: Vec<str> = [folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "--memory", "${limits.total / 1_048_576}", "--request-seconds", "${limits.time / 1000}"]
     if limits.asked.0 > 0 { args.push("--requests"); args.push("${limits.asked.0}") }
+    if limits.asked.2 > 0 { args.push("--cache"); args.push("${limits.asked.2 / 1_048_576}") }
     if limits.asked.1 > 0 { args.push("--request-memory"); args.push("${limits.asked.1 / 1_048_576}") }
     for a in door.args() { args.push(a.clone()) }
     cluster.starts_again_with(args, environment)
