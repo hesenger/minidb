@@ -97,28 +97,55 @@ pub fn before(pieces: Vec<minidb.backup.Piece>, full: minidb.backup.Full) -> Vec
     out
 }
 
-/// The pieces that go on from a place, as far as they go, and the first entry that is missing when
-/// there are others after a hole, or 0.
-fn after(pieces: Vec<minidb.backup.Piece>, from: minidb.seal.Spot) -> (Vec<minidb.backup.Piece>, u64) {
-    let all = [p.clone() for p in pieces if p.end.lsn > from.lsn]
-    all.sort_by { a, b => std.slice.cmp([a.before.lsn], [b.before.lsn]) }
-    // Two servers may have cut the same log in other pieces. The way to take is the longest.
-    let ends: Map<str, u64> = Map.new()
-    let next: Map<str, u64> = Map.new()
-    for k in 0..all.len() {
-        let i = all.len() - 1 - k
-        let end = ends.lookup(text_of(all[i].end)) ?? all[i].end.lsn
-        if (ends.lookup(text_of(all[i].before)) ?? 0) < end { ends.insert(text_of(all[i].before), end); next.insert(text_of(all[i].before), i) }
+/// Whether a piece that began before a place has it on its way, and not another past.
+fn Source.goes_by(s: Source, history: str, p: minidb.backup.Piece, place: minidb.seal.Spot) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    let bytes = s.piece(history, p)?
+    let mark = p.before.mark
+    let at: u64 = 0
+    while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
+        mark = s.key.next(mark, bytes.view_range(at, r.next))
+        if r.lsn == place.lsn { return mark == place.mark }
+        at = r.next
     }
-    let out: Vec<minidb.backup.Piece> = []
-    let now = from
-    while next.lookup(text_of(now)) is .Some(i) { out.push(all[i].clone()); now = all[i].end }
+    false
+}
+
+/// The pieces that go on from a place, as far as they go, and the first entry that is missing when
+/// there are others after a hole, or 0. Two nodes may have cut the same log in other pieces, so the
+/// first one may begin before the place.
+fn Source.after(s: Source, history: str, pieces: Vec<minidb.backup.Piece>, from: minidb.seal.Spot) -> (Vec<minidb.backup.Piece>, u64) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+    let all = [p.clone() for p in pieces if p.end.lsn > from.lsn]
+    // Each one begins where another ended, which comes first.
+    all.sort_by { a, b => std.slice.cmp([a.before.lsn], [b.before.lsn]) }
+    // By where it ends, the piece that goes there from the place.
+    let way: Map<str, u64> = Map.new()
     let known: Map<str, bool> = Map.new()
     known.insert(text_of(from), true)
-    let hole: u64 = 0
-    for p in all {
-        if p.before.lsn < from.lsn || known.contains(text_of(p.before)) { known.insert(text_of(p.end), true) } else if p.end.lsn > now.lsn && hole == 0 { hole = now.lsn + 1 }
+    let last = from
+    let lost: u64 = 0
+    for i in 0..all.len() {
+        let p = all[i]
+        let is_on = p.before == from || way.contains(text_of(p.before))
+        if p.before.lsn < from.lsn {
+            // One that is damaged is as one that is missing.
+            is_on = s.goes_by(history, p, from) catch { minidb.vault.Error.Damaged(_) => { lost = std.num.max(lost, p.end.lsn); false }, e => fail e }
+        }
+        if is_on {
+            if !way.contains(text_of(p.end)) { way.insert(text_of(p.end), i) }
+            if p.end.lsn > last.lsn { last = p.end }
+        }
+        // What another past has is not a hole.
+        if is_on || p.before.lsn <= from.lsn || known.contains(text_of(p.before)) { known.insert(text_of(p.end), true) } else { lost = std.num.max(lost, p.end.lsn) }
     }
+    let hole = if lost > last.lsn { last.lsn + 1 } else { 0 }
+    let out: Vec<minidb.backup.Piece> = []
+    let now = last
+    while now.lsn > from.lsn {
+        let .Some(i) = way.lookup(text_of(now)) else { break }
+        out.push(all[i].clone())
+        now = all[i].before
+    }
+    out.reverse()
     (out, hole)
 }
 
@@ -173,7 +200,7 @@ fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { st
         if !bad.is_empty() { wrong = move bad }
         let .Some(f) = found else { continue }
         // How close to the moment it gets. Of two that get there, the one that began later.
-        let (pieces, _) = after(s.pieces(h)?, f.to)
+        let (pieces, _) = s.after(h, s.pieces(h)?, f.to)?
         let reach = f.at
         if !pieces.is_empty() { reach = std.num.max(reach, s.last_time(h, pieces[pieces.len() - 1]) catch { minidb.vault.Error.Damaged(_) => f.at, minidb.vault.Error.Other(m) => if s.until == std.u64.MAX { fail minidb.vault.Error.Other(m) } else { f.at }, e => fail e }) }
         others.push("$h goes until ${minidb.status.moment(reach)}")
@@ -247,7 +274,7 @@ fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, fu
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
     let all = s.pieces(history)?
     let way = before(all, full)?
-    let (rest, hole) = after(all, full.to)
+    let (rest, hole) = s.after(history, all, full.to)?
     for p in rest { way.push(p.clone()) }
     let reader = minidb.wal.read_from("", dbs.log.first())
     let now = Progress { lsn: dbs.log.last(), time: dbs.log.time_of(dbs.log.last())?, said: clock() }

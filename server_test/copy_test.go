@@ -70,7 +70,7 @@ func sums(t *testing.T, s *server) string {
 	t.Helper()
 	x := s.on(t, "x")
 	defer x.Close(ctx)
-	return values(t, x, "SELECT COUNT(*), SUM(v) FROM t") + " " + values(t, x, "SELECT COUNT(*), SUM(id) FROM big") + " " + values(t, x, "SELECT COUNT(*) FROM t WHERE v = 100") +
+	return values(t, x, "SELECT COUNT(*), SUM(v) FROM t") + " " + values(t, x, "SELECT COUNT(*), MIN(id), MAX(id) FROM big") + " " + values(t, x, "SELECT COUNT(*) FROM t WHERE v = 100") +
 		" " + values(t, s.on(t, "quiet"), "SELECT id FROM q") + " " + values(t, s.on(t, "main"), "SELECT name FROM sys_databases ORDER BY name")
 }
 

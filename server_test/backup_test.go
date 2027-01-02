@@ -126,23 +126,32 @@ func histories(t *testing.T, place string) []string {
 	return slices.DeleteFunc(names(t, place), func(n string) bool { return n == "minidb-backups.txt" })
 }
 
-// logOf is the log of a history, from an entry on, and fails when it has a hole or two pasts.
+// logOf is the log of a history, from an entry on, and fails when it has a hole or two pasts. Two
+// nodes may have sent the same entries, in pieces of their own.
 func (k keys) logOf(t *testing.T, place, history string, from uint64) (out []record) {
 	t.Helper()
-	mark := k.sum([]byte("history " + history))
+	marks := map[uint64]string{}
+	var last uint64
 	for i, n := range names(t, filepath.Join(place, history, "log")) {
 		w := strings.Split(n, "-")
 		before, _ := hex.DecodeString(w[2])
-		if string(before) != mark && i > 0 {
+		mark := string(before)
+		all := records(t, k.open(t, place, history+"/log/"+n))
+		if i > 0 && marks[all[0].lsn-1] != mark {
 			t.Fatalf("%s does not go on from the one before", n)
 		}
-		mark = string(before)
-		all := records(t, k.open(t, place, history+"/log/"+n))
-		for _, r := range all {
+		for j, r := range all {
 			mark = k.sum([]byte(mark), r.bytes)
-			if len(out) > 0 && r.lsn != out[len(out)-1].lsn+1 {
-				t.Fatalf("%s has entry %d after %d", n, r.lsn, out[len(out)-1].lsn)
+			if j > 0 && r.lsn != all[j-1].lsn+1 {
+				t.Fatalf("%s has entry %d after %d", n, r.lsn, all[j-1].lsn)
 			}
+			if r.lsn <= last {
+				if marks[r.lsn] != mark {
+					t.Fatalf("%s has another entry %d", n, r.lsn)
+				}
+				continue
+			}
+			last, marks[r.lsn] = r.lsn, mark
 			if r.lsn >= from {
 				out = append(out, r)
 			}
@@ -316,7 +325,7 @@ func TestBackupToAFolder(t *testing.T) {
 		t.Error(got)
 	}
 	a = start(t, a.folder)
-	for _, q := range []string{"SELECT COUNT(*), SUM(v) FROM t", "SELECT COUNT(*), SUM(id) FROM big"} {
+	for _, q := range []string{"SELECT COUNT(*), SUM(v) FROM t", "SELECT COUNT(*), MIN(id), MAX(id) FROM big"} {
 		if x, y := values(t, a.on(t, "x"), q), values(t, b.on(t, "x"), q); x != y {
 			t.Errorf("%s: %s and not %s", q, y, x)
 		}
@@ -463,6 +472,11 @@ func TestBackupAfterKills(t *testing.T) {
 	}
 }
 
+func entry(digits string) (n uint64) {
+	fmt.Sscan(strings.TrimLeft(digits, "0"), &n)
+	return n
+}
+
 // writtenLast fails unless each full backup came after all that it needs, and has nothing later than
 // it says.
 func (k keys) writtenLast(t *testing.T, place, history string) {
@@ -481,10 +495,14 @@ func (k keys) writtenLast(t *testing.T, place, history string) {
 				t.Errorf("full backup %s has %s", full, line)
 			}
 		}
+		has := entry(w[0]) - 1
 		for _, log := range names(t, filepath.Join(place, history, "log")) {
-			if log[:20] <= w[1] && at("log", log).After(made) {
-				t.Errorf("full backup %s was there before %s", full, log)
+			if p := strings.Split(log, "-"); entry(p[0]) <= has+1 && !at("log", log).After(made) {
+				has = max(has, entry(p[1]))
 			}
+		}
+		if has < entry(w[1]) {
+			t.Errorf("full backup %s was there before entry %d", full, has+1)
 		}
 	}
 }

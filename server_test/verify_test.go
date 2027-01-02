@@ -61,7 +61,7 @@ func changes(t *testing.T, s *server, round int) {
 	for i := range 40 {
 		exec1(t, s, "x", fmt.Sprintf("UPDATE t SET v = %d WHERE id = %d", round*100+i, i%10))
 	}
-	fill(t, s, 100+round*10, 4)
+	fill(t, s, 1000+round*10, 4)
 	exec1(t, s, "main", fmt.Sprintf("CREATE DATABASE more%d", round))
 	exec1(t, s, fmt.Sprintf("more%d", round), "CREATE TABLE m (id INT PRIMARY KEY)", fmt.Sprintf("INSERT INTO m VALUES (%d)", round))
 }

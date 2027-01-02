@@ -142,6 +142,88 @@ func TestRestoreGivesTheNextFull(t *testing.T) {
 	}
 }
 
+// Two nodes may send the same entries in pieces that do not end at the same ones, and a full backup
+// ends where only one of them cut. The piece of the other goes on from there, when it has the same
+// past.
+func TestRestoreWithPiecesThatOverlap(t *testing.T) {
+	t.Parallel()
+	a := start(t, t.TempDir())
+	exec1(t, a, "main", "CREATE TABLE t (id INT PRIMARY KEY)")
+	place, k := backUp(t, a.folder)
+	backedUp(t, a)
+	a.kill()
+	h := histories(t, place)[0]
+	old, had := copyFolder(t, a.folder), copyFolder(t, place)
+	insert := func(s *server, from int) {
+		for i := range 5 {
+			exec1(t, s, "main", fmt.Sprintf("INSERT INTO t VALUES (%d)", from+i))
+		}
+	}
+	a = start(t, a.folder)
+	insert(a, 10)
+	anotherFull(t, a)
+	a.kill()
+	mine := copyFolder(t, a.folder)
+	os.Remove(filepath.Join(mine, "backup-state-0.txt"))
+	b, err := os.ReadFile(filepath.Join(old, "backup-state-0.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(mine, "backup-state-0.txt"), b, 0o600)
+	// Each goes on from the first piece, with the place as it was then, and sends one larger piece.
+	another := func(folder string) string {
+		t.Helper()
+		to := filepath.Join(filepath.Dir(copyFolder(t, had)), "copy")
+		if out, err := command(folder, "--backup", "off"); err != nil {
+			t.Fatal(out)
+		}
+		s := start(t, folder)
+		insert(s, 20)
+		insert(s, 30)
+		s.kill()
+		// The place has the same name for the server, or it would begin again.
+		os.Rename(place, place+".away")
+		if err := os.Rename(to, place); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := command(folder, "--backup", place); err != nil {
+			t.Fatal(out)
+		}
+		s = start(t, folder)
+		backedUp(t, s)
+		s.kill()
+		os.Rename(place, to)
+		os.Rename(place+".away", place)
+		if got := histories(t, to); len(got) != 1 || got[0] != h {
+			t.Fatalf("histories: %v\n%s", got, events(t, folder))
+		}
+		// With what the first one wrote.
+		both := copyFolder(t, place)
+		exec.Command("cp", "-Rn", to+"/", both+"/").Run()
+		return both
+	}
+	check := func(both, want string) {
+		t.Helper()
+		s := start(t, restore(t, k, both))
+		if got := values(t, s.on(t, "main"), "SELECT COUNT(*), MAX(id) FROM t"); got != want {
+			t.Errorf("it has %q and not %q: %v", got, want, names(t, filepath.Join(both, h, "log")))
+		}
+		s.kill()
+	}
+	same := another(mine)
+	check(same, "15 34")
+	check(another(old), "5 14")
+	check(place, "5 14")
+	// The one that goes on is the last, and when it is damaged the end is not taken for the end.
+	all := names(t, filepath.Join(same, h, "log"))
+	for _, n := range all {
+		if _, err := os.Stat(filepath.Join(place, h, "log", n)); err != nil {
+			os.WriteFile(filepath.Join(same, h, "log", n), []byte("damaged"), 0o644)
+		}
+	}
+	refused(t, "are missing in "+h, k, same)
+}
+
 func keyFile(t *testing.T, k keys) string {
 	t.Helper()
 	file := filepath.Join(t.TempDir(), "key")
