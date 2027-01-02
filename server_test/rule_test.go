@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	mssql "github.com/microsoft/go-mssqldb"
 )
 
@@ -377,4 +378,32 @@ func TestTablesThatWereSeenStay(t *testing.T) {
 		made = n
 	}
 	sound(t, s, "x")
+}
+
+// The first numbers of several tables of a new database, where the table that keeps them does not exist yet.
+func TestFirstNumbersAtOnce(t *testing.T) {
+	s := start(t, t.TempDir())
+	main := s.on(t, "main")
+	for round := range 100 {
+		name := fmt.Sprintf("d%d", round)
+		answer(t, main, "CREATE DATABASE "+name)
+		var clients []*pgx.Conn
+		for i := range 8 {
+			clients = append(clients, s.on(t, name))
+			answer(t, clients[i], fmt.Sprintf("CREATE TABLE t%d (id INT IDENTITY PRIMARY KEY, n INT)", i))
+		}
+		var all sync.WaitGroup
+		for i, c := range clients {
+			all.Go(func() {
+				defer c.Close(ctx)
+				if _, err := c.Exec(ctx, fmt.Sprintf("INSERT INTO t%d (n) VALUES (1)", i)); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		all.Wait()
+		if t.Failed() {
+			return
+		}
+	}
 }

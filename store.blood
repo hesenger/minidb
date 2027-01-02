@@ -680,7 +680,7 @@ fn drop_listed(mut db: Db, table: u64, name: str) needs { std.sys.Fs } fails { s
     let wanted: Vec<u64> = []
     if list != 0 { walk_rows(db, list) { at, row => if firecrest.indexes.is_row_of(row, name) { wanted.push(at) } }? }
     for at in wanted { let (page, slot) = firecrest.locks.place(at); delete(mut db, list, page, slot)? }
-    if kept_counter(db, table)? is .Some(k) { let (page, slot) = firecrest.locks.place(k.0); delete(mut db, system_table(db, COUNTERS), page, slot)? }
+    if kept_counter(db, system_table(db, COUNTERS), table)? is .Some(k) { let (page, slot) = firecrest.locks.place(k.0); delete(mut db, system_table(db, COUNTERS), page, slot)? }
     let (page, slot) = place_in_catalog(db, table)?
     delete(mut db, CATALOG, page, slot)?
 }
