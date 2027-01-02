@@ -24,7 +24,7 @@ func worn(t *testing.T) *server {
 	s := start(t, t.TempDir())
 	exec1(t, s, "main", "CREATE DATABASE x", "CREATE DATABASE quiet")
 	exec1(t, s, "quiet", "CREATE TABLE q (id INT PRIMARY KEY)", "INSERT INTO q VALUES (5)")
-	exec1(t, s, "x", "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "CREATE TABLE big (id INT PRIMARY KEY, x TEXT)", "CREATE INDEX by_v ON t (v)")
+	exec1(t, s, "x", "CREATE TABLE t (id INT PRIMARY KEY, v INT)", "CREATE TABLE big (id BIGINT PRIMARY KEY, x TEXT)", "CREATE INDEX by_v ON t (v)")
 	for i := range 10 {
 		exec1(t, s, "x", fmt.Sprintf("INSERT INTO t VALUES (%d, 100)", i))
 	}

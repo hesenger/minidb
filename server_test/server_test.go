@@ -402,6 +402,50 @@ func TestDatabaseSQL(t *testing.T) {
 	}
 }
 
+// The rows come as the client was told when it prepared the statement, whatever the parameters are
+// and also when a view is another one, or it is an error.
+func TestPreparedTypes(t *testing.T) {
+	s := fresh(t)
+	c := s.on(t, "main")
+	for _, x := range []struct {
+		q    string
+		v    any
+		want string
+	}{
+		{"SELECT 1 UNION ALL SELECT $1", "7", "[1] [7]"}, {"SELECT $1 UNION ALL SELECT 1", "7", "[7] [1]"}, {"SELECT 1 UNION ALL SELECT $1", "3000000000", "42000"},
+		{"SELECT 1 + $1", int64(3000000000), "[3000000001]"}, {"SELECT COALESCE($1, 1)", nil, "[1]"}, {"SELECT NULL UNION ALL SELECT $1", "x", "42000"},
+	} {
+		got := []string{}
+		rows, err := c.Query(ctx, x.q, x.v)
+		if err == nil {
+			for rows.Next() {
+				v, err := rows.Values()
+				if err != nil {
+					t.Errorf("%s: %v", x.q, err)
+				}
+				got = append(got, fmt.Sprint(v))
+			}
+			err = rows.Err()
+		}
+		if err != nil {
+			got = []string{code(err)}
+		}
+		if strings.Join(got, " ") != x.want {
+			t.Errorf("%s with %v: %v", x.q, x.v, got)
+		}
+	}
+	run(t, c, "CREATE VIEW seen AS SELECT 1 AS v", "")
+	if _, err := c.Prepare(ctx, "p", "SELECT v FROM seen"); err != nil {
+		t.Fatal(err)
+	}
+	run(t, c, "DROP VIEW seen", "")
+	run(t, c, "CREATE VIEW seen AS SELECT 'abcd' AS v", "")
+	var v any
+	if err := c.QueryRow(ctx, "p").Scan(&v); code(err) != "42000" {
+		t.Errorf("%v %v", v, err)
+	}
+}
+
 // Broken or hostile bytes end that connection, never the server.
 func TestBrokenBytes(t *testing.T) {
 	s := fresh(t)

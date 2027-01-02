@@ -189,8 +189,10 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: minidb.store.Db, dbs: minidb.data
             if described { minidb.wire.push_columns(mut c.output, minidb.answer_columns(db, stmt)?, p.formats) }
             let rows = minidb.select(db, stmt)?
             defer rows.close()
+            let named = if described { rows.named.clone() } else { minidb.wire.as_described(p.columns, rows.kinds, rows.named)? }
             while rows.next(db)? is .Some(values) {
-                minidb.wire.push_row(mut c.output, values, rows.named, p.formats)
+                if named != rows.named { minidb.wire.check_sizes(values, named)? }
+                minidb.wire.push_row(mut c.output, values, named, p.formats)
                 count += 1
                 if c.output.len() >= BATCH { flush(sock, mut c)? }
             }

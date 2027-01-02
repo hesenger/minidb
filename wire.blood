@@ -151,6 +151,31 @@ pub fn push_columns(mut out: std.bytes.Bytes, columns: Vec<minidb.sql.Column>, f
     end(mut out, at)
 }
 
+/// The names to send a row with, which are the ones that the client was told when it prepared the
+/// statement. Since then a parameter got its value, or a view changed, and when that gives
+/// another type the client would read one thing for another.
+pub fn as_described(told: Vec<minidb.sql.Column>, kinds: Vec<minidb.sql.Type>, named: Vec<minidb.sql.Alias>) -> Vec<minidb.sql.Alias> fails { minidb.store.Error } {
+    let same = told.len() == kinds.len()
+    for i in 0..told.len() {
+        if !same { break }
+        same = match (told[i].kind, kinds[i]) {
+            (.Int, .Int) => (told[i].named is .Bit) == (named[i] is .Bit)
+            (.Text, .Text) => (told[i].named is .Uuid) == (named[i] is .Uuid)
+            (.Date, .Date) | (.DateTime, .DateTime) | (.Decimal { .. }, .Decimal { .. }) => true
+            _ => false
+        }
+    }
+    if !same { fail .Sql("the columns have other types than when the statement was prepared; prepare it again, or CAST its parameters") }
+    [c.named for c in told]
+}
+
+/// Whether the integers of a row fit what was told.
+pub fn check_sizes(values: Vec<minidb.row.Value>, named: Vec<minidb.sql.Alias>) fails { minidb.store.Error } {
+    for i in 0..values.len() {
+        if values[i] is .Int(n) { if minidb.convert.limited(values[i].clone(), named[i]) is .None { fail .Sql("$n does not fit ${minidb.sql.say_named(.Int, named[i])}, which is the type of its column without the parameters; CAST them") } }
+    }
+}
+
 /// The bytes of an integer with this name.
 fn width(named: minidb.sql.Alias) -> u16 { match named { .Bit => 1, .Int => 4, .SmallInt | .TinyInt => 2, _ => 8 } }
 
