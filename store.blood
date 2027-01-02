@@ -548,8 +548,8 @@ fn append(mut db: Db, table: u64, row: [u8]) -> u64 needs { std.sys.Fs } fails {
     firecrest.locks.row(n, firecrest.page.nslots(db.changed[i].bytes.view_of()) - 1)
 }
 
-/// What a lock takes, here and in the table of all of them.
-const LOCK: u64 = 250
+/// What a lock takes at most, here and in the table of all of them, which are lists that grow to twice their size.
+const LOCK: u64 = 60
 
 /// Notes what the transaction and the temporary tables take now.
 pub fn count(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {

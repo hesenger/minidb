@@ -1,0 +1,98 @@
+/// A table from numbers to numbers, 16 bytes for each place, for what a transaction knows of each row that it
+/// changes. Two entries can have the same first number when the second one also says which one it is.
+namespace firecrest.flat
+
+/// Places when there are few, which is a power of 2. With three of each four taken there are twice as many.
+const PLACES: u64 = 64
+
+/// An entry is in the first free place from the one that its first number says. That number is never 0, which is for
+/// a free place.
+pub struct Flat { priv firsts: Vec<u64>, priv seconds: Vec<u64>, pub len: u64 }
+
+pub fn new() -> Flat { Flat { firsts: [], seconds: [], len: 0 } }
+
+/// What it takes.
+pub fn Flat.size(f: Flat) -> u64 { f.firsts.len() * 16 }
+
+fn Flat.home(f: Flat, first: u64) -> u64 { std.hash.mix64(first) & (f.firsts.len() - 1) }
+
+/// The place of the entry with this number, whose second one is as `second` in the bits of `mask`.
+pub fn Flat.find(f: Flat, first: u64, second: u64 = 0, mask: u64 = 0) -> Option<u64> {
+    if f.len == 0 { return .None }
+    let i = f.home(first)
+    while f.firsts[i] != 0 {
+        if f.firsts[i] == first && (f.seconds[i] ^ second) & mask == 0 { return .Some(i) }
+        i = i + 1 & f.firsts.len() - 1
+    }
+    .None
+}
+
+pub fn Flat.at(f: Flat, place: u64) -> u64 { f.seconds[place] }
+
+pub fn Flat.set(mut f: Flat, place: u64, second: u64) { f.seconds[place] = second }
+
+fn Flat.put(mut f: Flat, first: u64, second: u64) {
+    let i = f.home(first)
+    while f.firsts[i] != 0 { i = i + 1 & f.firsts.len() - 1 }
+    f.firsts[i] = first
+    f.seconds[i] = second
+    f.len += 1
+}
+
+fn Flat.resize(mut f: Flat, places: u64) {
+    let firsts = std.mem.replace(mut f.firsts, Vec.filled(places, 0u64))
+    let seconds = std.mem.replace(mut f.seconds, Vec.filled(places, 0u64))
+    f.len = 0
+    for i in 0..firsts.len() { if firsts[i] != 0 { f.put(firsts[i], seconds[i]) } }
+}
+
+/// Adds one that is not there.
+pub fn Flat.add(mut f: Flat, first: u64, second: u64) {
+    if (f.len + 1) * 4 > f.firsts.len() * 3 { f.resize(std.num.max(f.firsts.len() * 2, PLACES)) }
+    f.put(first, second)
+}
+
+/// Takes out the one in this place. The ones after it that could be nearer to their own place move back.
+pub fn Flat.drop_at(mut f: Flat, place: u64) {
+    let (mask, hole, i) = (f.firsts.len() - 1, place, place + 1 & f.firsts.len() - 1)
+    while f.firsts[i] != 0 {
+        let (far, back) = (i + f.firsts.len() - f.home(f.firsts[i]), i + f.firsts.len() - hole)
+        if far & mask >= back & mask {
+            f.firsts[hole] = f.firsts[i]
+            f.seconds[hole] = f.seconds[i]
+            hole = i
+        }
+        i = i + 1 & mask
+    }
+    f.firsts[hole] = 0
+    f.len -= 1
+    if f.firsts.len() > PLACES && f.len * 8 < f.firsts.len() { f.resize(f.firsts.len() / 2) }
+}
+
+/// The first number of each.
+pub fn Flat.all(f: Flat) -> Vec<u64> { [n for n in f.firsts if n != 0] }
+
+test "a flat table keeps what is put in it" {
+    for seed in 0u64..60 {
+        let (f, known): (Flat, Map<u64, u64>) = (new(), Map.new())
+        // Few different ones, so that they come back, two with each first number.
+        let many = 20 + seed * 40
+        for step in 0..3000u64 {
+            let n = std.hash.mix64(seed * 10_000 + step)
+            let one = 2 + (n >> 16) % many
+            let (first, second) = (one / 2, one * 8)
+            let grows = step / 700 % 2 == 0
+            let place = f.find(first, second, 8)
+            if (try known.get(one)).ok() is .Some(low) {
+                assert place is .Some(_) && f.at(place ?? 0) == second + low
+                if n % 8 < if grows { 1 } else { 7 } { f.drop_at(place ?? 0); let _ = known.remove(one) } else { f.set(place ?? 0, second + n % 7); known.insert(one, n % 7) }
+            } else {
+                assert place is .None
+                if n % 8 < if grows { 7 } else { 1 } { f.add(first, second + n % 5); known.insert(one, n % 5) }
+            }
+            assert f.len == known.len() && f.size() >= f.len * 16
+        }
+        for one in known.keys() { f.drop_at(f.find(one / 2, one * 8, 8) ?? 0) }
+        assert f.len == 0 && f.size() <= PLACES * 16 && f.all().is_empty()
+    }
+}

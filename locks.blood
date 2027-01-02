@@ -24,7 +24,7 @@ struct Lock { owners: Vec<u64>, shared: bool, waiting: Vec<(u64, bool)> }
 struct Named { what: u64, session: bool, times: u64 }
 
 struct Table {
-    held: Map<u64, Lock>
+    held: Held
     /// What each handle waits for, or `NOTHING`.
     wanted: Vec<u64>
     taken: Vec<bool>
@@ -74,7 +74,7 @@ pub fn new(move gate: firecrest.requests.Gate) -> Locks {
     for _ in 0..HANDLES { beds.push(std.sync.Semaphore.new(0)) }
     let taken: Vec<bool> = Vec.filled(HANDLES, false)
     taken[0] = true
-    Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), gate: move gate, me: 0, mine: [], apart: 0, named: [], timeout: TIMEOUT }
+    Locks { table: Shared.new_mutex(Table { held: no_locks(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), gate: move gate, me: 0, mine: [], apart: 0, named: [], timeout: TIMEOUT }
 }
 
 pub fn Locks.share(l: Locks) -> Locks fails { firecrest.store.Error } {
@@ -212,10 +212,8 @@ pub fn Locks.release_named(mut l: Locks) {
 pub fn Locks.has_named(l: Locks, what: u64, session: bool) -> bool { l.named.find_index { n => n.what == what && n.session == session } is .Some(_) }
 
 fn Table.take(mut t: Table, what: u64, me: u64, shared: bool) -> Answer {
-    let .Some(k) = t.held.remove(what) else {
-        t.held.insert(what, Lock { owners: [me], shared, waiting: [] })
-        return .Got
-    }
+    if t.held.only(what) is .Some((owner, as_shared)) { if owner == me && (shared || !as_shared) { return .Had } }
+    let .Some(k) = t.held.remove(what) else { t.held.add(what, me, shared); return .Got }
     let mine = k.owners.contains(me)
     let answer: Answer = if mine && (shared || !k.shared) { .Had } else if mine && k.owners.len() == 1 { k.shared = false; .Had } else if !mine && shared && k.shared && k.waiting.is_empty() { k.owners.push(me); .Got } else if mine { .WaitAlone } else { .Wait }
     let waits = answer is .Wait | .WaitAlone
@@ -236,7 +234,7 @@ fn Table.leads_to(t: Table, what: u64, me: u64) -> bool {
     let open: Vec<(u64, u64)> = [(what, me)]
     let seen: Vec<bool> = Vec.filled(HANDLES, false)
     while (try open.pop()).ok() is .Some((lock, waiter)) {
-        let .Some(k) = t.held.get_view(lock) else { continue }
+        let .Some(k) = t.held.see(lock) else { continue }
         let ahead = k.waiting.find_index { w => w.0 == waiter } ?? (if k.owners.contains(waiter) { 0 } else { k.waiting.len() })
         for i in 0..k.owners.len() + ahead {
             let who = if i < k.owners.len() { k.owners[i] } else { k.waiting[i - k.owners.len()].0 }
@@ -265,6 +263,8 @@ fn Table.leave(mut t: Table, what: u64, me: u64) -> (bool, Vec<u64>) {
 
 /// Gives back a lock of `me`, and adds to `next` who has it now.
 fn Table.pass_on(mut t: Table, what: u64, me: u64, mut next: Vec<u64>) {
+    // As nearly all of them.
+    if t.held.drop_only(what) { return }
     let .Some(k) = t.held.remove(what) else { return }
     if k.waiting.is_empty() && k.owners.len() == 1 { return }
     k.owners.retain { o => o != me }
@@ -286,8 +286,8 @@ fn Table.hand(mut t: Table, what: u64, move k: Lock, mut next: Vec<u64>) {
 
 /// What is wrong with the table, for the tests, or empty.
 fn Table.problem(t: Table) -> str {
-    for what in t.held.keys() {
-        let .Some(k) = t.held.get_view(what) else { continue }
+    for what in t.held.all() {
+        let .Some(k) = t.held.see(what) else { continue }
         if k.owners.is_empty() { return "no one has $what" }
         if k.owners.len() > 1 && !k.shared { return "$what has two owners" }
         for w in k.waiting { if t.wanted[w.0] != what { return "${w.0} waits for $what and does not know" } }
@@ -303,7 +303,7 @@ fn Table.problem(t: Table) -> str {
 
 test "locks are shared, pass on in order and never wait in a circle" {
     for seed in 1u64..400 {
-        let t = Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: [] }
+        let t = Table { held: no_locks(), wanted: Vec.filled(HANDLES, NOTHING), taken: [] }
         let mine: Vec<Vec<u64>> = [[] for _ in 0..6]
         let asked: Vec<bool> = Vec.filled(6, false)
         for step in 0..200u64 {
@@ -326,7 +326,7 @@ test "locks are shared, pass on in order and never wait in a circle" {
                 }
             }
             // As `take` does when its turn comes.
-            for who in next { for w in t.held.keys() { if t.held.get_view(w) is .Some(k) { if k.owners.contains(who) && !mine[who].contains(w) { assert asked[who]; mine[who].push(w) } } } }
+            for who in next { for w in t.held.all() { if t.held.see(w) is .Some(k) { if k.owners.contains(who) && !mine[who].contains(w) { assert asked[who]; mine[who].push(w) } } } }
             assert t.problem() == ""
         }
         for me in 0..6u64 { if t.wanted[me] == NOTHING { let next: Vec<u64> = []; for w in mine[me] { t.pass_on(w, me, mut next) } } }
@@ -335,5 +335,5 @@ test "locks are shared, pass on in order and never wait in a circle" {
 
 /// Whether this one has a lock that it does not share.
 pub fn Locks.has_alone(l: Locks, what: u64) -> bool {
-    Shared.with_mutex(l.table) { mut t => if t.held.get_view(what) is .Some(k) { !k.shared && k.owners[0] == l.me } else { false } }
+    Shared.with_mutex(l.table) { mut t => if t.held.see(what) is .Some(k) { !k.shared && k.owners[0] == l.me } else { false } }
 }
