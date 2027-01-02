@@ -320,6 +320,8 @@ fn no_room(c: firecrest.sql.Column, v: firecrest.row.Value, numbers: bool) -> fi
 /// `v` as this column stores it.
 pub fn stored(c: firecrest.sql.Column, v: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
     let plain = firecrest.convert.special(v, c.named) ?? v.clone()
+    // With all its digits, and the decimals that it was written with.
+    if c.kind is .Text && plain is .Int(_) | .Decimal { .. } { plain = .Text(firecrest.row.show(plain)) }
     let kept = firecrest.convert.for_column(plain, c.kind) ?? fail no_room(c, v, plain is .Int(_) | .Decimal { .. } && firecrest.numbers.is_number(c.kind))
     // The clients of SQL Server could never read it.
     if kept is .DateTime(t) { if c.named is .Plain && t < firecrest.dates.FIRST_DATETIME * firecrest.dates.DAY { fail .Numbered { number: 242, code: "22008", msg: "${firecrest.row.show(v)} does not fit column ${c.name}: a DATETIME begins in 1753, and a DATETIME2 in the year 1" } } }

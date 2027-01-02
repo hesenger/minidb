@@ -4,7 +4,7 @@ namespace firecrest.calls
 @derive(Copy, Eq)
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
-    CharIndex, Char, NChar, Unicode, Replicate, Translate, Abs, Reverse, QuoteName, IsNumeric, Stuff, PatIndex
+    CharIndex, Char, NChar, Unicode, Replicate, Translate, Abs, Sign, Reverse, QuoteName, IsNumeric, Stuff, PatIndex
     /// A text as it is compared when capitals and accents do not count.
     Round, Ceiling, Floor, Power
     /// A text as it is written in XML.
@@ -72,6 +72,7 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
         "replicate" => (.Replicate, 2, 2)
         "translate" => (.Translate, 3, 3)
         "abs" => (.Abs, 1, 1)
+        "sign" => (.Sign, 1, 1)
         "reverse" => (.Reverse, 1, 1)
         "quotename" => (.QuoteName, 1, 2)
         "unicode" => (.Unicode, 1, 1)
@@ -202,6 +203,7 @@ pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value f
         .Unicode => { for c in s.chars() { return .Int(c.to_i64()) }; .Null }
         .Replicate => if int(args[1]) < 0 { .Null } else { .Text(firecrest.texts.repeated(s, int(args[1]).to_u64())) }
         .Translate => .Text(firecrest.texts.translated(s, text(args[1]), text(args[2]))?)
+        .Sign => firecrest.numbers.sign(args[0])?
         .Abs => match args[0] {
             .Int(n) => if n < 0 { firecrest.numbers.calculate(.Subtract, .Int(0), .Int(n), .Int)? } else { .Int(n) }
             .Decimal { units, scale } => .Decimal { units: if units < 0 { -units } else { units }, scale }

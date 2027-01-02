@@ -397,6 +397,12 @@ fn scan(s: str, batch: bool, mut places: Vec<u64>) -> Vec<Token> fails { firecre
             out.push(.Text(move text))
         } else {
             let two = if i + 1 < s.len() && s.is_char_boundary(i + 2) { s[i..i + 2].clone() } else { "" }
+            // `< =` is `<=`, as `> =`, `< >` and `! =`.
+            if c == '<' || c == '>' || c == '!' {
+                let next = i + 1
+                while next < s.len() && (s.byte(next) == ' ' || s.byte(next) == '\t' || s.byte(next) == '\r' || s.byte(next) == '\n') { next += 1 }
+                if next < s.len() && (s.byte(next) == '=' || c == '<' && s.byte(next) == '>') { two = "${s[i..i + 1]}${s[next..next + 1]}"; i = next - 1 }
+            }
             if two == "<=" || two == ">=" || two == "<>" || two == "!=" {
                 out.push(.Symbol(move two))
                 i += 2

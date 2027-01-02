@@ -61,7 +61,7 @@ pub fn name_of(e: firecrest.sql.Expr) -> firecrest.sql.Alias {
         .Window { of: .Total(.Count), .. } | .Total(.Count) | .Total(.CountDistinct) => .Int
         .Window { of: .Lag, .. } | .Window { of: .Lead, .. } | .Window { of: .First, .. } | .Window { of: .Last { .. }, .. } => name_of(e.args[0])
         .Window { .. } => .BigInt
-        .Total(.Sum) | .Total(.SumDistinct) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) | .Call(.Round) | .Call(.Ceiling) | .Call(.Floor) | .Call(.Power) => firecrest.sql.calculated(names_of(e.args, e.kind), e.kind)
+        .Total(.Sum) | .Total(.SumDistinct) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) | .Call(.Sign) | .Call(.Round) | .Call(.Ceiling) | .Call(.Floor) | .Call(.Power) => firecrest.sql.calculated(names_of(e.args, e.kind), e.kind)
         // Of the type of the date that it adds to, which can begin before another.
         .Call(.DateAdd(_)) => if e.kind is .DateTime { firecrest.sql.together(names_of([e.args[1].clone()], .DateTime), .DateTime) } else { .Plain }
         .Call(_) => if e.kind is .Int { .Int } else { .Plain }
@@ -371,10 +371,12 @@ fn Binder.columns_of(b: Binder, table: str) -> Vec<(str, firecrest.sql.Column)> 
 }
 
 fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    if f is .Abs {
+    if f is .Abs | .Sign {
         let a = b.value(e.args[0])?
-        if !firecrest.numbers.is_number(a.kind) { fail .Sql("ABS needs a number, not ${firecrest.sql.show_type(a.kind)}") }
+        if !firecrest.numbers.is_number(a.kind) { fail .Sql("${if f is .Sign { "SIGN" } else { "ABS" }} needs a number, not ${firecrest.sql.show_type(a.kind)}") }
         let kind = a.kind
+        // The 1 goes before the decimals.
+        if f is .Sign { if kind is .Decimal { precision, scale } { kind = .Decimal { precision: std.num.clamp(scale + 1, precision, firecrest.row.MAX_DIGITS), scale } } }
         return make(.Call(f), [move a], kind)
     }
     if f is .NewId { return firecrest.sql.Expr { what: .Call(f), args: e.args.clone(), kind: .Text, named: .Uuid } }

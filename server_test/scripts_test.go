@@ -64,3 +64,30 @@ func TestXMLPathsOfText(t *testing.T) {
 		}
 	}
 }
+
+// A number that goes to a column of text has the digits that it was written with.
+func TestNumberInText(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id INT PRIMARY KEY, code VARCHAR(8), name NVARCHAR(MAX) DEFAULT 7)")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, 203, -5), (2, 007, 1.50), (3, .5, 10.), (4, -0.10, 9999999999)")
+	tdsDo(t, db, "INSERT INTO item (id, code) SELECT 5 AS a, 203 AS book")
+	tdsDo(t, db, "DECLARE @n INT = 12, @d DECIMAL(9,2) = 3; INSERT INTO item VALUES (6, @n, @d)")
+	tdsDo(t, db, "INSERT INTO item VALUES (@p1, @p2, @p3)", 7, 44, "x")
+	tdsDo(t, db, "INSERT INTO item (id, code) VALUES (8, '1'), (9, '1'); UPDATE item SET code = 8.00 WHERE id = 8; MERGE item t USING (SELECT 9 AS id) s ON s.id = t.id WHEN MATCHED THEN UPDATE SET code = 31;")
+	tdsIs(t, ask(t, db, "SELECT * FROM item ORDER BY id"), "1|203|-5\n2|7|1.50\n3|0.5|10\n4|-0.10|9999999999\n5|203|7\n6|12|3.00\n7|44|x\n8|8.00|7\n9|31|7")
+	tdsRefused(t, db, 50000, "INSERT INTO item (id, code) VALUES (10, 123456789)")
+	tdsRefused(t, db, 50000, "UPDATE item SET code = 123456.789 WHERE id = 1")
+}
+
+func TestSignAndSpaces(t *testing.T) {
+	_, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE item (id BIGINT PRIMARY KEY, name NVARCHAR(50), price DECIMAL(9,2))")
+	tdsDo(t, db, "INSERT INTO item (id, name, price) VALUES (1, N'Cup', -2.5), (2, N'Plate', 0), (3, N'Fork', 3)")
+	askAll(t, db, []asked{
+		{"DECLARE @i INT = 1; WHILE (@i < = 3) SET @i = @i + 1; SELECT @i", "4"},
+		{"SELECT COUNT(*) FROM item WHERE id > = 2 AND id < > 3 AND id ! = 1 AND id <\n= 2", "1"},
+		{"SELECT SIGN(CAST(-2.50 AS DECIMAL(9,2))), SIGN(0), SIGN(7), SIGN(CAST(0.25 AS DECIMAL(2,2))), SIGN(NULL + 1)", "-1.00|0|1|1.00|<nil>"},
+		{"SELECT SIGN(price) FROM item ORDER BY id", "-1.00\n0.00\n1.00"},
+	})
+	tdsRefused(t, db, 50000, "SELECT SIGN(CAST(0.1 AS DECIMAL(18,18)))")
+}
