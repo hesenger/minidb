@@ -21,21 +21,21 @@ var reports = []titled{
         JOIN customer c ON c.customer_id = s.customer_id
         JOIN city t ON t.city_id = c.city_id
         WHERE r.made_on BETWEEN '2025-01-01' AND '2025-12-31'
-        GROUP BY t.name ORDER BY refunded DESC, city LIMIT 5`},
+        GROUP BY t.name ORDER BY refunded DESC, city OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY`},
 	{"Sales without a note by city", `
         SELECT t.name AS city, COUNT(*) AS sales, SUM(s.total) AS sold, MIN(s.sold_on) AS first_sale
         FROM sale s
         JOIN customer c ON c.customer_id = s.customer_id
         JOIN city t ON t.city_id = c.city_id
         WHERE s.note IS NULL AND s.sold_on >= '2025-01-01'
-        GROUP BY t.name ORDER BY sold DESC, city LIMIT 5`},
+        GROUP BY t.name ORDER BY sold DESC, city OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY`},
 	{"Largest sales and their refund, if any", `
         SELECT s.sale_id AS sale, c.name AS customer, s.total AS total, r.made_on
         FROM sale s
         JOIN customer c ON c.customer_id = s.customer_id
         LEFT JOIN refund r ON r.sale_id = s.sale_id
         WHERE s.total > 150
-        ORDER BY total DESC, sale LIMIT 5`},
+        ORDER BY total DESC, sale OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY`},
 }
 
 type table struct {
@@ -169,7 +169,7 @@ func shop(program string, scale int) {
 		miniTook := time.Since(began)
 		check(err)
 		began = time.Now()
-		want := must(lite, r.sql)
+		want := must(lite, asLite(r.sql))
 		liteTook := time.Since(began)
 		ok, verdict := sameRows(got, want), "equal"
 		if !ok {

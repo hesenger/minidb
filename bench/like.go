@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -19,8 +18,7 @@ func like(program string, count int) {
 	atQuit = append(atQuit, func() { os.RemoveAll(folder) })
 	s := start(program, folder)
 	defer s.stop()
-	db, err := sql.Open("pgx", "postgres://x@"+s.address+"/main?sslmode=disable")
-	check(err)
+	db := s.open("main")
 	defer db.Close()
 	c := connect(db, "firecrest", 0)
 	defer c.Close()
@@ -73,7 +71,7 @@ func like(program string, count int) {
 	} {
 		asks = append(asks, "SELECT COUNT(*) FROM item WHERE "+where)
 	}
-	asks = append(asks, "SELECT id FROM item ORDER BY name LIMIT 1", fmt.Sprintf("SELECT id FROM item ORDER BY name LIMIT 1 OFFSET %d", count-1))
+	asks = append(asks, "SELECT TOP 1 id FROM item ORDER BY name", fmt.Sprintf("SELECT id FROM item ORDER BY name OFFSET %d ROWS FETCH NEXT 1 ROWS ONLY", count-1))
 	for _, name := range []string{"note", "book"} {
 		asks = append(asks, "SELECT COUNT(*) FROM "+name+" WHERE body LIKE '%zebra%'", "SELECT COUNT(*) FROM "+name+" WHERE body LIKE '%paper lamp small%'")
 	}

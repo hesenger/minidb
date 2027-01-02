@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"log"
@@ -15,8 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 
 	"firecrest/arbiter/standin"
 )
@@ -37,15 +36,13 @@ func freeAddress() string {
 
 func (n *node) start(args ...string) {
 	_, port, _ := net.SplitHostPort(n.address)
-	n.cmd = exec.Command(n.program, append([]string{n.folder, port}, args...)...)
+	n.cmd = exec.Command(n.program, append([]string{n.folder, "0", "--tds", port}, args...)...)
 	errs, err := n.cmd.StderrPipe()
 	check(err)
 	check(n.cmd.Start())
 	lines := bufio.NewReader(errs)
-	line, err := lines.ReadString('\n')
-	if !strings.HasPrefix(line, "listening on ") {
-		check(fmt.Errorf("the server did not start: %q %v", line, err))
-	}
+	_, err = listens(lines)
+	check(err)
 	go io.Copy(io.Discard, lines)
 }
 
@@ -65,14 +62,25 @@ func (n *node) order(args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func (n *node) dsn() string { return "postgres://x@" + n.address + "/main?sslmode=disable" }
+func (n *node) dsn() string {
+	return "sqlserver://tools:x@" + n.address + "?database=main&encrypt=disable"
+}
+
+// connectTo opens one connection, which ends when it is closed.
+func connectTo(c context.Context, dsn string) (*sql.Conn, error) {
+	db, err := sql.Open("sqlserver", dsn)
+	check(err)
+	// The connection goes on without its pool, so it does not go back there.
+	defer db.Close()
+	return db.Conn(c)
+}
 
 func (n *node) run(qs ...string) {
-	c, err := pgx.Connect(ctx, n.dsn())
+	c, err := connectTo(ctx, n.dsn())
 	check(err)
-	defer c.Close(ctx)
+	defer c.Close()
 	for _, q := range qs {
-		_, err := c.Exec(ctx, q)
+		_, err := c.ExecContext(ctx, q)
 		check(err)
 	}
 }
@@ -80,10 +88,10 @@ func (n *node) run(qs ...string) {
 // waitFor waits until the node that leads says this of the other.
 func (n *node) waitFor(state string) {
 	for end := time.Now().Add(10 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		if c, err := pgx.Connect(ctx, n.dsn()); err == nil {
+		if c, err := connectTo(ctx, n.dsn()); err == nil {
 			var got string
-			err := c.QueryRow(ctx, "SELECT state FROM sys_nodes WHERE role = 'follower'").Scan(&got)
-			c.Close(ctx)
+			err := c.QueryRowContext(ctx, "SELECT state FROM sys_nodes WHERE role = 'follower'").Scan(&got)
+			c.Close()
 			if err == nil && got == state {
 				return
 			}
@@ -110,17 +118,17 @@ func write(clients int, nodes ...*node) *writers {
 	w := &writers{stop: stop}
 	for i := range clients {
 		w.all.Go(func() {
-			var c *pgx.Conn
+			var c *sql.Conn
 			defer func() {
 				if c != nil {
-					c.Close(ctx)
+					c.Close()
 				}
 			}()
 			for turn := i; going.Err() == nil; {
-				if c == nil || c.IsClosed() {
+				if c == nil {
 					turn++
 					var err error
-					if c, err = pgx.Connect(going, nodes[turn%len(nodes)].dsn()); err != nil {
+					if c, err = connectTo(going, nodes[turn%len(nodes)].dsn()); err != nil {
 						c = nil
 						time.Sleep(5 * time.Millisecond)
 						continue
@@ -130,10 +138,13 @@ func write(clients int, nodes ...*node) *writers {
 				nextRow.n++
 				id := nextRow.n
 				nextRow.Unlock()
-				if _, err := c.Exec(ctx, "INSERT INTO t VALUES ($1, 'something of some bytes')", id); err == nil {
+				if _, err := c.ExecContext(ctx, "INSERT INTO t VALUES (@p1, 'something of some bytes')", id); err == nil {
 					w.mu.Lock()
 					w.at = append(w.at, time.Now())
 					w.mu.Unlock()
+				} else {
+					c.Close()
+					c = nil
 				}
 			}
 		})

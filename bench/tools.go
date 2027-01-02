@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/microsoft/go-mssqldb"
 )
 
@@ -40,22 +40,18 @@ func check(err error) {
 
 type server struct {
 	folder, address string
-	// tds is the address for clients of SQL Server, when it was asked for.
-	tds  string
-	stop func()
+	stop            func()
 }
 
 // start runs a server on a free port. Without a folder, it gets one that goes away with it.
-func start(program, folder string) server { return startWith(program, folder) }
-
-func startWith(program, folder string, more ...string) server {
+func start(program, folder string) server {
 	own := folder == ""
 	if own {
 		var err error
 		folder, err = os.MkdirTemp("", "firecrest")
 		check(err)
 	}
-	cmd := exec.Command(program, append([]string{folder, "0"}, more...)...)
+	cmd := exec.Command(program, folder, "0", "--tds", "0")
 	errs, err := cmd.StderrPipe()
 	check(err)
 	check(cmd.Start())
@@ -67,35 +63,41 @@ func startWith(program, folder string, more ...string) server {
 		}
 	}}
 	atQuit = append(atQuit, s.stop)
-	r := bufio.NewReader(errs)
-	line, err := r.ReadString('\n')
-	address, ok := strings.CutPrefix(strings.TrimSpace(line), "listening on ")
-	if !ok {
-		check(fmt.Errorf("the server did not start: %q %v", line, err))
-	}
-	s.address = address
-	if len(more) > 0 {
-		line, err := r.ReadString('\n')
-		check(err)
-		s.tds = strings.TrimSpace(line[strings.LastIndex(line, " ")+1:])
-	}
+	s.address, err = listens(bufio.NewReader(errs))
+	check(err)
 	return s
 }
 
-// database is Firecrest or SQLite. A value is nil for NULL. Firecrest gives all others as the text it
-// sent, and SQLite as int64, float64 or string, so nothing on the way changes them.
+// listens reads where a server takes its clients, which is the last thing that it says when it starts.
+func listens(said *bufio.Reader) (string, error) {
+	for {
+		line, err := said.ReadString('\n')
+		if address, ok := strings.CutPrefix(strings.TrimSpace(line), "listening for clients of SQL Server on "); ok {
+			return address, nil
+		}
+		if err != nil || !strings.HasPrefix(line, "listening on ") {
+			return "", fmt.Errorf("the server did not start: %q %v", line, err)
+		}
+	}
+}
+
+// database is Firecrest or SQLite. A value is nil for NULL. Firecrest gives all others as texts,
+// and SQLite as int64, float64 or string, so nothing on the way changes them.
 type database interface {
 	query(sql string) (names []string, rows [][]any, err error)
 	close()
 }
 
-type firecrest struct{ *pgconn.PgConn }
+// firecrest is a pool, as the programs that use it have. A temporary table and SET are of one connection.
+type firecrest struct{ *sql.DB }
 
-func (s server) connect(name string) firecrest {
-	c, err := pgconn.Connect(ctx, "postgres://tools@"+s.address+"/"+name+"?sslmode=disable")
+func (s server) open(name string) *sql.DB {
+	db, err := sql.Open("sqlserver", "sqlserver://tools:x@"+s.address+"?encrypt=disable&database="+name)
 	check(err)
-	return firecrest{c}
+	return db
 }
+
+func (s server) connect(name string) firecrest { return firecrest{s.open(name)} }
 
 func (s server) create(name string) firecrest {
 	c := s.connect("main")
@@ -104,42 +106,8 @@ func (s server) create(name string) firecrest {
 	return s.connect(name)
 }
 
+// query gives the values as texts.
 func (db firecrest) query(sql string) (names []string, rows [][]any, err error) {
-	results, err := db.Exec(ctx, sql).ReadAll()
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, r := range results {
-		for _, f := range r.FieldDescriptions {
-			names = append(names, f.Name)
-		}
-		for _, values := range r.Rows {
-			row := make([]any, len(values))
-			for i, v := range values {
-				if v != nil {
-					row[i] = string(v)
-				}
-			}
-			rows = append(rows, row)
-		}
-	}
-	return names, rows, nil
-}
-
-func (db firecrest) close() { db.Close(ctx) }
-
-// tds is Firecrest through a driver of SQL Server.
-type tds struct{ *sql.DB }
-
-func (s server) createTDS(name string) tds {
-	s.create(name).close()
-	db, err := sql.Open("sqlserver", "sqlserver://tools:x@"+s.tds+"?encrypt=disable&database="+name)
-	check(err)
-	return tds{db}
-}
-
-// query gives the values as the text that Firecrest sends to the others.
-func (db tds) query(sql string) (names []string, rows [][]any, err error) {
 	r, err := db.Query(sql)
 	if err != nil {
 		return nil, nil, err
@@ -176,7 +144,7 @@ func (db tds) query(sql string) (names []string, rows [][]any, err error) {
 	return names, rows, r.Err()
 }
 
-func (db tds) close() { db.Close() }
+func (db firecrest) close() { db.Close() }
 
 type sqlite struct{ *sql.DB }
 
@@ -220,6 +188,16 @@ func must(db database, sql string) [][]any {
 	_, rows, err := db.query(sql)
 	check(err)
 	return rows
+}
+
+var (
+	page = regexp.MustCompile(`OFFSET (\d+) ROWS FETCH NEXT (\d+) ROWS ONLY`)
+	top  = regexp.MustCompile(`^SELECT (DISTINCT )?TOP (\d+) (.*)$`)
+)
+
+// asLite is a query as SQLite writes it, which has neither TOP, here only in the outer SELECT, nor FETCH.
+func asLite(sql string) string {
+	return top.ReplaceAllString(page.ReplaceAllString(sql, "LIMIT $2 OFFSET $1"), "SELECT $1$3 LIMIT $2")
 }
 
 // forLite is a CREATE TABLE for SQLite. The driver turns what is in a DATE into a time.

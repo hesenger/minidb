@@ -192,7 +192,7 @@ func (r random) single(tables []string, c string) string {
 		total := r.choice("MIN", "MAX")
 		return r.inner(tables, func(inside []string) string { return total + "(" + r.choice(inside...) + "." + c + ")" }) + ")"
 	}
-	return r.inner(tables, func([]string) string { return "q." + c }) + " ORDER BY q." + c + r.choice("", " DESC") + " LIMIT 1)"
+	return r.inner(tables, func([]string) string { return "q." + c }) + " ORDER BY q." + c + r.choice("", " DESC") + " OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY)"
 }
 
 // source is a table, or a subquery or a view that has all of its columns.
@@ -321,7 +321,7 @@ func (r random) query() (sql string, ordered bool) {
 		return r.window(used, sql)
 	}
 	if r.chance(0.15) {
-		return "SELECT DISTINCT " + r.expression(used) + " AS o" + sql + " ORDER BY o" + r.choice("", " DESC") + r.choice("", " LIMIT 3"), true
+		return "SELECT DISTINCT " + r.choice("", "TOP 3 ") + r.expression(used) + " AS o" + sql + " ORDER BY o" + r.choice("", " DESC"), true
 	}
 	var refs []string
 	for _, t := range used {
@@ -346,7 +346,7 @@ func (r random) query() (sql string, ordered bool) {
 		for i := range by {
 			by[i] = r.choice(used...) + "." + by[i]
 		}
-		return "SELECT " + strings.Join(by, ", ") + sql + " ORDER BY " + by[0] + r.choice("", " DESC") + ", " + strings.Join(by, r.choice("", " DESC")+", ") + r.choice("", " DESC") + " LIMIT " + strconv.Itoa(r.between(0, 5)) + r.choice("", " OFFSET "+strconv.Itoa(r.between(0, 5))), true
+		return "SELECT " + strings.Join(by, ", ") + sql + " ORDER BY " + by[0] + r.choice("", " DESC") + ", " + strings.Join(by, r.choice("", " DESC")+", ") + r.choice("", " DESC") + fmt.Sprintf(" OFFSET %s ROWS FETCH NEXT %d ROWS ONLY", r.choice("0", strconv.Itoa(r.between(1, 5))), r.between(1, 5)), true
 	}
 	return "SELECT " + strings.Join(refs, ", ") + sql, false
 }
@@ -356,7 +356,7 @@ func (r random) again() string {
 	c, d := r.choice("id", "k"), r.choice("id", "k")
 	first := "SELECT id, k, s, 1 AS n FROM a WHERE " + r.condition([]string{"a"}, 1)
 	next := fmt.Sprintf("SELECT t.id, t.k, t.s, w.n + 1 FROM w %s %s t ON t.%s = w.%s WHERE w.n < %d", r.choice("JOIN", "LEFT JOIN"), r.choice("a", "b", "c"), c, d, r.between(1, 3))
-	return "WITH RECURSIVE w (id, k, s, n) AS (" + first + " UNION ALL " + next + ") " + r.choice("SELECT id, k, s, n FROM w", "SELECT n, COUNT(*), COUNT(DISTINCT s) FROM w GROUP BY n", "SELECT w.n, b.v FROM w JOIN b ON b.id = w.k")
+	return "WITH w (id, k, s, n) AS (" + first + " UNION ALL " + next + ") " + r.choice("SELECT id, k, s, n FROM w", "SELECT n, COUNT(*), COUNT(DISTINCT s) FROM w GROUP BY n", "SELECT w.n, b.v FROM w JOIN b ON b.id = w.k")
 }
 
 // window asks for values over several rows. The order of a number has every table's id, because equal
@@ -452,8 +452,7 @@ var low = []limit{
 }
 
 // compareSQLite runs random queries in Firecrest, twice, and in SQLite and compares the answers.
-// With `driver` tds, through the protocol of SQL Server.
-func compareSQLite(program, driver string, seconds float64, seed int64) {
+func compareSQLite(program string, seconds float64, seed int64) {
 	r := random{rand.New(rand.NewPCG(uint64(seed), 0))}
 	folder, err := os.MkdirTemp("", "low")
 	check(err)
@@ -462,11 +461,7 @@ func compareSQLite(program, driver string, seconds float64, seed int64) {
 	// As it is, and with low limits.
 	dbs := []database{}
 	for _, program := range []string{program, filepath.Join(folder, "src", "firecrest")} {
-		if driver == "tds" {
-			dbs = append(dbs, startWith(program, "", "--tds", "0").createTDS("t"))
-		} else {
-			dbs = append(dbs, start(program, "").create("t"))
-		}
+		dbs = append(dbs, start(program, "").create("t"))
 	}
 	lite := openLite(":memory:")
 	ask := func(db database, sql string) [][]string {
@@ -544,7 +539,7 @@ func compareSQLite(program, driver string, seconds float64, seed int64) {
 			ask(lite, sql)
 		}
 		sql, ordered := r.query()
-		expected := ask(lite, sql)
+		expected := ask(lite, asLite(sql))
 		want := slices.Clone(expected)
 		slices.SortFunc(want, slices.Compare)
 		for i, db := range dbs {

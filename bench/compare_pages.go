@@ -185,11 +185,15 @@ func comparePages(folder string) {
 				check(fmt.Errorf("%s: another answer with pages of %d", r.title, sizes[i]))
 			}
 		}
-		if n := len(must(lite, r.sql)); n != len(first) {
+		if n := len(must(lite, asLite(r.sql))); n != len(first) {
 			check(fmt.Errorf("%s: %d rows, and %d in SQLite", r.title, len(first), n))
 		}
 		for i, db := range dbs {
-			times[i] = typical(db, r.sql)
+			sql := r.sql
+			if db == database(lite) {
+				sql = asLite(sql)
+			}
+			times[i] = typical(db, sql)
 		}
 		line(r.title+", ms", times)
 	}

@@ -2,7 +2,7 @@
 //
 //	blood build -o firecrest && cd bench
 //	go run .                                  # clients at the same time
-//	go run . compare_sqlite [SECONDS] [SEED]  # random queries, and with -driver tds as a client of SQL Server
+//	go run . compare_sqlite [SECONDS] [SEED]  # random queries
 //	go run . shop [SCALE]                     # reports on a small shop with made-up data
 //	go run . indexes [ROWS]                   # what an index gives and costs, 500000 rows by default
 //	go run . like [ROWS]                      # LIKE beside =, 125000 rows by default
@@ -35,7 +35,6 @@ import (
 	"syscall"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -53,8 +52,7 @@ var (
 // openFirecrest starts a server with an empty database.
 func openFirecrest(program string) (*sql.DB, func(), error) {
 	s := start(program, "")
-	db, err := sql.Open("pgx", "postgres://x@"+s.address+"/main?sslmode=disable")
-	return db, s.stop, err
+	return s.open("main"), s.stop, nil
 }
 
 func openSQLite(folder string) (*sql.DB, func(), error) {
@@ -154,7 +152,7 @@ func run(db *sql.DB, driver string, groups ...group) []result {
 }
 
 func set(c client, id, v int) error {
-	r, err := c.ExecContext(ctx, "UPDATE t SET v = ? WHERE id = ?", v, id)
+	r, err := c.ExecContext(ctx, "UPDATE t SET v = @p1 WHERE id = @p2", v, id)
 	if err != nil {
 		return err
 	}
@@ -179,14 +177,14 @@ func visit(row func(n int) int) func(client, int) error {
 		defer tx.Rollback()
 		id := row(c.n)
 		inside := func(id int) error {
-			_, err := tx.ExecContext(ctx, "UPDATE t SET v = ? WHERE id = ?", turn, id)
+			_, err := tx.ExecContext(ctx, "UPDATE t SET v = @p1 WHERE id = @p2", turn, id)
 			return err
 		}
 		if err := inside(id); err != nil {
 			return err
 		}
 		var v int
-		if err := tx.QueryRowContext(ctx, "SELECT v FROM t WHERE id = ?", id).Scan(&v); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT v FROM t WHERE id = @p1", id).Scan(&v); err != nil {
 			return err
 		}
 		if v != turn {
@@ -215,7 +213,7 @@ func report(c client, _ int) error {
 
 // whole changes every row of u at once, and same makes sure no one sees that half done.
 func whole(c client, turn int) error {
-	_, err := c.ExecContext(ctx, "UPDATE u SET v = ?", turn)
+	_, err := c.ExecContext(ctx, "UPDATE u SET v = @p1", turn)
 	return err
 }
 
@@ -273,7 +271,7 @@ func bench(driver string, db *sql.DB) {
 }
 
 const usage = `usage: go run . [-firecrest PROGRAM] [-seconds N] [-driver firecrest|sqlite]
-       go run . [-firecrest PROGRAM] [-driver tds] compare_sqlite [SECONDS] [SEED]
+       go run . [-firecrest PROGRAM] compare_sqlite [SECONDS] [SEED]
        go run . [-firecrest PROGRAM] shop [SCALE]
        go run . [-firecrest PROGRAM] [-seconds N] [-driver firecrest|sqlite] indexes [ROWS]
        go run . [-firecrest PROGRAM] like [ROWS]
@@ -283,7 +281,7 @@ const usage = `usage: go run . [-firecrest PROGRAM] [-seconds N] [-driver firecr
 `
 
 func main() {
-	only := flag.String("driver", "", "firecrest or sqlite; both when empty. tds, for compare_sqlite, is firecrest as SQL Server")
+	only := flag.String("driver", "", "firecrest or sqlite; both when empty")
 	program := flag.String("firecrest", "../firecrest", "the server to measure")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
@@ -306,7 +304,7 @@ func main() {
 			seed, err = strconv.ParseInt(flag.Arg(2), 10, 64)
 			check(err)
 		}
-		compareSQLite(*program, *only, length, seed)
+		compareSQLite(*program, length, seed)
 	case command == "shop" && flag.NArg() <= 2:
 		scale, err := 1, error(nil)
 		if flag.NArg() > 1 {

@@ -10,8 +10,8 @@ import (
 // ones that keep a copy of each row that changes, and the same batch when there is nothing to do.
 func tables(program string) {
 	for _, size := range [][3]int{{30, 13, 0}, {120, 13, 0}, {30, 52, 0}, {30, 13, 600}} {
-		s := startWith(program, "", "--tds", "0")
-		db := s.createTDS("x")
+		s := start(program, "")
+		db := s.create("x")
 		var others strings.Builder
 		for t := range size[2] {
 			fmt.Fprintf(&others, "CREATE TABLE old%d (id INT PRIMARY KEY", t)

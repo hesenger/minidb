@@ -25,7 +25,7 @@ func indexes(program, only string, count int) {
 		if driver == "firecrest" {
 			s := start(program, folder)
 			stop = s.stop
-			db, err = sql.Open("pgx", "postgres://x@"+s.address+"/main?sslmode=disable")
+			db = s.open("main")
 		} else {
 			db, _, err = openSQLite(folder)
 		}
@@ -109,7 +109,7 @@ func measureIndexes(driver string, db *sql.DB, folder string, count int) {
 		}
 	}
 	wide := func(c client, turn int) error {
-		_, err := c.ExecContext(ctx, "UPDATE wide SET filler = ? WHERE id = ?", strings.Repeat(string(rune('a'+turn%26)), 3000), c.n+16*rand.IntN(4000/16))
+		_, err := c.ExecContext(ctx, "UPDATE wide SET filler = @p1 WHERE id = @p2", strings.Repeat(string(rune('a'+turn%26)), 3000), c.n+16*rand.IntN(4000/16))
 		return err
 	}
 	show("UPDATE of rows of 3 KB, 1 client", run(db, driver, group{1, wide})[0])
@@ -125,7 +125,7 @@ func measureIndexes(driver string, db *sql.DB, folder string, count int) {
 			check(exec(fmt.Sprintf("CREATE INDEX %s_%d ON %s (%s)", table, i, table, column)))
 		}
 		insert := func(c client, turn int) error {
-			_, err := c.ExecContext(ctx, "INSERT INTO "+table+" VALUES (?, ?, ?, 'xxxxxxxxxxxxxxxxxxxx')", turn, rand.IntN(1e9), rand.IntN(1e9))
+			_, err := c.ExecContext(ctx, "INSERT INTO "+table+" VALUES (@p1, @p2, @p3, 'xxxxxxxxxxxxxxxxxxxx')", turn, rand.IntN(1e9), rand.IntN(1e9))
 			return err
 		}
 		show(fmt.Sprintf("INSERT, %d indexes, 1 client", extra), run(db, driver, group{1, insert})[0])
