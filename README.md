@@ -89,6 +89,18 @@ SELECT SCOPE_IDENTITY();                              -- 1
 - A constraint without a name gets one, such as `ck_sale` or `uq_sale_item`. The errors have the numbers of SQL Server: 515 for a `NULL`, 547 for a `CHECK`, 2601 and 2627 for a repeated key, 544 for the number of an `IDENTITY` and 8115 for a number that does not fit
 - **`FOREIGN KEY (a) REFERENCES b (c)`** needs a primary key or a unique index of exactly these columns in the other table, and the same types. It only has `NO ACTION`. Removing a row that others refer to is the error 547, and looks for them by an index of those columns; without one it reads all of their table, once for each statement
 
+A table that is there gets more columns and constraints with `ALTER TABLE`:
+
+```sql
+ALTER TABLE sale ADD note NVARCHAR(200) NULL, paid BIT NOT NULL DEFAULT 0;
+ALTER TABLE sale ADD CONSTRAINT fk_sale_shop FOREIGN KEY (shop_id) REFERENCES shop (id);
+ALTER TABLE sale ADD CONSTRAINT df_price DEFAULT 0 FOR price;
+```
+
+- A new column that can be `NULL` changes no row, however many there are: the old ones have `NULL`, also when it has a default, unless it says `WITH VALUES`. One that is `NOT NULL` with a default, an `IDENTITY` or worked out from others writes all the rows, in one transaction; `NOT NULL` without any of these is an error when there are rows
+- The rows that are there have to pass the new constraints, or nothing changes. `WITH NOCHECK ADD` does not look at them
+- It waits for the transactions that wrote in the table, and the ones that want to write wait for it. Who reads goes on
+
 ### One behaviour
 
 There is one SQL for both protocols. It is neither the one of SQL Server nor the one of Postgres, but what differs without an error is here:
@@ -249,7 +261,7 @@ Stop the server, put the new program in its place, and start it. **Update one ve
 - **Indexes** in a format that is not the one of the program are made again from the data, when the database opens. `sys_events` says so, and how long it took.
 - **Nodes** of a cluster talk with the version before too, so they can be [updated one at a time](CLUSTER.md#updating-without-stopping).
 - **Backups**: a restore refuses one of another format before it writes anything, and says which version made it. Restore with that version, and then update one at a time. After an update that changes the format, the server makes a new full backup at once. The older ones still need an older program, so keep it with them.
-- **Clusters**: change the nodes one at a time, and create no tables until all of them have the new program. The one before cannot read the names of types that it does not know: it keeps them, and reads them once it is updated.
+- **Clusters**: change the nodes one at a time, and create or alter no tables until all of them have the new program. The one before cannot read the names of types that it does not know: it keeps them, and reads them once it is updated.
 
 There are no releases yet, so a version is a commit, and what counts is whether it changed a format.
 
@@ -348,7 +360,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `phrase.blood`, `expr.blood`: expressions, as they are read and as they are worked out. What is known before the first row is worked out once
 - `calls.blood`, `texts.blood`: the functions
 - `listed.blood`, `json.blood`: the functions that answer rows, and JSON as it is written
-- `rules.blood`, `constraints.blood`, `references.blood`, `identity.blood`: defaults, checks, foreign keys and numbers of a table
+- `rules.blood`, `constraints.blood`, `references.blood`, `identity.blood`, `alter.blood`: defaults, checks, foreign keys and numbers of a table, and how it changes
 - `numbers.blood`, `dates.blood`, `convert.blood`: exact arithmetic, dates, and from one type to another
 - `gates.blood`: conditions on numbers, dates and nulls, tested on the page before a row is read
 - `types.blood`: the names of the types and their limits

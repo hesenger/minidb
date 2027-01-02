@@ -1,0 +1,88 @@
+/// `ALTER TABLE`: a table that is there, with its rows, becomes another.
+namespace firecrest
+
+/// The lock that who writes in a table shares, and who changes what the table is has alone.
+fn table_lock(name: str) -> u64 { firecrest.locks.key(firecrest.store.CATALOG, firecrest.locks.hash(name)) }
+
+/// Takes it for a statement, until its transaction ends. Before seeing what the table is, so that what is
+/// written has the columns and passes the rules of the table as it will be.
+fn hold_tables(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, target: str) fails { firecrest.store.Error } {
+    match stmt {
+        .AddToTable { add, .. } => {
+            if is_temp(target) { fail .Sql("ALTER TABLE is not supported for a temporary table") }
+            let _ = db.locks.take(table_lock(target))?
+            // Nobody removes the rows that will be referred to.
+            for r in add.rules { if r is .Reference { table, .. } { let _ = db.locks.take(table_lock(table))? } }
+        }
+        .Insert { answer, .. } => share_tables(mut db, target, answer.into)?
+        .Update(w) | .Delete(w) => share_tables(mut db, target, w.answer.into)?
+        .Merge(m) => share_tables(mut db, target, m.answer.into)?
+        .CreateIndex(_) => share_tables(mut db, target, "")?
+        _ => {}
+    }
+}
+
+fn share_tables(mut db: firecrest.store.Db, target: str, into: str) fails { firecrest.store.Error } {
+    for name in [target.clone(), into.clone()] { if !name.is_empty() && !is_temp(name) { db.locks.share_in(table_lock(name))? } }
+}
+
+fn add_to_table(mut db: firecrest.store.Db, name: str, add: firecrest.sql.Design, trust: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let t = open_writable(db, name)?
+    let old = t.columns.len()
+    let all = firecrest.sql.Design { columns: t.columns.clone(), rules: t.rules.clone(), uniques: add.uniques.clone() }
+    for c in add.columns {
+        if (t.columns.find_index { o => o.name == c.name }) is .Some(_) { fail .Numbered { number: 2705, code: "42701", msg: "$name already has the column ${c.name}" } }
+        if c.key > 0 && !firecrest.sql.key_of(t.columns).is_empty() { fail two_keys(name) }
+        all.columns.push(c.clone())
+    }
+    for r in add.rules { all.rules.push(r.clone()) }
+    for d in add.presets {
+        let i = column_index(t, d.0)?
+        if t.columns[i].preset is .Some(_) { fail .Numbered { number: 1781, code: "42P16", msg: "column ${d.0} of $name already has a default" } }
+        all.columns[i].preset = .Some(d.1.clone())
+    }
+    if !add.key.is_empty() && !firecrest.sql.key_of(all.columns).is_empty() { fail two_keys(name) }
+    for i in 0..add.key.len() {
+        let at = all.columns.find_index { c => c.name == add.key[i] } ?? fail .Missing { msg: "no column ${add.key[i]} in $name", column: true }
+        all.columns[at].key = i + 1
+    }
+    let d = designed(db, name, all, t.indexes)?
+    let next = firecrest.indexes.Table { name: name.clone(), columns: d.columns.clone(), rules: [r.clone() for r in d.rules.slice(t.rules.len(), d.rules.len()) if !trust], first: t.first, since: t.since, indexes: [] }
+    fill_rows(mut db, t, next, [i for i in old..d.columns.len() if gets_value(d.columns[i], add)])?
+    db.tx.altered = .Some(firecrest.tx.Altered { table: t.first, name: name.clone(), columns: firecrest.sql.show_table(d.columns, d.rules), indexes: [firecrest.indexes.list_row(x) for x in d.uniques] })
+    0
+}
+
+fn two_keys(name: str) -> firecrest.store.Error { .Numbered { number: 1779, code: "42P16", msg: "$name already has a primary key" } }
+
+/// Whether the rows that are there get a value in this new column, and not `NULL`.
+fn gets_value(c: firecrest.sql.Column, add: firecrest.sql.Design) -> bool { c.counter is .Some(_) || !c.worked.is_empty() || (c.preset is .Some(_) && (c.required || add.filled.contains(c.name))) }
+
+/// Gives to the rows of `t` what they need to be of `next`, whose rules are only the new ones, and fails
+/// when one of them breaks these. `filled` are the new columns that get a value.
+fn fill_rows(mut db: firecrest.store.Db, t: firecrest.indexes.Table, next: firecrest.indexes.Table, filled: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let key = [c for c in firecrest.sql.key_of(next.columns) if t.columns.len() <= c || t.columns[c].key == 0]
+    let empty = [i for i in t.columns.len()..next.columns.len() if next.columns[i].required && !filled.contains(i)]
+    // The definition is all that changes.
+    if next.rules.is_empty() && filled.is_empty() && key.is_empty() && empty.is_empty() { return }
+    let rules = rules_of(db, next)?
+    rules.presets.retain { p => filled.contains(p.0) }
+    if rules.counted is .Some(i) { if !filled.contains(i) { rules.counted = .None } }
+    let asked = asked_by(db, next, [i for i in 0..next.columns.len()])?
+    // What `SCOPE_IDENTITY()` gives is of the rows that a statement adds.
+    let (last, scope) = (db.numbers.last, db.numbers.scope)
+    let scan = start_scan(db, t, everything(), all_columns(t))?
+    while next_match(db, mut scan)? is .Some(f) {
+        if !empty.is_empty() { fail .Numbered { number: 4901, code: "23502", msg: "${t.name} has rows, which would have no value in ${next.columns[empty[0]].name}: it needs a DEFAULT, or to allow NULL" } }
+        let rows: Vec<Vec<firecrest.row.Value>> = [scan.row.values()?]
+        while rows[0].len() < next.columns.len() { rows[0].push(.Null) }
+        if !filled.is_empty() { rules.complete(mut db, next, [i for i in 0..t.columns.len()], mut rows)? }
+        rules.check(next, rows[0])?
+        for c in key { if rows[0][c] is .Null { fail .Numbered { number: 8111, code: "23502", msg: "the primary key ${next.columns[c].name} cannot be null" } } }
+        for k in 0..asked.len() { asked[k].add(next, rows[0]) }
+        if !filled.is_empty() { db.tx.set(t.first, f.page_no, f.slot, .Some(encode(rows[0], if scan.long { apart_at(db, t.first, f.page_no, f.slot)? } else { [] })?)) }
+    }
+    db.numbers.last = last
+    db.numbers.scope = scope
+    check_asked(mut db, next, asked)?
+}

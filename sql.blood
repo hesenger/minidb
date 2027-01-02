@@ -115,6 +115,8 @@ pub struct IndexOf { pub name: str, pub table: str, pub columns: Vec<(str, bool)
 
 pub enum Stmt {
     Create { table: str, design: Design }
+    /// `ALTER TABLE .. ADD`. With `trust`, the rows that are there are not looked at.
+    AddToTable { table: str, add: Design, trust: bool }
     CreateIndex { index: IndexOf }
     /// `text` is the whole statement, which is what is kept of it.
     CreateView { name: str, view: Source, text: str }
@@ -1017,7 +1019,8 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
         return .DropDatabase(p.name()?)
     }
     if p.take("alter") {
-        if !p.take("sequence") { fail bad("ALTER is only supported for a SEQUENCE") }
+        if p.take("table") { return p.alter_table()? }
+        if !p.take("sequence") { fail p.fail_at("TABLE or SEQUENCE") }
         return p.sequence(.Change)?
     }
     if p.take("call") {

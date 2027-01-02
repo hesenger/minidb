@@ -31,6 +31,9 @@ pub struct Temp { pub table: firecrest.indexes.Table, pub depth: u64, pub next: 
 /// `indexes` are the rows of its `UNIQUE` constraints in the list of indexes.
 pub struct NewTable { pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [] }
 
+/// The table that begins in page `table` is another from now on. `indexes` as in a new one.
+pub struct Altered { pub table: u64, pub name: str, pub columns: str, pub indexes: Vec<Vec<u8>> = [] }
+
 pub enum IndexChange {
     /// With its row in the list of indexes, and the columns of that list, which the first one creates.
     New { row: Vec<u8>, list: NewTable }
@@ -41,7 +44,7 @@ pub enum IndexChange {
 
 /// Indexes change alone, in a transaction without anything else.
 pub struct Tx {
-    pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange>
+    pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange>, pub altered: Option<Altered>
     /// They stay after the transaction.
     pub temps: Vec<Temp>
     /// How many there were.
@@ -65,10 +68,10 @@ enum Before {
     Dropped { temp: Temp, rows: Writes }
 }
 
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, temps: [], numbered: 0, journal: [], marked: 0 } }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, altered: .None, temps: [], numbered: 0, journal: [], marked: 0 } }
 
 pub fn Tx.is_empty(t: Tx) -> bool {
-    if !t.created.is_empty() || t.index is .Some(_) { return false }
+    if !t.created.is_empty() || t.index is .Some(_) || t.altered is .Some(_) { return false }
     for w in t.tables { if w.table < TEMP && (!w.changes.is_empty() || !w.added.is_empty()) { return false } }
     true
 }

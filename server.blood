@@ -155,6 +155,7 @@ fn finish(mut c: Client, dbs: firecrest.databases.Databases, mut db: firecrest.s
 /// What takes effect at once.
 pub fn is_lasting(stmt: firecrest.sql.Stmt) -> bool {
     if stmt is .Create { table, .. } { return !firecrest.is_temp(table) }
+    if stmt is .AddToTable { .. } { return true }
     if stmt is .CreateIndex(x) { return !firecrest.is_temp(x.table) }
     stmt is .Create { .. } | .CreateView { .. } | .DropView(_) | .CreateSchema { .. } | .DropSchema { .. } | .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) | .CreateDatabase { .. } | .DropDatabase(_) | .Keep { .. } | .DropModule { .. }
 }
@@ -211,6 +212,7 @@ fn run(sock: std.os.Fd, mut c: Client, mut db: firecrest.store.Db, dbs: firecres
             "SELECT ${send_rows(sock, mut c, db, firecrest.select(db, stmt)?, p, described)?}"
         }
         .Create { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE TABLE" }
+        .AddToTable { .. } => { let _ = save(c, dbs, mut db, stmt)?; "ALTER TABLE" }
         .CreateView { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE VIEW" }
         .DropView(_) => { let _ = save(c, dbs, mut db, stmt)?; "DROP VIEW" }
         .CreateSchema { .. } => { let _ = save(c, dbs, mut db, stmt)?; "CREATE SCHEMA" }

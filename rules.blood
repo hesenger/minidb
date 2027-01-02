@@ -22,7 +22,15 @@ pub enum Rule {
 }
 
 /// What the parentheses of a `CREATE TABLE` say. The `UNIQUE` ones are indexes, whose `table` is empty.
-pub struct Design { pub columns: Vec<Column>, pub rules: Vec<Rule>, pub uniques: Vec<IndexOf> }
+pub struct Design {
+    pub columns: Vec<Column>, pub rules: Vec<Rule>, pub uniques: Vec<IndexOf>
+    /// Only what `ALTER TABLE .. ADD` says: a primary key and defaults of columns that are there, and the new
+    /// columns whose default the old rows also get.
+    pub adding: bool = false
+    pub key: Vec<str> = []
+    pub presets: Vec<(str, Preset)> = []
+    pub filled: Vec<str> = []
+}
 
 pub fn Rule.name(r: Rule) -> str { match r { .Key(name) => name.clone(), .Check { name, .. } => name.clone(), .Reference { name, .. } => name.clone() } }
 
@@ -35,6 +43,21 @@ fn Parser.design(mut p: Parser) -> Design fails { firecrest.store.Error } {
         if p.peek() == .Symbol(")") { break }
     }
     out
+}
+
+/// What follows `ALTER TABLE`.
+fn Parser.alter_table(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
+    let table = p.table()?
+    // Whether the rows that are there have to pass the new constraints, as they do unless it says no.
+    let trust = p.pair("with", "nocheck")
+    if !trust { let _ = p.pair("with", "check") }
+    p.expect("add")?
+    let add = Design { columns: [], rules: [], uniques: [], adding: true }
+    while true {
+        if !p.constraint(mut add)? { p.column(mut add)? }
+        if !p.take(",") { break }
+    }
+    .AddToTable { table: move table, add: move add, trust }
 }
 
 /// Consumes two words when both come next.
@@ -53,6 +76,12 @@ fn Parser.constraint(mut p: Parser, mut out: Design) -> bool fails { firecrest.s
     let name = ""
     if p.take("constraint") { if p.peek() is .Word(_) | .Name(_) { name = p.name()? } }
     if p.pair("primary", "key") { p.key_list(mut out, name)?; return true }
+    if out.adding && p.take("default") {
+        let text = p.kept_expression()?
+        p.expect("for")?
+        out.presets.push((p.name()?, Preset { name: move name, text: move text }))
+        return true
+    }
     if p.pair("foreign", "key") {
         p.expect("(")?
         let columns = p.names()?
@@ -82,10 +111,10 @@ fn Parser.key_list(mut p: Parser, mut out: Design, name: str) fails { firecrest.
     let names = p.key_columns()?
     p.expect(")")?
     p.storage_options()?
-    for i in 0..names.len() {
+    if out.adding { out.key = [n.0.clone() for n in names] } else { for i in 0..names.len() {
         let at = out.columns.find_index { c => c.name == names[i].0 } ?? fail bad("no column ${names[i].0} before the primary key")
         out.columns[at].key = i + 1
-    }
+    } }
     if !name.is_empty() { out.rules.push(.Key(name.clone())) }
 }
 
@@ -132,6 +161,7 @@ fn Parser.column_rule(mut p: Parser, mut c: Column, mut out: Design) -> bool fai
     if p.take("default") {
         if c.preset is .Some(_) { fail bad("column ${c.name} has two defaults") }
         c.preset = .Some(Preset { name: move name, text: p.kept_expression()? })
+        if out.adding && p.pair("with", "values") { out.filled.push(c.name.clone()) }
         return true
     }
     if p.take("primary") {

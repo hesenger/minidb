@@ -159,3 +159,67 @@ func TestForeignKeysBetweenClients(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// What an update of a program sends: each column when it is not there, with the clients at work.
+func TestAlterWhileClientsWrite(t *testing.T) {
+	s, db := freshTDS(t)
+	tdsDo(t, db, `IF OBJECT_ID(N'item', N'U') IS NULL
+	BEGIN
+		CREATE TABLE item (id INT NOT NULL IDENTITY(1,1), name NVARCHAR(50) NOT NULL, CONSTRAINT pk_item PRIMARY KEY CLUSTERED (id)) WITH (DATA_COMPRESSION = PAGE);
+	END`)
+	const clients = 6
+	var mu sync.Mutex
+	added := 0
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range clients {
+		wg.Go(func() {
+			st, err := db.Prepare("INSERT INTO item (name) VALUES (@p1)")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer st.Close()
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := st.Exec("pen"); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := db.Exec("UPDATE item SET name = name + 'x' WHERE id = @p1", n/2+1); err != nil {
+					t.Error(err)
+				}
+				if _, err := db.Exec("MERGE item AS t USING (SELECT @p1 AS id) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'cup' WHEN NOT MATCHED THEN INSERT (name) VALUES ('box');", 1); err != nil {
+					t.Error(err)
+				}
+				mu.Lock()
+				added++
+				mu.Unlock()
+			}
+		})
+	}
+	for i := range 12 {
+		tdsDo(t, db, fmt.Sprintf("IF COL_LENGTH(N'item', N'a%d') IS NULL ALTER TABLE item ADD a%[1]d DECIMAL(9,2) NULL", i))
+		tdsDo(t, db, fmt.Sprintf("IF COL_LENGTH(N'item', N'a%d') IS NULL ALTER TABLE item ADD a%[1]d INT NOT NULL", i))
+		tdsDo(t, db, fmt.Sprintf("ALTER TABLE item ADD b%d INT NOT NULL DEFAULT %[1]d", i))
+	}
+	close(stop)
+	wg.Wait()
+	tdsIs(t, ask(t, db, "SELECT COUNT(*), COUNT(a0), SUM(b0), SUM(b11), COUNT(b7) FROM item"), fmt.Sprintf("%d|0|0|%d|%[1]d", added, added*11))
+	if added < clients {
+		t.Errorf("only %d rows", added)
+	}
+	tdsDo(t, db, "ALTER TABLE item ADD CONSTRAINT ck_b CHECK (b1 = 1)")
+	tdsRefused(t, db, 547, "INSERT INTO item (name, b1) VALUES ('cup', 2)")
+	tdsRefused(t, db, 2705, "ALTER TABLE item ADD b1 INT")
+	want := ask(t, db, "SELECT COUNT(*), SUM(id), SUM(b11), MAX(name) FROM item")
+	s.kill()
+	s = start(t, s.folder, "--tds", "0")
+	db = s.tdsDB(t, "")
+	tdsIs(t, ask(t, db, "SELECT COUNT(*), SUM(id), SUM(b11), MAX(name) FROM item"), want)
+	sound(t, s, "x")
+}

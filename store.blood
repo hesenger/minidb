@@ -624,11 +624,21 @@ fn add_table(mut db: Db, t: firecrest.tx.NewTable) -> u64 needs { std.sys.Fs } f
     first
 }
 
+/// Changes the row of a table in the catalog.
+fn alter_listed(mut db: Db, a: firecrest.tx.Altered) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let there: Option<u64> = .None
+    walk_rows(db, CATALOG) { at, row => if listed_first(row) == .Some(a.table) { there = .Some(at) } }?
+    let (page, slot) = firecrest.locks.place(there ?? fail .Corrupt("${a.name} is not in the catalog"))
+    let row: Vec<firecrest.row.Value> = [.Text(a.name.clone()), .Text(a.columns.clone()), .Int(a.table.to_i64())]
+    update(mut db, CATALOG, page, slot, firecrest.row.encode(row).view_of())?
+}
+
 fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     for t in tx.created {
         let _ = add_table(mut db, t)?
         for row in t.indexes { make_index(mut db, .New { row: row.clone(), list: firecrest.indexes.list_table() })? }
     }
+    if tx.altered is .Some(a) { alter_listed(mut db, a)? }
     for w in tx.tables {
         for c in w.changes {
             if c.row is .Some(row) { update(mut db, w.table, c.page, c.slot, row.view_of())? } else { delete(mut db, w.table, c.page, c.slot)? }
@@ -636,8 +646,11 @@ fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.Io
         for a in w.added { if a is .Some(row) { insert(mut db, w.table, row.view_of())? } }
         if !w.added.is_empty() { keep_counter(mut db, w.table)? }
     }
+    if tx.altered is .Some(a) { keep_counter(mut db, a.table)? }
     settle_entries(mut db, true)?
     if tx.index is .Some(change) { make_index(mut db, change)? }
+    // Once the rows have their new values.
+    if tx.altered is .Some(a) { for row in a.indexes { make_index(mut db, .New { row: row.clone(), list: firecrest.indexes.list_table() })? } }
 }
 
 fn reveal(db: Db, last: u64) {

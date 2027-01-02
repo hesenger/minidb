@@ -1222,6 +1222,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
     errdefer db.tx.back_to(mark)
     let target = match stmt {
         .Create { table, .. } => table.clone()
+        .AddToTable { table, .. } => table.clone()
         .Insert { table, .. } => table.clone()
         .Update(w) | .Delete(w) => w.table.clone()
         .Merge(m) => m.table.clone()
@@ -1236,6 +1237,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
         // Of two that create the same table, the second waits and then finds it.
         let _ = db.locks.take(firecrest.locks.key(firecrest.store.CATALOG, firecrest.locks.hash(target)))?
     }
+    hold_tables(mut db, stmt, target)?
     // Indexes change one at a time.
     if stmt is .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) { let _ = db.locks.take(firecrest.locks.key(firecrest.store.CATALOG, firecrest.locks.hash(firecrest.indexes.LIST)))? }
     // Before seeing what there is, so that nothing enters in between.
@@ -1245,6 +1247,7 @@ pub fn changed(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: boo
     defer firecrest.store.end(mut db)
     match stmt {
         .Create { table, design } => touched(create(mut db, table, design)?)
+        .AddToTable { table, add, trust } => touched(add_to_table(mut db, table, add, trust)?)
         .CreateIndex(x) => touched(create_index(mut db, x)?)
         .DropIndex { name, table } => {
             let t = open_table(db, table)?

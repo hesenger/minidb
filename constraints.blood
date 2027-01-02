@@ -115,14 +115,16 @@ pub fn give_numbers(mut db: firecrest.store.Db, table: str, on: bool) needs { st
     if on { db.numbers.given = t.first } else if db.numbers.given == t.first { db.numbers.given = 0 }
 }
 
-/// What a new table is, with a name for each rule and a type for what is worked out.
-fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design) -> firecrest.sql.Design needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+/// What a new table is, with a name for each rule and a type for what is worked out. `known` are the indexes
+/// that it has already, when it is not new.
+fn designed(db: firecrest.store.Db, name: str, design: firecrest.sql.Design, known: Vec<firecrest.indexes.Index> = []) -> firecrest.sql.Design needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let d = design.clone()
-    let t = firecrest.indexes.Table { name: name.clone(), columns: d.columns.clone(), first: 0, since: 0, indexes: [] }
+    let t = firecrest.indexes.Table { name: name.clone(), columns: d.columns.clone(), first: 0, since: 0, indexes: known.clone() }
     // Names of its own have no schema.
     let (_, called) = firecrest.sql.split_key(name)
     let used: Vec<str> = [r.name() for r in d.rules]
     for x in d.uniques { used.push(x.name.clone()) }
+    for x in known { used.push(x.name.clone()) }
     for c in d.columns { if c.preset is .Some(p) { used.push(p.name.clone()) } }
     for i in 0..used.len() { if !used[i].is_empty() && used.slice(0, i).contains(used[i]) { fail firecrest.store.exists("there are two constraints with the name ${used[i]}") } }
     let counted: u64 = 0
