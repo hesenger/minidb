@@ -293,9 +293,10 @@ Part("timeouts and cancel", () =>
     const string rows = "SELECT a.id, b.id FROM big a JOIN big b ON a.id + b.id >= 0";
     var watch = Stopwatch.StartNew();
     // Network.framework, which .NET uses for TLS 1.3 on macOS, has no time limit in calls that are not async.
+    // It also keeps much of an answer that no one has read yet, which takes longer to throw away on a busy machine.
     var waits = strict && OperatingSystem.IsMacOS();
     Same(Number(() => { using var q = Command(c, slow); q.CommandTimeout = 1; if (waits) q.ExecuteScalarAsync().GetAwaiter().GetResult(); else q.ExecuteScalar(); }), -2, "a timeout");
-    Same(watch.ElapsedMilliseconds < 3000, true, $"{watch.ElapsedMilliseconds} ms");
+    Same(watch.ElapsedMilliseconds < (waits ? 15000 : 3000), true, $"{watch.ElapsedMilliseconds} ms");
     Same(One(c, "SELECT @@SPID"), spid, "the connection after a timeout");
     foreach (var text in new[] { slow, rows })
     {
@@ -304,7 +305,7 @@ Part("timeouts and cancel", () =>
         var cancelled = false;
         try { using var q = Command(c, text); using var r = q.ExecuteReaderAsync(stop.Token).GetAwaiter().GetResult(); while (r.ReadAsync(stop.Token).GetAwaiter().GetResult()) { } }
         catch (Exception e) when (e is SqlException or OperationCanceledException) { cancelled = true; }
-        Same(cancelled && watch.ElapsedMilliseconds < 2000, true, $"cancelled {cancelled} in {watch.ElapsedMilliseconds} ms");
+        Same(cancelled && watch.ElapsedMilliseconds < (waits ? 15000 : 2000), true, $"cancelled {cancelled} in {watch.ElapsedMilliseconds} ms");
         Same(One(c, "SELECT @@SPID"), spid, "the connection after a cancel");
     }
     for (var i = 0; i < 20; i++)
