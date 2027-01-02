@@ -31,7 +31,8 @@ fn sign(key: str, what: str) -> str { std.text.to_hex(std.crypto.hmac_sha256(std
 pub fn ask(arbiter: str, cluster: str, q: firecrest.decide.Request) -> firecrest.decide.Reply needs { http.Client, std.sys.Random } fails { Away } {
     let .Some((address, key)) = parts(arbiter) else { fail Away { why: "its address makes no sense" } }
     let number = std.text.to_hex(std.sys.Random.bytes(16) catch { _ => fail Away { why: "this machine gives no random numbers" } })
-    let path = "/v1/$cluster"
+    // It tells clusters apart by half of what they are called.
+    let path = "/v1/${cluster[0..std.num.min(cluster.len(), 16)]}"
     let body = match q { .Read => "read\n", .Swap { expect, state } => "swap $expect\n${state.text()}" }
     let reply = try {
         let r = http.ClientRequest.post("$address$path").with_text_body(body)

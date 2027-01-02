@@ -78,7 +78,7 @@ func TestFilesOfAnotherVersionAreRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(file, []byte("format 3\nprogram 9.0.0\n"), 0o600); err != nil {
+	if err := os.WriteFile(file, []byte("format 11\nprogram 9.0.0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	refused(s.folder, "was used by a later version, program 9.0.0")

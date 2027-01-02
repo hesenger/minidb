@@ -52,6 +52,9 @@ func (k keys) sum(parts ...[]byte) string {
 	return string(m.Sum(nil)[:16])
 }
 
+// format is the one of everything that this version writes.
+const format = "10"
+
 // open reads a file of a backup.
 func (k keys) open(t *testing.T, place, name string) []byte {
 	t.Helper()
@@ -59,7 +62,7 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const magic, header = "firecrest backup 4\n", 44
+	const magic, header = "firecrest backup " + format + "\n", 45
 	if len(sealed) < header+16 || string(sealed[:len(magic)]) != magic {
 		t.Fatalf("%s is not of a backup", name)
 	}
@@ -70,10 +73,10 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 	if err != nil {
 		t.Fatalf("%s does not open: %v", name, err)
 	}
-	if k.sum(plain) != string(sealed[28:header]) {
+	if k.sum(plain) != string(sealed[29:header]) {
 		t.Fatalf("%s has another checksum", name)
 	}
-	if sealed[19] == 1 {
+	if sealed[20] == 1 {
 		d, err := zstd.NewReader(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -83,7 +86,7 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 			t.Fatalf("%s does not unpack: %v", name, err)
 		}
 	}
-	if uint64(len(plain)) != binary.LittleEndian.Uint64(sealed[20:]) {
+	if uint64(len(plain)) != binary.LittleEndian.Uint64(sealed[21:]) {
 		t.Fatalf("%s has another size", name)
 	}
 	return plain
@@ -92,7 +95,7 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 // write puts a file in a backup, as a server that did something wrong would.
 func (k keys) write(t *testing.T, place, name string, plain []byte) {
 	t.Helper()
-	header := binary.LittleEndian.AppendUint64([]byte("firecrest backup 3\n\x00"), uint64(len(plain)))
+	header := binary.LittleEndian.AppendUint64([]byte("firecrest backup "+format+"\n\x00"), uint64(len(plain)))
 	header = append(header, k.sum(plain)...)
 	key, _ := hkdf.Expand(sha256.New, []byte(k.seal), "file "+name+" "+hex.EncodeToString(header), 32)
 	block, _ := aes.NewCipher(key)
@@ -110,11 +113,11 @@ type record struct {
 func records(t *testing.T, b []byte) (out []record) {
 	t.Helper()
 	for len(b) > 0 {
-		size := 40 + binary.LittleEndian.Uint64(b[32:])
+		size := 48 + binary.LittleEndian.Uint32(b[8:])
 		if crc32.Checksum(b[4:size], crc32.MakeTable(crc32.Castagnoli)) != binary.LittleEndian.Uint32(b) {
 			t.Fatal("a bad entry in a backup")
 		}
-		out = append(out, record{binary.LittleEndian.Uint64(b[8:]), binary.LittleEndian.Uint64(b[24:]), b[:size]})
+		out = append(out, record{binary.LittleEndian.Uint64(b[16:]), binary.LittleEndian.Uint64(b[32:]), b[:size]})
 		b = b[size:]
 	}
 	return out
@@ -197,7 +200,7 @@ func (k keys) restored(t *testing.T, place, history string, i int) string {
 		case "database":
 			file, part = w[1], 0
 		case "part":
-			b := k.open(t, place, fmt.Sprintf("%s/data/%020d-4/%s-%08d-%s", history, from, file, part, w[1]))
+			b := k.open(t, place, fmt.Sprintf("%s/data/%020d-%s/%s-%08d-%s", history, from, format, file, part, w[1]))
 			f, err := os.OpenFile(filepath.Join(folder, file+".db"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 			if err != nil {
 				t.Fatal(err)
@@ -207,8 +210,14 @@ func (k keys) restored(t *testing.T, place, history string, i int) string {
 			part++
 		}
 	}
+	// The log and the databases say that they are of the same server.
+	head, err := os.ReadFile(filepath.Join(folder, "main.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	log := binary.LittleEndian.AppendUint32(nil, 0x6c726366)
-	log = binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint32(log, 1), from)
+	log = binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint32(log, 10), from)
+	log = append(log, head[56:72]...)
 	for _, r := range k.logOf(t, place, history, from) {
 		log = append(log, r.bytes...)
 	}
@@ -747,7 +756,7 @@ func cutLog(t *testing.T, folder string, entries int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, r := range slices.Backward(records(t, b[16:])) {
+	for _, r := range slices.Backward(records(t, b[32:])) {
 		if entries == 0 {
 			break
 		}

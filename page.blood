@@ -53,6 +53,8 @@ pub fn set_next(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(16, n.to_u32()) }
 pub fn previous(p: [u8]) -> u64 { u32_at(p, 20) }
 pub fn set_previous(mut p: std.bytes.Bytes, n: u64) { p.put_u32_le(20, n.to_u32()) }
 pub fn kind(p: [u8]) -> u64 { p[24].to_u64() }
+/// Whether this version knows all that it says about itself.
+pub fn is_known(p: [u8]) -> bool { p[24].to_u64() <= LONG && p[25] == 0 }
 pub fn nslots(p: [u8]) -> u64 { u16_at(p, 26) }
 /// Where the rows begin, or where a piece of a long value ends.
 pub fn end(p: [u8]) -> u64 { u16_at(p, 28) }

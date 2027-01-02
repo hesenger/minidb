@@ -416,7 +416,7 @@ func TestRestoreAfterKills(t *testing.T) {
 	}
 }
 
-// A backup of a format that is not its own nor the one before is refused, by who made it, and before
+// A backup of another format is refused, by who made it, and before
 // anything is written. What another version left does not stop the server.
 func TestBackupOfAnotherVersion(t *testing.T) {
 	t.Parallel()
@@ -428,11 +428,11 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	h := histories(t, place)[0]
 	full := names(t, filepath.Join(place, h, "full"))[0]
 	w := strings.Split(full, "-")
-	format, err := strconv.Atoi(w[len(w)-2])
+	own, err := strconv.Atoi(w[len(w)-2])
 	if len(w) != 6 || err != nil {
 		t.Fatal(full)
 	}
-	next := strconv.Itoa(format + 1)
+	next := strconv.Itoa(own + 1)
 	as := func(at, format, program string) string {
 		bad := copyFolder(t, place)
 		name := strings.Join([]string{w[0], w[1], w[2], at, format, program}, "-")
@@ -441,7 +441,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 		}
 		return bad
 	}
-	for format, program := range map[string]string{strconv.Itoa(format - 2): "0.1.0", next: "9.8.7"} {
+	for format, program := range map[string]string{strconv.Itoa(own - 2): "0.1.0", next: "9.8.7"} {
 		folder := filepath.Join(t.TempDir(), "restored")
 		out, err := restoring(k, folder, as(w[3], format, program)).CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "was made by firecrest "+program+", with format "+format+" of the backups") {
@@ -463,7 +463,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	bad := copyFolder(t, place)
 	file := filepath.Join(bad, h, "log", log[len(log)-1])
 	b, _ = os.ReadFile(file)
-	b[len("firecrest backup ")] = next[0]
+	copy(b[len("firecrest backup "):], next)
 	os.WriteFile(file, b, 0o644)
 	refused(t, "with format "+next+" of the backups", k, bad)
 }
@@ -503,7 +503,7 @@ func TestBackupOfTheVersionBefore(t *testing.T) {
 	now := names(t, filepath.Join(place, h[0], "full"))
 	made := 0
 	for _, n := range now {
-		if strings.HasSuffix(n, "-4-"+version(t)) {
+		if strings.HasSuffix(n, "-"+format+"-"+version(t)) {
 			made++
 		}
 	}

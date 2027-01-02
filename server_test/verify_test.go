@@ -125,13 +125,13 @@ func TestVerify(t *testing.T) {
 		b[at(len(b))] ^= 1
 		os.WriteFile(file, b, 0o644)
 	}
-	// The digit of the format is not one of these: with another one the file says that another version made it.
-	format := len("firecrest backup ")
+	// The digits of the format are not among these: with another one the file says that another version made it.
+	digits := len("firecrest backup ")
 	change := func(file string) {
 		flip(file, func(size int) int {
-			at := r.IntN(size - 1)
-			if at >= format {
-				at++
+			at := r.IntN(size - 2)
+			if at >= digits {
+				at += 2
 			}
 			t.Logf("byte %d of %s", at, filepath.Base(file))
 			return at
@@ -139,7 +139,7 @@ func TestVerify(t *testing.T) {
 	}
 	fulls := fullsOf(t, place, h)
 	data := func(place string, full int) string {
-		folder := filepath.Join(place, h, "data", strings.Split(fulls[full], "-")[0]+"-4")
+		folder := filepath.Join(place, h, "data", strings.Split(fulls[full], "-")[0]+"-"+format)
 		if n := names(t, folder); len(n) > 0 {
 			return filepath.Join(folder, n[r.IntN(len(n))])
 		}
@@ -155,7 +155,7 @@ func TestVerify(t *testing.T) {
 	bad("is damaged", func(p string) { change(filepath.Join(p, h, "full", fulls[last])) })
 	bad("is damaged", func(p string) { change(filepath.Join(p, h, "full", fulls[last-1])) })
 	for _, file := range []string{"full/" + fulls[last], "log/" + log[len(log)-1], strings.TrimPrefix(data(place, last), filepath.Join(place, h)+"/")} {
-		bad("was made with format 5 of the backups", func(p string) { flip(filepath.Join(p, h, file), func(int) int { return format }) })
+		bad("was made with format 11 of the backups", func(p string) { flip(filepath.Join(p, h, file), func(int) int { return digits + 1 }) })
 	}
 	bad("are missing", func(p string) { os.Remove(filepath.Join(p, h, "log", log[len(log)/2])) })
 	bad("and was there before it", func(p string) {
@@ -205,7 +205,7 @@ func (k keys) lacks(t *testing.T, place, history, full string) string {
 		case "database":
 			file, part = x[1], 0
 		case "part":
-			name := fmt.Sprintf("%s-4/%s-%08d-%s", full[:20], file, part, x[1])
+			name := fmt.Sprintf("%s-%s/%s-%08d-%s", full[:20], format, file, part, x[1])
 			if _, err := os.Stat(filepath.Join(place, history, "data", name)); err != nil {
 				return name
 			}
@@ -285,7 +285,7 @@ func TestRemovingOldBackups(t *testing.T) {
 		t.Fatalf("%v", first)
 	}
 	// What is not of Firecrest stays, wherever it is.
-	mine := []string{"notes.txt", "data/notes.txt", "data/" + strings.Split(first[0], "-")[0] + "-4/main-1-x", "full/0-0-0", "log/1-2-3-4", "checked/a-b-c"}
+	mine := []string{"notes.txt", "data/notes.txt", "data/" + strings.Split(first[0], "-")[0] + "-" + format + "/main-1-x", "full/0-0-0", "log/1-2-3-4", "checked/a-b-c"}
 	for _, n := range mine {
 		os.MkdirAll(filepath.Dir(filepath.Join(place, h, n)), 0o755)
 		if err := os.WriteFile(filepath.Join(place, h, n), []byte("mine"), 0o644); err != nil {
@@ -294,7 +294,7 @@ func TestRemovingOldBackups(t *testing.T) {
 	}
 	// Another node may be making one.
 	data := filepath.Join(place, h, "data")
-	making := filepath.Join(data, "00000000000099999999-4", names(t, filepath.Join(data, first[len(first)-1][:20]+"-4"))[0])
+	making := filepath.Join(data, "00000000000099999999-"+format, names(t, filepath.Join(data, first[len(first)-1][:20]+"-"+format))[0])
 	os.Mkdir(filepath.Dir(making), 0o755)
 	if err := os.WriteFile(making, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -320,7 +320,7 @@ func TestRemovingOldBackups(t *testing.T) {
 	}
 	from := strings.Split(good, "-")[0]
 	for _, n := range names(t, filepath.Join(place, h, "data")) {
-		if n < from && n != strings.Split(first[0], "-")[0]+"-4" {
+		if n < from && n != strings.Split(first[0], "-")[0]+"-"+format {
 			t.Error("it stays: ", n)
 		}
 	}
@@ -403,7 +403,7 @@ func TestRemovingKeepsWhatIsWhole(t *testing.T) {
 	anotherFull(t, a)
 	verify(t, k, place)
 	all := fullsOf(t, place, h)
-	folder := filepath.Join(place, h, "data", strings.Split(all[len(all)-1], "-")[0]+"-4")
+	folder := filepath.Join(place, h, "data", strings.Split(all[len(all)-1], "-")[0]+"-"+format)
 	for _, n := range names(t, folder) {
 		if strings.HasPrefix(n, "x-") {
 			os.Remove(filepath.Join(folder, n))

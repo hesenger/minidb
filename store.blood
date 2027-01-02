@@ -10,8 +10,8 @@
 ///
 /// The first page of the file, after what every page begins with:
 ///
-///     [magic u32][format u32][size of a page u32][pages u32][last commit u64][first commit of the log it needs u64]
-///     [history 16][the commit where the database began u64][its name, with its length first 64][0 32]
+///     [magic u32][format u32][size of a page u32][pages u32][last commit u64][history 16]
+///     [the commit where the database began u64][its name, with its length first 64][0 32]
 ///
 /// `history` is the one of the log that the file goes with. With it and the name, a file in another folder or
 /// with the name of another database is refused. The zeros are for what says how a file is encrypted, one day.
@@ -27,17 +27,19 @@ const OLD_MAGIC: u64 = 0x3152_4346
 const MAGIC_AT: u64 = 32
 const PAGES: u64 = 44
 const LAST: u64 = 48
-const FROM: u64 = 56
-const HISTORY: u64 = 64
-const BEGAN: u64 = 80
-const NAME: u64 = 88
+const HISTORY: u64 = 56
+const BEGAN: u64 = 72
+const NAME: u64 = 80
 const NAMED: u64 = 64
-const CRYPT: u64 = 152
-const HEAD_END: u64 = 184
+const CRYPT: u64 = 144
+const HEAD_END: u64 = 176
 /// What triggers a checkpoint after a commit: the size of the log, or of the pages not saved.
 const LOG_LIMIT: u64 = 16_777_216
-/// The most bytes of a data file that one call writes.
-const TOGETHER: u64 = 1_048_576
+/// A checkpoint takes its pages in pieces of so many bytes, with a number before each page, so that what it
+/// needs does not depend on how many they are.
+const PIECES: u64 = 255 * (4 + firecrest.page.SIZE)
+/// How the file beside the data begins: `[crc of the rest u32][bytes of its pages u64]`.
+const BESIDE: u64 = 12
 /// Memory for the pages of a database opened alone.
 const ALONE: u64 = 4_194_304
 /// Rows that take more than this in one table go to pages with much room or to new ones.
@@ -284,7 +286,6 @@ fn stamp(mut p: std.bytes.Bytes, name: str, history: [u8; 16], began: u64) {
     p.put_u32_le(MAGIC_AT + 4, FORMAT.to_u32())
     p.put_u32_le(MAGIC_AT + 8, firecrest.page.SIZE.to_u32())
     p.put_u64_le(LAST, began)
-    p.put_u64_le(FROM, began + 1)
     for i in 0..16u64 { p.set(HISTORY + i, history[i]) }
     p.put_u64_le(BEGAN, began)
     let short = kept_name(name)
@@ -300,10 +301,10 @@ pub fn rename_file(path: str, name: str, history: [u8; 16], began: Option<u64> =
     defer std.sys.Fs.close_quiet(move file)
     check_written(path, file)?
     let p = std.bytes.Bytes.from_vec(std.sys.Fs.read_exact_at(file, 0, firecrest.page.SIZE)?)
-    let (last, from) = (std.bytes.load_u64_le(p.view_of(), LAST), std.bytes.load_u64_le(p.view_of(), FROM))
+    let last = std.bytes.load_u64_le(p.view_of(), LAST)
     let was = firecrest.page.u32_at(p.view_of(), 0)
     stamp(mut p, name, history, began ?? std.bytes.load_u64_le(p.view_of(), BEGAN))
-    if began is .None { p.put_u64_le(LAST, last); p.put_u64_le(FROM, from); firecrest.page.seal(mut p, 0) }
+    if began is .None { p.put_u64_le(LAST, last); firecrest.page.seal(mut p, 0) }
     let _ = std.sys.Fs.write_at(file, 0, p.view_of())?
     std.sys.Fs.sync(file, .Stable)?
     follow_head(index_path(path), was, firecrest.page.u32_at(p.view_of(), 0))?
@@ -354,13 +355,14 @@ fn restore_pages(db: Db) needs { std.sys.Fs } fails { std.sys.IoError } {
     let beside = std.sys.Fs.open(path, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move beside)
     std.sys.Fs.lock(beside, .ExclusiveNonBlocking)?
-    let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
-    if bytes.len() < 12 { return }
-    let size = std.bytes.load_u64_le(bytes.view_of(), 4)
-    if size == 0 || size > bytes.len() - 12 { return }
-    if std.bytes.load_u32_le(bytes.view_of(), 0) != std.hash.crc32c(bytes.view_range(4, 12 + size)) { return }
-    db.log.shelf.keep(db.path, db.data, bytes.view_range(12, 12 + size))
-    save(db.data, db.index, bytes.view_range(12, 12 + size))?
+    if std.sys.Fs.size(beside)? < BESIDE { return }
+    let head = std.sys.Fs.read_exact_at(beside, 0, BESIDE)?
+    let size = std.bytes.load_u64_le(head.view_of(), 4)
+    if size == 0 || size > std.sys.Fs.size(beside)? - BESIDE { return }
+    let crc = std.hash.crc32c(head[4..BESIDE])
+    for i in 0..(size + PIECES - 1) / PIECES { let at = i * PIECES; crc = std.hash.crc32c_from(crc, std.sys.Fs.read_exact_at(beside, BESIDE + at, std.num.min(PIECES, size - at))?.view_of()) }
+    if std.bytes.load_u32_le(head.view_of(), 0) != crc { return }
+    save(db, beside, size)?
 }
 
 /// Makes again the commit of entry `lsn`, in a node that follows. One that is already there does
@@ -415,15 +417,14 @@ pub fn catch_up_shared(db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Err
 /// Makes again what a log has of this database.
 fn repeat(mut db: Db, log: firecrest.wal.Log) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if log.pending(db.name) is .None { return }
-    // Every commit that the file does not have comes after this one.
-    let first = view(db, 0) { p => std.bytes.load_u64_le(p.view_of(), FROM) }?
-    let reader = firecrest.wal.read_from(db.name, std.num.max(first, log.first()))
+    let reader = firecrest.wal.read_from(db.name, std.num.max(lsn(db) + 1, log.first()))
     while log.next(mut reader)? is .Some(commit) { redo_all(mut db, commit.lsn, commit.rest.view_of())? }
 }
 
 /// Makes the changes of commit `lsn` again.
 fn redo_all(mut db: Db, lsn: u64, changes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     db.oldest = db.snaps.oldest()
+    let before = pages_in(db)?
     let next: u64 = 0
     while next < changes.len {
         let end = if next + CHANGE_HEADER > changes.len { changes.len + 1 } else { next + CHANGE_HEADER + firecrest.page.u32_at(changes, next + 1) }
@@ -431,6 +432,7 @@ fn redo_all(mut db: Db, lsn: u64, changes: [u8]) needs { std.sys.Fs } fails { st
         redo(mut db, changes[next], changes[next + CHANGE_HEADER..end])?
         next = end
     }
+    for n in before..pages_in(db)? { if !db.places.contains(n) { fail .Corrupt("entry $lsn of the log goes over page $n of the file") } }
     settle_entries(mut db, false)?
     settle_maps(mut db)?
     show(mut db, lsn, changes.len)?
@@ -568,6 +570,7 @@ fn load(db: Db, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.
     }
     if std.sys.Fs.read_at(db.data, n * firecrest.page.SIZE, firecrest.page.SIZE, mut p)? < firecrest.page.SIZE { fail .Corrupt("page $n is missing") }
     if !firecrest.page.is_sound(p.view_of(), n) { fail .Corrupt("bad checksum in page ${n}") }
+    if !firecrest.page.is_known(p.view_of()) { fail .Corrupt("page $n is of kind ${firecrest.page.kind(p.view_of())}, which this version, ${firecrest.status.VERSION}, does not know") }
     p
 }
 
@@ -958,23 +961,33 @@ fn trim(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if is_trim_due(db) { save_all(mut db)? }
 }
 
-/// Copies pages, each after its number and in order, over the data file and the index file. Neighbours go
-/// together: each write that makes a file longer can wait for everything else that the disk is doing.
-fn save(data: std.os.Fd, index: Option<std.os.Fd>, pages: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Copies the pages that are in the file beside, in `size` bytes, over the data file and the index file.
+fn save(db: Db, beside: std.os.Fd, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..(size + PIECES - 1) / PIECES {
+        let at = i * PIECES
+        let some = std.sys.Fs.read_exact_at(beside, BESIDE + at, std.num.min(PIECES, size - at))?
+        db.log.shelf.keep(db.path, db.data, some.view_of())
+        save_some(db.data, db.index, some.view_of())?
+    }
+    std.sys.Fs.sync(db.data, .Stable)?
+    if db.index is .Some(fd) { std.sys.Fs.sync(fd, .Stable)? }
+}
+
+/// The same with some pages, each after its number and in order. Neighbours go together: each write that
+/// makes a file longer can wait for everything else that the disk is doing.
+fn save_some(data: std.os.Fd, index: Option<std.os.Fd>, pages: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let at: u64 = 0
     while at < pages.len {
         let n = std.bytes.load_u32_le(pages, at).to_u64()
         let some = std.bytes.Bytes.with_capacity(firecrest.page.SIZE)
         let next = n
-        while at < pages.len && some.len() < TOGETHER && std.bytes.load_u32_le(pages, at).to_u64() == next {
+        while at < pages.len && std.bytes.load_u32_le(pages, at).to_u64() == next {
             some.push_bytes(pages[at + 4..at + 4 + firecrest.page.SIZE])
             at += 4 + firecrest.page.SIZE
             next += 1
         }
         if n < INDEX { let _ = std.sys.Fs.write_at(data, n * firecrest.page.SIZE, some.view_of())? } else if index is .Some(fd) { let _ = std.sys.Fs.write_at(fd, (n - INDEX) * firecrest.page.SIZE, some.view_of())? }
     }
-    std.sys.Fs.sync(data, .Stable)?
-    if index is .Some(fd) { std.sys.Fs.sync(fd, .Stable)? }
 }
 
 /// The data file, for `reader` to read from the shelf as it is now.
@@ -1032,19 +1045,23 @@ fn write_pages(mut db: Db, last: u64, changed: Vec<u64>) needs { std.sys.Fs } fa
     if !numbers.contains(0) { numbers.push(0) }
     if db.index is .Some(_) && !numbers.contains(INDEX) { numbers.push(INDEX) }
     numbers.sort()
-    let pages = std.bytes.Bytes.with_capacity(numbers.len() * (firecrest.page.SIZE + 4) + 12)
-    pages.push_u32_le(0)
-    pages.push_u64_le(numbers.len() * (firecrest.page.SIZE + 4))
+    let beside = std.sys.Fs.open("${db.path}.pages", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move beside)
+    std.sys.Fs.lock(beside, .ExclusiveNonBlocking)?
+    let size = numbers.len() * (4 + firecrest.page.SIZE)
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(0)
+    head.push_u64_le(size)
+    let sum = std.hash.crc32c(head.view_range(4, BESIDE))
     // The index file says which first page of the data it goes with.
     let data: u32 = 0
+    let at = BESIDE
+    let pages = std.bytes.Bytes.with_capacity(PIECES)
     for n in numbers {
         pages.push_u32_le(n.to_u32())
         let start = pages.len()
         view(db, n) { p => pages.push_bytes(p.view_of()) }?
-        if n == 0 {
-            pages.put_u64_le(start + LAST, last)
-            pages.put_u64_le(start + FROM, last + 1)
-        }
+        if n == 0 { pages.put_u64_le(start + LAST, last) }
         if n == INDEX {
             pages.put_u64_le(start + 20, last)
             pages.put_u32_le(start + 28, data)
@@ -1052,16 +1069,18 @@ fn write_pages(mut db: Db, last: u64, changed: Vec<u64>) needs { std.sys.Fs } fa
         let crc = firecrest.page.sum(pages.view_range(start, start + firecrest.page.SIZE), n)
         pages.put_u32_le(start, crc)
         if n == 0 { data = crc }
+        if pages.len() < PIECES && n != numbers[numbers.len() - 1] { continue }
+        sum = std.hash.crc32c_from(sum, pages.view_of())
+        let _ = std.sys.Fs.write_at(beside, at, pages.view_of())?
+        at += pages.len()
+        pages.clear()
     }
-    pages.put_u32_le(0, std.hash.crc32c(pages.view_range(4, pages.len())))
-    let beside = std.sys.Fs.open("${db.path}.pages", .ReadWriteCreate)?
-    defer std.sys.Fs.close_quiet(move beside)
-    std.sys.Fs.lock(beside, .ExclusiveNonBlocking)?
-    let _ = std.sys.Fs.write_at(beside, 0, pages.view_of())?
+    // What is there counts from now on, as its sum says that all of it is.
+    head.put_u32_le(0, sum)
+    let _ = std.sys.Fs.write_at(beside, 0, head.view_of())?
     std.sys.Fs.sync(beside, .Stable)?
     sync_name(db)?
-    db.log.shelf.keep(db.path, db.data, pages.view_range(12, pages.len()))
-    save(db.data, db.index, pages.view_range(12, pages.len()))?
+    save(db, beside, size)?
     cut_file(db)?
     // Left there, it would only be written again.
     std.sys.Fs.truncate(beside, 0)?

@@ -59,8 +59,8 @@ func call(t *testing.T, token string, node uint64) *peer {
 	l := &peer{Conn: conn}
 	l.out, _ = chacha20poly1305.New(keys[:32])
 	l.in, _ = chacha20poly1305.New(keys[32:])
-	hello := binary.LittleEndian.AppendUint32(nil, 9)
-	hello = binary.LittleEndian.AppendUint32(hello, 9)
+	hello := binary.LittleEndian.AppendUint32(nil, 10)
+	hello = binary.LittleEndian.AppendUint32(hello, 10)
 	hello = binary.LittleEndian.AppendUint64(hello, node)
 	l.send(kindHello, text(text(hello, p[1]), "9.9.9"))
 	if kind, body := l.receive(t); kind != kindHello || !strings.Contains(string(body), p[1]) {
@@ -195,11 +195,11 @@ func TestProtocolBetweenNodes(t *testing.T) {
 		body := p.until(t, kindAppend)
 		confirmed, rest := word(body, 0), body[8:]
 		for len(rest) > 0 {
-			size := 40 + binary.LittleEndian.Uint64(rest[32:])
+			size := 48 + binary.LittleEndian.Uint32(rest[8:])
 			if crc32.Checksum(rest[4:size], crc32.MakeTable(crc32.Castagnoli)) != binary.LittleEndian.Uint32(rest) {
 				t.Fatal("damaged record")
 			}
-			if n := word(rest, 1); n != last+1 {
+			if n := word(rest, 2); n != last+1 {
 				t.Fatalf("entry %d after %d", n, last)
 			}
 			last, mark = last+1, uint64(binary.LittleEndian.Uint32(rest))

@@ -114,6 +114,8 @@ So that this is always possible, every step below obeys:
 - A new format of the log or of the messages is only used when every member understands it, which is what `format` in the state says.
 - The commit says whether the version before can open the files again.
 
+Format 10 is the exception: it began anew, and reads nothing of the ones before it.
+
 ## Measured
 
 With `bench cluster 1000` on 2027-01-01, on one Mac with other programs running. Both nodes share its disk and there is no network between them, so two machines will be different. Two of them were not measured yet.
