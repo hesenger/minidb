@@ -137,6 +137,14 @@ pub fn Socket.receive(s: Socket, mut into: std.bytes.Bytes) -> u64 needs { std.s
     0
 }
 
+/// After the last words, lets the client be the one that leaves, for a moment. One that finds the connection
+/// closed while it reads them may say that instead of what they say.
+pub fn Socket.wait_for_end(s: Socket) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
+    s.limit(GOODBYE)
+    let rest = std.bytes.Bytes.new()
+    while s.receive(mut rest) > 0 { rest.clear() }
+}
+
 /// Takes what came through TLS, and waits for it when there is nothing. Who waits has nothing locked.
 fn Socket.gather(s: Socket) needs { std.sys.Net, std.tasks.Tasks, tls.Tls } {
     let came = std.bytes.Bytes.new()

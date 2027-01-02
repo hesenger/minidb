@@ -694,5 +694,6 @@ pub fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster,
         push_error(mut s.output, t.number, t.severity, t.msg)
         push_done(mut s.output, 0xFD, ERROR, 0, 0)
         send(sock, mut s, true) catch { Left {} => {} }
+        sock.wait_for_end()
     }
 }

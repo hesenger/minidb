@@ -590,3 +590,33 @@ func TestMemoryOfTLS(t *testing.T) {
 	db.Close()
 	givenBack(t, clear, "the connections with TLS")
 }
+
+// After a login that fails the client is the one that leaves, or it could lose what it was told. One
+// that stays is not waited for long.
+func TestLastWords(t *testing.T) {
+	p := makePaper(t, t.TempDir(), "item", nil, nil)
+	s, _ := freshTDS(t, p.args()...)
+	strict, err := s.hello(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear, err := net.Dial("tcp", s.tds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear.Write(tdsPrelogin())
+	tdsAnswer(clear)
+	for _, c := range []net.Conn{clear, strict} {
+		defer c.Close()
+		c.Write(tdsLogin("nowhere"))
+		if b, err := tdsAnswer(c); err != nil || !bytes.Contains(b, utf16le("nowhere")) {
+			t.Fatalf("%q %v", b, err)
+		}
+		began := time.Now()
+		c.SetReadDeadline(began.Add(5 * time.Second))
+		_, err := c.Read(make([]byte, 1))
+		if took := time.Since(began); !errors.Is(err, io.EOF) || took < 500*time.Millisecond || took > 3*time.Second {
+			t.Errorf("%v after %v", err, took)
+		}
+	}
+}
