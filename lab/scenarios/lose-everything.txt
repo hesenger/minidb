@@ -1,0 +1,31 @@
+# Every machine is lost at once, under load. A new one starts from the backup, and lacks only what was
+# confirmed after the last moment that the backup had. Then the cluster is made again, twice.
+start A
+join B
+expect B in-sync within 10s
+arbiter works
+expect arbiter ready within 10s
+load 8
+backup
+expect backup ready within 20s
+wait 2s
+# The node that makes them dies, and the one that leads goes on.
+kill B
+wait 2s
+start B
+expect B in-sync within 10s
+kill A
+expect B leads within 10s
+expect commits within 5s
+wait 3s
+lose-everything
+expect commits within 5s
+check
+join B
+expect B in-sync within 10s
+backup
+expect backup ready within 20s
+wait 2s
+lose-everything
+expect commits within 5s
+check A

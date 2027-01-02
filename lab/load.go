@@ -37,8 +37,10 @@ type Bank struct {
 	running sync.WaitGroup
 	made    bool
 	next    int
-	// confirmed are the transfers whose commit was answered.
-	confirmed map[int]bool
+	// confirmed are the transfers whose commit was answered, and when.
+	confirmed map[int]time.Time
+	// lost went with every machine, because the backup did not have them yet.
+	lost      int
 	failed    int
 	lastError string
 	took      []time.Duration
@@ -49,7 +51,7 @@ type Bank struct {
 }
 
 func newBank(dsn func(int) string) *Bank {
-	return &Bank{dsn: dsn, confirmed: map[int]bool{}, at: map[string]int{}}
+	return &Bank{dsn: dsn, confirmed: map[int]time.Time{}, at: map[string]int{}}
 }
 
 // make creates the accounts, once.
@@ -90,9 +92,71 @@ func (b *Bank) Forget() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.turn++
-	b.made, b.next, b.confirmed = false, 0, map[int]bool{}
-	b.failed, b.lastError, b.took = 0, "", nil
+	b.made, b.next, b.confirmed = false, 0, map[int]time.Time{}
+	b.lost, b.failed, b.lastError, b.took = 0, 0, "", nil
 	return err
+}
+
+// Lose is for when every server is gone: until Restored nothing is looked at.
+func (b *Bank) Lose() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.turn++
+	b.made = false
+}
+
+// Restored compares a server that came back from a backup with what was confirmed until the last
+// moment that the backup had. What was confirmed later may be gone, and is forgotten: it answers how
+// many, and how long before the end the first of them was.
+func (b *Bank) Restored(dsn string, until time.Time) (int, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	c, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer c.Close(ctx)
+	rows, err := c.Query(ctx, "SELECT id FROM done")
+	if err != nil {
+		return 0, 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil {
+		return 0, 0, err
+	}
+	there := map[int]bool{}
+	for _, id := range ids {
+		there[id] = true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	lost, wrong := 0, 0
+	var first, last time.Time
+	for id, at := range b.confirmed {
+		if at.After(last) {
+			last = at
+		}
+		if there[id] {
+			continue
+		}
+		if at.Before(until) {
+			wrong++
+			continue
+		}
+		if lost++; first.IsZero() || at.Before(first) {
+			first = at
+		}
+		delete(b.confirmed, id)
+	}
+	b.made = true
+	b.lost += lost
+	if wrong > 0 {
+		return lost, 0, fmt.Errorf("%d transfers were confirmed before the last moment of the backup and are not there", wrong)
+	}
+	if lost == 0 {
+		return 0, 0, nil
+	}
+	return lost, last.Sub(first), nil
 }
 
 // Set changes how many clients make transfers.
@@ -234,7 +298,7 @@ func (b *Bank) transfer(ctx context.Context, c *pgx.Conn) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.confirmed[id] = true
+	b.confirmed[id] = time.Now()
 	b.took = append(b.took, time.Since(began))
 	b.stopped = max(b.stopped, time.Since(b.last))
 	b.last = time.Now()
@@ -395,6 +459,7 @@ func (b *Bank) auditAt(dsn string) error {
 type LoadView struct {
 	Clients   int     `json:"clients"`
 	Confirmed int     `json:"confirmed"`
+	Lost      int     `json:"lost"`
 	Failed    int     `json:"failed"`
 	LastError string  `json:"lastError"`
 	Half      float64 `json:"half"`
@@ -406,7 +471,7 @@ type LoadView struct {
 func (b *Bank) view() LoadView {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	v := LoadView{Clients: len(b.clients), Confirmed: len(b.confirmed), Failed: b.failed, LastError: b.lastError, Fresh: len(b.took), at: maps.Clone(b.at)}
+	v := LoadView{Clients: len(b.clients), Confirmed: len(b.confirmed), Lost: b.lost, Failed: b.failed, LastError: b.lastError, Fresh: len(b.took), at: maps.Clone(b.at)}
 	if len(b.took) > 0 {
 		slices.Sort(b.took)
 		v.Half = float64(b.took[len(b.took)/2].Microseconds()) / 1000

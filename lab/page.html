@@ -55,6 +55,9 @@ pre { margin: 10px 0 0; max-height: 170px; overflow: auto; font: 13px/1.5 ui-mon
 <article class="node" id="arbiter"><div class="top"><span><b>Arbiter</b> <span class="soft">outside both machines; decides who leads and who is in sync, and is only asked when that changes</span></span><span class="state" id="arbiterstate"></span></div>
 <div id="arbiterhas" class="soft"></div>
 <div class="row" style="margin-top:10px"><button data-mode="works">Give one to the cluster</button><button data-mode="away">Take it away</button><button data-mode="deaf">Lose its answers</button></div></article>
+<article class="node" id="backup"><div class="top"><span><b>Backup</b> <span class="soft">in a folder that is of no machine, made by the node that follows</span></span><span class="state" id="backupstate"></span></div>
+<div id="backuphas" class="soft"></div>
+<div class="row" style="margin-top:10px"><button id="backupon">Turn backups on</button><button id="lose" class="kill" title="Kills every node and the arbiter, deletes their folders, and restores the backup into a new node">Lose every machine, and start again from the backup</button></div></article>
 <div class="row"><button id="join">Add a node</button><span class="soft" id="joinwhat">It starts empty, joins the cluster and gets everything over the network.</span></div>
 <section>
   <h2>Load: clients that move money between accounts</h2>
@@ -167,8 +170,8 @@ function chart(s) {
 function show(s) {
   const started = s.load.confirmed > 0
   const v = $('verdict')
-  v.className = s.broken ? 'bad' : started ? 'good' : ''
-  v.textContent = s.broken ? 'DATA IS WRONG: ' + s.broken : started ? 'No confirmed transfer lost' : 'No transfers yet'
+  v.className = s.broken ? 'bad' : s.load.lost ? 'hold' : started ? 'good' : ''
+  v.textContent = s.broken ? 'DATA IS WRONG: ' + s.broken : s.load.lost ? s.load.lost + ' confirmed transfers were later than the backup; no other lost' : started ? 'No confirmed transfer lost' : 'No transfers yet'
   $('now').textContent = s.playing ? 'running scenario ' + s.playing : started && s.checked ? 'checked ' + Math.max(0, s.now - s.checked).toFixed(0) + ' s ago' : ''
   const there = new Set((s.nodes || []).map(n => n.name))
   for (const [name, c] of cards) if (!there.has(name)) { c.box.remove(); cards.delete(name) }
@@ -209,6 +212,12 @@ function show(s) {
     if (b.dataset.mode === 'works') b.textContent = a.mode ? 'Make it work' : 'Give one to the cluster'
     b.disabled = a.mode ? a.mode === b.dataset.mode : b.dataset.mode !== 'works' || (s.nodes || []).length < 2
   }
+  const k = s.backup
+  $('backup').className = 'node ' + (!k.on ? '' : k.problem ? 'stopped' : k.ready ? 'running' : 'paused')
+  $('backupstate').textContent = !k.on ? 'there is none' : k.problem ? 'fails' : k.ready ? 'works' : 'the first one is being made'
+  $('backuphas').textContent = k.problem || (k.ready ? `It has everything until ${new Date(k.until).toLocaleTimeString()}, and lacks ${k.behind} entries of the log.` : k.on ? '' : 'If every machine is lost now, so is the data.')
+  $('backupon').disabled = k.on || !led && !(s.nodes || []).some(n => n.state === 'running')
+  $('lose').disabled = !k.ready || !!s.playing
   $('join').disabled = (s.nodes || []).length > 3 || !s.nodes || !led && s.nodes.length > 1 || s.nodes[0].state !== 'running' && !led
   for (const b of $('loads').children) b.className = +b.dataset.n === s.load.clients ? 'on' : ''
   const rate = s.points.length ? s.points[s.points.length - 1].rate : 0
@@ -231,6 +240,8 @@ function show(s) {
 
 for (const b of $('arbiter').querySelectorAll('button')) b.onclick = () => post('/do', 'arbiter ' + b.dataset.mode)
 $('join').onclick = () => post('/do', 'join ' + 'BCD'[cards.size - 1])
+$('backupon').onclick = () => post('/do', 'backup')
+$('lose').onclick = () => post('/do', 'lose-everything')
 $('play').onclick = () => post('/play', $('scenario').value)
 $('check').onclick = () => post('/do', 'check')
 $('record').onclick = () => post('/record', '')

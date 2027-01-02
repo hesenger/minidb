@@ -45,6 +45,9 @@ type Lab struct {
 	// arbiter is the one of the cluster, when it has one.
 	arbiter Arbiter
 
+	// place and key are of the backups, when there are any.
+	place, key string
+
 	// one makes the commands wait for each other.
 	one sync.Mutex
 
@@ -56,6 +59,7 @@ type Lab struct {
 	points []Point
 	load   LoadView
 	views  []NodeView
+	backup BackupView
 	// broken is the first check that failed. It stays: a wrong moment is a bug even if it passes.
 	broken  string
 	checked float64
@@ -170,13 +174,132 @@ func (l *Lab) forget() error {
 	}
 	l.arbiter.close()
 	l.mu.Lock()
-	l.nodes, l.starts = nil, l.program
+	l.nodes, l.starts, l.place, l.key = nil, l.program, "", ""
 	l.runs++
 	l.mu.Unlock()
 	if _, err := l.addNode("A"); err != nil {
 		return err
 	}
 	return l.bank.Forget()
+}
+
+var keyLine = regexp.MustCompile(`(?m)^    ([0-9a-f]{64})$`)
+
+// backUp turns the backups of the cluster on, to a folder that is not of any node.
+func (l *Lab) backUp() error {
+	n := l.leader()
+	place := filepath.Join(l.folder, strconv.Itoa(l.runs), "backups")
+	out, err := exec.Command(n.program, n.folder, "--backup", place).CombinedOutput()
+	if err != nil {
+		return errors.New(strings.TrimSpace(string(out)))
+	}
+	if key := keyLine.FindStringSubmatch(string(out)); key != nil {
+		l.mu.Lock()
+		l.place, l.key = place, key[1]
+		l.mu.Unlock()
+	}
+	// Once a minute is too slow to watch.
+	file := filepath.Join(n.folder, "backup.txt")
+	text, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	text = regexp.MustCompile(`(?m)^every .*$`).ReplaceAll(text, []byte("every 1"))
+	if err := os.WriteFile(file+".lab", text, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(file+".lab", file)
+}
+
+// BackupView is what the leader says of the backups. Until is the last moment in them.
+type BackupView struct {
+	On      bool      `json:"on"`
+	Ready   bool      `json:"ready"`
+	Until   time.Time `json:"until"`
+	Behind  int64     `json:"behind"`
+	Problem string    `json:"problem"`
+}
+
+func (l *Lab) backups(ctx context.Context) BackupView {
+	l.mu.Lock()
+	v := BackupView{On: l.key != ""}
+	l.mu.Unlock()
+	leader := l.leader()
+	if !v.On || leader.state() != "running" {
+		return v
+	}
+	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	c, err := pgx.Connect(ctx, leader.dsn())
+	if err != nil {
+		return v
+	}
+	defer c.Close(ctx)
+	var full, until, problem *string
+	if c.QueryRow(ctx, "SELECT full_at, entry_at, behind, problem FROM sys_backups").Scan(&full, &until, &v.Behind, &problem) != nil {
+		return v
+	}
+	if until != nil {
+		v.Until, _ = time.Parse(time.RFC3339, *until)
+	}
+	if problem != nil {
+		v.Problem = *problem
+	}
+	v.Ready = full != nil && !v.Until.IsZero()
+	return v
+}
+
+// loseAll is the day when every machine is lost at once, with the load on. What is left is the place
+// of the backups and the key, and one new machine starts from them.
+func (l *Lab) loseAll() error {
+	had := l.backups(context.Background())
+	if !had.Ready {
+		return errors.New("there is no backup yet, and everything would be lost")
+	}
+	l.tell("down", "every machine lost")
+	for _, n := range l.all() {
+		if n.state() != "stopped" {
+			if err := n.Kill(); err != nil {
+				return err
+			}
+		}
+	}
+	l.bank.Lose()
+	clients := l.bank.size()
+	if err := l.bank.Set(0); err != nil {
+		return err
+	}
+	l.arbiter.close()
+	for _, n := range l.all() {
+		if err := os.RemoveAll(n.folder); err != nil {
+			return err
+		}
+	}
+	began := time.Now()
+	l.mu.Lock()
+	place, key := l.place, l.key
+	l.nodes, l.place, l.key = nil, "", ""
+	l.runs++
+	l.mu.Unlock()
+	n, err := l.addNode("A")
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(n.program, n.folder, "--restore", place)
+	cmd.Env = append(os.Environ(), "MINIDB_BACKUP_KEY="+key)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return errors.New(strings.TrimSpace(string(out)))
+	}
+	if err := n.Start(""); err != nil {
+		return err
+	}
+	took := time.Since(began)
+	lost, span, err := l.bank.Restored(n.dsn(), had.Until)
+	if err != nil {
+		return err
+	}
+	l.tell("up", "A restored from the backup in %s; without the last %s before the end, which had %d transfers", took.Round(10*time.Millisecond), span.Round(10*time.Millisecond), lost)
+	return l.bank.Set(clients)
 }
 
 // sweep removes the files of every time before this one.
@@ -431,6 +554,7 @@ func (l *Lab) watch(ctx context.Context) {
 			was[v.Name] = v.State
 			views = append(views, v)
 		}
+		backup := l.backups(ctx)
 		load := l.bank.view()
 		for i := range views {
 			views[i].Clients = load.at[views[i].Address]
@@ -439,7 +563,7 @@ func (l *Lab) watch(ctx context.Context) {
 		rate := float64(load.Fresh) / now.Sub(last).Seconds()
 		last = now
 		l.mu.Lock()
-		l.views, l.load = views, load
+		l.views, l.load, l.backup = views, load, backup
 		l.points = append(l.points, Point{l.now(), rate})
 		if len(l.points) > 240 {
 			l.points = l.points[len(l.points)-240:]
@@ -587,6 +711,14 @@ func (l *Lab) do(words []string) error {
 		}
 		l.tell("down", "%s removed from the cluster", n.Name)
 		return l.putAway(n)
+	case verb == "backup" && len(words) == 1:
+		if err := l.backUp(); err != nil {
+			return err
+		}
+		l.tell("up", "backups on, every second")
+		return nil
+	case verb == "lose-everything" && len(words) == 1:
+		return l.loseAll()
 	case verb == "fill" && len(words) == 2:
 		megabytes, err := strconv.Atoi(words[1])
 		if err != nil || megabytes < 1 || megabytes > 1000 {
@@ -661,7 +793,7 @@ func (l *Lab) do(words []string) error {
 
 // expect waits for something to become true: `commits within 5s`, `A running within 3s`, `B in-sync
 // within 10s`, `B behind within 10s`, `B leads within 10s`, `B has-clients within
-// 5s`, `B got-a-copy within 10s`, `B updated within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`. And
+// 5s`, `B got-a-copy within 10s`, `B updated within 10s`, `backup ready within 10s` or `arbiter ready within 10s`. Or makes sure that it does not: `no commits for 2s`. And
 // `stops under 2s` looks back: since the load changed, commits never stopped for that long.
 func (l *Lab) expect(words []string) error {
 	if len(words) == 4 && words[0] == "no" && words[1] == "commits" && words[2] == "for" {
@@ -701,6 +833,8 @@ func (l *Lab) expect(words []string) error {
 	case len(what) == 1 && what[0] == "commits":
 		before := l.bank.count()
 		is = func() bool { return l.bank.count() > before }
+	case len(what) == 2 && what[0] == "backup" && what[1] == "ready":
+		is = func() bool { return l.backups(context.Background()).Ready }
 	case len(what) == 2 && what[0] == "arbiter" && what[1] == "ready":
 		is = func() bool { return l.arbiter.view().Has != "" }
 	case len(what) == 2:
@@ -884,6 +1018,7 @@ type View struct {
 	Now       float64     `json:"now"`
 	Nodes     []NodeView  `json:"nodes"`
 	Arbiter   ArbiterView `json:"arbiter"`
+	Backup    BackupView  `json:"backup"`
 	Load      LoadView    `json:"load"`
 	Points    []Point     `json:"points"`
 	Events    []Event     `json:"events"`
@@ -902,7 +1037,7 @@ func (l *Lab) view() View {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return View{
-		Now: l.now(), Nodes: slices.Clone(l.views), Arbiter: l.arbiter.view(), Load: l.load, Points: slices.Clone(l.points), Events: slices.Clone(l.events),
+		Now: l.now(), Nodes: slices.Clone(l.views), Arbiter: l.arbiter.view(), Backup: l.backup, Load: l.load, Points: slices.Clone(l.points), Events: slices.Clone(l.events),
 		Broken: l.broken, Checked: l.checked, Recording: l.recording, Lines: slices.Clone(l.lines), Playing: l.playing, Scenarios: names, Version: l.newest,
 	}
 }
