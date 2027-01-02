@@ -9,7 +9,7 @@
 ///
 /// Clients read them as the tables `sys_events` and `sys_alerts`, in any database. In a cluster
 /// `sys_nodes` has the nodes, as the leader sees them. `sys_backups` has each place that gets backups.
-/// `sys_memory` and `sys_requests` are here only by their columns: `firecrest.memory` and `firecrest.requests`
+/// `sys_memory`, `sys_requests` and `sys_cache` are here only by their columns: `firecrest.memory`, `firecrest.requests` and `firecrest.pool`
 /// have what they say.
 namespace firecrest.status
 
@@ -20,6 +20,7 @@ pub const NODES: str = "sys_nodes"
 pub const BACKUPS: str = "sys_backups"
 pub const MEMORY: str = "sys_memory"
 pub const REQUESTS: str = "sys_requests"
+pub const CACHE: str = "sys_cache"
 const LIMIT: u64 = 1_048_576
 
 /// Requests that wrote to temporary files because their memory was not enough. Nothing in it is a value that a
@@ -234,6 +235,7 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
     if table == NODES { return .Some([number("node"), text("address"), text("role"), text("state"), number("behind")]) }
     if table == BACKUPS { return .Some([text("place"), text("history"), text("full_at"), number("entry"), text("entry_at"), number("behind"), text("verified_at"), text("problem")]) }
     if table == REQUESTS { return .Some([number("client"), text("state"), text("waits_for"), number("ms"), number("memory"), number("files")]) }
+    if table == CACHE { return .Some([text("database"), number("pages"), number("bytes"), number("unsaved_pages"), number("reads"), number("disk_reads")]) }
     if table == MEMORY { return .Some([text("what"), number("value")]) }
     .None
 }

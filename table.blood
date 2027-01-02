@@ -349,7 +349,7 @@ fn all_columns(t: firecrest.indexes.Table) -> Vec<bool> { Vec.filled(t.columns.l
 fn start_scan(db: firecrest.store.Db, t: firecrest.indexes.Table, move conds: firecrest.filter.Filter, move needed: Vec<bool>, wanted: firecrest.paths.Wanted = firecrest.paths.nothing()) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let filter = move conds
     // Without a name it is the one row of a SELECT without FROM.
-    let rows: Vec<Vec<u8>> = if t.name.is_empty() { [firecrest.row.encode([])] } else if t.first != STATUS { [] } else if firecrest.system.columns(t.name) is .Some(_) { system_rows(db, t.name, filter.parts)? } else if t.name == firecrest.status.MEMORY { db.memory.state() } else if t.name == firecrest.status.REQUESTS { db.locks.gate.state(firecrest.databases.clock()) } else { db.status.rows(t.name)? }
+    let rows: Vec<Vec<u8>> = if t.name.is_empty() { [firecrest.row.encode([])] } else if t.first != STATUS { [] } else if firecrest.system.columns(t.name) is .Some(_) { system_rows(db, t.name, filter.parts)? } else if t.name == firecrest.status.MEMORY { db.memory.state() } else if t.name == firecrest.status.REQUESTS { db.locks.gate.state(firecrest.databases.clock()) } else if t.name == firecrest.status.CACHE { db.cache_state() } else { db.status.rows(t.name)? }
     let own = db.tx.find(t.first)
     // Only what the transaction added is there.
     let only_own = t.first >= firecrest.tx.TEMP || own is .Some(i) && db.tx.tables[i].emptied
