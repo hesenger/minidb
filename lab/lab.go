@@ -286,7 +286,7 @@ func (l *Lab) loseAll() error {
 		return err
 	}
 	cmd := exec.Command(n.program, n.folder, "--restore", place)
-	cmd.Env = append(os.Environ(), "MINIDB_BACKUP_KEY="+key)
+	cmd.Env = append(os.Environ(), "FIRECREST_BACKUP_KEY="+key)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return errors.New(strings.TrimSpace(string(out)))
 	}
@@ -1004,7 +1004,7 @@ func (l *Lab) Simulate(ctx context.Context, kind, seed string) (string, error) {
 	out, err := exec.CommandContext(ctx, l.sim, "--show", kind, seed).Output()
 	var ended *exec.ExitError
 	if errors.Is(err, os.ErrNotExist) {
-		return "", errors.New("there is no simulator; make it with: blood build minidb.sim.main -o sim")
+		return "", errors.New("there is no simulator; make it with: blood build firecrest.sim.main -o sim")
 	}
 	// It ends with 1 when something went wrong, and then the last line says what.
 	if err != nil && !(errors.As(err, &ended) && ended.ExitCode() == 1) {

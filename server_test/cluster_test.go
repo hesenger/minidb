@@ -31,11 +31,11 @@ func freeAddress(t *testing.T) string {
 	return l.Addr().String()
 }
 
-// command runs minidb until it ends by itself.
+// command runs Firecrest until it ends by itself.
 func command(args ...string) (string, error) {
 	c, stop := context.WithTimeout(ctx, 15*time.Second)
 	defer stop()
-	out, err := exec.CommandContext(c, "../minidb", args...).CombinedOutput()
+	out, err := exec.CommandContext(c, "../firecrest", args...).CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 

@@ -1,30 +1,30 @@
-namespace minidb.wal.tests
+namespace firecrest.wal.tests
 
-fn put(l: minidb.wal.Log, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    let lsn = l.add(minidb.wal.CHANGES, "d", std.bytes.of_str(text).view_of())
+fn put(l: firecrest.wal.Log, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let lsn = l.add(firecrest.wal.CHANGES, "d", std.bytes.of_str(text).view_of())
     l.flush(lsn)?
     lsn
 }
 
 /// Sends what `to` lacks, as a leader does.
-fn send(from: minidb.wal.Log, to: minidb.wal.Log) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let feed = minidb.wal.feed_from(to.last() + 1)
+fn send(from: firecrest.wal.Log, to: firecrest.wal.Log) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let feed = firecrest.wal.feed_from(to.last() + 1)
     while from.read(mut feed, false)? is .Some(b) { to.flush(to.take(b.bytes.view_of())?)? }
 }
 
 /// The confirmed entries.
-fn said(l: minidb.wal.Log) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn said(l: firecrest.wal.Log) -> str needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let out: Vec<str> = []
-    let reader = minidb.wal.read_from("", 1)
+    let reader = firecrest.wal.read_from("", 1)
     while l.next(mut reader)? is .Some(e) { out.push("${e.lsn}${if e.rest.len() < 10 { e.rest.to_str() ?? "" } else { "+${e.rest.len()}" }}") }
     std.text.join(out, " ")
 }
 
 test "an entry is confirmed when every node that counts has it" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let a = minidb.wal.open("/a")?
+        let a = firecrest.wal.open("/a")?
         defer a.close()
-        let b = minidb.wal.open("/b")?
+        let b = firecrest.wal.open("/b")?
         defer b.close()
         for l in [1u64, 2] { if l == 1 { a.begin(1)? } else { b.begin(1)? } }
         a.doubt()
@@ -59,14 +59,14 @@ test "an entry is confirmed when every node that counts has it" {
         let _ = put(a, "w")?
         assert a.confirmed() == 3
         // Another log does not go on from here.
-        let c = minidb.wal.open("/c")?
+        let c = firecrest.wal.open("/c")?
         defer c.close()
         c.begin(3)?
-        let msg = try { send(a, c)?; let feed = minidb.wal.feed_from(1); let batch = a.read(mut feed, false)?; if batch is .Some(x) { let _ = c.take(x.bytes.view_of())? }; "" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        let msg = try { send(a, c)?; let feed = firecrest.wal.feed_from(1); let batch = a.read(mut feed, false)?; if batch is .Some(x) { let _ = c.take(x.bytes.view_of())? }; "" } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
         assert msg == "the leader sent entry 1 after 4"
         // Nor do entries of another get into the log of the one that leads.
         let end = a.last()
-        let late = try { let feed = minidb.wal.feed_from(1); let batch = b.read(mut feed, false)?; if batch is .Some(x) { let _ = a.take(x.bytes.view_of())? }; "" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        let late = try { let feed = firecrest.wal.feed_from(1); let batch = b.read(mut feed, false)?; if batch is .Some(x) { let _ = a.take(x.bytes.view_of())? }; "" } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
         assert late == "this node leads now" && a.last() == end
     }
 }
@@ -75,7 +75,7 @@ test "what another leader did not get is cut, but never what was confirmed" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let big = "x".repeat(9_000_000)
         {
-            let a = minidb.wal.open("/a")?
+            let a = firecrest.wal.open("/a")?
             defer a.close()
             a.begin(1)?
             a.doubt()
@@ -88,7 +88,7 @@ test "what another leader did not get is cut, but never what was confirmed" {
             for _ in 0..4u64 { let _ = put(a, big)? }
             assert (a.epoch_at(0) ?? (9, 9)) == (0, 0) && (a.epoch_at(2) ?? (9, 9)) == (1, 1) && (a.epoch_at(5) ?? (9, 9)) == (3, 3) && a.epoch_at(8) is .None
             assert (a.end_of(0), a.end_of(1), a.end_of(2), a.end_of(3)) == (0, 2, 2, 7)
-            let msg = try { a.cut(1)?; "" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+            let msg = try { a.cut(1)?; "" } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
             assert msg == "entry 2 is confirmed, and the leader does not have it"
             a.cut(2)?
             assert (a.last(), a.durable(), a.confirmed()) == (2, 2, 2)
@@ -97,7 +97,7 @@ test "what another leader did not get is cut, but never what was confirmed" {
             a.confirm_to(3)
             assert said(a)? == "1a 2b 3n"
         }
-        let again = minidb.wal.open("/a")?
+        let again = firecrest.wal.open("/a")?
         defer again.close()
         assert said(again)? == "1a 2b 3n" && (again.epoch_at(3) ?? (9, 9)) == (4, 3)
     }
@@ -105,7 +105,7 @@ test "what another leader did not get is cut, but never what was confirmed" {
 
 test "the log waits for a node that is away, up to a limit" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let a = minidb.wal.open("/a")?
+        let a = firecrest.wal.open("/a")?
         defer a.close()
         a.begin(1)?
         a.follower(2, 3, false)
@@ -117,8 +117,8 @@ test "the log waits for a node that is away, up to a limit" {
         a.keep(30_000_000)
         a.trim()?
         assert a.epoch_at(4) is .None && a.epoch_at(5) is .Some(_)
-        let feed = minidb.wal.feed_from(3)
-        let msg = try { let _ = a.read(mut feed, false)?; "" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        let feed = firecrest.wal.feed_from(3)
+        let msg = try { let _ = a.read(mut feed, false)?; "" } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
         assert msg == "the log no longer has entry 3"
         // What was not looked at yet stays, whoever has it.
         a.drop_follower(2)

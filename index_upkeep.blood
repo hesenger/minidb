@@ -1,8 +1,8 @@
 /// Keeps the indexes as the rows are. Whatever changes a row, in a commit or from the log, comes
 /// through here, and the entries change together at the end.
-namespace minidb.store
+namespace firecrest.store
 
-/// The tree that says where the others are: what `minidb.indexes` describes, and then the root.
+/// The tree that says where the others are: what `firecrest.indexes` describes, and then the root.
 const DIRECTORY: u64 = INDEX + 1
 /// Memory to sort the entries of a new index.
 const BUILDING: u64 = 33_554_432
@@ -16,18 +16,18 @@ fn walk_rows(db: Db, first: u64, each: |u64, [u8]|) needs { std.sys.Fs } fails {
     while n != 0 {
         n = view(db, n) { p =>
             let b = p.view_of()
-            for slot in 0..minidb.page.nslots(b) { if minidb.page.row(b, slot) is .Some(row) { each(minidb.locks.row(n, slot), row) } }
-            minidb.page.next(b)
+            for slot in 0..firecrest.page.nslots(b) { if firecrest.page.row(b, slot) is .Some(row) { each(firecrest.locks.row(n, slot), row) } }
+            firecrest.page.next(b)
         }?
     }
 }
 
-fn read_catalog(db: Db) -> minidb.indexes.Catalog needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let out = minidb.indexes.new()
+fn read_catalog(db: Db) -> firecrest.indexes.Catalog needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let out = firecrest.indexes.new()
     let rows: Vec<Vec<u8>> = []
     walk_rows(db, CATALOG) { _, row => rows.push(row.to_vec()) }?
     for row in rows { out.add(listed_table(row.view_of(), 0)?) }
-    let list = out.named(minidb.indexes.LIST) ?? return out
+    let list = out.named(firecrest.indexes.LIST) ?? return out
     rows.clear()
     walk_rows(db, out.tables[list].first) { _, row => rows.push(row.to_vec()) }?
     for row in rows { let _ = out.list(row.view_of(), 0)? }
@@ -38,19 +38,19 @@ fn read_catalog(db: Db) -> minidb.indexes.Catalog needs { std.sys.Fs } fails { s
 fn listed_first(row: [u8]) -> Option<u64> { if (try { listed_table(row, 0)? }).ok() is .Some(t) { .Some(t.first) } else { .None } }
 
 /// The table that a row of the catalog is about.
-fn listed_table(row: [u8], since: u64) -> minidb.indexes.Table fails { Error } {
-    let columns: Vec<minidb.sql.Column> = [minidb.sql.Column { name: "", kind: .Text }, minidb.sql.Column { name: "", kind: .Text }, minidb.sql.Column { name: "", kind: .Int }]
-    let values = minidb.row.decode(row, columns, [true, true, true]) catch { _ => fail Error.Corrupt("bad catalog row") }
+fn listed_table(row: [u8], since: u64) -> firecrest.indexes.Table fails { Error } {
+    let columns: Vec<firecrest.sql.Column> = [firecrest.sql.Column { name: "", kind: .Text }, firecrest.sql.Column { name: "", kind: .Text }, firecrest.sql.Column { name: "", kind: .Int }]
+    let values = firecrest.row.decode(row, columns, [true, true, true]) catch { _ => fail Error.Corrupt("bad catalog row") }
     match (values[0], values[1], values[2]) {
-        (.Text(name), .Text(text), .Int(first)) => minidb.indexes.table(name, text, first.to_u64(), since)?
+        (.Text(name), .Text(text), .Int(first)) => firecrest.indexes.table(name, text, first.to_u64(), since)?
         _ => fail .Corrupt("bad catalog row")
     }
 }
 
 /// Finds in the index file the tree of every index, and answers what is wrong, or empty.
-fn find_roots(db: Db, mut c: minidb.indexes.Catalog) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+fn find_roots(db: Db, mut c: firecrest.indexes.Catalog) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let roots: Map<Vec<u8>, u64> = Map.new()
-    let walk = minidb.tree.seek(db, DIRECTORY, [], [], false)?
+    let walk = firecrest.tree.seek(db, DIRECTORY, [], [], false)?
     let more = true
     while more { more = walk.read(db) { e => roots.insert(e[0..e.len - 4].to_vec(), std.bytes.load_u32_be(e, e.len - 4).to_u64()) }? }
     let found: u64 = 0
@@ -65,8 +65,8 @@ fn find_roots(db: Db, mut c: minidb.indexes.Catalog) -> str needs { std.sys.Fs }
 }
 
 /// Makes every index from its table, in an empty index file.
-fn build_all(mut db: Db, mut c: minidb.indexes.Catalog) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let _ = minidb.tree.create(mut db)?
+fn build_all(mut db: Db, mut c: firecrest.indexes.Catalog) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let _ = firecrest.tree.create(mut db)?
     for t in 0..c.tables.len() {
         for x in 0..c.tables[t].indexes.len() { c.tables[t].indexes[x].root = build(mut db, c.tables[t], c.tables[t].indexes[x], false)? }
     }
@@ -74,29 +74,29 @@ fn build_all(mut db: Db, mut c: minidb.indexes.Catalog) needs { std.sys.Fs } fai
 
 /// Makes the tree of an index from the rows there are, and answers its root. When `strict`, fails if
 /// a unique one would have a key twice.
-fn build(mut db: Db, t: minidb.indexes.Table, x: minidb.indexes.Index, strict: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let sorter = minidb.sort.new(db.path, [], [], [], std.u64.MAX, BUILDING)
+fn build(mut db: Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, strict: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let sorter = firecrest.sort.new(db.path, [], [], [], std.u64.MAX, BUILDING)
     defer sorter.close()
     let n = t.first
     while n != 0 {
         let keys: Vec<Vec<u8>> = []
         n = view(db, n) { p =>
             let b = p.view_of()
-            for slot in 0..minidb.page.nslots(b) {
-                let .Some(row) = minidb.page.row(b, slot) else { continue }
-                let at = minidb.entries.starts(row, t.columns)
-                keys.push(minidb.entries.entry(minidb.entries.key(row, at, t.columns, x.columns).view_of(), minidb.locks.row(n, slot)))
+            for slot in 0..firecrest.page.nslots(b) {
+                let .Some(row) = firecrest.page.row(b, slot) else { continue }
+                let at = firecrest.entries.starts(row, t.columns)
+                keys.push(firecrest.entries.entry(firecrest.entries.key(row, at, t.columns, x.columns).view_of(), firecrest.locks.row(n, slot)))
             }
-            minidb.page.next(b)
+            firecrest.page.next(b)
         }?
         for k in keys { sorter.add_key(k.view_of())? }
     }
     sorter.finish()?
-    let out = minidb.tree.build(mut db)?
+    let out = firecrest.tree.build(mut db)?
     let last: Vec<u8> = []
     let entry: Vec<u8> = []
     while sorter.next_key(mut entry)? {
-        if strict && x.unique && !last.is_empty() && std.bytes.eq(minidb.entries.key_of(last.view_of()), minidb.entries.key_of(entry.view_of())) { fail .Duplicate { msg: "${t.name} has rows that are equal for ${x.show()}", primary: false } }
+        if strict && x.unique && !last.is_empty() && std.bytes.eq(firecrest.entries.key_of(last.view_of()), firecrest.entries.key_of(entry.view_of())) { fail .Duplicate { msg: "${t.name} has rows that are equal for ${x.show()}", primary: false } }
         out.add(mut db, entry.view_of())?
         last = entry.clone()
     }
@@ -105,7 +105,7 @@ fn build(mut db: Db, t: minidb.indexes.Table, x: minidb.indexes.Index, strict: b
     if !last.is_empty() { if db.index is .Some(fd) { std.sys.Fs.sync(fd, .Stable)? } }
     let line = std.bytes.Bytes.from_vec(x.describe(t.first))
     line.push_u32_be(root.to_u32())
-    let _ = minidb.tree.insert(mut db, DIRECTORY, line.view_of())?
+    let _ = firecrest.tree.insert(mut db, DIRECTORY, line.view_of())?
     root
 }
 
@@ -125,8 +125,8 @@ fn plan_catalog(mut db: Db) {
 
 /// Adds an index to the list of them, or takes it out, which the log repeats as any other row; or
 /// makes the ones of a table again, which is a commit that changes no row.
-fn make_index(mut db: Db, change: minidb.tx.IndexChange) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let known = Shared.with_mutex(db.common) { mut c => if c.catalog.named(minidb.indexes.LIST) is .Some(i) { c.catalog.tables[i].first } else { 0 } }
+fn make_index(mut db: Db, change: firecrest.tx.IndexChange) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let known = Shared.with_mutex(db.common) { mut c => if c.catalog.named(firecrest.indexes.LIST) is .Some(i) { c.catalog.tables[i].first } else { 0 } }
     match change {
         .New { row, list } => {
             if known == 0 { known = add_table(mut db, list)? }
@@ -134,17 +134,17 @@ fn make_index(mut db: Db, change: minidb.tx.IndexChange) needs { std.sys.Fs } fa
         }
         .Gone { table, name } => {
             let wanted: Vec<u64> = []
-            walk_rows(db, known) { at, row => if minidb.indexes.is_row_of(row, table, name) { wanted.push(at) } }?
-            for at in wanted { let (page, slot) = minidb.locks.place(at); delete(mut db, known, page, slot)? }
+            walk_rows(db, known) { at, row => if firecrest.indexes.is_row_of(row, table, name) { wanted.push(at) } }?
+            for at in wanted { let (page, slot) = firecrest.locks.place(at); delete(mut db, known, page, slot)? }
         }
         .Again(table) => {
             plan_catalog(mut db)
             let t = db.planned[0].at(table) ?? return
             for x in 0..db.planned[0].tables[t].indexes.len() {
-                if db.planned[0].tables[t].indexes[x].until != minidb.indexes.ALWAYS { continue }
+                if db.planned[0].tables[t].indexes[x].until != firecrest.indexes.ALWAYS { continue }
                 let fresh = db.planned[0].tables[t].indexes[x].clone()
                 end_index(mut db, t, x)?
-                fresh.since = minidb.indexes.NOW
+                fresh.since = firecrest.indexes.NOW
                 let of = db.planned[0].tables[t].clone()
                 fresh.root = build(mut db, of, fresh, true)?
                 db.planned[0].tables[t].indexes.push(move fresh)
@@ -155,13 +155,13 @@ fn make_index(mut db: Db, change: minidb.tx.IndexChange) needs { std.sys.Fs } fa
 
 /// Gives back the pages of an index, for whoever does not see it any more.
 fn end_index(mut db: Db, t: u64, x: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    db.planned[0].tables[t].indexes[x].until = minidb.indexes.NOW
+    db.planned[0].tables[t].indexes[x].until = firecrest.indexes.NOW
     let gone = db.planned[0].tables[t].indexes[x].clone()
     let first = db.planned[0].tables[t].first
-    minidb.tree.drop(mut db, gone.root)?
+    firecrest.tree.drop(mut db, gone.root)?
     let line = std.bytes.Bytes.from_vec(gone.describe(first))
     line.push_u32_be(gone.root.to_u32())
-    if !minidb.tree.remove(mut db, DIRECTORY, line.view_of())? { fail distrust(db) }
+    if !firecrest.tree.remove(mut db, DIRECTORY, line.view_of())? { fail distrust(db) }
 }
 
 /// Follows a change in the list of indexes.
@@ -169,7 +169,7 @@ fn list_changed(mut db: Db, was: [u8], now: [u8]) needs { std.sys.Fs } fails { s
     plan_catalog(mut db)
     if was.len > 0 { if db.planned[0].listed(was) is .Some(at) { end_index(mut db, at.0, at.1)? } }
     if now.len > 0 {
-        let (t, i) = db.planned[0].list(now, minidb.indexes.NOW)?
+        let (t, i) = db.planned[0].list(now, firecrest.indexes.NOW)?
         let (of, fresh) = (db.planned[0].tables[t].clone(), db.planned[0].tables[t].indexes[i].clone())
         db.planned[0].tables[t].indexes[i].root = build(mut db, of, fresh, true)?
     }
@@ -178,7 +178,7 @@ fn list_changed(mut db: Db, was: [u8], now: [u8]) needs { std.sys.Fs } fails { s
 /// Takes in the table that a new row of the catalog is about.
 fn new_listed(mut db: Db, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     plan_catalog(mut db)
-    let t = listed_table(row, minidb.indexes.NOW)?
+    let t = listed_table(row, firecrest.indexes.NOW)?
     for x in 0..t.indexes.len() { t.indexes[x].root = build(mut db, t, t.indexes[x], false)? }
     db.planned[0].add(move t)
 }
@@ -189,16 +189,16 @@ fn is_unique(db: Db, root: u64) -> bool {
 }
 
 /// A table by its name, as the current statement sees it.
-pub fn table_named(db: Db, name: str) -> Option<minidb.indexes.Table> {
+pub fn table_named(db: Db, name: str) -> Option<firecrest.indexes.Table> {
     Shared.with_mutex(db.common) { mut c =>
         let at = c.catalog.named(name) ?? return .None
-        if db.at != minidb.pool.NEWEST && c.catalog.tables[at].since > db.at { return .None }
+        if db.at != firecrest.pool.NEWEST && c.catalog.tables[at].since > db.at { return .None }
         .Some(c.catalog.tables[at].as_of(db.at))
     }
 }
 
 /// An index as the current statement sees it, from how another one saw it.
-pub fn index_named(db: Db, table: u64, name: str) -> Option<minidb.indexes.Index> {
+pub fn index_named(db: Db, table: u64, name: str) -> Option<firecrest.indexes.Index> {
     Shared.with_mutex(db.common) { mut c =>
         let at = c.catalog.at(table) ?? return .None
         for x in c.catalog.tables[at].indexes { if x.name == name && x.is_seen(db.at) { return .Some(x.clone()) } }
@@ -213,13 +213,13 @@ fn note_entries(mut db: Db, table: u64, was: [u8], from: u64, now: [u8], to: u64
     if table == CATALOG { if now.len > 0 { new_listed(mut db, now)? }; return }
     table_now(mut db, table)?
     let .Some(t) = db.table else { return }
-    if t.name == minidb.indexes.LIST { list_changed(mut db, was, now)?; return }
+    if t.name == firecrest.indexes.LIST { list_changed(mut db, was, now)?; return }
     if t.indexes.is_empty() { return }
-    let before = if was.len > 0 { minidb.entries.starts(was, t.columns) } else { [] }
-    let after = if now.len > 0 { minidb.entries.starts(now, t.columns) } else { [] }
+    let before = if was.len > 0 { firecrest.entries.starts(was, t.columns) } else { [] }
+    let after = if now.len > 0 { firecrest.entries.starts(now, t.columns) } else { [] }
     for x in t.indexes {
-        let a = if was.len > 0 { minidb.entries.entry(minidb.entries.key(was, before, t.columns, x.columns).view_of(), from) } else { [] }
-        let b = if now.len > 0 { minidb.entries.entry(minidb.entries.key(now, after, t.columns, x.columns).view_of(), to) } else { [] }
+        let a = if was.len > 0 { firecrest.entries.entry(firecrest.entries.key(was, before, t.columns, x.columns).view_of(), from) } else { [] }
+        let b = if now.len > 0 { firecrest.entries.entry(firecrest.entries.key(now, after, t.columns, x.columns).view_of(), to) } else { [] }
         if a == b { continue }
         if !a.is_empty() { db.leaving.push(Entry { root: x.root, bytes: move a }) }
         if !b.is_empty() { db.entering.push(Entry { root: x.root, bytes: move b }) }
@@ -233,10 +233,10 @@ fn settle_entries(mut db: Db, strict: bool) needs { std.sys.Fs } fails { std.sys
     let entering = std.mem.replace(mut db.entering, [])
     leaving.sort_unstable_by { a, b => in_order(a, b) }
     entering.sort_unstable_by { a, b => in_order(a, b) }
-    for e in leaving { if !minidb.tree.remove(mut db, e.root, e.bytes.view_of())? { fail distrust(db) } }
+    for e in leaving { if !firecrest.tree.remove(mut db, e.root, e.bytes.view_of())? { fail distrust(db) } }
     for e in entering {
-        if strict && is_unique(db, e.root) && minidb.tree.has(db, e.root, minidb.entries.key_of(e.bytes.view_of()))? { fail .Duplicate { msg: "a unique index made meanwhile already has one of these values", primary: false } }
-        if !minidb.tree.insert(mut db, e.root, e.bytes.view_of())? { fail distrust(db) }
+        if strict && is_unique(db, e.root) && firecrest.tree.has(db, e.root, firecrest.entries.key_of(e.bytes.view_of()))? { fail .Duplicate { msg: "a unique index made meanwhile already has one of these values", primary: false } }
+        if !firecrest.tree.insert(mut db, e.root, e.bytes.view_of())? { fail distrust(db) }
     }
 }
 
@@ -261,16 +261,16 @@ pub fn check_indexes(db: Db) -> Vec<Checked> needs { std.sys.Fs } fails { std.sy
     out
 }
 
-fn check_index(db: Db, t: minidb.indexes.Table, x: minidb.indexes.Index) -> Checked needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+fn check_index(db: Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index) -> Checked needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let c = Checked { table: t.name.clone(), index: x.name.clone(), entries: 0, problem: "" }
     let last: Vec<u8> = []
-    let walk = minidb.tree.seek(db, x.root, [], [], false)?
+    let walk = firecrest.tree.seek(db, x.root, [], [], false)?
     let more = true
     while more {
         more = walk.read(db) { e =>
             if c.entries > 0 {
                 if !(std.bytes.cmp(last.view_of(), e) is .Less) { c.problem = "its entries are out of order" }
-                if x.unique && std.bytes.eq(minidb.entries.key_of(last.view_of()), minidb.entries.key_of(e)) { c.problem = "a key is there twice" }
+                if x.unique && std.bytes.eq(firecrest.entries.key_of(last.view_of()), firecrest.entries.key_of(e)) { c.problem = "a key is there twice" }
             }
             last = e.to_vec()
             c.entries += 1
@@ -283,15 +283,15 @@ fn check_index(db: Db, t: minidb.indexes.Table, x: minidb.indexes.Index) -> Chec
         let wanted: Vec<Vec<u8>> = []
         n = view(db, n) { p =>
             let b = p.view_of()
-            for slot in 0..minidb.page.nslots(b) {
-                let .Some(row) = minidb.page.row(b, slot) else { continue }
-                wanted.push(minidb.entries.entry(minidb.entries.key(row, minidb.entries.starts(row, t.columns), t.columns, x.columns).view_of(), minidb.locks.row(n, slot)))
+            for slot in 0..firecrest.page.nslots(b) {
+                let .Some(row) = firecrest.page.row(b, slot) else { continue }
+                wanted.push(firecrest.entries.entry(firecrest.entries.key(row, firecrest.entries.starts(row, t.columns), t.columns, x.columns).view_of(), firecrest.locks.row(n, slot)))
             }
-            minidb.page.next(b)
+            firecrest.page.next(b)
         }?
         for e in wanted {
             rows += 1
-            if c.problem.is_empty() && !minidb.tree.has(db, x.root, e.view_of())? { c.problem = "it lacks a row" }
+            if c.problem.is_empty() && !firecrest.tree.has(db, x.root, e.view_of())? { c.problem = "it lacks a row" }
         }
     }
     if c.problem.is_empty() && rows != c.entries { c.problem = "it has ${c.entries} entries for $rows rows" }

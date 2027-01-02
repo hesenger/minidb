@@ -1,14 +1,14 @@
 /// The tables of a statement, and its conditions as what is tested in each row.
-namespace minidb.filter
+namespace firecrest.filter
 
 /// A table taking part in a statement. Its columns start at `offset` in the joined row.
-pub struct Source { pub alias: str, pub columns: Vec<minidb.sql.Column>, pub offset: u64 }
+pub struct Source { pub alias: str, pub columns: Vec<firecrest.sql.Column>, pub offset: u64 }
 
 /// A row passes when every one of these conditions is true.
-pub struct Filter { pub parts: Vec<minidb.sql.Expr> }
+pub struct Filter { pub parts: Vec<firecrest.sql.Expr> }
 
 /// The position of a column in the joined row, if it is there.
-pub fn find(scope: Vec<Source>, c: minidb.sql.ColumnRef) -> Option<u64> fails { minidb.store.Error } {
+pub fn find(scope: Vec<Source>, c: firecrest.sql.ColumnRef) -> Option<u64> fails { firecrest.store.Error } {
     let found: Option<u64> = .None
     for s in scope {
         if !c.table.is_empty() && s.alias != c.table { continue }
@@ -22,9 +22,9 @@ pub fn find(scope: Vec<Source>, c: minidb.sql.ColumnRef) -> Option<u64> fails { 
     found
 }
 
-pub fn resolve(scope: Vec<Source>, c: minidb.sql.ColumnRef) -> u64 fails { minidb.store.Error } { find(scope, c)? ?? fail no_column(c) }
+pub fn resolve(scope: Vec<Source>, c: firecrest.sql.ColumnRef) -> u64 fails { firecrest.store.Error } { find(scope, c)? ?? fail no_column(c) }
 
-pub fn no_column(c: minidb.sql.ColumnRef) -> minidb.store.Error { .Missing { msg: "no column ${if c.table.is_empty() { c.name.clone() } else { "${c.table}.${c.name}" }}", column: true } }
+pub fn no_column(c: firecrest.sql.ColumnRef) -> firecrest.store.Error { .Missing { msg: "no column ${if c.table.is_empty() { c.name.clone() } else { "${c.table}.${c.name}" }}", column: true } }
 
 /// Which table of `scope` the joined column belongs to.
 pub fn table_of(scope: Vec<Source>, column: u64) -> u64 {
@@ -33,20 +33,20 @@ pub fn table_of(scope: Vec<Source>, column: u64) -> u64 {
     t
 }
 
-pub fn column_at(scope: Vec<Source>, column: u64) -> minidb.sql.Column {
+pub fn column_at(scope: Vec<Source>, column: u64) -> firecrest.sql.Column {
     let s = table_of(scope, column)
     scope[s].columns[column - scope[s].offset].clone()
 }
 
 /// The conditions of a `WHERE`.
-pub fn bind(scope: Vec<Source>, conds: Option<minidb.sql.Expr>) -> Filter fails { minidb.store.Error } {
+pub fn bind(scope: Vec<Source>, conds: Option<firecrest.sql.Expr>) -> Filter fails { firecrest.store.Error } {
     let .Some(e) = conds else { return Filter { parts: [] } }
-    let b = minidb.expr.binder(scope, "WHERE")
-    Filter { parts: minidb.expr.parts(b.condition(e)?) }
+    let b = firecrest.expr.binder(scope, "WHERE")
+    Filter { parts: firecrest.expr.parts(b.condition(e)?) }
 }
 
 /// Whether a condition can be a gate: nothing in it reads a text or compares two columns.
-pub fn is_gate(e: minidb.sql.Expr) -> bool {
+pub fn is_gate(e: firecrest.sql.Expr) -> bool {
     match e.what {
         .And | .Or | .Not => {
             for a in e.args { if !is_gate(a) { return false } }
@@ -59,9 +59,9 @@ pub fn is_gate(e: minidb.sql.Expr) -> bool {
 }
 
 /// Takes out the conditions that can be gates of a table with these columns.
-pub fn Filter.take_gates(mut f: Filter, columns: Vec<minidb.sql.Column>) -> minidb.gates.Gates fails { minidb.store.Error } {
-    let gates = minidb.gates.new()
-    let others: Vec<minidb.sql.Expr> = []
+pub fn Filter.take_gates(mut f: Filter, columns: Vec<firecrest.sql.Column>) -> firecrest.gates.Gates fails { firecrest.store.Error } {
+    let gates = firecrest.gates.new()
+    let others: Vec<firecrest.sql.Expr> = []
     for e in f.parts {
         if is_gate(e) {
             let c = check(mut gates, e, columns, true)?
@@ -73,15 +73,15 @@ pub fn Filter.take_gates(mut f: Filter, columns: Vec<minidb.sql.Column>) -> mini
 }
 
 /// Adds to `gates` a check of whether `e` is true, or, without `wanted`, false.
-fn check(mut gates: minidb.gates.Gates, e: minidb.sql.Expr, columns: Vec<minidb.sql.Column>, wanted: bool) -> u64 fails { minidb.store.Error } {
-    let spot = minidb.gates.spot(columns, if e.args[0].what is .Column(at) { at } else { 0 })
-    let c: minidb.gates.Check = match e.what {
-        .Cell { op, cell } => .Range(minidb.gates.Range {
+fn check(mut gates: firecrest.gates.Gates, e: firecrest.sql.Expr, columns: Vec<firecrest.sql.Column>, wanted: bool) -> u64 fails { firecrest.store.Error } {
+    let spot = firecrest.gates.spot(columns, if e.args[0].what is .Column(at) { at } else { 0 })
+    let c: firecrest.gates.Check = match e.what {
+        .Cell { op, cell } => .Range(firecrest.gates.Range {
             spot: move spot, cell,
-            below: minidb.expr.holds(op, .Less) == wanted, equal: minidb.expr.holds(op, .Equal) == wanted, above: minidb.expr.holds(op, .Greater) == wanted,
+            below: firecrest.expr.holds(op, .Less) == wanted, equal: firecrest.expr.holds(op, .Equal) == wanted, above: firecrest.expr.holds(op, .Greater) == wanted,
         })
         // Nothing is certainly out of a list that has a `NULL`.
-        .Among { cells, unknown } => if unknown && !wanted { .Range(minidb.gates.Range { spot: move spot, cell: 0, below: false, equal: false, above: false }) } else { .In { spot: move spot, cells: cells.clone(), wanted } }
+        .Among { cells, unknown } => if unknown && !wanted { .Range(firecrest.gates.Range { spot: move spot, cell: 0, below: false, equal: false, above: false }) } else { .In { spot: move spot, cells: cells.clone(), wanted } }
         .IsNull => .Null { spot: move spot, wanted }
         .Not => return check(mut gates, e.args[0], columns, !wanted)?
         .And | .Or => {
@@ -98,7 +98,7 @@ fn check(mut gates: minidb.gates.Gates, e: minidb.sql.Expr, columns: Vec<minidb.
     gates.check(move c)
 }
 
-pub fn Filter.passes(f: Filter, row: minidb.cells.Row) -> bool fails { minidb.store.Error } {
-    for e in f.parts { if minidb.expr.truth(e, row)? != .Some(true) { return false } }
+pub fn Filter.passes(f: Filter, row: firecrest.cells.Row) -> bool fails { firecrest.store.Error } {
+    for e in f.parts { if firecrest.expr.truth(e, row)? != .Some(true) { return false } }
     true
 }

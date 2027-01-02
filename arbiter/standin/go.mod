@@ -1,3 +1,3 @@
-module minidb/arbiter/standin
+module firecrest/arbiter/standin
 
 go 1.25.5

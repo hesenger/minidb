@@ -26,7 +26,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// This file reads the backups without minidb, as the comments in seal.blood and backup.blood say
+// This file reads the backups without Firecrest, as the comments in seal.blood and backup.blood say
 // that they are, and puts them in a folder that a server opens.
 
 type keys struct{ id, text, seal, marks string }
@@ -37,7 +37,7 @@ func keysOf(t *testing.T, text string) keys {
 	if err != nil || len(root) != 32 {
 		t.Fatalf("not a key: %q", text)
 	}
-	all, err := hkdf.Key(sha256.New, root, []byte("minidb backup"), "keys", 68)
+	all, err := hkdf.Key(sha256.New, root, []byte("firecrest backup"), "keys", 68)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const magic, header = "minidb backup 3\n", 41
+	const magic, header = "firecrest backup 3\n", 44
 	if len(sealed) < header+16 || string(sealed[:len(magic)]) != magic {
 		t.Fatalf("%s is not of a backup", name)
 	}
@@ -70,10 +70,10 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 	if err != nil {
 		t.Fatalf("%s does not open: %v", name, err)
 	}
-	if k.sum(plain) != string(sealed[25:header]) {
+	if k.sum(plain) != string(sealed[28:header]) {
 		t.Fatalf("%s has another checksum", name)
 	}
-	if sealed[16] == 1 {
+	if sealed[19] == 1 {
 		d, err := zstd.NewReader(nil)
 		if err != nil {
 			t.Fatal(err)
@@ -83,7 +83,7 @@ func (k keys) open(t *testing.T, place, name string) []byte {
 			t.Fatalf("%s does not unpack: %v", name, err)
 		}
 	}
-	if uint64(len(plain)) != binary.LittleEndian.Uint64(sealed[17:]) {
+	if uint64(len(plain)) != binary.LittleEndian.Uint64(sealed[20:]) {
 		t.Fatalf("%s has another size", name)
 	}
 	return plain
@@ -123,7 +123,7 @@ func names(t *testing.T, folder string) (out []string) {
 
 func histories(t *testing.T, place string) []string {
 	t.Helper()
-	return slices.DeleteFunc(names(t, place), func(n string) bool { return n == "minidb-backups.txt" })
+	return slices.DeleteFunc(names(t, place), func(n string) bool { return n == "firecrest-backups.txt" })
 }
 
 // logOf is the log of a history, from an entry on, and fails when it has a hole or two pasts. Two
@@ -194,7 +194,7 @@ func (k keys) restored(t *testing.T, place, history string, i int) string {
 			part++
 		}
 	}
-	log := binary.LittleEndian.AppendUint32(nil, 0x6c64626d)
+	log := binary.LittleEndian.AppendUint32(nil, 0x6c726366)
 	log = binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint32(log, 1), from)
 	for _, r := range k.logOf(t, place, history, from) {
 		log = append(log, r.bytes...)
@@ -671,7 +671,7 @@ func TestBackupPlaceIsAway(t *testing.T) {
 	before := first(t, a.folder)
 	os.Rename(place, place+"-away")
 	fill(t, a, 1000, 64)
-	a.says(t, "alert: backup to "+place+": "+place+" has no backups of minidb; is the disk there?")
+	a.says(t, "alert: backup to "+place+": "+place+" has no backups of firecrest; is the disk there?")
 	if got := first(t, a.folder); got > before+1000 && len(names(t, filepath.Join(a.folder, "log"))) < 5 {
 		t.Errorf("the log begins at %d, and not %d", got, before)
 	}

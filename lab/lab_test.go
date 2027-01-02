@@ -16,7 +16,7 @@ import (
 
 func testLab(t *testing.T) *Lab {
 	t.Helper()
-	program, err := filepath.Abs("../minidb")
+	program, err := filepath.Abs("../firecrest")
 	if err != nil {
 		t.Fatal(err)
 	}

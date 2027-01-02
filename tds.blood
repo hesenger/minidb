@@ -3,7 +3,7 @@
 /// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
 ///
 /// Nothing that arrives is trusted: each length is checked against what there is before it is used.
-namespace minidb.tds
+namespace firecrest.tds
 
 // Packets.
 pub const SQL_BATCH: u8 = 1
@@ -278,7 +278,7 @@ fn read_kind(mut f: Input) -> Kind fails { Fault } {
 }
 
 /// The type here that a declared one is, which a `NULL` of it also has.
-fn Kind.of(k: Kind) -> Option<minidb.sql.Type> {
+fn Kind.of(k: Kind) -> Option<firecrest.sql.Type> {
     match k.id {
         0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x26 | 0x68 => .Some(.Int)
         0x3A | 0x3D | 0x6F | 0x2A | 0x2B => .Some(.DateTime)
@@ -306,7 +306,7 @@ fn Input.pieces(mut f: Input) -> Option<std.bytes.Bytes> fails { Fault } {
 }
 
 /// A value, and how many minutes its zone is from UTC.
-fn read_value(mut f: Input, k: Kind) -> (minidb.row.Value, i64) fails { Fault } {
+fn read_value(mut f: Input, k: Kind) -> (firecrest.row.Value, i64) fails { Fault } {
     match k.id {
         0xA7 | 0xAF | 0xE7 | 0xEF | 0x23 | 0x63 => {
             let wide = k.id == 0xE7 || k.id == 0xEF || k.id == 0x63
@@ -347,7 +347,7 @@ fn read_value(mut f: Input, k: Kind) -> (minidb.row.Value, i64) fails { Fault } 
             // The half worth more goes first.
             let high = f.number(4)?
             let units = (high << 32 | f.number(4)?).to_i64()
-            if units <= -minidb.row.power(18) || units >= minidb.row.power(18) { fail unsupported("a number with more than 18 digits") }
+            if units <= -firecrest.row.power(18) || units >= firecrest.row.power(18) { fail unsupported("a number with more than 18 digits") }
             (.Decimal { units, scale: 4 }, 0)
         }
         0x3B | 0x3E | 0x6D => {
@@ -360,13 +360,13 @@ fn read_value(mut f: Input, k: Kind) -> (minidb.row.Value, i64) fails { Fault } 
                 let days = f.number(2)?.to_i64()
                 let minutes = f.number(2)?.to_i64()
                 if minutes >= 1440 { fail wrong }
-                return (.DateTime((days - YEAR_1900) * minidb.dates.DAY + minutes * 60), 0)
+                return (.DateTime((days - YEAR_1900) * firecrest.dates.DAY + minutes * 60), 0)
             }
             if size != 8 { fail wrong }
             let days = f.number(4)?.to_i32().to_i64() - YEAR_1900
             let ticks = f.number(4)?.to_i64()
-            if ticks >= 86_400 * 300 || !minidb.dates.is_day(days) { fail wrong }
-            (.DateTime(days * minidb.dates.DAY + ticks / 300), 0)
+            if ticks >= 86_400 * 300 || !firecrest.dates.is_day(days) { fail wrong }
+            (.DateTime(days * firecrest.dates.DAY + ticks / 300), 0)
         }
         0x28 => { if size != 3 { fail wrong }; (.Date(f.day()?), 0) }
         0x29 => fail unsupported("parameters of type TIME")
@@ -374,16 +374,16 @@ fn read_value(mut f: Input, k: Kind) -> (minidb.row.Value, i64) fails { Fault } 
             let zone = k.id == 0x2B
             let digits: u64 = if k.scale <= 2 { 3 } else if k.scale <= 4 { 4 } else { 5 }
             if size != digits + 3 + (if zone { 2 } else { 0 }) { fail wrong }
-            let time = f.number(digits)?.to_i64() / minidb.row.power(k.scale)
+            let time = f.number(digits)?.to_i64() / firecrest.row.power(k.scale)
             if time >= 86_400 { fail wrong }
-            let seconds = f.day()? * minidb.dates.DAY + time
+            let seconds = f.day()? * firecrest.dates.DAY + time
             let offset = if zone { f.number(2)?.to_i16().to_i64() } else { 0 }
-            if offset < -840 || offset > 840 || !minidb.dates.is_day(minidb.dates.day_of(seconds + offset * 60)) { fail wrong }
+            if offset < -840 || offset > 840 || !firecrest.dates.is_day(firecrest.dates.day_of(seconds + offset * 60)) { fail wrong }
             (.DateTime(seconds), offset)
         }
         0x24 => {
             if size != 16 { fail wrong }
-            (.Text(minidb.convert.uuid_of(swapped(f.take(16)?.view_of().to_vec()).view_of())), 0)
+            (.Text(firecrest.convert.uuid_of(swapped(f.take(16)?.view_of().to_vec()).view_of())), 0)
         }
         _ => fail .Broken("there is no type ${k.id}")
     }
@@ -392,18 +392,18 @@ fn read_value(mut f: Input, k: Kind) -> (minidb.row.Value, i64) fails { Fault } 
 /// Days since 0001-01-01 as days since 1970.
 fn Input.day(mut f: Input) -> i64 fails { Fault } {
     let days = f.number(3)?.to_i64() - YEAR_1
-    if !minidb.dates.is_day(days) { fail .Broken("there is no such day") }
+    if !firecrest.dates.is_day(days) { fail .Broken("there is no such day") }
     days
 }
 
 /// `[sign][number]`, of 4 to 16 bytes. Zeros that the scale brings are cut when it does not fit.
-fn Input.decimal(mut f: Input, size: u64, scale: u64) -> minidb.row.Value fails { Fault } {
+fn Input.decimal(mut f: Input, size: u64, scale: u64) -> firecrest.row.Value fails { Fault } {
     if !(size is 5 | 9 | 13 | 17) { fail .Broken("a DECIMAL has the wrong size") }
     let positive = f.u8()? != 0
     // In parts of 32 bits, the one worth less first.
     let parts: Vec<u64> = []
     for _ in 0..(size - 1) / 4 { parts.push(f.number(4)?) }
-    let limit = minidb.row.power(18).to_u64()
+    let limit = firecrest.row.power(18).to_u64()
     let decimals = scale
     while true {
         let high: u64 = 0
@@ -424,15 +424,15 @@ fn Input.decimal(mut f: Input, size: u64, scale: u64) -> minidb.row.Value fails 
 }
 
 /// The decimal number that a float shows as, which is the shortest one that is nearest to it.
-fn from_float(text: str) -> minidb.row.Value fails { Fault } {
+fn from_float(text: str) -> firecrest.row.Value fails { Fault } {
     let cut = text.find("e") ?? (text.find("E") ?? text.len())
     let digits = text[0..cut].clone()
     let exponent = if cut < text.len() { std.num.parse_i64(text[cut + 1..text.len()].clone().replace("+", "")) ?? 99 } else { 0 }
-    let v = minidb.row.parse_number(digits) ?? fail unsupported("the FLOAT $text, which has more than 18 digits")
+    let v = firecrest.row.parse_number(digits) ?? fail unsupported("the FLOAT $text, which has more than 18 digits")
     if exponent == 0 { return v }
     let (units, scale): (i64, i64) = match v { .Int(n) => (n, 0), .Decimal { units, scale } => (units, scale.to_i64()), _ => (0, 0) }
     scale -= exponent
-    while scale < 0 && units < minidb.row.power(17) && units > -minidb.row.power(17) { units *= 10; scale += 1 }
+    while scale < 0 && units < firecrest.row.power(17) && units > -firecrest.row.power(17) { units *= 10; scale += 1 }
     while scale > 18 && units % 10 == 0 && units != 0 { units /= 10; scale -= 1 }
     if scale < 0 || scale > 18 { fail unsupported("the FLOAT $text, which has more than 18 digits") }
     .Decimal { units, scale: scale.to_u64() }
@@ -442,7 +442,7 @@ fn from_float(text: str) -> minidb.row.Value fails { Fault } {
 pub struct Call { pub name: str, pub number: u64, pub given: Vec<Sent> }
 
 /// A parameter as it came. `output` is whether the client wants it back.
-pub struct Sent { pub name: str, pub output: bool, pub value: minidb.row.Value, pub local: minidb.row.Value, pub kind: Option<minidb.sql.Type> }
+pub struct Sent { pub name: str, pub output: bool, pub value: firecrest.row.Value, pub local: firecrest.row.Value, pub kind: Option<firecrest.sql.Type> }
 
 pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
     let out: Vec<Call> = []
@@ -466,7 +466,7 @@ pub fn read_calls(mut f: Input) -> Vec<Call> fails { Fault } {
             let kind = read_kind(mut f)?
             let (value, offset) = read_value(mut f, kind)?
             if call.given.len() == MAX_PARAMS { fail .Refused { number: 8003, msg: "there are more than $MAX_PARAMS parameters" } }
-            let local: minidb.row.Value = match value { .DateTime(t) => .DateTime(t + offset * 60), v => v.clone() }
+            let local: firecrest.row.Value = match value { .DateTime(t) => .DateTime(t + offset * 60), v => v.clone() }
             call.given.push(Sent { name: if name.starts_with("@") { name[1..name.len()].clone() } else { name }, output: flags & 1 != 0, value: move value, local: move local, kind: kind.of() })
         }
         out.push(move call)
@@ -553,7 +553,7 @@ pub fn push_error(mut out: std.bytes.Bytes, number: u32, severity: u8, msg: str)
     out.push_u16_le(0)
     push_utf16(mut out, text)
     out.put_u16_le(size_at, ((out.len() - size_at - 2) / 2).to_u16())
-    push_short(mut out, "minidb")
+    push_short(mut out, "firecrest")
     push_short(mut out, "")
     out.push_u32_le(1)
     end(mut out, at)
@@ -640,12 +640,12 @@ pub fn push_output(mut out: std.bytes.Bytes, i: u64, name: str, n: u32) {
 
 /// The columns of an answer. `titles` has their names as they were written, or nothing.
 /// The bytes of an integer with this name.
-fn width(named: minidb.sql.Alias) -> u8 { match named { .Int => 4, .SmallInt => 2, .TinyInt | .Bit => 1, _ => 8 } }
+fn width(named: firecrest.sql.Alias) -> u8 { match named { .Int => 4, .SmallInt => 2, .TinyInt | .Bit => 1, _ => 8 } }
 
 /// Whether a text goes with its size and not in pieces.
-fn is_short(named: minidb.sql.Alias) -> bool { named.size() > 0 && named.size() <= 4000 }
+fn is_short(named: firecrest.sql.Alias) -> bool { named.size() > 0 && named.size() <= 4000 }
 
-pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>, kinds: Vec<minidb.sql.Type>, named: Vec<minidb.sql.Alias>) {
+pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>, kinds: Vec<firecrest.sql.Type>, named: Vec<firecrest.sql.Alias>) {
     out.push_byte(0x81)
     out.push_u16_le(kinds.len().to_u16())
     for i in 0..kinds.len() {
@@ -675,7 +675,7 @@ pub fn push_columns(mut out: std.bytes.Bytes, names: Vec<str>, titles: Vec<str>,
     }
 }
 
-pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, kinds: Vec<minidb.sql.Type>, named: Vec<minidb.sql.Alias>) fails { minidb.store.Error } {
+pub fn push_row(mut out: std.bytes.Bytes, values: Vec<firecrest.row.Value>, kinds: Vec<firecrest.sql.Type>, named: Vec<firecrest.sql.Alias>) fails { firecrest.store.Error } {
     let nulls: u64 = 0
     for v in values { if v is .Null { nulls += 1 } }
     if nulls == 0 { out.push_byte(0xD1) } else {
@@ -693,7 +693,7 @@ pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, kinds: 
     for i in 0..values.len() { push_value(mut out, values[i], kinds[i], named[i])? }
 }
 
-fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Type, named: minidb.sql.Alias) fails { minidb.store.Error } {
+fn push_value(mut out: std.bytes.Bytes, v: firecrest.row.Value, kind: firecrest.sql.Type, named: firecrest.sql.Alias) fails { firecrest.store.Error } {
     match (v, kind) {
         (.Null, _) => {}
         (.Int(n), .Int) => {
@@ -703,14 +703,14 @@ fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Ty
         }
         (.Text(s), .Text) if named is .Uuid => {
             out.push_byte(16)
-            out.push_bytes(swapped(minidb.convert.uuid_bytes(s)).view_of())
+            out.push_bytes(swapped(firecrest.convert.uuid_bytes(s)).view_of())
         }
         (.Text(s), .Text) if is_short(named) => {
             let at = out.len()
             out.push_u16_le(0)
             push_utf16(mut out, s)
             let size = out.len() - at - 2
-            if size > named.size() * 2 { fail .Sql("a text of an answer does not fit ${minidb.sql.say_named(kind, named)}") }
+            if size > named.size() * 2 { fail .Sql("a text of an answer does not fit ${firecrest.sql.say_named(kind, named)}") }
             out.put_u16_le(at, size.to_u16())
         }
         (.Text(s), .Text) => {
@@ -727,26 +727,26 @@ fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Ty
         }
         (.Date(days), .Date) => { out.push_byte(3); out.push_u24_le((days + YEAR_1).to_u32()) }
         (.DateTime(t), .DateTime) if named is .DateTime2 | .Timestamp => {
-            let days = minidb.dates.day_of(t)
+            let days = firecrest.dates.day_of(t)
             out.push_byte(6)
-            out.push_u24_le((t - days * minidb.dates.DAY).to_u32())
+            out.push_u24_le((t - days * firecrest.dates.DAY).to_u32())
             out.push_u24_le((days + YEAR_1).to_u32())
         }
         (.DateTime(t), .DateTime) if named is .SmallDateTime => {
-            let days = minidb.dates.day_of(t)
+            let days = firecrest.dates.day_of(t)
             out.push_byte(4)
             out.push_u16_le((days + YEAR_1900).to_u16())
-            out.push_u16_le(((t - days * minidb.dates.DAY) / 60).to_u16())
+            out.push_u16_le(((t - days * firecrest.dates.DAY) / 60).to_u16())
         }
         (.DateTime(t), .DateTime) => {
-            let days = minidb.dates.day_of(t)
-            if days < FIRST_DATETIME { fail .Sql("${minidb.row.show(v)} is before 1753, where the DATETIME of SQL Server begins") }
+            let days = firecrest.dates.day_of(t)
+            if days < FIRST_DATETIME { fail .Sql("${firecrest.row.show(v)} is before 1753, where the DATETIME of SQL Server begins") }
             out.push_byte(8)
             out.push_u32_le((days + YEAR_1900).to_u32())
-            out.push_u32_le(((t - days * minidb.dates.DAY) * 300).to_u32())
+            out.push_u32_le(((t - days * firecrest.dates.DAY) * 300).to_u32())
         }
         (.Decimal { units, scale: from }, .Decimal { precision, scale }) => {
-            let n = if from == scale { units } else { minidb.numbers.rescale(units, from, scale)? }
+            let n = if from == scale { units } else { firecrest.numbers.rescale(units, from, scale)? }
             if named is .Money {
                 // The half worth more goes first.
                 out.push_byte(8)
@@ -760,7 +760,7 @@ fn push_value(mut out: std.bytes.Bytes, v: minidb.row.Value, kind: minidb.sql.Ty
             out.push_byte(if n < 0 { 0 } else { 1 })
             if short { out.push_u32_le(size.to_u32()) } else { out.push_u64_le(size) }
         }
-        _ => push_value(mut out, minidb.convert.to(v, kind)?, kind, named)?
+        _ => push_value(mut out, firecrest.convert.to(v, kind)?, kind, named)?
     }
 }
 

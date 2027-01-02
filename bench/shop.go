@@ -85,8 +85,8 @@ func shopData(scale int) []table {
 	return []table{city, customer, sale, refund}
 }
 
-// sameValue compares a value of minidb with the one of SQLite, which answers a decimal as a float, or as
-// an integer when it has no cents. The one of minidb is never rounded.
+// sameValue compares a value of Firecrest with the one of SQLite, which answers a decimal as a float, or as
+// an integer when it has no cents. The one of Firecrest is never rounded.
 func sameValue(mini, lite any) bool {
 	var want string
 	switch v := lite.(type) {
@@ -175,7 +175,7 @@ func shop(program string, scale int) {
 		if !ok {
 			verdict = "DIFFERENT"
 		}
-		fmt.Printf("\n%s\n  minidb %.1f ms, sqlite in memory %.1f ms, %s\n", r.title, millis(miniTook), millis(liteTook), verdict)
+		fmt.Printf("\n%s\n  firecrest %.1f ms, sqlite in memory %.1f ms, %s\n", r.title, millis(miniTook), millis(liteTook), verdict)
 		printTable(names, got)
 		if !ok {
 			quit(1)

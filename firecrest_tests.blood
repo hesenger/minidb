@@ -1,34 +1,34 @@
-namespace minidb.tests
+namespace firecrest.tests
 
-fn run(mut db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = []) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    minidb.exec(mut db, minidb.sql.parse(text, params)?)?
+fn run(mut db: firecrest.store.Db, text: str, params: Vec<firecrest.row.Value> = []) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    firecrest.exec(mut db, firecrest.sql.parse(text, params)?)?
 }
 
 /// The rows as `a|b;c|d`.
-fn all(db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = [], sort_memory: u64 = minidb.sort.MEMORY) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let rows = minidb.select(db, minidb.sql.parse(text, params)?, sort_memory)?
+fn all(db: firecrest.store.Db, text: str, params: Vec<firecrest.row.Value> = [], sort_memory: u64 = firecrest.sort.MEMORY) -> str needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let rows = firecrest.select(db, firecrest.sql.parse(text, params)?, sort_memory)?
     defer rows.close()
     let out: Vec<str> = []
     while rows.next(db)? is .Some(values) {
         let cells: Vec<str> = []
-        for v in values { cells.push(minidb.row.show(v)) }
+        for v in values { cells.push(firecrest.row.show(v)) }
         out.push(std.text.join(cells, "|"))
     }
     std.text.join(out, ";")
 }
 
 fn sql_error(text: str) -> str {
-    try { let _ = minidb.sql.parse(text)?; "" } catch { minidb.store.Error.Sql(msg) | minidb.store.Error.Missing { msg: msg, .. } => msg, _ => "other" }
+    try { let _ = firecrest.sql.parse(text)?; "" } catch { firecrest.store.Error.Sql(msg) | firecrest.store.Error.Missing { msg: msg, .. } => msg, _ => "other" }
 }
 
-fn exec_error(mut db: minidb.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    try { let _ = run(mut db, text)?; "" } catch { minidb.store.Error.Sql(msg) | minidb.store.Error.Missing { msg: msg, .. } => msg, minidb.store.Error.Duplicate { msg: msg, .. } => msg, _ => "other" }
+fn exec_error(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    try { let _ = run(mut db, text)?; "" } catch { firecrest.store.Error.Sql(msg) | firecrest.store.Error.Missing { msg: msg, .. } => msg, firecrest.store.Error.Duplicate { msg: msg, .. } => msg, _ => "other" }
 }
 
 test "insert, select, update and delete" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE customers (id INT, name TEXT, age INT)")?
         assert run(mut db, "INSERT INTO customers VALUES (1, 'Ann', 30), (2, 'Zoë O''Brien', NULL), (-3, '', 41);")? == 3
         run(mut db, "insert into Customers (name, id) values ('Bea', 4)")?
@@ -43,9 +43,9 @@ test "insert, select, update and delete" {
     }
 }
 
-fn fill_two_tables() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    let db = minidb.store.open("/t.db")?
-    defer minidb.store.close(move db)
+fn fill_two_tables() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let db = firecrest.store.open("/t.db")?
+    defer firecrest.store.close(move db)
     run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
     run(mut db, "CREATE TABLE b (id INT, t TEXT)")?
     let filler = "x".repeat(500)
@@ -53,27 +53,27 @@ fn fill_two_tables() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError
         run(mut db, "INSERT INTO a VALUES ($i, '$filler')")?
         run(mut db, "INSERT INTO b VALUES (${i + 1000}, '$filler')")?
     }
-    minidb.store.checkpoint(mut db)?
+    firecrest.store.checkpoint(mut db)?
 }
 
 test "two tables grow interleaved and survive reopening" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
-        let again = minidb.store.open("/t.db")?
-        defer minidb.store.close(move again)
+        let again = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move again)
         let ids: Vec<str> = []
         for i in 0..60u64 { ids.push("$i") }
         assert all(again, "SELECT id FROM a")? == std.text.join(ids, ";")
         assert all(again, "SELECT id FROM b WHERE id > 1057")? == "1058;1059"
         assert all(again, "SELECT name, columns FROM sys_tables")? == "a|id INTEGER, t TEXT;b|id INTEGER, t TEXT"
-        assert minidb.store.lsn(again) == 122
+        assert firecrest.store.lsn(again) == 122
     }
 }
 
 test "an update that moves rows touches each one once" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
         for i in 0..200u64 { run(mut db, "INSERT INTO a VALUES ($i, 'short')")? }
         let long = "y".repeat(900)
@@ -85,12 +85,12 @@ test "an update that moves rows touches each one once" {
 
 test "a failed statement changes nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
         assert exec_error(mut db, "INSERT INTO a VALUES (1, 'ok'), ('no', 'ok')") == "no does not fit column id"
         assert exec_error(mut db, "INSERT INTO a VALUES (1)") == "2 columns but 1 values"
-        assert exec_error(mut db, "INSERT INTO a VALUES (1, '${"z".repeat(minidb.page.SIZE)}')").starts_with("row of ")
+        assert exec_error(mut db, "INSERT INTO a VALUES (1, '${"z".repeat(firecrest.page.SIZE)}')").starts_with("row of ")
         assert exec_error(mut db, "DELETE FROM sys_tables") == "sys_tables is read-only"
         assert exec_error(mut db, "CREATE TABLE a (id INT)") == "table a already exists"
         assert exec_error(mut db, "DELETE FROM nope") == "no table nope"
@@ -100,8 +100,8 @@ test "a failed statement changes nothing" {
 
 test "dates and decimals are exact" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE f (id INT, due DATE, price DECIMAL(10,2), rate DECIMAL(18,6))")?
         run(mut db, "INSERT INTO f VALUES (1, '2026-12-31', 0.10, 0.000001), (2, '2024-02-29', -0.05, 1), (3, '1969-07-20', 99999999.99, -123.5), (4, NULL, NULL, 0)")?
         assert all(db, "SELECT * FROM f")? == "1|2026-12-31|0.10|0.000001;2|2024-02-29|-0.05|1.000000;3|1969-07-20|99999999.99|-123.500000;4|NULL|NULL|0.000000"
@@ -123,8 +123,8 @@ test "dates and decimals are exact" {
 
 test "dates with time are whole seconds, also before 1970" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE sale (id INT, at DATETIME, day DATE)")?
         run(mut db, "INSERT INTO sale VALUES (1, '2026-01-31 23:59:59.999', '2026-01-31'), (2, '1969-12-31T23:59:58.5', '1969-12-31'), (3, '20260201', '02/01/2026'), (4, NULL, NULL)")?
         assert all(db, "SELECT at, day FROM sale")? == "2026-01-31 23:59:59|2026-01-31;1969-12-31 23:59:58|1969-12-31;2026-02-01 00:00:00|2026-02-01;NULL|NULL"
@@ -148,8 +148,8 @@ test "dates with time are whole seconds, also before 1970" {
 
 test "where with or, not, in, between and nulls" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, x INT, y INT)")?
         run(mut db, "INSERT INTO a VALUES (1, 1, 1), (2, 2, 1), (3, NULL, 3), (4, 4, NULL)")?
         assert all(db, "SELECT id FROM a WHERE x = 1 OR x = 2 AND y = 9")? == "1"
@@ -167,8 +167,8 @@ test "where with or, not, in, between and nulls" {
 
 test "where on a column after texts, nulls and eight others" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE t (a INT, d DATE, s TEXT, b INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, z INT)")?
         run(mut db, "CREATE TABLE n (a INT, d DATE, b INT, c1 INT, c2 INT, c3 INT, c4 INT, c5 INT, c6 INT, z INT)")?
         for row in ["1, '2026-01-01', 'x', 10, 0, 0, 0, 0, 0, 100", "2, NULL, 'longer', 20, 0, 0, 0, 0, 0, 200", "NULL, '2026-01-03', NULL, 30, 0, 0, NULL, 0, 0, 300", "4, '2026-01-04', '', NULL, 0, 0, 0, 0, 0, NULL"] {
@@ -204,8 +204,8 @@ test "where on a column after texts, nulls and eight others" {
 
 test "inner and left joins" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE customer (id INT, name TEXT)")?
         run(mut db, "CREATE TABLE bill (id INT, customer_id INT, price DECIMAL(10,2))")?
         run(mut db, "CREATE TABLE payment (bill_id INT, day DATE)")?
@@ -219,14 +219,14 @@ test "inner and left joins" {
         assert all(db, "SELECT a.name, b.name FROM customer a JOIN customer b ON a.id = b.id WHERE a.id > 2")? == "Carl|Carl"
         assert all(db, "SELECT c.id FROM customer c JOIN bill f ON f.price = c.id")? == "1"
         let bad = { "SELECT id FROM customer JOIN bill ON customer.id = bill.customer_id" }
-        assert try { all(db, bad)? } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" } == "column id is ambiguous"
+        assert try { all(db, bad)? } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" } == "column id is ambiguous"
     }
 }
 
 test "totals, groups, order and limit" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE f (id INT, team TEXT, price DECIMAL(10,2), due DATE)")?
         assert all(db, "SELECT COUNT(*), SUM(price) FROM f")? == "0|NULL"
         assert all(db, "SELECT team, COUNT(*) FROM f GROUP BY team")? == ""
@@ -238,11 +238,11 @@ test "totals, groups, order and limit" {
         assert all(db, "SELECT id FROM f LIMIT 0")? == ""
         let failures = ["SELECT id, SUM(price) FROM f", "SELECT SUM(team) FROM f", "SELECT STDEV(id) FROM f"]
         let messages: Vec<str> = []
-        for q in failures { messages.push(try { all(db, q)? } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m.clone(), _ => "other" }) }
+        for q in failures { messages.push(try { all(db, q)? } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m.clone(), _ => "other" }) }
         assert std.text.join(messages, ";") == "column id must be in GROUP BY;cannot SUM TEXT;no function stdev"
         run(mut db, "CREATE TABLE big (n BIGINT)")?
         run(mut db, "INSERT INTO big VALUES (9223372036854775807), (1)")?
-        assert try { all(db, "SELECT SUM(n) FROM big")? } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" } == "SUM is too large"
+        assert try { all(db, "SELECT SUM(n) FROM big")? } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" } == "SUM is too large"
     }
 }
 
@@ -262,18 +262,18 @@ test "a statement can end anywhere" {
         "INSERT INTO t (a, b) VALUES (1, 'x'), (-2, NULL)", "UPDATE t SET a = 1, b = 'x' WHERE a = 2", "DELETE FROM t WHERE a = 1 OR b = 'x'",
         "CREATE TABLE t (a INT PRIMARY KEY, b TEXT, c DECIMAL(9, 2), d DATE)", "CREATE UNIQUE INDEX i ON t (a, b) INCLUDE (c)", "CREATE VIEW v AS SELECT a FROM t",
     ]
-    for s in long { for n in 0..s.len() { try { let _ = minidb.sql.parse(s[0..n].clone(), [.Int(1)], 0)? } catch { _ => {} } } }
+    for s in long { for n in 0..s.len() { try { let _ = firecrest.sql.parse(s[0..n].clone(), [.Int(1)], 0)? } catch { _ => {} } } }
 }
 
 test "a damaged page is reported, not returned" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
         let bytes = std.sys.Fs.read("/t.db")?
-        bytes[2 * minidb.page.SIZE + 100] = 7
+        bytes[2 * firecrest.page.SIZE + 100] = 7
         std.sys.Fs.write("/t.db", bytes)?
-        let again = minidb.store.open("/t.db")?
-        let msg = try { all(again, "SELECT * FROM a")? } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
-        minidb.store.close(move again)
+        let again = firecrest.store.open("/t.db")?
+        let msg = try { all(again, "SELECT * FROM a")? } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
+        firecrest.store.close(move again)
         assert msg == "bad checksum in page 2"
     }
 }
@@ -286,12 +286,12 @@ priv layer CommitCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock }
     fn verify() -> bool fails { std.sys.IoError } { whole_or_absent() }
 }
 
-fn io(e: minidb.store.Error) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: "minidb" } }
+fn io(e: firecrest.store.Error) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: "firecrest" } }
 
 fn setup_rows() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     try {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, t TEXT)")?
         let old = "o".repeat(600)
         let _ = run(mut db, "INSERT INTO a VALUES (1,'$old'),(2,'$old'),(3,'$old'),(4,'$old'),(5,'$old'),(6,'$old'),(7,'$old'),(8,'$old')")?
@@ -301,17 +301,17 @@ fn setup_rows() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
 
 fn big_update() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     try {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "UPDATE a SET t = '${"n".repeat(1200)}'")?
-        minidb.store.checkpoint(mut db)?
+        firecrest.store.checkpoint(mut db)?
     } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) }
 }
 
 fn whole_or_absent() -> bool needs { std.sys.Fs } {
     try {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         let old = all(db, "SELECT id FROM a WHERE t = '${"o".repeat(600)}'")?
         let new = all(db, "SELECT id FROM a WHERE t = '${"n".repeat(1200)}'")?
         (old == "1;2;3;4;5;6;7;8" && new == "") || (old == "" && new.split(";").len() == 8)
@@ -331,11 +331,11 @@ priv layer StagedCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock }
     fn setup() fails { std.sys.IoError } { setup_rows()? }
     fn run() fails { std.sys.IoError } {
         try {
-            let db = minidb.store.open("/t.db")?
-            defer minidb.store.close(move db)
-            let _ = minidb.change(mut db, minidb.sql.parse("UPDATE a SET t = '${"n".repeat(1200)}'")?)?
-            let _ = minidb.store.stage(mut db)?
-            minidb.store.checkpoint(mut db)?
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
+            let _ = firecrest.change(mut db, firecrest.sql.parse("UPDATE a SET t = '${"n".repeat(1200)}'")?)?
+            let _ = firecrest.store.stage(mut db)?
+            firecrest.store.checkpoint(mut db)?
         } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) }
     }
     fn verify() -> bool fails { std.sys.IoError } { whole_or_absent() }
@@ -357,8 +357,8 @@ priv layer CreateCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock }
 
 fn opens() -> bool needs { std.sys.Fs } {
     try {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         if all(db, "SELECT name FROM sys_tables")? == "" { return true }
         let ids = all(db, "SELECT id FROM a")?
         ids == "" || ids == "1;2;3;4;5;6;7;8"
@@ -374,8 +374,8 @@ test "a crash while creating the database leaves one that opens" {
 
 test "a primary key is never null nor repeated" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT PRIMARY KEY, t TEXT)")?
         run(mut db, "INSERT INTO a VALUES (1, 'a'), (2, 'b'), (3, 'c')")?
         assert exec_error(mut db, "INSERT INTO a VALUES (9, 'x'), (2, 'x')") == "id 2 already exists in a"
@@ -400,8 +400,8 @@ test "a primary key is never null nor repeated" {
 test "the primary key holds after reopening and while it grows" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         for turn in 0..3u64 {
-            let db = minidb.store.open("/t.db")?
-            defer minidb.store.close(move db)
+            let db = firecrest.store.open("/t.db")?
+            defer firecrest.store.close(move db)
             if turn == 0 { run(mut db, "CREATE TABLE a (id TEXT PRIMARY KEY)")? }
             for lot in 0..4u64 {
                 let sql = "INSERT INTO a VALUES "
@@ -413,8 +413,8 @@ test "the primary key holds after reopening and while it grows" {
             }
             for i in 0..20u64 { assert exec_error(mut db, "INSERT INTO a VALUES ('k${i * (turn + 1) * 500}')") != "" }
         }
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         assert all(db, "SELECT COUNT(*) FROM a")? == "30000"
     }
 }
@@ -425,17 +425,17 @@ test "a file with another page size is refused" {
         let f = std.sys.Fs.open("/t.db", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move f)
         let other = std.bytes.Bytes.new()
-        other.push_u32_le(if minidb.page.SIZE == 8192 { 16_384 } else { 8192 })
+        other.push_u32_le(if firecrest.page.SIZE == 8192 { 16_384 } else { 8192 })
         let _ = std.sys.Fs.write_at(f, 20, other.view_of())?
-        let msg = try { minidb.store.close(minidb.store.open("/t.db")?); "" } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" }
+        let msg = try { firecrest.store.close(firecrest.store.open("/t.db")?); "" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" }
         assert msg.starts_with("the file has pages of ")
     }
 }
 
 test "sorting in little memory answers the same" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, k INT, v DECIMAL(9,2), d DATE, t TEXT)")?
         let sql = "INSERT INTO a VALUES "
         for i in 0..3000u64 {
@@ -458,12 +458,12 @@ test "sorting in little memory answers the same" {
 
 test "sort keys order as the values do" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE a (id INT, n BIGINT, v DECIMAL(9,2), d DATE, t TEXT)")?
         run(mut db, "INSERT INTO a VALUES (1, -1, -0.01, '1969-12-31', 'b'), (2, 0, 0, '1970-01-01', ''), (3, NULL, NULL, NULL, NULL), (4, -9223372036854775808, -9.5, '0001-01-01', 'ab'), (5, 9223372036854775807, 9.5, '2026-01-01', 'a'), (6, 256, 2.56, '1970-09-14', 'é'), (7, 255, 2.55, '1970-09-13', 'abcdefghijklmnopqrstuvwxyz')")?
         run(mut db, "INSERT INTO a VALUES (8, 1, 0.01, '1970-01-02', $$1)", [.Text("a\0")])?
-        for memory in [1u64, minidb.sort.MEMORY] {
+        for memory in [1u64, firecrest.sort.MEMORY] {
             for column in ["n", "v", "d"] {
                 assert all(db, "SELECT id FROM a ORDER BY $column", [], memory)? == "3;4;1;2;8;7;6;5"
                 assert all(db, "SELECT id FROM a ORDER BY $column DESC", [], memory)? == "5;6;7;8;2;1;4;3"
@@ -477,41 +477,41 @@ test "sort keys order as the values do" {
 test "a statement keeps seeing the pages as they were, in any amount of memory" {
     for memory in [1u64, 4_194_304] {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-            let pool = minidb.pool.new(memory)
+            let pool = firecrest.pool.new(memory)
             defer pool.close()
-            let log = minidb.wal.open("/log")?
+            let log = firecrest.wal.open("/log")?
             defer log.close()
             log.begin(1)?
-            let status = minidb.status.new("")
+            let status = firecrest.status.new("")
             defer status.close()
-            let db = minidb.store.open_in("/t.db", "t", log, status, pool, 7)?
-            defer minidb.store.retire(move db)
+            let db = firecrest.store.open_in("/t.db", "t", log, status, pool, 7)?
+            defer firecrest.store.retire(move db)
             run(mut db, "CREATE TABLE t (id INT, v INT, filler TEXT)")?
             let rows: Vec<str> = []
             // More pages than the smallest memory.
-            for i in 0..400u64 { rows.push("($i, 0, '${"x".repeat(minidb.page.SIZE / 3)}')") }
+            for i in 0..400u64 { rows.push("($i, 0, '${"x".repeat(firecrest.page.SIZE / 3)}')") }
             run(mut db, "INSERT INTO t VALUES ${std.text.join(rows, ", ")}")?
             run(mut db, "CREATE TABLE other (id INT, v INT, filler TEXT)")?
             run(mut db, "INSERT INTO other VALUES ${std.text.join(rows, ", ")}")?
-            let first = minidb.store.share(db)?
-            defer minidb.store.close(move first)
-            let second = minidb.store.share(db)?
-            defer minidb.store.close(move second)
-            minidb.store.begin(mut first)
+            let first = firecrest.store.share(db)?
+            defer firecrest.store.close(move first)
+            let second = firecrest.store.share(db)?
+            defer firecrest.store.close(move second)
+            firecrest.store.begin(mut first)
             for v in 1..6u64 {
                 run(mut db, "UPDATE t SET v = $v")?
-                if v == 3 { minidb.store.begin(mut second); minidb.store.checkpoint(mut db)? }
+                if v == 3 { firecrest.store.begin(mut second); firecrest.store.checkpoint(mut db)? }
                 // Wants the places of the other pages.
                 assert all(db, "SELECT COUNT(*) FROM other WHERE v = 0")? == "400"
                 assert all(first, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "0|0|400"
                 if v >= 3 { assert all(second, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "3|3|400" }
                 assert all(db, "SELECT MIN(v), MAX(v), COUNT(*) FROM t")? == "$v|$v|400"
             }
-            minidb.store.end(mut first)
-            minidb.store.end(mut second)
-            minidb.store.begin(mut first)
+            firecrest.store.end(mut first)
+            firecrest.store.end(mut second)
+            firecrest.store.begin(mut first)
             assert all(first, "SELECT MIN(v), MAX(v) FROM t")? == "5|5"
-            minidb.store.end(mut first)
+            firecrest.store.end(mut first)
         }
     }
 }
@@ -520,18 +520,18 @@ test "a file put in the place of another is refused" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         fill_two_tables()?
         std.sys.Fs.make_dir_all("/other")?
-        minidb.store.close(minidb.store.open("/other/t.db")?)
+        firecrest.store.close(firecrest.store.open("/other/t.db")?)
         std.sys.Fs.write("/other/t.db", std.sys.Fs.read("/t.db")?)?
-        let msg = try { minidb.store.close(minidb.store.open("/other/t.db")?); "" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        let msg = try { firecrest.store.close(firecrest.store.open("/other/t.db")?); "" } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
         assert msg.starts_with("/other/t.db is not from this server")
     }
 }
 
 /// Changes of many kinds that are only in the log: rows that grow and leave their page, new pages
 /// and a new table.
-fn leave_in_log() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    let db = minidb.store.open("/t.db")?
-    defer minidb.store.close(move db)
+fn leave_in_log() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let db = firecrest.store.open("/t.db")?
+    defer firecrest.store.close(move db)
     run(mut db, "UPDATE a SET t = '${"y".repeat(900)}' WHERE id < 30")?
     run(mut db, "DELETE FROM b WHERE id < 1020")?
     run(mut db, "CREATE TABLE c (id INT, t TEXT)")?
@@ -542,12 +542,12 @@ fn leave_in_log() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, m
 /// What `leave_in_log` left, or an error.
 fn summary() -> str needs { std.sys.Fs } {
     try {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         let a = all(db, "SELECT COUNT(*), MAX(id) FROM a WHERE t = '${"y".repeat(900)}'")?
         let b = all(db, "SELECT COUNT(*), MIN(id) FROM b")?
-        "$a $b ${all(db, "SELECT COUNT(*), MAX(id) FROM c")?} ${minidb.store.lsn(db)}"
-    } catch { minidb.store.Error.Corrupt(m) => m, minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" }
+        "$a $b ${all(db, "SELECT COUNT(*), MAX(id) FROM c")?} ${firecrest.store.lsn(db)}"
+    } catch { firecrest.store.Error.Corrupt(m) => m, firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" }
 }
 
 const LEFT: str = "30|1000 40|1020 50|49 176"
@@ -567,11 +567,11 @@ test "files of another version are refused and not touched" {
         let data = std.sys.Fs.read("/t.db")?
         // What the next version would write in the first page.
         let later = std.bytes.Bytes.from_vec(data.clone())
-        later.put_u32_le(20, (minidb.page.SIZE | 2 << 24).to_u32())
-        let crc = std.hash.crc32c(later.view_range(4, minidb.page.SIZE))
+        later.put_u32_le(20, (firecrest.page.SIZE | 2 << 24).to_u32())
+        let crc = std.hash.crc32c(later.view_range(4, firecrest.page.SIZE))
         later.put_u32_le(0, crc)
         std.sys.Fs.write("/t.db", later.view_of().to_vec())?
-        assert summary() == "/t.db is of a later version than this program, ${minidb.status.VERSION}"
+        assert summary() == "/t.db is of a later version than this program, ${firecrest.status.VERSION}"
         assert std.sys.Fs.read("/t.db")? == later.view_of().to_vec()
         std.sys.Fs.write("/t.db", data)?
         // And the first ones left.
@@ -583,18 +583,18 @@ test "files of another version are refused and not touched" {
 
 fn taken(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write("/f/version.txt", std.bytes.of_str(text))?
-    let said = try { minidb.folder.take("/f")?; "taken" } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Corrupt(m) => move m, _ => "another" }
+    let said = try { firecrest.folder.take("/f")?; "taken" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Corrupt(m) => move m, _ => "another" }
     if said == "taken" { said } else { "$said, and ${if std.sys.Fs.read("/f/version.txt")? == std.bytes.of_str(text) { "not touched" } else { "touched" }}" }
 }
 
 test "a folder that a later version used is refused" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         // The version before did not write it.
-        minidb.folder.take("/f")?
+        firecrest.folder.take("/f")?
         let own = std.bytes.Bytes.from_vec(std.sys.Fs.read("/f/version.txt")?).to_str() ?? ""
-        assert own == "format 1\nprogram ${minidb.status.VERSION}\n"
+        assert own == "format 1\nprogram ${firecrest.status.VERSION}\n"
         assert taken(own)? == "taken"
-        assert taken("format 2\nprogram 9.1.0\n")? == "/f was used by a later version, program 9.1.0, and this is ${minidb.status.VERSION}, which could damage it; use that one or a later one, and not touched"
+        assert taken("format 2\nprogram 9.1.0\n")? == "/f was used by a later version, program 9.1.0, and this is ${firecrest.status.VERSION}, which could damage it; use that one or a later one, and not touched"
         assert taken("format 2\nprogram 9.1.0\nmore\n")?.ends_with("not touched")
         for bad in ["", "format\n", "format x\nprogram 1\n", "format 0\nprogram 1\n"] { assert taken(bad)? == "/f/version.txt makes no sense, and not touched" }
     }
@@ -611,24 +611,24 @@ fn segments() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 /// Opens the log and answers the first entry that each database lacks, the last one and the error.
 fn reopened() -> str needs { std.sys.Fs } {
     try {
-        let log = minidb.wal.open("/log")?
+        let log = firecrest.wal.open("/log")?
         defer log.close()
         "a ${log.pending("a") ?? 0} b ${log.pending("b") ?? 0} last ${log.last()}"
-    } catch { minidb.store.Error.Corrupt(m) => m, minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" }
+    } catch { firecrest.store.Error.Corrupt(m) => m, firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" }
 }
 
 test "segments stay while a database lacks something in them, and closed ones must be whole" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let big = "x".repeat(6_000_000)
         {
-            let log = minidb.wal.open("/log")?
+            let log = firecrest.wal.open("/log")?
             defer log.close()
             log.begin(1)?
-            for name in ["a", "b", "b", "b", "b", "b", "b"] { log.flush(log.add(minidb.wal.CHANGES, name, std.bytes.of_str(big).view_of()))? }
+            for name in ["a", "b", "b", "b", "b", "b", "b"] { log.flush(log.add(firecrest.wal.CHANGES, name, std.bytes.of_str(big).view_of()))? }
             assert segments()? == "1 4 7"
             log.trim()?
             assert segments()? == "1 4 7"
-            let reader = minidb.wal.read_from("b", 3)
+            let reader = firecrest.wal.read_from("b", 3)
             let found: Vec<str> = []
             while log.next(mut reader)? is .Some(c) { assert c.rest.len() == 6_000_000; found.push("${c.lsn}") }
             assert std.text.join(found, " ") == "3 4 5 6 7"
@@ -648,16 +648,16 @@ test "segments stay while a database lacks something in them, and closed ones mu
         assert reopened() == "the log lacks what comes before /log/00000000000000000007.log"
         std.sys.Fs.write("/log/00000000000000000004.log", whole)?
         {
-            let log = minidb.wal.open("/log")?
+            let log = firecrest.wal.open("/log")?
             defer log.close()
             log.forget("a")
             log.trim()?
             assert segments()? == "1 4 7"
             // One that ends is needed no more, nor is what it had.
-            log.flush(log.add(minidb.wal.DROP, "b", []))?
+            log.flush(log.add(firecrest.wal.DROP, "b", []))?
             log.trim()?
             assert segments()? == "7"
-            log.flush(log.add(minidb.wal.CHANGES, "b", [1]))?
+            log.flush(log.add(firecrest.wal.CHANGES, "b", [1]))?
         }
         assert reopened() == "a 0 b 8 last 8"
     }

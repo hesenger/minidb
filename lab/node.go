@@ -173,7 +173,7 @@ func (n *Node) Start(token string) error {
 	}
 	cmd := exec.Command(n.program, n.folder, strconv.Itoa(n.port))
 	if token != "" {
-		cmd.Env = append(os.Environ(), "MINIDB_JOIN="+token)
+		cmd.Env = append(os.Environ(), "FIRECREST_JOIN="+token)
 	}
 	errs, err := cmd.StderrPipe()
 	if err != nil {

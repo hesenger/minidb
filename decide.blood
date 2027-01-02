@@ -12,7 +12,7 @@
 ///   serves for `LEASE` after it asked, which is less, so both never serve at the same time.
 /// - A change that was sent to the arbiter and got no answer may still happen, even much later.
 ///   Until an answer says what the epoch became, the leader needs the nodes of both outcomes.
-namespace minidb.decide
+namespace firecrest.decide
 
 pub const BEAT: u64 = 200
 /// A node that does not answer for this long is left behind.

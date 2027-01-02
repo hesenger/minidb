@@ -1,6 +1,6 @@
 /// Runs the subqueries of a statement. An expression that needs one fails with `Unanswered`; here
 /// that is worked out, kept, and the expression evaluated again, so only what is reached is run.
-namespace minidb
+namespace firecrest
 
 /// Different values of the row outside that an index is used for before working the subquery out for
 /// all of them, which reads the whole table. The second is how many rows cost as much as one value.
@@ -9,7 +9,7 @@ const WORTH: u64 = 300
 
 /// What a subquery gave for some values of the row outside. For a condition, 1 is that it had rows.
 /// `many` is more than one row, and `null` that one of them was `NULL`.
-struct Given { value: minidb.row.Value, many: bool, null: bool }
+struct Given { value: firecrest.row.Value, many: bool, null: bool }
 
 /// What is remembered of a subquery.
 struct Seen {
@@ -24,23 +24,23 @@ struct Seen {
     /// How many more values an index is used for.
     left: Option<u64>
     /// What it gives for values that no row has.
-    nothing: Option<minidb.row.Value>
+    nothing: Option<firecrest.row.Value>
     /// The rows of a table that nothing outside changes.
     rows: Option<Vec<Vec<u8>>>
 }
 
 pub struct Memo { priv seen: Vec<Seen>, priv depth: u64 }
 
-fn memo_for(subs: Vec<minidb.plan.Sub>) -> Memo {
+fn memo_for(subs: Vec<firecrest.plan.Sub>) -> Memo {
     Memo { seen: [Seen { keys: Map.new(), given: [], values: Map.new(), whole: false, left: .None, nothing: .None, rows: .None } for s in subs], depth: 0 }
 }
 
 /// Whether the row passes, working out what its subqueries give.
-fn holds(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, f: minidb.filter.Filter, mut row: minidb.cells.Row) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn holds(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, f: firecrest.filter.Filter, mut row: firecrest.cells.Row) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     row.answers.clear()
     while true {
         let (n, args) = try { return f.passes(row)? } catch {
-            minidb.store.Error.Unanswered { n, args } => (n, move args)
+            firecrest.store.Error.Unanswered { n, args } => (n, move args)
             _ => ?
         }
         row.answers.push((n, answer(db, subs, mut memo, n, args)?))
@@ -49,11 +49,11 @@ fn holds(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, f: min
 }
 
 /// Works out the computed columns, and what their subqueries give.
-fn fill(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, s: minidb.plan.Shape, mut row: minidb.cells.Row) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn fill(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, s: firecrest.plan.Shape, mut row: firecrest.cells.Row) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     row.answers.clear()
     while true {
         let (n, args) = try { s.fill(mut row)?; return } catch {
-            minidb.store.Error.Unanswered { n, args } => (n, move args)
+            firecrest.store.Error.Unanswered { n, args } => (n, move args)
             _ => ?
         }
         row.answers.push((n, answer(db, subs, mut memo, n, args)?))
@@ -61,12 +61,12 @@ fn fill(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, s: mini
 }
 
 /// What subquery `n` gives for these values of the row outside.
-fn answer(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, n: u64, args: Vec<minidb.row.Value>) -> minidb.row.Value needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn answer(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, n: u64, args: Vec<firecrest.row.Value>) -> firecrest.row.Value needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let how = subs[n].how
     let outer = args.slice(0, args.len() - if how == .In { 1 } else { 0 })
     let key = std.bytes.Bytes.new()
     if !memo.seen[n].whole {
-        for v in outer { minidb.row.push_key(mut key, v) }
+        for v in outer { firecrest.row.push_key(mut key, v) }
         if memo.seen[n].keys.index_of_slice_opt(key.view_of()) is .None {
             if subs[n].tied is .Some(t) && memo.seen[n].left == .Some(0) { work_out_all(db, subs, mut memo, n, t)? } else { work_out(db, subs, mut memo, n, outer, key.view_of())? }
         }
@@ -75,47 +75,47 @@ fn answer(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, n: u6
         key.clear()
         let equal = true
         if subs[n].tied is .Some(t) {
-            let row = minidb.cells.new([], [])
+            let row = firecrest.cells.new([], [])
             row.outer = outer.clone()
             for e in t.by {
-                let v = minidb.expr.value(e, row)?
+                let v = firecrest.expr.value(e, row)?
                 if v is .Null { equal = false }
-                minidb.row.push_key(mut key, v)
+                firecrest.row.push_key(mut key, v)
             }
         }
         if !equal || memo.seen[n].keys.index_of_slice_opt(key.view_of()) is .None { return without_rows(db, subs, mut memo, n)? }
     }
-    let .Some(at) = memo.seen[n].keys.index_of_slice_opt(key.view_of()) else { fail minidb.store.Error.Sql("a subquery was not worked out") }
+    let .Some(at) = memo.seen[n].keys.index_of_slice_opt(key.view_of()) else { fail firecrest.store.Error.Sql("a subquery was not worked out") }
     let g = memo.seen[n].given[at].clone()
     if g.many { fail .Sql("the subquery gave more than one row where only one value goes") }
     if how != .In || g.value == .Int(0) { return g.value }
     let sought = args[args.len() - 1].clone()
     if sought is .Null { return .Null }
-    minidb.row.push_key(mut key, sought)
+    firecrest.row.push_key(mut key, sought)
     if memo.seen[n].values.index_of_slice_opt(key.view_of()) is .Some(_) { .Int(1) } else if g.null { .Null } else { .Int(0) }
 }
 
 /// What it gives when no row has the values that it compares with.
-fn without_rows(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, n: u64) -> minidb.row.Value needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn without_rows(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, n: u64) -> firecrest.row.Value needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let p = subs[n].parts[0]
     if !p.grouped || !p.keys.is_empty() { return if subs[n].how == .Value { .Null } else { .Int(0) } }
     if memo.seen[n].nothing is .Some(v) { return v.clone() }
     // A total over nothing is a row too.
     let none = p.clone()
-    none.conds.parts = [minidb.expr.make(.Known(.Some(false)), [])]
-    let r = begin_query(db, subs, mut memo, none, [], minidb.sort.MEMORY)?
+    none.conds.parts = [firecrest.expr.make(.Known(.Some(false)), [])]
+    let r = begin_query(db, subs, mut memo, none, [], firecrest.sort.MEMORY)?
     defer r.close()
-    let v: minidb.row.Value = if subs[n].how == .Value { .Null } else { .Int(0) }
+    let v: firecrest.row.Value = if subs[n].how == .Value { .Null } else { .Int(0) }
     if r.next(db, subs, mut memo)? is .Some(values) { v = if subs[n].how == .Value { values[0].clone() } else { .Int(1) } }
     memo.seen[n].nothing = .Some(v.clone())
     v
 }
 
 /// Runs subquery `n` for these values.
-fn work_out(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, n: u64, outer: Vec<minidb.row.Value>, key: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn work_out(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, n: u64, outer: Vec<firecrest.row.Value>, key: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let how = subs[n].how
     memo.depth += 1
-    let r = begin_query(db, subs, mut memo, subs[n].parts[0], outer, minidb.sort.MEMORY)?
+    let r = begin_query(db, subs, mut memo, subs[n].parts[0], outer, firecrest.sort.MEMORY)?
     defer r.close()
     let g = Given { value: if how == .Value { .Null } else { .Int(0) }, many: false, null: false }
     let count: u64 = 0
@@ -131,7 +131,7 @@ fn work_out(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, n: 
         if values[0] is .Null { g.null = true; continue }
         let found = std.bytes.Bytes.new()
         found.push_bytes(key)
-        minidb.row.push_key(mut found, values[0])
+        firecrest.row.push_key(mut found, values[0])
         memo.seen[n].values.insert(found.into_vec(), true)
     }
     memo.seen[n].keys.insert(key.to_vec(), memo.seen[n].given.len())
@@ -141,19 +141,19 @@ fn work_out(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, n: 
     memo.seen[n].left = .Some(match memo.seen[n].left {
         .Some(left) => left - 1
         // Without an index for every table, each value costs as much as all of them.
-        .None => if r.source.read_whole { 0 } else { TRIES + minidb.paths.entries(db, r.source.scan.path)? / WORTH }
+        .None => if r.source.read_whole { 0 } else { TRIES + firecrest.paths.entries(db, r.source.scan.path)? / WORTH }
     })
 }
 
 /// Runs subquery `n` once for every row outside.
-fn work_out_all(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, n: u64, t: minidb.plan.Tied) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn work_out_all(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, n: u64, t: firecrest.plan.Tied) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let how = subs[n].how
     memo.seen[n].keys = Map.new()
     memo.seen[n].given = []
     memo.seen[n].values = Map.new()
     memo.seen[n].whole = true
     memo.depth += 1
-    let r = begin_query(db, subs, mut memo, t.all, [], minidb.sort.MEMORY)?
+    let r = begin_query(db, subs, mut memo, t.all, [], firecrest.sort.MEMORY)?
     defer r.close()
     let key = std.bytes.Bytes.new()
     while r.next(db, subs, mut memo)? is .Some(values) {
@@ -161,7 +161,7 @@ fn work_out_all(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo,
         let equal = true
         for i in 0..t.by.len() {
             if values[i] is .Null { equal = false }
-            minidb.row.push_key(mut key, values[i])
+            firecrest.row.push_key(mut key, values[i])
         }
         // A NULL is equal to nothing.
         if !equal { continue }
@@ -177,7 +177,7 @@ fn work_out_all(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo,
         }
         if how != .In { continue }
         if v is .Null { memo.seen[n].given[at].null = true; continue }
-        minidb.row.push_key(mut key, v)
+        firecrest.row.push_key(mut key, v)
         memo.seen[n].values.insert(key.view_of().to_vec(), true)
     }
     memo.depth -= 1
@@ -186,21 +186,21 @@ fn work_out_all(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo,
 /// The rows of a subquery in `FROM`, stored as the ones of a table. `conds` are conditions on them,
 /// and the ones that can be tested inside leave it. What is not `needed` is answered as `NULL`.
 /// `plans` is for how each table inside is read.
-fn derive(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, e: minidb.sql.Expr, outer: Vec<minidb.row.Value>, mut conds: Vec<minidb.sql.Expr>, wanted: Vec<minidb.sql.Expr>, needed: Vec<bool>, mut plans: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let .Answer { n, .. } = e.what else { fail minidb.store.Error.Sql("a table was not prepared") }
+fn derive(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr, outer: Vec<firecrest.row.Value>, mut conds: Vec<firecrest.sql.Expr>, wanted: Vec<firecrest.sql.Expr>, needed: Vec<bool>, mut plans: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let .Answer { n, .. } = e.what else { fail firecrest.store.Error.Sql("a table was not prepared") }
     let parts = subs[n].parts.clone()
     let inside = false
-    let others: Vec<minidb.sql.Expr> = []
+    let others: Vec<firecrest.sql.Expr> = []
     for c in conds { if push_down(mut parts, c) { inside = true } else { others.push(c.clone()) } }
     for c in wanted { if push_down(mut parts, c) { inside = true } }
     conds = move others
     if memo.seen[n].rows is .Some(rows) { if !inside { return rows.clone() } }
     let used = needed.clone()
     for c in conds { need(mut used, c) }
-    let row = minidb.cells.new([], [])
+    let row = firecrest.cells.new([], [])
     row.outer = outer.clone()
-    let values: Vec<minidb.row.Value> = []
-    for a in e.args { values.push(minidb.expr.value(a, row)?) }
+    let values: Vec<firecrest.row.Value> = []
+    for a in e.args { values.push(firecrest.expr.value(a, row)?) }
     // A UNION without ALL compares whole rows.
     let whole = false
     for i in 1..parts.len() { if !subs[n].all[i] { whole = true } }
@@ -208,9 +208,9 @@ fn derive(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, e: mi
     let met: Set<Vec<u8>> = Set.new()
     for i in 0..parts.len() {
         if !whole && !parts[i].distinct {
-            for c in 0..used.len() { if !used[c] { parts[i].outputs[c] = minidb.expr.constant(.Null, parts[i].outputs[c].kind) } }
+            for c in 0..used.len() { if !used[c] { parts[i].outputs[c] = firecrest.expr.constant(.Null, parts[i].outputs[c].kind) } }
         }
-        let r = begin_query(db, subs, mut memo, parts[i], values, minidb.sort.MEMORY)?
+        let r = begin_query(db, subs, mut memo, parts[i], values, firecrest.sort.MEMORY)?
         defer r.close()
         for line in r.source.plans { plans.push("  $line") }
         // What comes before a UNION without ALL is not repeated either.
@@ -226,10 +226,10 @@ fn derive(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, e: mi
             for v in found { if v is .Text(s) { if s.len() > 65_535 { fail .Sql("a text of ${s.len()} bytes in a subquery of FROM; the limit is 65535") } } }
             if once {
                 let key = std.bytes.Bytes.new()
-                for v in found { minidb.row.push_key(mut key, v) }
+                for v in found { firecrest.row.push_key(mut key, v) }
                 if !met.insert(key.into_vec()) { continue }
             }
-            out.push(minidb.row.encode(found))
+            out.push(firecrest.row.encode(found))
         }
     }
     // Inside a subquery that runs again and again, this does not.
@@ -237,17 +237,17 @@ fn derive(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, e: mi
     out
 }
 
-fn key_of_row(columns: Vec<minidb.sql.Column>, bytes: Vec<u8>) -> Vec<u8> fails { minidb.store.Error } {
+fn key_of_row(columns: Vec<firecrest.sql.Column>, bytes: Vec<u8>) -> Vec<u8> fails { firecrest.store.Error } {
     let key = std.bytes.Bytes.new()
-    let values = minidb.row.decode(bytes.view_of(), columns, Vec.filled(columns.len(), true)) catch { _ => fail minidb.store.Error.Corrupt("a row of a subquery") }
-    for v in values { minidb.row.push_key(mut key, v) }
+    let values = firecrest.row.decode(bytes.view_of(), columns, Vec.filled(columns.len(), true)) catch { _ => fail firecrest.store.Error.Corrupt("a row of a subquery") }
+    for v in values { firecrest.row.push_key(mut key, v) }
     key.into_vec()
 }
 
 /// Gives the condition to every part, or to none.
-fn push_down(mut parts: Vec<minidb.plan.Plan>, e: minidb.sql.Expr) -> bool {
-    if minidb.expr.asks(e) { return false }
-    let out: Vec<minidb.plan.Plan> = []
+fn push_down(mut parts: Vec<firecrest.plan.Plan>, e: firecrest.sql.Expr) -> bool {
+    if firecrest.expr.asks(e) { return false }
+    let out: Vec<firecrest.plan.Plan> = []
     for p in parts {
         let taker = p.clone()
         if !taker.take(e) { return false }
@@ -258,40 +258,40 @@ fn push_down(mut parts: Vec<minidb.plan.Plan>, e: minidb.sql.Expr) -> bool {
 }
 
 /// That the columns of a subquery in `FROM` have one of the values that a join looks for.
-fn wanted_in(columns: Vec<minidb.sql.Column>, w: minidb.paths.Wanted) -> Vec<minidb.sql.Expr> {
-    let out: Vec<minidb.sql.Expr> = []
+fn wanted_in(columns: Vec<firecrest.sql.Column>, w: firecrest.paths.Wanted) -> Vec<firecrest.sql.Expr> {
+    let out: Vec<firecrest.sql.Expr> = []
     for k in 0..w.columns.len() {
         let kind = columns[w.columns[k]].kind
-        let column = minidb.expr.make(.Column(w.columns[k]), [], kind)
+        let column = firecrest.expr.make(.Column(w.columns[k]), [], kind)
         let cells: List = List { cells: [], texts: [column.clone()] }
         for r in w.rows {
             match r[k] {
                 .Number(c) => cells.cells.push(c)
-                .Text(s) => cells.texts.push(minidb.expr.constant(.Text(s.clone()), .Text))
+                .Text(s) => cells.texts.push(firecrest.expr.constant(.Text(s.clone()), .Text))
                 .Null => {}
             }
         }
-        if kind is .Text { out.push(minidb.expr.make(.In, cells.texts.clone())); continue }
+        if kind is .Text { out.push(firecrest.expr.make(.In, cells.texts.clone())); continue }
         cells.cells.sort()
         cells.cells.dedup()
-        out.push(minidb.expr.make(.Among { cells: cells.cells.clone(), unknown: false }, [move column]))
+        out.push(firecrest.expr.make(.Among { cells: cells.cells.clone(), unknown: false }, [move column]))
     }
     out
 }
 
-struct List { cells: Vec<i64>, texts: Vec<minidb.sql.Expr> }
+struct List { cells: Vec<i64>, texts: Vec<firecrest.sql.Expr> }
 
 /// The condition with what its subqueries give, for the ones that do not depend on the row. So an
 /// index can be used for it.
-fn known(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, e: minidb.sql.Expr) -> minidb.sql.Expr needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn known(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, e: firecrest.sql.Expr) -> firecrest.sql.Expr needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !(e.what is .Compare(_)) { return e.clone() }
     let out = e.clone()
     for i in 0..2 {
         let .Answer { n, .. } = e.args[i].what else { continue }
-        let values: Vec<minidb.row.Value> = []
+        let values: Vec<firecrest.row.Value> = []
         for a in e.args[i].args { if a.what is .Value(v) { values.push(v.clone()) } }
         if values.len() < e.args[i].args.len() { continue }
-        out.args[i] = minidb.expr.constant(answer(db, subs, mut memo, n, values)?, e.args[i].kind)
+        out.args[i] = firecrest.expr.constant(answer(db, subs, mut memo, n, values)?, e.args[i].kind)
     }
-    minidb.expr.replaced(out, [], [])
+    firecrest.expr.replaced(out, [], [])
 }

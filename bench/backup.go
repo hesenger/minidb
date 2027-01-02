@@ -34,7 +34,7 @@ func sizeOf(folder, suffix string) (size int64) {
 // backup measures what the backups cost to commits, how large they are, and how long they take. The
 // backup is on the same disk, which is worse for the commits than another one.
 func backup(program string, megabytes int) {
-	folder, err := os.MkdirTemp("", "minidb")
+	folder, err := os.MkdirTemp("", "firecrest")
 	check(err)
 	a := &node{number: "1", program: program, folder: filepath.Join(folder, "a"), address: freeAddress()}
 	atQuit = append(atQuit, func() { a.kill(); os.RemoveAll(folder) })
@@ -82,7 +82,7 @@ func backup(program string, megabytes int) {
 	fmt.Printf("  it took %.1f s; commits: %.0f/s before, %.0f/s during it, never stopped for more than %.2f s\n", done.Sub(began).Seconds(), before, during, longest.Seconds())
 
 	c := exec.Command(program, filepath.Join(folder, "new"), "--restore", place)
-	c.Env = append(os.Environ(), "MINIDB_BACKUP_KEY="+regexp.MustCompile(`[0-9a-f]{64}`).FindString(string(out)))
+	c.Env = append(os.Environ(), "FIRECREST_BACKUP_KEY="+regexp.MustCompile(`[0-9a-f]{64}`).FindString(string(out)))
 	began = time.Now()
 	said, err := c.CombinedOutput()
 	if err != nil {

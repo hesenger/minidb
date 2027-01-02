@@ -1,6 +1,6 @@
-// Command bench measures minidb next to SQLite, and compares their answers:
+// Command bench measures Firecrest next to SQLite, and compares their answers:
 //
-//	blood build -o minidb && cd bench
+//	blood build -o firecrest && cd bench
 //	go run .                                  # clients at the same time
 //	go run . compare_sqlite [SECONDS] [SEED]  # random queries, and with -driver tds as a client of SQL Server
 //	go run . shop [SCALE]                     # reports on a small shop with made-up data
@@ -12,7 +12,7 @@
 // SCALE multiplies the rows; without it there are 10 cities, 40 customers, 300 sales and 30 refunds.
 //
 // Without a command it measures clients that change the same rows, rows of one page and rows of
-// different pages, and how much the writes hold back the reads. It does the same in minidb and in
+// different pages, and how much the writes hold back the reads. It does the same in Firecrest and in
 // SQLite. Both have to reach the disk before a commit returns. SQLite runs in this process, in WAL
 // mode. Both find a row by the index of the primary key.
 package main
@@ -48,8 +48,8 @@ var (
 	seconds = flag.Float64("seconds", 2, "how long each scenario runs")
 )
 
-// openMinidb starts a server with an empty database.
-func openMinidb(program string) (*sql.DB, func(), error) {
+// openFirecrest starts a server with an empty database.
+func openFirecrest(program string) (*sql.DB, func(), error) {
 	s := start(program, "")
 	db, err := sql.Open("pgx", "postgres://x@"+s.address+"/main?sslmode=disable")
 	return db, s.stop, err
@@ -72,7 +72,7 @@ func connect(db *sql.DB, driver string, n int) client {
 	c, err := db.Conn(ctx)
 	check(err)
 	if driver == "sqlite" {
-		// Without these a sync on macOS stops at the cache of the disk; minidb goes to the end.
+		// Without these a sync on macOS stops at the cache of the disk; Firecrest goes to the end.
 		_, err = c.ExecContext(ctx, "PRAGMA fullfsync = 1; PRAGMA checkpoint_fullfsync = 1")
 		check(err)
 	}
@@ -270,18 +270,18 @@ func bench(driver string, db *sql.DB) {
 	show("  those writes", r[1])
 }
 
-const usage = `usage: go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sqlite]
-       go run . [-minidb PROGRAM] [-driver tds] compare_sqlite [SECONDS] [SEED]
-       go run . [-minidb PROGRAM] shop [SCALE]
-       go run . [-minidb PROGRAM] [-seconds N] [-driver minidb|sqlite] indexes [ROWS]
-       go run . [-minidb PROGRAM] [-seconds N] cluster [MEGABYTES]
-       go run . [-minidb PROGRAM] [-seconds N] backup [MEGABYTES]
+const usage = `usage: go run . [-firecrest PROGRAM] [-seconds N] [-driver firecrest|sqlite]
+       go run . [-firecrest PROGRAM] [-driver tds] compare_sqlite [SECONDS] [SEED]
+       go run . [-firecrest PROGRAM] shop [SCALE]
+       go run . [-firecrest PROGRAM] [-seconds N] [-driver firecrest|sqlite] indexes [ROWS]
+       go run . [-firecrest PROGRAM] [-seconds N] cluster [MEGABYTES]
+       go run . [-firecrest PROGRAM] [-seconds N] backup [MEGABYTES]
        go run . compare_pages NEW_FOLDER
 `
 
 func main() {
-	only := flag.String("driver", "", "minidb or sqlite; both when empty. tds, for compare_sqlite, is minidb as SQL Server")
-	program := flag.String("minidb", "../minidb", "the server to measure")
+	only := flag.String("driver", "", "firecrest or sqlite; both when empty. tds, for compare_sqlite, is firecrest as SQL Server")
+	program := flag.String("firecrest", "../firecrest", "the server to measure")
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		flag.PrintDefaults()
@@ -347,15 +347,15 @@ func main() {
 }
 
 func compareClients(program, only string) {
-	for _, driver := range []string{"minidb", "sqlite"} {
+	for _, driver := range []string{"firecrest", "sqlite"} {
 		if only != "" && only != driver {
 			continue
 		}
 		folder, err := os.MkdirTemp("", "bench")
 		check(err)
 		open := openSQLite
-		if driver == "minidb" {
-			open = func(string) (*sql.DB, func(), error) { return openMinidb(program) }
+		if driver == "firecrest" {
+			open = func(string) (*sql.DB, func(), error) { return openFirecrest(program) }
 		}
 		db, stop, err := open(folder)
 		check(err)

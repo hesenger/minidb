@@ -1,48 +1,48 @@
-/// `minidb FOLDER [PORT] [MEMORY]`: serves the databases of a folder to Postgres clients on this machine, on
+/// `firecrest FOLDER [PORT] [MEMORY]`: serves the databases of a folder to Postgres clients on this machine, on
 /// port 5433 unless given. MEMORY is how many megabytes of pages to keep, 128 unless given.
 ///
 /// `--tds PORT` also serves the clients of SQL Server, on that port.
 ///
-/// `minidb FOLDER --token [ADDRESS]` shows what a second node needs to join this one, and
-/// `minidb FOLDER --join TOKEN` makes that second node. The token is a secret, so it can also come
-/// from a file, with `--join-file`, or in `MINIDB_JOIN`. ADDRESS is where the other nodes reach
+/// `firecrest FOLDER --token [ADDRESS]` shows what a second node needs to join this one, and
+/// `firecrest FOLDER --join TOKEN` makes that second node. The token is a secret, so it can also come
+/// from a file, with `--join-file`, or in `FIRECREST_JOIN`. ADDRESS is where the other nodes reach
 /// this one, and a node that joins takes it with `--address`.
 ///
-/// `minidb FOLDER --arbiter https://ADDRESS#KEY`, or `--arbiter-file FILE`, gives an arbiter to the
+/// `firecrest FOLDER --arbiter https://ADDRESS#KEY`, or `--arbiter-file FILE`, gives an arbiter to the
 /// cluster, in the folder of the node that leads.
 ///
-/// `minidb FOLDER --hand-over [NODE]` gives the lead to another node that is in sync. `minidb FOLDER
+/// `firecrest FOLDER --hand-over [NODE]` gives the lead to another node that is in sync. `Firecrest FOLDER
 /// --promote` makes this node lead when the leader is lost and there is no arbiter; it says what
 /// can be lost, and does it with `--promote --sure`. In the folder of the one that leads, `--drain
 /// NODE` goes on without a node until it connects again, to stop it without commits waiting, and
 /// `--remove NODE` takes it out for good. The server of the folder has to be running.
 ///
-/// `minidb FOLDER --backup PLACE` makes backups from now on, also when the server of the folder is
+/// `firecrest FOLDER --backup PLACE` makes backups from now on, also when the server of the folder is
 /// already running. The first time it makes their key and shows it, unless there is one in
-/// `MINIDB_BACKUP_KEY` or in a file, with `--key-file`. It can be given twice, for two places, and
+/// `FIRECREST_BACKUP_KEY` or in a file, with `--key-file`. It can be given twice, for two places, and
 /// `--backup off` ends them. A place is a folder, or `s3://BUCKET/FOLDER`, with who asks in
 /// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, and where in `AWS_REGION` or `AWS_ENDPOINT_URL`. `--key-stored` says that the key is in a safe place.
 ///
-/// `minidb FOLDER --restore PLACE` brings everything back into an empty folder, and with `--until
+/// `firecrest FOLDER --restore PLACE` brings everything back into an empty folder, and with `--until
 /// '2027-01-31 14:30:00'` only what was there at that moment, in UTC. It needs the key, given the same
 /// way. Stopped, it goes on when it is given again. `--history NAME` chooses one of the histories.
 ///
-/// `minidb FOLDER --verify PLACE` tries the backups of a place, in an empty folder that it leaves
+/// `firecrest FOLDER --verify PLACE` tries the backups of a place, in an empty folder that it leaves
 /// empty, and ends with an error when anything is wrong.
-namespace minidb
+namespace firecrest
 
-const USAGE: str = "usage: minidb FOLDER [PORT] [MEMORY] [--tds PORT] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       minidb FOLDER --token [ADDRESS]\n       minidb FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       minidb FOLDER --hand-over [NODE] | --promote [--sure]\n       minidb FOLDER --drain NODE | --remove NODE\n       minidb FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       minidb FOLDER --restore PLACE [--until '2027-01-31 14:30:00'] [--history NAME] [--key-file FILE]\n       minidb FOLDER --verify PLACE [--history NAME] [--key-file FILE]\n       minidb --version"
+const USAGE: str = "usage: firecrest FOLDER [PORT] [MEMORY] [--tds PORT] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       firecrest FOLDER --token [ADDRESS]\n       firecrest FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       firecrest FOLDER --hand-over [NODE] | --promote [--sure]\n       firecrest FOLDER --drain NODE | --remove NODE\n       firecrest FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       firecrest FOLDER --restore PLACE [--until '2027-01-31 14:30:00'] [--history NAME] [--key-file FILE]\n       firecrest FOLDER --verify PLACE [--history NAME] [--key-file FILE]\n       firecrest --version"
 
-fn port_of(text: str) -> u16 fails { minidb.store.Error } {
-    let port = std.num.parse_u64(text) catch { _ => fail minidb.store.Error.Sql("bad port") }
+fn port_of(text: str) -> u16 fails { firecrest.store.Error } {
+    let port = std.num.parse_u64(text) catch { _ => fail firecrest.store.Error.Sql("bad port") }
     if port > 65_535 { fail .Sql("bad port") }
     port.to_u16()
 }
 
-fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, minidb.store.Error, minidb.vault.Error } {
-    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("${minidb.status.VERSION}\n")?; return }
+fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, firecrest.store.Error, firecrest.vault.Error } {
+    if args.len() == 1 && args[0] == "--version" { std.sys.Stdio.write_out("${firecrest.status.VERSION}\n")?; return }
     let plain: Vec<str> = []
-    let token = std.sys.Env.var("MINIDB_JOIN") ?? ""
+    let token = std.sys.Env.var("FIRECREST_JOIN") ?? ""
     let address = ""
     let arbiter = ""
     let wants_token = false
@@ -55,7 +55,7 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     let until = ""
     let history = ""
     let tds = ""
-    let key = std.sys.Env.var("MINIDB_BACKUP_KEY") ?? ""
+    let key = std.sys.Env.var("FIRECREST_BACKUP_KEY") ?? ""
     let i: u64 = 0
     while i < args.len() {
         let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
@@ -79,52 +79,52 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     if plain.is_empty() || plain.len() > 3 { fail .Sql(USAGE) }
     if wants_token {
         if plain.len() > 1 { fail .Sql(USAGE) }
-        std.sys.Stdio.write_out("${minidb.cluster.token(plain[0], address)?}\n")?
+        std.sys.Stdio.write_out("${firecrest.cluster.token(plain[0], address)?}\n")?
         return
     }
     if !order.is_empty() {
         if plain.len() > 1 { fail .Sql(USAGE) }
-        std.sys.Stdio.write_out("${minidb.cluster.ask_server(plain[0], order, is_sure)?}\n")?
+        std.sys.Stdio.write_out("${firecrest.cluster.ask_server(plain[0], order, is_sure)?}\n")?
         return
     }
     if !restores.is_empty() {
         if plain.len() > 1 || !backups.is_empty() { fail .Sql(USAGE) }
-        let source = minidb.restore.source_of(minidb.vault.target_of(restores)?, key, until)?
-        std.sys.Stdio.write_out("${minidb.restore.restore(plain[0], source, history)?}\n")?
+        let source = firecrest.restore.source_of(firecrest.vault.target_of(restores)?, key, until)?
+        std.sys.Stdio.write_out("${firecrest.restore.restore(plain[0], source, history)?}\n")?
         return
     }
     if !verifies.is_empty() {
         if plain.len() > 1 || !backups.is_empty() || !until.is_empty() { fail .Sql(USAGE) }
-        std.sys.Stdio.write_out("${minidb.restore.verify(plain[0], minidb.restore.source_of(minidb.vault.target_of(verifies)?, key, "")?, history)?}\n")?
+        std.sys.Stdio.write_out("${firecrest.restore.verify(plain[0], firecrest.restore.source_of(firecrest.vault.target_of(verifies)?, key, "")?, history)?}\n")?
         return
     }
     if !until.is_empty() || !history.is_empty() { fail .Sql(USAGE) }
     if !backups.is_empty() || is_stored {
         if plain.len() > 1 { fail .Sql(USAGE) }
-        let said = if is_stored { minidb.backup.key_stored(plain[0])? } else if backups.len() == 1 && backups[0] == "off" { minidb.backup.turn_off(plain[0])? } else {
-            let places: Vec<minidb.bucket.Bucket> = []
-            for b in backups { places.push(minidb.vault.target_of(b)?) }
-            minidb.backup.turn_on(plain[0], places, key)?
+        let said = if is_stored { firecrest.backup.key_stored(plain[0])? } else if backups.len() == 1 && backups[0] == "off" { firecrest.backup.turn_off(plain[0])? } else {
+            let places: Vec<firecrest.bucket.Bucket> = []
+            for b in backups { places.push(firecrest.vault.target_of(b)?) }
+            firecrest.backup.turn_on(plain[0], places, key)?
         }
         std.sys.Stdio.write_out("$said\n")?
         return
     }
     if !arbiter.is_empty() {
         if plain.len() > 1 { fail .Sql(USAGE) }
-        minidb.cluster.give_arbiter(plain[0], arbiter)?
+        firecrest.cluster.give_arbiter(plain[0], arbiter)?
         return
     }
     let port = if plain.len() > 1 { port_of(plain[1])? } else { 5433 }
-    let memory = if plain.len() > 2 { std.num.parse_u64(plain[2]) catch { _ => 0 } } else { minidb.pool.MEMORY / 1_048_576 }
+    let memory = if plain.len() > 2 { std.num.parse_u64(plain[2]) catch { _ => 0 } } else { firecrest.pool.MEMORY / 1_048_576 }
     if memory == 0 || memory > 1_048_576 { fail .Sql("bad memory") }
-    if !token.trim().is_empty() { minidb.cluster.join(plain[0], token, address)? } else if !address.is_empty() { fail .Sql(USAGE) }
-    minidb.server.serve(plain[0], port, if tds.is_empty() { .None } else { .Some(port_of(tds)?) }, memory * 1_048_576, std.sys.Env.snapshot())?
+    if !token.trim().is_empty() { firecrest.cluster.join(plain[0], token, address)? } else if !address.is_empty() { fail .Sql(USAGE) }
+    firecrest.server.serve(plain[0], port, if tds.is_empty() { .None } else { .Some(port_of(tds)?) }, memory * 1_048_576, std.sys.Env.snapshot())?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Dns, std.sys.Process, std.sys.ProcSys } {
     try {
         provide {
-            std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, minidb.arbiter.Roots(std.sys.Env.var("SSL_CERT_FILE") ?? ""), http.DnsLookup,
+            std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, firecrest.arbiter.Roots(std.sys.Env.var("SSL_CERT_FILE") ?? ""), http.DnsLookup,
             // `arbiter.blood` only lets plain HTTP go to this machine.
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         } { start(std.os.args())? }
@@ -134,12 +134,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Rando
             if kind is .WouldBlock { std.sys.Stdio.eprintln("database is open in another process") } else { std.sys.Stdio.eprintln("$path: $kind") }
             1
         }
-        minidb.store.Error.Sql(msg) => { std.sys.Stdio.eprintln(msg); 1 }
-        minidb.store.Error.Duplicate { msg, .. } => { std.sys.Stdio.eprintln(msg); 1 }
-        minidb.store.Error.Missing { msg, .. } => { std.sys.Stdio.eprintln(msg); 1 }
-        minidb.store.Error.Corrupt(msg) => { std.sys.Stdio.eprintln("corrupt: $msg"); 1 }
-        minidb.vault.Error.Away(msg) | minidb.vault.Error.Other(msg) => { std.sys.Stdio.eprintln(msg); 1 }
-        minidb.vault.Error.Damaged(msg) => { std.sys.Stdio.eprintln("damaged: $msg"); 1 }
-        minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Cancelled | minidb.store.Error.Poisoned | minidb.store.Error.Unanswered { .. } => { std.sys.Stdio.eprintln("a write failed; reopen to recover"); 1 }
+        firecrest.store.Error.Sql(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+        firecrest.store.Error.Duplicate { msg, .. } => { std.sys.Stdio.eprintln(msg); 1 }
+        firecrest.store.Error.Missing { msg, .. } => { std.sys.Stdio.eprintln(msg); 1 }
+        firecrest.store.Error.Corrupt(msg) => { std.sys.Stdio.eprintln("corrupt: $msg"); 1 }
+        firecrest.vault.Error.Away(msg) | firecrest.vault.Error.Other(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+        firecrest.vault.Error.Damaged(msg) => { std.sys.Stdio.eprintln("damaged: $msg"); 1 }
+        firecrest.store.Error.Deadlock | firecrest.store.Error.LockTimeout | firecrest.store.Error.Cancelled | firecrest.store.Error.Poisoned | firecrest.store.Error.Unanswered { .. } => { std.sys.Stdio.eprintln("a write failed; reopen to recover"); 1 }
     }
 }

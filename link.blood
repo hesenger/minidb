@@ -9,9 +9,9 @@
 ///
 /// Message: `[size u32]` and the sealed `[kind u8][body]`. The number of the message is part of the
 /// seal, so none can be lost, repeated or moved. The first one each way is the hello.
-namespace minidb.link
+namespace firecrest.link
 
-const START: str = "minidb link 1\n\0\0"
+const START: str = "firecrest link 1\n\0\0"
 const NONCE: u64 = 32
 const TAG: u64 = 16
 /// The versions of the messages this program understands: its own, and from the one of the version
@@ -95,7 +95,7 @@ fn meet(move sock: std.os.Fd, key: [u8], me: Hello, seconds: u64, calls: bool) -
     salt.push_bytes(if calls { mine.view_of() } else { theirs.view_of() })
     salt.push_bytes(if calls { theirs.view_of() } else { mine.view_of() })
     let root = std.crypto.hkdf_sha256_extract(salt.view_of(), key)
-    let keys = std.crypto.hkdf_sha256_expand(root, std.bytes.of_str("minidb link 1").view_of(), 64) catch { _ => fail Error.Gone("no keys") }
+    let keys = std.crypto.hkdf_sha256_expand(root, std.bytes.of_str("firecrest link 1").view_of(), 64) catch { _ => fail Error.Gone("no keys") }
     l.send_key = key_at(keys, if calls { 0 } else { 32 })
     l.open_key = key_at(keys, if calls { 32 } else { 0 })
 

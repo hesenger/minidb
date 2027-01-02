@@ -1,5 +1,5 @@
 /// How to find the rows of a table without reading all of it: which index, and which part of it.
-namespace minidb.paths
+namespace firecrest.paths
 
 /// More values than this between the lists of a condition are not looked for one by one.
 const MANY: u64 = 4096
@@ -12,7 +12,7 @@ const DEAR: f64 = 12.0
 pub struct Range { pub low: Vec<u8>, pub high: Vec<u8> }
 
 pub struct Path {
-    pub index: minidb.indexes.Index
+    pub index: firecrest.indexes.Index
     /// In order, without anything in common.
     ranges: Vec<Range>
     /// How many of its columns have a known value, and whether the next one has limits.
@@ -25,22 +25,22 @@ pub struct Path {
     backwards: bool
     /// The range to read next, and the walk over the one before it, if it did not end.
     next: u64
-    cursor: Vec<minidb.tree.Cursor>
+    cursor: Vec<firecrest.tree.Cursor>
     /// The places of the next rows.
     pub places: Vec<u64>
     pub at: u64
 }
 
 /// What a condition says of a column: the values it can have, or a limit.
-struct Fact { op: minidb.sql.Op, parts: Vec<minidb.entries.Part> }
+struct Fact { op: firecrest.sql.Op, parts: Vec<firecrest.entries.Part> }
 
-fn is_column(e: minidb.sql.Expr, column: u64) -> bool { if e.what is .Column(c) { c == column } else { false } }
+fn is_column(e: firecrest.sql.Expr, column: u64) -> bool { if e.what is .Column(c) { c == column } else { false } }
 
-fn fact(e: minidb.sql.Expr, column: u64) -> Option<Fact> {
+fn fact(e: firecrest.sql.Expr, column: u64) -> Option<Fact> {
     if e.args.is_empty() || !is_column(e.args[0], column) { return .None }
     match e.what {
         .Cell { op, cell } => if op == .Ne { .None } else { .Some(Fact { op, parts: [.Number(cell)] }) }
-        .Among { cells, .. } => .Some(Fact { op: .Eq, parts: [minidb.entries.Part.Number(c) for c in cells] })
+        .Among { cells, .. } => .Some(Fact { op: .Eq, parts: [firecrest.entries.Part.Number(c) for c in cells] })
         .IsNull => .Some(Fact { op: .Eq, parts: [.Null] })
         .Compare(op) => {
             if op == .Ne || !(e.args[0].kind is .Text) { return .None }
@@ -48,7 +48,7 @@ fn fact(e: minidb.sql.Expr, column: u64) -> Option<Fact> {
         }
         .In => {
             if !(e.args[0].kind is .Text) { return .None }
-            let parts: Vec<minidb.entries.Part> = []
+            let parts: Vec<firecrest.entries.Part> = []
             for i in 1..e.args.len() {
                 match e.args[i].what {
                     .Value(.Text(s)) => parts.push(.Text(s.clone()))
@@ -63,16 +63,16 @@ fn fact(e: minidb.sql.Expr, column: u64) -> Option<Fact> {
 }
 
 /// The bytes that begin the keys with this value after `prefix`.
-fn with(prefix: [u8], part: minidb.entries.Part, descending: bool) -> Vec<u8> {
+fn with(prefix: [u8], part: firecrest.entries.Part, descending: bool) -> Vec<u8> {
     let key = std.bytes.Bytes.new()
     key.push_bytes(prefix)
-    minidb.entries.push(part, descending, mut key)
+    firecrest.entries.push(part, descending, mut key)
     key.into_vec()
 }
 
 /// Every key that begins with these bytes. A long key is cut, so this can have others too: the
 /// condition is tested again on each row.
-fn under(prefix: [u8]) -> Range { Range { low: minidb.entries.begins(prefix).to_vec(), high: minidb.tree.after(minidb.entries.begins(prefix)) } }
+fn under(prefix: [u8]) -> Range { Range { low: firecrest.entries.begins(prefix).to_vec(), high: firecrest.tree.after(firecrest.entries.begins(prefix)) } }
 
 fn least(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> { if a.is_empty() || (!b.is_empty() && std.bytes.cmp(b.view_of(), a.view_of()) is .Less) { b.clone() } else { a.clone() } }
 
@@ -80,7 +80,7 @@ fn least(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> { if a.is_empty() || (!b.is_empty() 
 fn Range.limit(mut r: Range, prefix: [u8], f: Fact, descending: bool) {
     let key = with(prefix, f.parts[0], descending)
     let all = under(key.view_of())
-    let cut = minidb.entries.is_cut(key.view_of())
+    let cut = firecrest.entries.is_cut(key.view_of())
     // Going down, what is greater comes first.
     let from = (f.op is .Gt | .Ge) != descending
     let inclusive = f.op is .Ge | .Le || cut
@@ -91,13 +91,13 @@ fn Range.limit(mut r: Range, prefix: [u8], f: Fact, descending: bool) {
 }
 
 /// Values of some columns of the table, one row of them for each thing looked for.
-pub struct Wanted { pub columns: Vec<u64>, pub rows: Vec<Vec<minidb.entries.Part>> }
+pub struct Wanted { pub columns: Vec<u64>, pub rows: Vec<Vec<firecrest.entries.Part>> }
 
 pub fn nothing() -> Wanted { Wanted { columns: [], rows: [] } }
 
 /// The part of an index that has the rows where `conds` are true and the columns of `wanted`, if
 /// any, have one of its rows. `.None` when it says nothing of the first column.
-fn part(x: minidb.indexes.Index, conds: Vec<minidb.sql.Expr>, wanted: Wanted) -> Option<Path> {
+fn part(x: firecrest.indexes.Index, conds: Vec<firecrest.sql.Expr>, wanted: Wanted) -> Option<Path> {
     let prefixes: Vec<Vec<u8>> = [[]]
     // Which row of `wanted` each prefix is for, once one of its columns was used.
     let of: Vec<u64> = []
@@ -167,7 +167,7 @@ fn part(x: minidb.indexes.Index, conds: Vec<minidb.sql.Expr>, wanted: Wanted) ->
 }
 
 /// The index that gives the fewest rows, when that is better than reading all of the table.
-pub fn choose(db: minidb.store.Db, t: minidb.indexes.Table, conds: Vec<minidb.sql.Expr>, wanted: Wanted) -> Option<Path> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn choose(db: firecrest.store.Db, t: firecrest.indexes.Table, conds: Vec<firecrest.sql.Expr>, wanted: Wanted) -> Option<Path> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let best: Option<Path> = .None
     if conds.is_empty() && wanted.columns.is_empty() { return .None }
     let found: Vec<Path> = []
@@ -192,13 +192,13 @@ pub fn choose(db: minidb.store.Db, t: minidb.indexes.Table, conds: Vec<minidb.sq
 /// The index that gives the first `limit` rows in this order, when that is less than what there is
 /// to read otherwise, with `now` or with a scan. Only for conditions that it can follow, or it could
 /// read all of the table to find a few.
-pub fn in_order(db: minidb.store.Db, t: minidb.indexes.Table, conds: Vec<minidb.sql.Expr>, order: Vec<(u64, bool)>, limit: u64, now: Vec<Path>) -> Option<Path> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn in_order(db: firecrest.store.Db, t: firecrest.indexes.Table, conds: Vec<firecrest.sql.Expr>, order: Vec<(u64, bool)>, limit: u64, now: Vec<Path>) -> Option<Path> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     // Long texts are cut, and then the order is not exact.
     for o in order { if t.columns[o.0].kind is .Text { return .None } }
     for x in t.indexes {
         let whole = Path { index: x.clone(), ranges: [Range { low: [], high: [] }], equal: 0, limited: false, rows: 0.0, ordered: false, backwards: false, next: 0, cursor: [], places: [], at: 0 }
         let p = part(x, conds, nothing()) ?? whole
-        if p.ranges.len() != 1 || minidb.entries.may_be_cut(p.ranges[0].low.view_of()) { continue }
+        if p.ranges.len() != 1 || firecrest.entries.may_be_cut(p.ranges[0].low.view_of()) { continue }
         let used = p.equal + if p.limited { 1 } else { 0 }
         let all = true
         for e in conds {
@@ -233,20 +233,20 @@ pub fn in_order(db: minidb.store.Db, t: minidb.indexes.Table, conds: Vec<minidb.
 }
 
 /// What `EXPLAIN` says of it.
-pub fn Path.show(p: Path, t: minidb.indexes.Table) -> str {
+pub fn Path.show(p: Path, t: firecrest.indexes.Table) -> str {
     let names = std.text.join([t.columns[c.0].name.clone() for c in p.index.columns.slice(0, p.equal + if p.limited { 1 } else { 0 })], ", ")
     let by = if names.is_empty() { "" } else { " by $names" }
     "${p.index.show()}$by, about ${std.num.max(p.rows, 0.0).round().to_u64()} rows${if p.ordered { ", in order" } else { "" }}"
 }
 
 /// Guesses `rows`, and answers how many the table has.
-fn Path.measure(mut p: Path, db: minidb.store.Db) -> f64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Path.measure(mut p: Path, db: firecrest.store.Db) -> f64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let sum: f64 = 0.0
     let all: f64 = 0.0
     let tried = std.num.min(p.ranges.len(), TRIED)
     for i in 0..tried {
         let r = i * p.ranges.len() / tried
-        let g = minidb.tree.guess(db, p.index.root, p.ranges[r].low.view_of(), p.ranges[r].high.view_of())?
+        let g = firecrest.tree.guess(db, p.index.root, p.ranges[r].low.view_of(), p.ranges[r].high.view_of())?
         // It may say none where there is one.
         sum += if g.inside < 1.0 { 1.0 } else { g.inside }
         if g.entries > all { all = g.entries }
@@ -257,18 +257,18 @@ fn Path.measure(mut p: Path, db: minidb.store.Db) -> f64 needs { std.sys.Fs } fa
 }
 
 /// Puts in `places` the next rows, or answers `false` at the end.
-pub fn Path.fill(mut p: Path, db: minidb.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Path.fill(mut p: Path, db: firecrest.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     p.places.clear()
     p.at = 0
     while p.places.is_empty() {
         if p.cursor.is_empty() {
             if p.next == p.ranges.len() { return false }
             let i = if p.backwards { p.ranges.len() - 1 - p.next } else { p.next }
-            p.cursor = [minidb.tree.seek(db, p.index.root, p.ranges[i].low.view_of(), p.ranges[i].high.view_of(), p.backwards)?]
+            p.cursor = [firecrest.tree.seek(db, p.index.root, p.ranges[i].low.view_of(), p.ranges[i].high.view_of(), p.backwards)?]
             p.next += 1
         }
         let places = std.mem.take(mut p.places)
-        let more = p.cursor[0].read(db) { e => places.push(minidb.entries.row_of(e)) }?
+        let more = p.cursor[0].read(db) { e => places.push(firecrest.entries.row_of(e)) }?
         p.places = move places
         if !more { p.cursor = [] }
     }
@@ -276,7 +276,7 @@ pub fn Path.fill(mut p: Path, db: minidb.store.Db) -> bool needs { std.sys.Fs } 
 }
 
 /// How many rows the table of the first path has, more or less.
-pub fn entries(db: minidb.store.Db, paths: Vec<Path>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn entries(db: firecrest.store.Db, paths: Vec<Path>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if paths.is_empty() { return 0 }
-    minidb.tree.guess(db, paths[0].index.root, [], [])?.entries.to_u64()
+    firecrest.tree.guess(db, paths[0].index.root, [], [])?.entries.to_u64()
 }

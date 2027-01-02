@@ -1,4 +1,4 @@
-# minidb
+# Firecrest
 
 A small SQL database written in [Blood](https://github.com/anomalyco/blood), to learn how databases work inside: pages, a redo log, joins, sorting on disk and the Postgres protocol. It is an experiment. Do not keep data in it that you cannot lose.
 
@@ -15,10 +15,10 @@ A small SQL database written in [Blood](https://github.com/anomalyco/blood), to 
 Needs Blood 0.0.28 and a C compiler.
 
 ```sh
-blood build -o minidb
+blood build -o firecrest
 
 # Serves the databases of the folder `data`, on port 5433 of this machine.
-./minidb data
+./firecrest data
 
 # From another terminal, with any Postgres client.
 psql "host=127.0.0.1 port=5433 dbname=main"
@@ -64,7 +64,7 @@ Inside there are five, and the other names are one of them with a limit. The nam
 
 There is one SQL for both protocols. It is neither the one of SQL Server nor the one of Postgres, but what differs without an error is here:
 
-| | minidb | SQL Server | Postgres |
+| | Firecrest | SQL Server | Postgres |
 | --- | --- | --- | --- |
 | `NULL` in `ORDER BY` | the least: first, and last with `DESC` | the same | the greatest |
 | `NULL` in a unique index | one row | the same | any number |
@@ -78,14 +78,14 @@ There is one SQL for both protocols. It is neither the one of SQL Server nor the
 | A `DECIMAL` with more digits than the column | is an error when it is not exact | is rounded | is rounded |
 | A moment with a fraction of a second | is cut | `DATETIME` rounds to 1/300 | is kept |
 
-Each database has a data file in the folder and its own locks. They share one log, in `log/`. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./minidb data 5433 512`.
+Each database has a data file in the folder and its own locks. They share one log, in `log/`. All of them share 60 clients and the memory for pages: 128 MB, or the megabytes given after the port, as in `./firecrest data 5433 512`.
 
 ## Clients of SQL Server
 
 With `--tds PORT` the server also speaks TDS, the protocol of SQL Server, on a second port. A program written for SQL Server connects with its own driver, and only its connection string changes. It is for reading: there are no procedures yet.
 
 ```sh
-./minidb data --tds 1433
+./firecrest data --tds 1433
 ```
 
 | Driver | Connection string |
@@ -110,7 +110,7 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 
 **What is refused**, with an error that says so: procedures, `EXEC`, `DECLARE`, `IF` and the rest of T-SQL that is not a query, `OUTPUT`, tables, `VARBINARY`, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
 
-**`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how minidb always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
+**`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how Firecrest always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
 
 **Errors** have the numbers of SQL Server when a program looks for them: 102 for what cannot be read or is not supported, 207 and 208 for a column and a table that do not exist, 1205 for a deadlock, 1222 for a lock that took too long, 2627 and 2601 for a repeated key, 2812 for a procedure, 3902, 3903 and 3930 for transactions, 4060 for a database, 8178 for a parameter that lacks, 17809 for too many clients and 40613 when no node leads. Any other is 50000.
 
@@ -126,7 +126,7 @@ Without a backup, there is always one alert that says so.
 ## Backups
 
 ```sh
-./minidb data --backup /mnt/disk/minidb   # also while the server runs; an empty folder in another disk
+./firecrest data --backup /mnt/disk/firecrest   # also while the server runs; an empty folder in another disk
 ```
 
 To S3, or to R2 and others that speak like it, with credentials that reach only that bucket:
@@ -134,18 +134,18 @@ To S3, or to R2 and others that speak like it, with credentials that reach only 
 ```sh
 export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=eu-west-1
 export AWS_ENDPOINT_URL=https://ACCOUNT.r2.cloudflarestorage.com    # only when it is not AWS
-./minidb data --backup s3://bucket/minidb
+./firecrest data --backup s3://bucket/firecrest
 ```
 
 **This was never tried with a real bucket**, only with a small server of the tests. [BACKUP.md](BACKUP.md) says what to try first. Give `--backup` twice, in the same command, for two places.
 
-It shows the key of the backups, once. **Without the key they cannot be restored**, so store it outside this machine, and then end the alert with `./minidb data --key-stored`. From then on the server sends its log every minute, encrypted, and a full copy of everything each week, by itself. `sys_backups` says until when the backup goes, and `sys_alerts` when it fails or when there is none. In a cluster, give it to the node that leads: the others get the place and the key from there, a node that follows does the work, and another goes on with it when that one cannot.
+It shows the key of the backups, once. **Without the key they cannot be restored**, so store it outside this machine, and then end the alert with `./firecrest data --key-stored`. From then on the server sends its log every minute, encrypted, and a full copy of everything each week, by itself. `sys_backups` says until when the backup goes, and `sys_alerts` when it fails or when there is none. In a cluster, give it to the node that leads: the others get the place and the key from there, a node that follows does the work, and another goes on with it when that one cannot.
 
 ```sh
-export MINIDB_BACKUP_KEY=...                                    # or --key-file FILE
-./minidb new-data --restore /mnt/disk/minidb                    # everything there is
-./minidb new-data --restore /mnt/disk/minidb --until '2027-01-31 14:30:00'   # as it was then, in UTC
-./minidb new-data
+export FIRECREST_BACKUP_KEY=...                                    # or --key-file FILE
+./firecrest new-data --restore /mnt/disk/firecrest                    # everything there is
+./firecrest new-data --restore /mnt/disk/firecrest --until '2027-01-31 14:30:00'   # as it was then, in UTC
+./firecrest new-data
 ```
 
 The new folder has to be empty. If the restore stops, give the same command again and it goes on; no server opens the folder before it ends. When part of a backup is damaged or missing it says so, and until when it can go. What comes back is a server alone, without backups until you turn them on.
@@ -153,7 +153,7 @@ The new folder has to be empty. If the restore stops, give the same command agai
 **A backup that was never restored is only a hope.** This restores it in an empty folder, compares one full copy with the next one byte by byte, and leaves the folder empty. It ends with an error if anything is wrong, so a scheduler can run it each week, on another machine if possible:
 
 ```sh
-./minidb empty-folder --verify /mnt/disk/minidb
+./firecrest empty-folder --verify /mnt/disk/firecrest
 ```
 
 What is older than 35 days is removed by the server, and never the last backup that was verified, nor the log after it. So **without `--verify` nothing is ever removed**, and after 35 days an alert says so.
@@ -165,17 +165,17 @@ What the files are, the choices made, and how far it is, are in [BACKUP.md](BACK
 A second server can keep a copy of everything. A commit then answers when it is on both disks.
 
 ```sh
-./minidb data --token                    # on the first, also while it runs: shows a token
-MINIDB_JOIN=TOKEN ./minidb data          # on the second, in an empty folder
+./firecrest data --token                    # on the first, also while it runs: shows a token
+FIRECREST_JOIN=TOKEN ./firecrest data          # on the second, in an empty folder
 ```
 
-The token is a secret: it has the key that the nodes use to know each other and to encrypt what they send. From then on `./minidb data` is enough on both. Clients connect to either, each application to the one on its own machine: the one that does not lead passes them on. When the second fails, the first goes on alone after some seconds and says so, and the second catches up when it is back.
+The token is a secret: it has the key that the nodes use to know each other and to encrypt what they send. From then on `./firecrest data` is enough on both. Clients connect to either, each application to the one on its own machine: the one that does not lead passes them on. When the second fails, the first goes on alone after some seconds and says so, and the second catches up when it is back.
 
-An arbiter, a small service outside both machines, is what lets the second take the place of the first. It is a Cloudflare Worker with a Durable Object that is only written to when something changes, and holds no data of the databases. It is in [arbiter/](arbiter/README.md), and is given to the first: `./minidb data --arbiter https://ADDRESS#KEY`. With one, the first only goes on alone after the arbiter wrote that down, and when it fails the second takes its place some 4 to 5 seconds later.
+An arbiter, a small service outside both machines, is what lets the second take the place of the first. It is a Cloudflare Worker with a Durable Object that is only written to when something changes, and holds no data of the databases. It is in [arbiter/](arbiter/README.md), and is given to the first: `./firecrest data --arbiter https://ADDRESS#KEY`. With one, the first only goes on alone after the arbiter wrote that down, and when it fails the second takes its place some 4 to 5 seconds later.
 
-`./minidb data --hand-over` gives the lead to the other node, for an update, and takes a fraction of a second. Without an arbiter, or when it is lost, `./minidb data2 --promote` makes a node lead; it first says what may be lost.
+`./firecrest data --hand-over` gives the lead to the other node, for an update, and takes a fraction of a second. Without an arbiter, or when it is lost, `./firecrest data2 --promote` makes a node lead; it first says what may be lost.
 
-Before stopping the second on purpose, `./minidb data --drain 2` on the first makes no commit wait for it; it counts again when it is back. `./minidb data --remove 2` takes it out for good. A node that joins late, or that was away for longer than the log is kept, gets a copy of everything over the network while the first goes on. If it had commits that the other never had, its old files stay aside in its folder, and an alert says where.
+Before stopping the second on purpose, `./firecrest data --drain 2` on the first makes no commit wait for it; it counts again when it is back. `./firecrest data --remove 2` takes it out for good. A node that joins late, or that was away for longer than the log is kept, gets a copy of everything over the network while the first goes on. If it had commits that the other never had, its old files stay aside in its folder, and an alert says where.
 
 What to expect:
 
@@ -237,7 +237,7 @@ On a Mac, on 2027-01-01, while other programs ran, so take them as a rough idea.
 
 A table of 500 thousand rows, with `bench indexes`:
 
-| | minidb | SQLite |
+| | Firecrest | SQLite |
 |---|---:|---:|
 | `SELECT` by key, 1 client | 5,450 to 6,130/s | 117,500/s |
 | `SELECT` by key, 16 clients | 20,750 to 23,300/s | 375,800/s |
@@ -292,9 +292,9 @@ blood test                                      # includes a crash at every disk
 (cd bench && go run . compare_pages /tmp/pages) # speed, next to SQLite
 (cd bench && go run . indexes)                  # speed with indexes, next to SQLite
 cd server_test && go test -race -count=1 ./...  # the server through pgx, including kill -9
-                                               # MINIDB_BEFORE=PROGRAM also updates files and restores backups of an earlier version
+                                               # FIRECREST_BEFORE=PROGRAM also updates files and restores backups of an earlier version
 (cd lab && go test -race -count=1 ./...)         # servers that are killed and paused while clients move money
-blood build minidb.sim.main -o sim --release && ./sim 1 3000   # the decisions of a cluster, with failures of every kind
+blood build firecrest.sim.main -o sim --release && ./sim 1 3000   # the decisions of a cluster, with failures of every kind
 (cd bench && go run .)                          # clients changing the same rows and pages, and SQLite doing the same
 ```
 
@@ -303,7 +303,7 @@ All data in the tests is made up when they run.
 ## Lab
 
 ```sh
-blood build minidb.sim.main -o sim --release   # for the simulator in the page
+blood build firecrest.sim.main -o sim --release   # for the simulator in the page
 cd lab && go run .                              # http://127.0.0.1:7070
 cd lab && go run . -random 1h                   # no page: anything happens, for an hour
 ```

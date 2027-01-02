@@ -1,6 +1,6 @@
 /// The Postgres protocol, version 3: how values and messages are laid out.
 /// See https://www.postgresql.org/docs/current/protocol-message-formats.html
-namespace minidb.wire
+namespace firecrest.wire
 
 const BOOL: u32 = 16
 const INT2: u32 = 21
@@ -112,7 +112,7 @@ pub fn push_error(mut out: std.bytes.Bytes, severity: str, code: str, msg: str) 
     end(mut out, at)
 }
 
-pub fn oid(kind: minidb.sql.Type, named: minidb.sql.Alias) -> u32 {
+pub fn oid(kind: firecrest.sql.Type, named: firecrest.sql.Alias) -> u32 {
     match named {
         .Bit => return BOOL
         .Int => return INT4
@@ -131,7 +131,7 @@ fn is_binary(formats: Vec<u64>, i: u64) -> bool {
 }
 
 /// `RowDescription`, or `NoData` when there are no columns.
-pub fn push_columns(mut out: std.bytes.Bytes, columns: Vec<minidb.sql.Column>, formats: Vec<u64>) {
+pub fn push_columns(mut out: std.bytes.Bytes, columns: Vec<firecrest.sql.Column>, formats: Vec<u64>) {
     if columns.is_empty() { push_empty(mut out, 'n'); return }
     let at = begin(mut out, 'T')
     out.push_u16_be(columns.len().to_u16())
@@ -154,7 +154,7 @@ pub fn push_columns(mut out: std.bytes.Bytes, columns: Vec<minidb.sql.Column>, f
 /// The names to send a row with, which are the ones that the client was told when it prepared the
 /// statement. Since then a parameter got its value, or a view changed, and when that gives
 /// another type the client would read one thing for another.
-pub fn as_described(told: Vec<minidb.sql.Column>, kinds: Vec<minidb.sql.Type>, named: Vec<minidb.sql.Alias>) -> Vec<minidb.sql.Alias> fails { minidb.store.Error } {
+pub fn as_described(told: Vec<firecrest.sql.Column>, kinds: Vec<firecrest.sql.Type>, named: Vec<firecrest.sql.Alias>) -> Vec<firecrest.sql.Alias> fails { firecrest.store.Error } {
     let same = told.len() == kinds.len()
     for i in 0..told.len() {
         if !same { break }
@@ -170,29 +170,29 @@ pub fn as_described(told: Vec<minidb.sql.Column>, kinds: Vec<minidb.sql.Type>, n
 }
 
 /// Whether the integers of a row fit what was told.
-pub fn check_sizes(values: Vec<minidb.row.Value>, named: Vec<minidb.sql.Alias>) fails { minidb.store.Error } {
+pub fn check_sizes(values: Vec<firecrest.row.Value>, named: Vec<firecrest.sql.Alias>) fails { firecrest.store.Error } {
     for i in 0..values.len() {
-        if values[i] is .Int(n) { if minidb.convert.limited(values[i].clone(), named[i]) is .None { fail .Sql("$n does not fit ${minidb.sql.say_named(.Int, named[i])}, which is the type of its column without the parameters; CAST them") } }
+        if values[i] is .Int(n) { if firecrest.convert.limited(values[i].clone(), named[i]) is .None { fail .Sql("$n does not fit ${firecrest.sql.say_named(.Int, named[i])}, which is the type of its column without the parameters; CAST them") } }
     }
 }
 
 /// The bytes of an integer with this name.
-fn width(named: minidb.sql.Alias) -> u16 { match named { .Bit => 1, .Int => 4, .SmallInt | .TinyInt => 2, _ => 8 } }
+fn width(named: firecrest.sql.Alias) -> u16 { match named { .Bit => 1, .Int => 4, .SmallInt | .TinyInt => 2, _ => 8 } }
 
-pub fn push_row(mut out: std.bytes.Bytes, values: Vec<minidb.row.Value>, named: Vec<minidb.sql.Alias>, formats: Vec<u64>) {
+pub fn push_row(mut out: std.bytes.Bytes, values: Vec<firecrest.row.Value>, named: Vec<firecrest.sql.Alias>, formats: Vec<u64>) {
     let at = begin(mut out, 'D')
     out.push_u16_be(values.len().to_u16())
     for i in 0..values.len() {
         if values[i] is .Null { out.push_u32_be(std.u32.MAX); continue }
         let size_at = out.len()
         out.push_u32_be(0)
-        if is_binary(formats, i) { push_binary(mut out, values[i], named[i]) } else if named[i] is .Bit { out.push_str(if values[i] is .Int(0) { "f" } else { "t" }) } else { out.push_str(minidb.row.show(values[i])) }
+        if is_binary(formats, i) { push_binary(mut out, values[i], named[i]) } else if named[i] is .Bit { out.push_str(if values[i] is .Int(0) { "f" } else { "t" }) } else { out.push_str(firecrest.row.show(values[i])) }
         out.put_u32_be(size_at, (out.len() - size_at - 4).to_u32())
     }
     end(mut out, at)
 }
 
-fn push_binary(mut out: std.bytes.Bytes, v: minidb.row.Value, named: minidb.sql.Alias) {
+fn push_binary(mut out: std.bytes.Bytes, v: firecrest.row.Value, named: firecrest.sql.Alias) {
     match v {
         .Null => {}
         .Int(n) => match width(named) {
@@ -201,9 +201,9 @@ fn push_binary(mut out: std.bytes.Bytes, v: minidb.row.Value, named: minidb.sql.
             4 => out.push_u32_be(n.to_i32().to_u32())
             _ => out.push_u64_be(n.to_u64())
         }
-        .Text(s) => if named is .Uuid { out.push_bytes(minidb.convert.uuid_bytes(s).view_of()) } else { out.push_str(s) }
+        .Text(s) => if named is .Uuid { out.push_bytes(firecrest.convert.uuid_bytes(s).view_of()) } else { out.push_str(s) }
         .Date(days) => out.push_u32_be((days - EPOCH).to_u32())
-        .DateTime(t) => out.push_u64_be(((t - EPOCH * minidb.dates.DAY) * MICROS).to_u64())
+        .DateTime(t) => out.push_u64_be(((t - EPOCH * firecrest.dates.DAY) * MICROS).to_u64())
         .Decimal { units, scale } => push_numeric(mut out, units, scale)
     }
 }
@@ -263,7 +263,7 @@ fn numeric_text(mut f: Fields) -> str fails { Fault } {
 }
 
 /// Some value of the type of a parameter, or `NULL` when it is a text or not known.
-pub fn sample(kind: u32) -> minidb.row.Value {
+pub fn sample(kind: u32) -> firecrest.row.Value {
     match kind {
         BOOL | INT2 | INT4 | INT8 => .Int(0)
         NUMERIC | FLOAT4 | FLOAT8 => .Decimal { units: 0, scale: 0 }
@@ -274,15 +274,15 @@ pub fn sample(kind: u32) -> minidb.row.Value {
 }
 
 /// A parameter that came as text, of the type that the client said.
-fn typed_text(s: str, kind: u32) -> minidb.row.Value fails { Fault } {
-    let found: Option<minidb.row.Value> = match kind {
-        INT2 | INT4 | INT8 | NUMERIC | FLOAT4 | FLOAT8 => minidb.row.parse_number(s)
+fn typed_text(s: str, kind: u32) -> firecrest.row.Value fails { Fault } {
+    let found: Option<firecrest.row.Value> = match kind {
+        INT2 | INT4 | INT8 | NUMERIC | FLOAT4 | FLOAT8 => firecrest.row.parse_number(s)
         DATE | TIMESTAMP | TIMESTAMPTZ => {
             // There are no time zones here, so only UTC is as it says.
             let end = s.len()
             if kind == TIMESTAMPTZ { end = s.len() - (if s.ends_with("Z") { 1 } else if s.ends_with("+00") { 3 } else if s.ends_with("+00:00") { 6 } else { fail Fault.Unsupported("the time zone of $s; send it in UTC or as a TIMESTAMP") }) }
-            match minidb.dates.parse(s[0..end]) {
-                .Some(t) => .Some(if kind == DATE { .Date(minidb.dates.day_of(t)) } else { .DateTime(t) })
+            match firecrest.dates.parse(s[0..end]) {
+                .Some(t) => .Some(if kind == DATE { .Date(firecrest.dates.day_of(t)) } else { .DateTime(t) })
                 .None => .None
             }
         }
@@ -293,27 +293,27 @@ fn typed_text(s: str, kind: u32) -> minidb.row.Value fails { Fault } {
 
 /// A parameter as the client sent it. In text, without a type of its own, it stays text, and what
 /// it is used with gives it one.
-pub fn read_param(move bytes: std.bytes.Bytes, binary: bool, kind: u32, typed: bool = false) -> minidb.row.Value fails { Fault } {
+pub fn read_param(move bytes: std.bytes.Bytes, binary: bool, kind: u32, typed: bool = false) -> firecrest.row.Value fails { Fault } {
     let f = Fields { bytes: move bytes, at: 0 }
     let is_text = !binary || kind == TEXT || kind == VARCHAR || kind == CHAR || kind == UNKNOWN
     if is_text {
         let s = f.bytes.to_str() catch { _ => fail Fault.Protocol("a parameter is not UTF-8") }
-        if kind == BOOL { return minidb.convert.special(.Text(s.clone()), .Bit) ?? (minidb.row.parse_number(s) ?? fail Fault.Unsupported("the parameter $s, for its type")) }
+        if kind == BOOL { return firecrest.convert.special(.Text(s.clone()), .Bit) ?? (firecrest.row.parse_number(s) ?? fail Fault.Unsupported("the parameter $s, for its type")) }
         return if typed { typed_text(s, kind)? } else { .Text(s.clone()) }
     }
-    let v: minidb.row.Value = match kind {
+    let v: firecrest.row.Value = match kind {
         BOOL => { if f.bytes.len() != 1 { fail .Protocol("a parameter has the wrong size") }; f.at = 1; .Int(if f.bytes.byte(0) == 0 { 0 } else { 1 }) }
-        UUID => { if f.bytes.len() != 16 { fail .Protocol("a parameter has the wrong size") }; f.at = 16; .Text(minidb.convert.uuid_of(f.bytes.view_of())) }
+        UUID => { if f.bytes.len() != 16 { fail .Protocol("a parameter has the wrong size") }; f.at = 16; .Text(firecrest.convert.uuid_of(f.bytes.view_of())) }
         INT2 => { let n = f.int16()?.to_i64(); .Int(if n >= 32_768 { n - 65_536 } else { n }) }
         INT4 => .Int(f.int32()?.to_i32().to_i64())
         INT8 => .Int(f.int64()?)
-        TIMESTAMP | TIMESTAMPTZ => .DateTime(minidb.dates.floor(f.int64()?, MICROS) + EPOCH * minidb.dates.DAY)
+        TIMESTAMP | TIMESTAMPTZ => .DateTime(firecrest.dates.floor(f.int64()?, MICROS) + EPOCH * firecrest.dates.DAY)
         DATE => .Date(f.int32()?.to_i32().to_i64() + EPOCH)
         NUMERIC => typed_text(numeric_text(mut f)?, NUMERIC)?
         _ => fail Fault.Unsupported("binary parameters of type $kind")
     }
-    let days = match v { .Date(d) => d, .DateTime(t) => minidb.dates.day_of(t), _ => 0 }
-    if !minidb.dates.is_day(days) { fail .Unsupported("a date outside the years 1 to 9999") }
+    let days = match v { .Date(d) => d, .DateTime(t) => firecrest.dates.day_of(t), _ => 0 }
+    if !firecrest.dates.is_day(days) { fail .Unsupported("a date outside the years 1 to 9999") }
     if f.at != f.bytes.len() { fail .Protocol("a parameter has the wrong size") }
     v
 }

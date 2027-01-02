@@ -43,16 +43,16 @@ func call(t *testing.T, token string, node uint64) *peer {
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(20 * time.Second))
-	start := []byte("minidb link 1\n\x00\x00")
+	start := []byte("firecrest link 1\n\x00\x00")
 	mine := make([]byte, 32)
 	rand.Read(mine)
 	conn.Write(append(bytes.Clone(start), mine...))
-	theirs := make([]byte, 48)
-	if _, err := io.ReadFull(conn, theirs); err != nil || !bytes.Equal(theirs[:16], start) {
+	theirs := make([]byte, len(start)+32)
+	if _, err := io.ReadFull(conn, theirs); err != nil || !bytes.Equal(theirs[:len(start)], start) {
 		t.Fatalf("start %q %v", theirs, err)
 	}
 	key, _ := hex.DecodeString(p[2])
-	keys, err := hkdf.Key(sha256.New, key, append(mine, theirs[16:]...), "minidb link 1", 64)
+	keys, err := hkdf.Key(sha256.New, key, append(mine, theirs[len(start):]...), "firecrest link 1", 64)
 	if err != nil {
 		t.Fatal(err)
 	}

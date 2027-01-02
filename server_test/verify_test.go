@@ -13,8 +13,8 @@ import (
 )
 
 func verifying(k keys, folder, place string, args ...string) (string, error) {
-	c := exec.Command("../minidb", append([]string{folder, "--verify", place}, args...)...)
-	c.Env = append(os.Environ(), "MINIDB_BACKUP_KEY="+k.text)
+	c := exec.Command("../firecrest", append([]string{folder, "--verify", place}, args...)...)
+	c.Env = append(os.Environ(), "FIRECREST_BACKUP_KEY="+k.text)
 	out, err := c.CombinedOutput()
 	return string(out), err
 }
@@ -256,7 +256,7 @@ func TestRemovingOldBackups(t *testing.T) {
 	if len(first) < 3 || !strings.HasPrefix(names(t, filepath.Join(place, h, "log"))[0], "00000000000000000") {
 		t.Fatalf("%v", first)
 	}
-	// What is not of minidb stays, wherever it is.
+	// What is not of Firecrest stays, wherever it is.
 	mine := []string{"notes.txt", "data/notes.txt", "data/" + strings.Split(first[0], "-")[0] + "-3/main-1-x", "full/0-0-0", "log/1-2-3-4", "checked/a-b-c"}
 	for _, n := range mine {
 		os.MkdirAll(filepath.Dir(filepath.Join(place, h, n)), 0o755)
@@ -327,7 +327,7 @@ func TestRemovingOldBackups(t *testing.T) {
 
 	// Another server takes over. The history of before goes only when the new one is good too.
 	setting(t, a.folder, "old", "1")
-	if out, err := exec.Command("../minidb", s.folder, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
+	if out, err := exec.Command("../firecrest", s.folder, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
 		t.Fatalf("%s", out)
 	}
 	setting(t, s.folder, "every", "1")
@@ -403,7 +403,7 @@ func TestRemovingBesideAnotherServer(t *testing.T) {
 	backedUp(t, a)
 	b := start(t, t.TempDir())
 	exec1(t, b, "main", "CREATE TABLE o (id INT PRIMARY KEY)")
-	if out, err := exec.Command("../minidb", b.folder, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
+	if out, err := exec.Command("../firecrest", b.folder, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
 		t.Fatalf("%s", out)
 	}
 	setting(t, b.folder, "every", "1")
@@ -455,8 +455,8 @@ func TestRemovingFromABucket(t *testing.T) {
 		changes(t, a, i)
 		anotherFull(t, a)
 		if i == 1 {
-			c := exec.Command("../minidb", t.TempDir(), "--verify", place)
-			c.Env = b.env("MINIDB_BACKUP_KEY=" + k.text)
+			c := exec.Command("../firecrest", t.TempDir(), "--verify", place)
+			c.Env = b.env("FIRECREST_BACKUP_KEY=" + k.text)
 			if out, err := c.CombinedOutput(); err != nil {
 				t.Fatalf("%v %s", err, out)
 			}

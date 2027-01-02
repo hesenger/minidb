@@ -8,9 +8,9 @@
 ///
 /// The same functions change the pages the first time and when repeating the log, and both go
 /// through the changes in the same order, so each row ends in the same place.
-namespace minidb.store
+namespace firecrest.store
 
-const MAGIC: u64 = 0x3142_444d
+const MAGIC: u64 = 0x3152_4346
 /// What triggers a checkpoint after a commit: the size of the log, or of the pages not saved.
 const LOG_LIMIT: u64 = 16_777_216
 /// Memory for the pages of a database opened alone.
@@ -25,7 +25,7 @@ pub const COPYING: u64 = 0xffff_fff0
 /// The version of the data files. What the first page says of the file is the size of the pages, and
 /// above it the version.
 const VERSION: u64 = 1
-const WRITTEN: u32 = (minidb.page.SIZE | VERSION << 24).to_u32()
+const WRITTEN: u32 = (firecrest.page.SIZE | VERSION << 24).to_u32()
 const CHANGE_HEADER: u64 = 15
 const NEW_TABLE: u8 = 1
 const INSERT: u8 = 2
@@ -50,7 +50,7 @@ pub enum Error {
     Poisoned
     /// An expression needs what subquery `n` gives for these values. Who evaluates it works that out
     /// and tries again, so this never leaves a statement.
-    Unanswered { n: u64, args: Vec<minidb.row.Value> }
+    Unanswered { n: u64, args: Vec<firecrest.row.Value> }
 }
 
 /// A page changed by the commit in progress. A `fresh` one has no version before.
@@ -59,7 +59,7 @@ struct Changed { n: u64, fresh: bool, bytes: std.bytes.Bytes }
 /// What the handles of a database share, besides the pages.
 struct Common {
     /// The tables and their indexes, as the last commit left them.
-    catalog: minidb.indexes.Catalog
+    catalog: firecrest.indexes.Catalog
     /// Pages committed since the last checkpoint, which the data file does not have.
     unsaved: Map<u64, bool>
     /// The last commit of this database, and how much its commits since the last checkpoint take in
@@ -83,16 +83,16 @@ pub linear struct Db {
     pub rebuilt: str
     /// How long that took, in milliseconds.
     pub rebuilt_in: u64
-    priv log: minidb.wal.Log
-    pub status: minidb.status.Status
+    priv log: firecrest.wal.Log
+    pub status: firecrest.status.Status
     /// The pages of the databases of a server are together.
-    priv pool: minidb.pool.Pool
-    priv snaps: minidb.snaps.Snaps
+    priv pool: firecrest.pool.Pool
+    priv snaps: firecrest.snaps.Snaps
     priv common: Shared<Mutex<Common>>
     /// For whoever changes pages: one commit or checkpoint at a time.
-    priv turn: Shared<minidb.queue.Queue>
-    pub locks: minidb.locks.Locks
-    pub tx: minidb.tx.Tx
+    priv turn: Shared<firecrest.queue.Queue>
+    pub locks: firecrest.locks.Locks
+    pub tx: firecrest.tx.Tx
     /// The commit the running statement sees, or the newest one outside a statement.
     priv at: u64
     priv changed: Vec<Changed>
@@ -100,24 +100,24 @@ pub linear struct Db {
     priv places: Map<u64, u64>
     /// The same changes, for the log.
     priv changes: std.bytes.Bytes
-    /// Rows that left their page, and where they went, by `minidb.locks.row`.
+    /// Rows that left their page, and where they went, by `firecrest.locks.row`.
     priv moved: Vec<(u64, u64)>
     /// What they do to the indexes, and the new catalog if they change it.
     priv leaving: Vec<Entry>
     priv entering: Vec<Entry>
-    priv planned: Vec<minidb.indexes.Catalog>
+    priv planned: Vec<firecrest.indexes.Catalog>
     /// The table of the last change.
-    priv table: Option<minidb.indexes.Table>
+    priv table: Option<firecrest.indexes.Table>
 }
 
 /// Opens or creates the database at `path`, and the log of its folder. Fails `WouldBlock` when
 /// another process has them open.
 pub fn open(path: str) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let pool = minidb.pool.new(ALONE)
+    let pool = firecrest.pool.new(ALONE)
     defer pool.close()
-    let log = minidb.wal.open(log_folder(path))?
+    let log = firecrest.wal.open(log_folder(path))?
     defer log.close()
-    let status = minidb.status.new("")
+    let status = firecrest.status.new("")
     defer status.close()
     let db = open_in(path, name_of(path), log, status, pool, 1)?
     errdefer close(move db)
@@ -140,7 +140,7 @@ pub fn name_of(path: str) -> str {
 
 /// Opens or creates the database at `path`, keeping its pages in `pool`. `owner` is a number only
 /// this database has there. It is as the last checkpoint left it, until `catch_up`.
-pub fn open_in(path: str, name: str, log: minidb.wal.Log, status: minidb.status.Status, pool: minidb.pool.Pool, owner: u64) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+pub fn open_in(path: str, name: str, log: firecrest.wal.Log, status: firecrest.status.Status, pool: firecrest.pool.Pool, owner: u64) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if !std.sys.Fs.exists(path)? || std.sys.Fs.stat(path)?.len == 0 {
         let fresh = "${path}.new"
         write_empty(fresh, 0)?
@@ -149,15 +149,15 @@ pub fn open_in(path: str, name: str, log: minidb.wal.Log, status: minidb.status.
     }
     let data = std.sys.Fs.open(path, .ReadWrite)?
     let index = index_fd(path, owner != COPYING) catch { e => { std.sys.Fs.close_quiet(move data); fail e } }
-    let common = Shared.new_mutex(Common { catalog: minidb.indexes.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
-    let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), minidb.snaps.new(0), move common, Shared.new(minidb.queue.new()), minidb.locks.new())
+    let common = Shared.new_mutex(Common { catalog: firecrest.indexes.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
+    let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), firecrest.locks.new())
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
     if db.index is .Some(fd) { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
     check_written(path, db.data)?
     restore_pages(db)?
-    let magic = view(db, 0) { p => minidb.page.u32_at(p.view_of(), 4) }?
-    if magic != MAGIC { fail .Corrupt("not a minidb file") }
+    let magic = view(db, 0) { p => firecrest.page.u32_at(p.view_of(), 4) }?
+    if magic != MAGIC { fail .Corrupt("not a firecrest file") }
     let saved = view(db, 0) { p => std.bytes.load_u64_le(p.view_of(), 12) }?
     Shared.with_mutex(db.common) { mut c => c.last = saved }
     reveal(db, saved)
@@ -167,14 +167,14 @@ pub fn open_in(path: str, name: str, log: minidb.wal.Log, status: minidb.status.
 
 /// Writes a database without tables. The log goes on from `saved`.
 pub fn write_empty(path: str, saved: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let head = minidb.page.blank()
+    let head = firecrest.page.blank()
     head.put_u32_le(4, MAGIC.to_u32())
     head.put_u32_le(8, 2)
     head.put_u64_le(12, saved)
     head.put_u32_le(20, WRITTEN)
     seal(mut head)
-    let catalog = minidb.page.new()
-    minidb.page.set_last(mut catalog, CATALOG)
+    let catalog = firecrest.page.new()
+    firecrest.page.set_last(mut catalog, CATALOG)
     seal(mut catalog)
     head.push_bytes(catalog.view_of())
     let file = std.sys.Fs.open(path, .ReadWriteCreate)?
@@ -184,12 +184,12 @@ pub fn write_empty(path: str, saved: u64) needs { std.sys.Fs } fails { std.sys.I
     std.sys.Fs.sync(file, .Stable)?
 }
 
-fn seal(mut p: std.bytes.Bytes) { p.put_u32_le(0, std.hash.crc32c(p.view_range(4, minidb.page.SIZE))) }
+fn seal(mut p: std.bytes.Bytes) { p.put_u32_le(0, std.hash.crc32c(p.view_range(4, firecrest.page.SIZE))) }
 
 /// Makes `to` a copy of the database `source`, which no one may have open, with what the log still
 /// has of it. `used` is the log of this server, for a database of its own. The log goes on from
 /// `saved`.
-pub fn copy(source: str, to: str, saved: u64, used: minidb.wal.Log, status: minidb.status.Status, pool: minidb.pool.Pool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+pub fn copy(source: str, to: str, saved: u64, used: firecrest.wal.Log, status: firecrest.status.Status, pool: firecrest.pool.Pool) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let held = std.sys.Fs.open(source, .Read)?
     defer std.sys.Fs.close_quiet(move held)
     std.sys.Fs.lock(held, .ExclusiveNonBlocking)?
@@ -200,7 +200,7 @@ pub fn copy(source: str, to: str, saved: u64, used: minidb.wal.Log, status: mini
     let db = open_in(to, name_of(source), used, status, pool, COPYING)?
     defer retire_as_is(move db)
     if log_folder(source) == log_folder(to) { repeat(mut db, used)? } else if std.sys.Fs.exists(log_folder(source))? {
-        let theirs = minidb.wal.open(log_folder(source))?
+        let theirs = firecrest.wal.open(log_folder(source))?
         defer theirs.close()
         repeat(mut db, theirs)?
     }
@@ -209,12 +209,12 @@ pub fn copy(source: str, to: str, saved: u64, used: minidb.wal.Log, status: mini
 }
 
 fn handle(
-    path: str, name: str, move data: std.os.Fd, move index: Option<std.os.Fd>, move log: minidb.wal.Log, move status: minidb.status.Status, move pool: minidb.pool.Pool, move snaps: minidb.snaps.Snaps,
-    move common: Shared<Mutex<Common>>, move turn: Shared<minidb.queue.Queue>, move locks: minidb.locks.Locks,
+    path: str, name: str, move data: std.os.Fd, move index: Option<std.os.Fd>, move log: firecrest.wal.Log, move status: firecrest.status.Status, move pool: firecrest.pool.Pool, move snaps: firecrest.snaps.Snaps,
+    move common: Shared<Mutex<Common>>, move turn: Shared<firecrest.queue.Queue>, move locks: firecrest.locks.Locks,
 ) -> Db {
     Db {
         path: path.clone(), name: name.clone(), data: move data, index: move index, rebuilt: "", rebuilt_in: 0, log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, locks: move locks,
-        tx: minidb.tx.new(), at: minidb.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None,
+        tx: firecrest.tx.new(), at: firecrest.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None,
     }
 }
 
@@ -241,7 +241,7 @@ pub fn follow(mut db: Db, lsn: u64, changes: [u8]) needs { std.sys.Fs } fails { 
         let ticket = Shared.with(db.turn) { q => q.enter() }
         defer Shared.with(db.turn) { q => q.leave(ticket) }
         check_usable(db)?
-        if minidb.store.lsn(db) >= lsn { return }
+        if firecrest.store.lsn(db) >= lsn { return }
         errdefer break_off(db)
         redo_all(mut db, lsn, changes)?
     }
@@ -276,10 +276,10 @@ pub fn catch_up_shared(db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Err
 }
 
 /// Makes again what a log has of this database.
-fn repeat(mut db: Db, log: minidb.wal.Log) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+fn repeat(mut db: Db, log: firecrest.wal.Log) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let first = log.pending(db.name) ?? return
     let saved = lsn(db)
-    let reader = minidb.wal.read_from(db.name, std.num.max(first, saved + 1))
+    let reader = firecrest.wal.read_from(db.name, std.num.max(first, saved + 1))
     while log.next(mut reader)? is .Some(commit) { redo_all(mut db, commit.lsn, commit.rest.view_of())? }
 }
 
@@ -319,12 +319,12 @@ fn check_written(path: str, data: std.os.Fd) needs { std.sys.Fs } fails { std.sy
     let head = std.sys.Fs.read_exact_at(data, 0, 24)?
     if std.bytes.load_u32_le(head.view_of(), 4).to_u64() != MAGIC { return }
     let written = std.bytes.load_u32_le(head.view_of(), 20).to_u64()
-    if written >> 24 > VERSION { fail .Sql("$path is of a later version than this program, ${minidb.status.VERSION}") }
+    if written >> 24 > VERSION { fail .Sql("$path is of a later version than this program, ${firecrest.status.VERSION}") }
     let size = written % (1 << 24)
-    if size != minidb.page.SIZE { fail .Sql("the file has pages of $size bytes and this program uses ${minidb.page.SIZE}") }
+    if size != firecrest.page.SIZE { fail .Sql("the file has pages of $size bytes and this program uses ${firecrest.page.SIZE}") }
 }
 
-/// Whether there is a minidb file at `path`.
+/// Whether there is a Firecrest file at `path`.
 pub fn is_database(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(path)? || !(std.sys.Fs.stat(path)?.kind is .File) { return false }
     let fd = std.sys.Fs.open(path, .Read)?
@@ -345,8 +345,8 @@ pub fn share(db: Db) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error }
 pub fn begin(mut db: Db) { db.at = db.snaps.begin() }
 
 pub fn end(mut db: Db) {
-    let at = std.mem.replace(mut db.at, minidb.pool.NEWEST)
-    if at == minidb.pool.NEWEST { return }
+    let at = std.mem.replace(mut db.at, firecrest.pool.NEWEST)
+    if at == firecrest.pool.NEWEST { return }
     for o in db.snaps.end(at) { db.pool.drop_older(o.page, o.since) }
 }
 
@@ -393,14 +393,14 @@ pub fn view<R>(db: Db, n: u64, use: |std.bytes.Bytes| -> R from { use }) -> R ne
 
 /// Reads a page from the data file, or from the index file.
 fn load(db: Db, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let p = std.bytes.Bytes.with_capacity(minidb.page.SIZE)
+    let p = std.bytes.Bytes.with_capacity(firecrest.page.SIZE)
     if n >= INDEX {
-        if db.index is .Some(fd) { let _ = std.sys.Fs.read_at(fd, (n - INDEX) * minidb.page.SIZE, minidb.page.SIZE, mut p)? }
-        if !minidb.page.is_sound(p.view_of()) { fail .Corrupt("page ${n - INDEX} of the indexes is damaged; they are made again when the database opens") }
+        if db.index is .Some(fd) { let _ = std.sys.Fs.read_at(fd, (n - INDEX) * firecrest.page.SIZE, firecrest.page.SIZE, mut p)? }
+        if !firecrest.page.is_sound(p.view_of()) { fail .Corrupt("page ${n - INDEX} of the indexes is damaged; they are made again when the database opens") }
         return p
     }
-    if std.sys.Fs.read_at(db.data, n * minidb.page.SIZE, minidb.page.SIZE, mut p)? < minidb.page.SIZE { fail .Corrupt("page $n is missing") }
-    if !minidb.page.is_sound(p.view_of()) { fail .Corrupt("bad checksum in page ${n}") }
+    if std.sys.Fs.read_at(db.data, n * firecrest.page.SIZE, firecrest.page.SIZE, mut p)? < firecrest.page.SIZE { fail .Corrupt("page $n is missing") }
+    if !firecrest.page.is_sound(p.view_of()) { fail .Corrupt("bad checksum in page ${n}") }
     p
 }
 
@@ -422,9 +422,9 @@ fn own(mut db: Db, n: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, 
 /// Takes a new page, at the end of the file.
 fn alloc(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let head = own(mut db, 0)?
-    let n = minidb.page.u32_at(db.changed[head].bytes.view_of(), 8)
+    let n = firecrest.page.u32_at(db.changed[head].bytes.view_of(), 8)
     db.changed[head].bytes.put_u32_le(8, (n + 1).to_u32())
-    let _ = put(mut db, n, minidb.page.new(), true)
+    let _ = put(mut db, n, firecrest.page.new(), true)
     n
 }
 
@@ -442,7 +442,7 @@ fn new_table(mut db: Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Er
     note(mut db, NEW_TABLE, 0, 0, 0, [])
     let n = alloc(mut db)?
     let i = own(mut db, n)?
-    minidb.page.set_last(mut db.changed[i].bytes, n)
+    firecrest.page.set_last(mut db.changed[i].bytes, n)
     n
 }
 
@@ -456,10 +456,10 @@ fn insert(mut db: Db, table: u64, row: [u8]) needs { std.sys.Fs } fails { std.sy
 fn update(mut db: Db, table: u64, page: u64, slot: u64, row: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, UPDATE, table, page, slot, row)
     let was = row_at(db, page, slot)?
-    let from = minidb.locks.row(page, slot)
+    let from = firecrest.locks.row(page, slot)
     let to = from
     let i = own(mut db, page)?
-    if !minidb.page.update(mut db.changed[i].bytes, slot, row) {
+    if !firecrest.page.update(mut db.changed[i].bytes, slot, row) {
         to = append(mut db, table, row)?
         db.moved.push((from, to))
     }
@@ -468,36 +468,36 @@ fn update(mut db: Db, table: u64, page: u64, slot: u64, row: [u8]) needs { std.s
 
 /// A row as the commit in progress has it, or nothing when it was deleted.
 fn row_at(db: Db, page: u64, slot: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    view(db, page) { p => if minidb.page.row(p.view_of(), slot) is .Some(row) { row.to_vec() } else { [] } }?
+    view(db, page) { p => if firecrest.page.row(p.view_of(), slot) is .Some(row) { row.to_vec() } else { [] } }?
 }
 
 fn delete(mut db: Db, table: u64, page: u64, slot: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     note(mut db, DELETE, table, page, slot, [])
     let was = row_at(db, page, slot)?
-    note_entries(mut db, table, was.view_of(), minidb.locks.row(page, slot), [], 0)?
+    note_entries(mut db, table, was.view_of(), firecrest.locks.row(page, slot), [], 0)?
     let i = own(mut db, page)?
-    minidb.page.delete(mut db.changed[i].bytes, slot)
+    firecrest.page.delete(mut db.changed[i].bytes, slot)
 }
 
 /// Puts a row in the table's last page, or in a new page linked after it, and answers where.
 fn append(mut db: Db, table: u64, row: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let n = view(db, table) { p => minidb.page.last(p.view_of()) }?
+    let n = view(db, table) { p => firecrest.page.last(p.view_of()) }?
     let i = own(mut db, n)?
-    if !minidb.page.insert(mut db.changed[i].bytes, row) {
+    if !firecrest.page.insert(mut db.changed[i].bytes, row) {
         let fresh = alloc(mut db)?
-        minidb.page.set_next(mut db.changed[i].bytes, fresh)
+        firecrest.page.set_next(mut db.changed[i].bytes, fresh)
         let first = own(mut db, table)?
-        minidb.page.set_last(mut db.changed[first].bytes, fresh)
+        firecrest.page.set_last(mut db.changed[first].bytes, fresh)
         n = fresh
         i = own(mut db, n)?
-        let _ = minidb.page.insert(mut db.changed[i].bytes, row)
+        let _ = firecrest.page.insert(mut db.changed[i].bytes, row)
     }
-    minidb.locks.row(n, minidb.page.nslots(db.changed[i].bytes.view_of()) - 1)
+    firecrest.locks.row(n, firecrest.page.nslots(db.changed[i].bytes.view_of()) - 1)
 }
 
 /// Forgets what the transaction changed.
 pub fn rollback(mut db: Db) {
-    db.tx = minidb.tx.new()
+    db.tx = firecrest.tx.new()
     db.locks.release()
 }
 
@@ -518,19 +518,19 @@ pub fn may_have_changed(db: Db, page: u64) -> bool { db.pool.since(page) > db.at
 
 /// The newest contents of a row, or where it went, or neither when it was deleted.
 pub fn newest(db: Db, page: u64, slot: u64) -> (Option<Vec<u8>>, Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let p = db.pool.get(page, minidb.pool.NEWEST) { => load(db, page)? }?
+    let p = db.pool.get(page, firecrest.pool.NEWEST) { => load(db, page)? }?
     let row: Option<Vec<u8>> = Shared.with(p) { b =>
-        if minidb.page.row(b.view_of(), slot) is .Some(bytes) { .Some(bytes.to_vec()) } else { .None }
+        if firecrest.page.row(b.view_of(), slot) is .Some(bytes) { .Some(bytes.to_vec()) } else { .None }
     }
     Shared.release(move p)
     if row is .Some(_) { return (move row, .None) }
-    (.None, db.snaps.moved_to(minidb.locks.row(page, slot)))
+    (.None, db.snaps.moved_to(firecrest.locks.row(page, slot)))
 }
 
 /// Shows what is committed by now, instead of when the statement began, until `look_back` gets what
 /// this answers.
 pub fn look_now(mut db: Db) -> u64 {
-    let before = std.mem.replace(mut db.at, minidb.pool.NEWEST)
+    let before = std.mem.replace(mut db.at, firecrest.pool.NEWEST)
     begin(mut db)
     before
 }
@@ -572,12 +572,12 @@ pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.
     let ticket = Shared.with(db.turn) { q => q.enter() }
     defer Shared.with(db.turn) { q => q.leave(ticket) }
     check_usable(db)?
-    let tx = std.mem.replace(mut db.tx, minidb.tx.new())
+    let tx = std.mem.replace(mut db.tx, firecrest.tx.new())
     {
         errdefer discard(mut db)
         make(mut db, tx)?
     }
-    let lsn = db.log.add(minidb.wal.CHANGES, db.name, db.changes.view_of())
+    let lsn = db.log.add(firecrest.wal.CHANGES, db.name, db.changes.view_of())
     errdefer db.log.break_off()
     show(mut db, lsn)?
     discard(mut db)
@@ -585,14 +585,14 @@ pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.
 }
 
 /// Makes a table, with its row in the catalog, and answers its first page.
-fn add_table(mut db: Db, t: minidb.tx.NewTable) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+fn add_table(mut db: Db, t: firecrest.tx.NewTable) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let first = new_table(mut db)?
-    let row: Vec<minidb.row.Value> = [.Text(t.name.clone()), .Text(t.columns.clone()), .Int(first.to_i64())]
-    insert(mut db, CATALOG, minidb.row.encode(row).view_of())?
+    let row: Vec<firecrest.row.Value> = [.Text(t.name.clone()), .Text(t.columns.clone()), .Int(first.to_i64())]
+    insert(mut db, CATALOG, firecrest.row.encode(row).view_of())?
     first
 }
 
-fn make(mut db: Db, tx: minidb.tx.Tx) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+fn make(mut db: Db, tx: firecrest.tx.Tx) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     for t in tx.created { let _ = add_table(mut db, t)? }
     for w in tx.tables {
         for c in w.changes {
@@ -610,14 +610,14 @@ fn reveal(db: Db, last: u64) {
 
 /// Puts the changed pages in memory as versions of commit `lsn`.
 fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let replaced: Vec<minidb.snaps.Old> = []
+    let replaced: Vec<firecrest.snaps.Old> = []
     let numbers: Vec<u64> = []
     db.places = Map.new()
     let changed = std.mem.replace(mut db.changed, [])
     for c in move changed {
         let Changed { n, fresh, bytes } = move c
         let since = db.pool.put(n, lsn, move bytes) { => if fresh { std.bytes.Bytes.new() } else { load(db, n)? } }?
-        replaced.push(minidb.snaps.old(n, since, lsn))
+        replaced.push(firecrest.snaps.old(n, since, lsn))
         numbers.push(n)
     }
     let planned = std.mem.replace(mut db.planned, [])
@@ -633,7 +633,7 @@ fn show(mut db: Db, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, Erro
 /// Whether there is enough to save for a checkpoint.
 fn is_trim_due(db: Db) -> bool {
     let (logged, pages) = Shared.with_mutex(db.common) { mut c => (c.logged, c.unsaved.len()) }
-    logged >= LOG_LIMIT || pages * minidb.page.SIZE >= std.num.min(LOG_LIMIT, db.pool.memory() / 2)
+    logged >= LOG_LIMIT || pages * firecrest.page.SIZE >= std.num.min(LOG_LIMIT, db.pool.memory() / 2)
 }
 
 fn trim(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -648,9 +648,9 @@ fn save(data: std.os.Fd, index: Option<std.os.Fd>, pages: [u8]) needs { std.sys.
     let at: u64 = 0
     while at < pages.len {
         let n = std.bytes.load_u32_le(pages, at).to_u64()
-        let page = pages[at + 4..at + 4 + minidb.page.SIZE]
-        if n < INDEX { let _ = std.sys.Fs.write_at(data, n * minidb.page.SIZE, page)? } else if index is .Some(fd) { let _ = std.sys.Fs.write_at(fd, (n - INDEX) * minidb.page.SIZE, page)? }
-        at += 4 + minidb.page.SIZE
+        let page = pages[at + 4..at + 4 + firecrest.page.SIZE]
+        if n < INDEX { let _ = std.sys.Fs.write_at(data, n * firecrest.page.SIZE, page)? } else if index is .Some(fd) { let _ = std.sys.Fs.write_at(fd, (n - INDEX) * firecrest.page.SIZE, page)? }
+        at += 4 + firecrest.page.SIZE
     }
     std.sys.Fs.sync(data, .Stable)?
     if index is .Some(fd) { std.sys.Fs.sync(fd, .Stable)? }
@@ -664,7 +664,7 @@ pub fn freeze(db: Db, reader: u64) -> std.os.Fd needs { std.sys.Fs } fails { std
     check_usable(db)?
     let file = std.sys.Fs.open(db.path, .Read)?
     let size = std.sys.Fs.size(file) catch { e => { std.sys.Fs.close_quiet(move file); fail e } }
-    db.log.shelf.begin(reader, db.path, size / minidb.page.SIZE)
+    db.log.shelf.begin(reader, db.path, size / firecrest.page.SIZE)
     file
 }
 
@@ -700,11 +700,11 @@ fn write_pages(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error }
     if !numbers.contains(0) { numbers.push(0) }
     if db.index is .Some(_) && !numbers.contains(INDEX) { numbers.push(INDEX) }
     numbers.sort()
-    let at = std.mem.replace(mut db.at, minidb.pool.NEWEST)
+    let at = std.mem.replace(mut db.at, firecrest.pool.NEWEST)
     defer db.at = at
-    let pages = std.bytes.Bytes.with_capacity(numbers.len() * (minidb.page.SIZE + 4) + 12)
+    let pages = std.bytes.Bytes.with_capacity(numbers.len() * (firecrest.page.SIZE + 4) + 12)
     pages.push_u32_le(0)
-    pages.push_u64_le(numbers.len() * (minidb.page.SIZE + 4))
+    pages.push_u64_le(numbers.len() * (firecrest.page.SIZE + 4))
     // The index file says which first page of the data it goes with.
     let data: u32 = 0
     for n in numbers {
@@ -719,7 +719,7 @@ fn write_pages(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, Error }
             pages.put_u64_le(start + 20, last)
             pages.put_u32_le(start + 28, data)
         }
-        let crc = std.hash.crc32c(pages.view_range(start + 4, start + minidb.page.SIZE))
+        let crc = std.hash.crc32c(pages.view_range(start + 4, start + firecrest.page.SIZE))
         pages.put_u32_le(start, crc)
         if n == 0 { data = crc }
     }

@@ -2,7 +2,7 @@
 ///
 /// Only the columns a statement uses are here. A joined row is not a copy either: it is the place
 /// of one row in the batch of each table.
-namespace minidb.cells
+namespace firecrest.cells
 
 /// Instead of a place, when there is none.
 pub const NONE: u64 = std.u64.MAX
@@ -19,19 +19,19 @@ struct Batch { steps: Vec<Step>, width: u64, len: u64, cells: Vec<i64>, nulls: V
 
 /// Where a column is.
 @derive(Copy)
-struct Place { table: u64, cell: u64, kind: minidb.sql.Type }
+struct Place { table: u64, cell: u64, kind: firecrest.sql.Type }
 
 /// One row of each table. Columns are numbered across the tables, in order, and then come the
 /// computed ones, which only have a value for this row.
-pub struct Row { priv places: Vec<Place>, priv batches: Vec<Batch>, pub at: Vec<u64>, priv computed: Vec<minidb.row.Value>
+pub struct Row { priv places: Vec<Place>, priv batches: Vec<Batch>, pub at: Vec<u64>, priv computed: Vec<firecrest.row.Value>
     /// In a subquery, what it reads of the row outside.
-    pub outer: Vec<minidb.row.Value>
+    pub outer: Vec<firecrest.row.Value>
     /// What subqueries gave for this row, by their numbers.
-    pub answers: Vec<(u64, minidb.row.Value)>
+    pub answers: Vec<(u64, firecrest.row.Value)>
 }
 
 /// A row of one table, which only has the `needed` columns; the others read as `NULL`.
-pub fn new(columns: Vec<minidb.sql.Column>, needed: Vec<bool>) -> Row {
+pub fn new(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>) -> Row {
     let places: Vec<Place> = []
     let steps: Vec<Step> = []
     let width: u64 = 0
@@ -58,16 +58,16 @@ pub fn Row.join(mut r: Row, move other: Row) {
 }
 
 /// Adds a computed column and answers its number. No table can join after that.
-pub fn Row.compute(mut r: Row, kind: minidb.sql.Type) -> u64 {
+pub fn Row.compute(mut r: Row, kind: firecrest.sql.Type) -> u64 {
     r.places.push(Place { table: COMPUTED, cell: r.computed.len(), kind })
     r.computed.push(.Null)
     r.places.len() - 1
 }
 
 /// Gives a computed column its value, which is of its type.
-pub fn Row.set(mut r: Row, column: u64, move v: minidb.row.Value) { r.computed[r.places[column].cell] = move v }
+pub fn Row.set(mut r: Row, column: u64, move v: firecrest.row.Value) { r.computed[r.places[column].cell] = move v }
 
-pub fn Row.answer(r: Row, n: u64) -> Option<minidb.row.Value> {
+pub fn Row.answer(r: Row, n: u64) -> Option<firecrest.row.Value> {
     for a in r.answers { if a.0 == n { return .Some(a.1.clone()) } }
     .None
 }
@@ -83,7 +83,7 @@ pub fn Row.clear(mut r: Row) {
     r.batches[0].text.clear()
 }
 
-/// Reads a stored row, as `minidb.row.encode` wrote it, onto the first table, and stands on it.
+/// Reads a stored row, as `firecrest.row.encode` wrote it, onto the first table, and stands on it.
 pub fn Row.read(mut r: Row, bytes: [u8]) {
     r.at[0] = r.batches[0].len
     r.batches[0].read(bytes)
@@ -152,7 +152,7 @@ pub fn Row.cell(r: Row, column: u64) -> i64 {
     r.batches[p.table].cells[r.at[p.table] * r.batches[p.table].width + p.cell]
 }
 
-fn cell_of(v: minidb.row.Value) -> i64 {
+fn cell_of(v: firecrest.row.Value) -> i64 {
     match v {
         .Null | .Text(_) => 0
         .Int(n) => n
@@ -174,7 +174,7 @@ fn Row.text(r: Row, column: u64) -> [u8] {
     r.batches[r.places[column].table].text.view_range(c / 65_536, c / 65_536 + c % 65_536)
 }
 
-pub fn Row.value(r: Row, column: u64) -> minidb.row.Value fails { minidb.store.Error } {
+pub fn Row.value(r: Row, column: u64) -> firecrest.row.Value fails { firecrest.store.Error } {
     if r.places[column].table == COMPUTED { return r.computed[r.places[column].cell].clone() }
     if r.is_null(column) { return .Null }
     match r.places[column].kind {
@@ -182,31 +182,31 @@ pub fn Row.value(r: Row, column: u64) -> minidb.row.Value fails { minidb.store.E
         .Decimal { scale, .. } => .Decimal { units: r.cell(column), scale }
         .Date => .Date(r.cell(column))
         .DateTime => .DateTime(r.cell(column))
-        .Text => .Text(std.text.from_utf8_slice(r.text(column)) catch { _ => fail minidb.store.Error.Corrupt("a text is not UTF-8") })
+        .Text => .Text(std.text.from_utf8_slice(r.text(column)) catch { _ => fail firecrest.store.Error.Corrupt("a text is not UTF-8") })
     }
 }
 
 /// These columns, in this order.
-pub fn Row.pick(r: Row, columns: [u64]) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
-    let out: Vec<minidb.row.Value> = Vec.with_capacity(columns.len)
+pub fn Row.pick(r: Row, columns: [u64]) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
+    let out: Vec<firecrest.row.Value> = Vec.with_capacity(columns.len)
     for c in columns { out.push(r.value(c)?) }
     out
 }
 
 /// Every column, in order.
-pub fn Row.values(r: Row) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
-    let out: Vec<minidb.row.Value> = Vec.with_capacity(r.places.len())
+pub fn Row.values(r: Row) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
+    let out: Vec<firecrest.row.Value> = Vec.with_capacity(r.places.len())
     for i in 0..r.places.len() { out.push(r.value(i)?) }
     out
 }
 
 /// `.None` when either side is `NULL`.
-pub fn Row.compare(r: Row, column: u64, v: minidb.row.Value) -> Option<Ordering> fails { minidb.store.Error } {
+pub fn Row.compare(r: Row, column: u64, v: firecrest.row.Value) -> Option<Ordering> fails { firecrest.store.Error } {
     if r.is_null(column) { return .None }
     if v is .Text(s) {
-        return .Some(std.bytes.cmp(minidb.row.unpadded(r.text(column)), minidb.row.unpadded(s)))
+        return .Some(std.bytes.cmp(firecrest.row.unpadded(r.text(column)), firecrest.row.unpadded(s)))
     }
-    minidb.row.compare(r.value(column)?, v)
+    firecrest.row.compare(r.value(column)?, v)
 }
 
 /// Whether two columns are stored alike, so equal values have equal cells.
@@ -219,10 +219,10 @@ fn Row.alike(r: Row, a: u64, b: u64) -> bool {
 }
 
 /// Whether two columns that are not null are equal.
-pub fn Row.same(r: Row, a: u64, b: u64) -> bool fails { minidb.store.Error } {
+pub fn Row.same(r: Row, a: u64, b: u64) -> bool fails { firecrest.store.Error } {
     if r.alike(a, b) { return r.cell(a) == r.cell(b) }
-    if r.places[a].kind is .Text { return std.bytes.eq(minidb.row.unpadded(r.text(a)), minidb.row.unpadded(r.text(b))) }
-    minidb.row.compare(r.value(a)?, r.value(b)?) == .Some(.Equal)
+    if r.places[a].kind is .Text { return std.bytes.eq(firecrest.row.unpadded(r.text(a)), firecrest.row.unpadded(r.text(b))) }
+    firecrest.row.compare(r.value(a)?, r.value(b)?) == .Some(.Equal)
 }
 
 /// A hash of these columns, equal for equal values of any numeric type, or `.None` when one is
@@ -232,7 +232,7 @@ pub fn Row.hash(r: Row, columns: Vec<u64>) -> Option<u64> {
     for c in columns {
         if r.is_null(c) { return .None }
         let x = match r.places[c].kind {
-            .Text => minidb.locks.hash(minidb.row.unpadded(r.text(c)))
+            .Text => firecrest.locks.hash(firecrest.row.unpadded(r.text(c)))
             .Decimal { scale, .. } => {
                 // `5.00` as `5`.
                 let units = r.cell(c)
@@ -248,7 +248,7 @@ pub fn Row.hash(r: Row, columns: Vec<u64>) -> Option<u64> {
     .Some(h)
 }
 
-/// Adds the row to `out` as `minidb.row.encode` would, with only these columns.
+/// Adds the row to `out` as `firecrest.row.encode` would, with only these columns.
 pub fn Row.pack(r: Row, columns: Vec<u64>, mut out: std.bytes.Bytes) {
     out.push_u16_le(columns.len().to_u16())
     for start in 0..(columns.len() + 7) / 8 {
@@ -276,7 +276,7 @@ pub fn Row.pack(r: Row, columns: Vec<u64>, mut out: std.bytes.Bytes) {
 /// Adds a column to a sort key. Keys compare as bytes, in the order of the values, with `NULL`
 /// first; descending is every bit the other way.
 pub fn Row.push_order(r: Row, column: u64, descending: bool, mut key: std.bytes.Bytes) {
-    if r.is_null(column) { minidb.entries.push_null(descending, mut key) }
-    else if r.places[column].kind is .Text { minidb.entries.push_text(r.text(column), descending, mut key) }
-    else { minidb.entries.push_number(r.cell(column), descending, mut key) }
+    if r.is_null(column) { firecrest.entries.push_null(descending, mut key) }
+    else if r.places[column].kind is .Text { firecrest.entries.push_text(r.text(column), descending, mut key) }
+    else { firecrest.entries.push_number(r.cell(column), descending, mut key) }
 }

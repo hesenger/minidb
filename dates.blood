@@ -1,6 +1,6 @@
 /// Dates and dates with time as numbers: days and whole seconds since 1970-01-01, negative before it.
 /// There is no time zone: a date with time is what a clock on the wall says.
-namespace minidb.dates
+namespace firecrest.dates
 
 pub const DAY: i64 = 86_400
 

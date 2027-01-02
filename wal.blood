@@ -14,9 +14,9 @@
 /// Segment: `[magic u32][format u32][first u64]` and records. Record: `[crc u32][kind u32][lsn u64]
 /// [epoch u64][time u64][size u64]`, the name of the database as `[length u8][bytes]`, and the rest.
 /// The time is in milliseconds since 1970.
-namespace minidb.wal
+namespace firecrest.wal
 
-const MAGIC: u32 = 0x6c64_626d
+const MAGIC: u32 = 0x6c72_6366
 const FORMAT: u32 = 1
 const SEGMENT_HEADER: u64 = 16
 const HEADER: u64 = 40
@@ -102,12 +102,12 @@ pub linear struct Log {
     priv folder: str
     priv state: Shared<Mutex<State>>
     priv files: Shared<Mutex<Files>>
-    priv turn: Shared<minidb.queue.Queue>
+    priv turn: Shared<firecrest.queue.Queue>
     /// For who waits for entries to be written, and to be confirmed.
-    priv news: minidb.line.Line
-    priv sure: minidb.line.Line
+    priv news: firecrest.line.Line
+    priv sure: firecrest.line.Line
     /// For a copy of the data files, which goes with the log since then.
-    pub shelf: minidb.shelf.Shelf
+    pub shelf: firecrest.shelf.Shelf
 }
 
 /// Where a record is in a segment. Its rest goes from `start` to `next`.
@@ -118,19 +118,19 @@ pub fn Record.name(r: Record, segment: [u8]) -> str { std.bytes.Bytes.from_vec(s
 
 /// Opens the log in `folder`, which is created. Fails `WouldBlock` when another process has it
 /// open. A log with no entries yet waits for `begin`.
-pub fn open(folder: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn open(folder: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     std.sys.Fs.make_dir_all(folder)?
     let lock = std.sys.Fs.open("$folder/lock", .ReadWriteCreate)?
     let state = State {
         waiting: std.bytes.Bytes.new(), last: 0, written: 0, durable: 0, confirmed: 0, epoch: 0, epochs: [], segments: [], since: 0, grown: 0,
-        pending: Map.new(), latest: Map.new(), leads: true, makes: false, held: false, followers: [], floor: std.u64.MAX, backed: Vec.filled(minidb.vault.MOST, std.u64.MAX), keep: std.u64.MAX, broken: false,
+        pending: Map.new(), latest: Map.new(), leads: true, makes: false, held: false, followers: [], floor: std.u64.MAX, backed: Vec.filled(firecrest.vault.MOST, std.u64.MAX), keep: std.u64.MAX, broken: false,
     }
     let files = Files { folder: folder.clone(), lock: move lock, file: .None, size: 0 }
     errdefer files.close()
     std.sys.Fs.lock(files.lock, .ExclusiveNonBlocking)?
     files.find(mut state)?
     state.confirmed = state.last
-    Log { folder: folder.clone(), state: Shared.new_mutex(move state), files: Shared.new_mutex(move files), turn: Shared.new(minidb.queue.new()), news: minidb.line.new(), sure: minidb.line.new(), shelf: minidb.shelf.new(folder) }
+    Log { folder: folder.clone(), state: Shared.new_mutex(move state), files: Shared.new_mutex(move files), turn: Shared.new(firecrest.queue.new()), news: firecrest.line.new(), sure: firecrest.line.new(), shelf: firecrest.shelf.new(folder) }
 }
 
 fn Files.close(move f: Files) needs { std.sys.Fs } {
@@ -145,7 +145,7 @@ fn segment_path(folder: str, first: u64) -> str {
 }
 
 /// Finds the segments and what is in them.
-fn Files.find(mut f: Files, mut s: State) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Files.find(mut f: Files, mut s: State) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     s.last = 0
     s.epochs = []
     s.segments = []
@@ -367,7 +367,7 @@ pub fn Log.add(l: Log, kind: u64, name: str, rest: [u8]) -> u64 needs { std.sys.
 }
 
 /// Adds the records that the leader sent, which must be the next ones, and answers the last.
-pub fn Log.take(l: Log, records: [u8]) -> u64 fails { minidb.store.Error } {
+pub fn Log.take(l: Log, records: [u8]) -> u64 fails { firecrest.store.Error } {
     Shared.with_mutex(l.state) { mut s =>
         let at: u64 = 0
         while at < records.len {
@@ -384,11 +384,11 @@ pub fn Log.take(l: Log, records: [u8]) -> u64 fails { minidb.store.Error } {
 }
 
 /// Waits until entry `lsn` is on this disk.
-pub fn Log.flush(l: Log, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Log.flush(l: Log, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let turn = Shared.with(l.turn) { q => q.enter() }
     defer Shared.with(l.turn) { q => q.leave(turn) }
     if l.durable() >= lsn { return }
-    if l.is_broken() { fail minidb.store.Error.Poisoned }
+    if l.is_broken() { fail firecrest.store.Error.Poisoned }
     errdefer l.break_off()
     let (bytes, last) = Shared.with_mutex(l.state) { mut s => (std.mem.replace(mut s.waiting, std.bytes.Bytes.new()), s.last) }
     Shared.with_mutex(l.files) { mut f =>
@@ -412,15 +412,15 @@ pub fn Log.flush(l: Log, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError,
 }
 
 /// Waits until entry `lsn`, which is on this disk, is confirmed.
-pub fn Log.settle(l: Log, lsn: u64) fails { minidb.store.Error } {
+pub fn Log.settle(l: Log, lsn: u64) fails { firecrest.store.Error } {
     while l.confirmed() < lsn {
-        if l.is_broken() { fail minidb.store.Error.Poisoned }
+        if l.is_broken() { fail firecrest.store.Error.Poisoned }
         l.sure.wait(lsn, 1000) { => if l.is_broken() { std.u64.MAX } else { l.confirmed() } }
     }
 }
 
 /// Writes records at the end of the last segment.
-fn Files.write(mut f: Files, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Files.write(mut f: Files, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if f.file is .Some(file) { let _ = std.sys.Fs.write_at(file, f.size, bytes)? } else { fail .Corrupt("the log has no file") }
     f.size += bytes.len
 }
@@ -454,7 +454,7 @@ pub fn Log.wait_turn(l: Log) { while Shared.with_mutex(l.state, { mut s => s.hel
 
 /// From which entry on a copy of the data files needs the log, when the files are read after this.
 /// It is an entry that is there, because where a node goes on is found by its last one.
-pub fn Log.start_of_copy(l: Log) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Log.start_of_copy(l: Log) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if Shared.with_mutex(l.state, { mut s => s.segments.is_empty() || s.last < s.segments[0].first }) {
         // Nothing happened since the log began. No database can have this name.
         let lsn = l.add(DROP, "0", [])
@@ -563,7 +563,7 @@ pub fn Log.epoch_at(l: Log, lsn: u64) -> Option<(u64, u64)> {
 }
 
 /// The checksum of entry `lsn`, which also covers its time, or 0 when it is not here.
-pub fn Log.mark(l: Log, lsn: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Log.mark(l: Log, lsn: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if lsn == 0 || l.epoch_at(lsn) is .None { return 0 }
     let feed = feed_from(lsn)
     let .Some(batch) = l.read(mut feed, false)? else { return 0 }
@@ -571,7 +571,7 @@ pub fn Log.mark(l: Log, lsn: u64) -> u64 needs { std.sys.Fs } fails { std.sys.Io
 }
 
 /// When entry `lsn` was made, or 0 when it is not here.
-pub fn Log.time_of(l: Log, lsn: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Log.time_of(l: Log, lsn: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if lsn == 0 || l.epoch_at(lsn) is .None { return 0 }
     let feed = feed_from(lsn)
     let .Some(batch) = l.read(mut feed, false)? else { return 0 }
@@ -590,7 +590,7 @@ pub fn Log.end_of(l: Log, epoch: u64) -> u64 {
 }
 
 /// Drops the entries after `lsn`, which were never confirmed: another leader went on without them.
-pub fn Log.cut(l: Log, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Log.cut(l: Log, lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let turn = Shared.with(l.turn) { q => q.enter() }
     defer Shared.with(l.turn) { q => q.leave(turn) }
     if l.confirmed() > lsn { fail .Corrupt("entry ${lsn + 1} is confirmed, and the leader does not have it") }
@@ -654,7 +654,7 @@ pub fn feed_from(lsn: u64) -> Feed { Feed { next: lsn, segment: std.u64.MAX, at:
 
 /// The next records, some `SOME` bytes or one larger than that, or `.None` after the last one that
 /// is written, or `sure`. Fails when the log no longer has them.
-pub fn Log.read(l: Log, mut feed: Feed, sure: bool) -> Option<Batch> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Log.read(l: Log, mut feed: Feed, sure: bool) -> Option<Batch> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     while true {
         let (end, found) = Shared.with_mutex(l.state) { mut s =>
             let i = s.segments.len()
@@ -703,7 +703,7 @@ pub fn read_from(name: str, first: u64) -> Reader { Reader { feed: feed_from(fir
 pub fn Reader.last(r: Reader) -> u64 { r.feed.next - 1 }
 
 /// The next entry, or `.None` after the last. Later there may be more.
-pub fn Log.next(l: Log, mut r: Reader) -> Option<Entry> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Log.next(l: Log, mut r: Reader) -> Option<Entry> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     while true {
         while record_at(r.batch.view_of(), r.at) is .Some(found) {
             r.at = found.next

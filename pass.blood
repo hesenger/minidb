@@ -6,7 +6,7 @@
 ///
 /// Both directions go on at the same time, in one thread. Each keeps only a little that was not sent
 /// yet, and then stops reading, so that whoever sends too fast waits as in a direct connection.
-namespace minidb.link
+namespace firecrest.link
 
 /// The first message of a connection that is only for a client, and its answer.
 pub const PASS: u64 = 25

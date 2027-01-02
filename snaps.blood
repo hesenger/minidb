@@ -1,5 +1,5 @@
 /// Which commits the running statements see, to know when an old version of a page can go.
-namespace minidb.snaps
+namespace firecrest.snaps
 
 /// Version `since` of page `page`, replaced by commit `until`: only a statement between them needs it.
 @derive(Copy)

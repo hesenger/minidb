@@ -1,4 +1,4 @@
-module minidb/server_test
+module firecrest/server_test
 
 go 1.25.5
 
@@ -23,7 +23,7 @@ require (
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
-	minidb/arbiter/standin v0.0.0
+	firecrest/arbiter/standin v0.0.0
 )
 
-replace minidb/arbiter/standin => ../arbiter/standin
+replace firecrest/arbiter/standin => ../arbiter/standin

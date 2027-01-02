@@ -11,9 +11,9 @@ import (
 )
 
 // indexes measures what an index gives and what it costs, in a table of `count` rows. A version of
-// minidb without CREATE INDEX only has the primary key.
+// Firecrest without CREATE INDEX only has the primary key.
 func indexes(program, only string, count int) {
-	for _, driver := range []string{"minidb", "sqlite"} {
+	for _, driver := range []string{"firecrest", "sqlite"} {
 		if only != "" && only != driver {
 			continue
 		}
@@ -22,7 +22,7 @@ func indexes(program, only string, count int) {
 		atQuit = append(atQuit, func() { os.RemoveAll(folder) })
 		var db *sql.DB
 		stop := func() {}
-		if driver == "minidb" {
+		if driver == "firecrest" {
 			s := start(program, folder)
 			stop = s.stop
 			db, err = sql.Open("pgx", "postgres://x@"+s.address+"/main?sslmode=disable")

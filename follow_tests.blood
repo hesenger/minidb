@@ -1,22 +1,22 @@
-namespace minidb.databases.tests
+namespace firecrest.databases.tests
 
-fn io(e: minidb.store.Error) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: match e { .Corrupt(m) | .Sql(m) => m.clone(), _ => "minidb" } } }
+fn io(e: firecrest.store.Error) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: match e { .Corrupt(m) | .Sql(m) => m.clone(), _ => "firecrest" } } }
 
 /// Runs statements in one database.
-fn say(d: minidb.databases.Databases, name: str, texts: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+fn say(d: firecrest.databases.Databases, name: str, texts: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
     let p = d.enter(name)?
     defer d.leave(p)
     let db = d.handle(p)?
-    defer minidb.store.close(move db)
+    defer firecrest.store.close(move db)
     for t in texts {
         let rest = if t.len() > 1 { t[1..t.len()].clone() } else { "" }
-        if t.starts_with("+") { d.create(p, mut db, rest, .None)? } else if t.starts_with("-") { d.drop(p, mut db, rest)? } else { let _ = minidb.exec(mut db, minidb.sql.parse(t)?)? }
+        if t.starts_with("+") { d.create(p, mut db, rest, .None)? } else if t.starts_with("-") { d.drop(p, mut db, rest)? } else { let _ = firecrest.exec(mut db, firecrest.sql.parse(t)?)? }
     }
 }
 
 /// The leader: databases that come, go and come again with other things in them.
-fn lead() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
-    let d = minidb.databases.open("/a", 1_048_576, .Alone)?
+fn lead() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
+    let d = firecrest.databases.open("/a", 1_048_576, .Alone)?
     defer d.close()
     d.ready()?
     say(d, "main", ["+x", "+gone", "CREATE TABLE m (id INT PRIMARY KEY)", "INSERT INTO m VALUES (1)"])?
@@ -27,14 +27,14 @@ fn lead() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.st
 }
 
 /// The follower takes what it lacks, up to `most` records at each time, and does it.
-fn follow(most: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    let from = minidb.wal.open("/a/log")?
+fn follow(most: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let from = firecrest.wal.open("/a/log")?
     defer from.close()
-    let d = minidb.databases.open("/b", 1_048_576, .Follows)?
+    let d = firecrest.databases.open("/b", 1_048_576, .Follows)?
     defer d.close()
-    let reader = minidb.wal.read_from("", d.log.first())
+    let reader = firecrest.wal.read_from("", d.log.first())
     while d.log.last() < from.last() {
-        let feed = minidb.wal.feed_from(d.log.last() + 1)
+        let feed = firecrest.wal.feed_from(d.log.last() + 1)
         let .Some(batch) = from.read(mut feed, true)? else { return }
         let end: u64 = 0
         for _ in 0..most { if end < batch.bytes.len() { end += 40 + std.bytes.load_u64_le(batch.bytes.view_of(), end + 32) } }
@@ -50,22 +50,22 @@ fn follow(most: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError
 fn found() -> str needs { std.sys.Fs, std.sys.Clock } {
     try {
         follow(100)?
-        let d = minidb.databases.open("/b", 1_048_576, .Leads)?
+        let d = firecrest.databases.open("/b", 1_048_576, .Leads)?
         defer d.close()
         d.log.set_followers([])
-        let reader = minidb.wal.read_from("", d.log.first())
+        let reader = firecrest.wal.read_from("", d.log.first())
         d.follow(mut reader)?
         d.ready()?
         "${ids(d, "main", "m")?} ${ids(d, "x", "u")?} ${ids(d, "main", "sys_databases")?} ${std.sys.Fs.exists("/b/gone.db")?}"
-    } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
+    } catch { std.sys.IoError { path, kind } => "$path $kind", firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, firecrest.databases.Refused { code, msg } => "$code $msg", _ => "other" }
 }
 
-fn ids(d: minidb.databases.Databases, name: str, table: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+fn ids(d: firecrest.databases.Databases, name: str, table: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
     let p = d.enter(name)?
     defer d.leave(p)
     let db = d.handle(p)?
-    defer minidb.store.close(move db)
-    let rows = minidb.select(db, minidb.sql.parse("SELECT COUNT(*) FROM $table")?)?
+    defer firecrest.store.close(move db)
+    let rows = firecrest.select(db, firecrest.sql.parse("SELECT COUNT(*) FROM $table")?)?
     defer rows.close()
     let out = ""
     while rows.next(db)? is .Some(values) { out.push("${table}:${if values[0] is .Int(n) { n } else { -1 }}") }
@@ -87,7 +87,7 @@ test "a follower makes the same databases" {
 /// Power loss at any point of that, and then it goes on.
 priv layer FollowCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
     fn setup() fails { std.sys.IoError } {
-        try { lead()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, minidb.databases.Refused { msg, .. } => fail std.sys.IoError { path: move msg, kind: .Invalid }, e => fail io(e) }
+        try { lead()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, firecrest.databases.Refused { msg, .. } => fail std.sys.IoError { path: move msg, kind: .Invalid }, e => fail io(e) }
     }
     fn run() fails { std.sys.IoError } { try { follow(2)? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) } }
     fn verify() -> bool fails { std.sys.IoError } { found() == WHOLE }
@@ -105,7 +105,7 @@ test "a follower that loses power at any moment goes on from there" {
 /// not, change more than once, and the file grows.
 fn read_frozen() -> str needs { std.sys.Fs, std.sys.Clock } {
     try {
-        let d = minidb.databases.open("/c", 1_048_576, .Alone)?
+        let d = firecrest.databases.open("/c", 1_048_576, .Alone)?
         defer d.close()
         d.ready()?
         say(d, "main", ["+x", "+y"])?
@@ -146,15 +146,15 @@ fn read_frozen() -> str needs { std.sys.Fs, std.sys.Clock } {
         if d.log.shelf.read(0, gone)?.view_of() != other.view_of() { return "it reads the other" }
         d.log.shelf.end(0)
         "${first < before.len()} ${got.view_of() == before.view_of()} ${std.sys.Fs.exists("/c/shelf.pages")?}"
-    } catch { std.sys.IoError { path, kind } => "$path $kind", minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, minidb.databases.Refused { code, msg } => "$code $msg", _ => "other" }
+    } catch { std.sys.IoError { path, kind } => "$path $kind", firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, firecrest.databases.Refused { code, msg } => "$code $msg", _ => "other" }
 }
 
-fn checkpoint(d: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+fn checkpoint(d: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
     let p = d.enter("x")?
     defer d.leave(p)
     let db = d.handle(p)?
-    defer minidb.store.close(move db)
-    minidb.store.checkpoint(mut db)?
+    defer firecrest.store.close(move db)
+    firecrest.store.checkpoint(mut db)?
 }
 
 test "a data file is read as it was while the database goes on" {
@@ -162,15 +162,15 @@ test "a data file is read as it was while the database goes on" {
 }
 
 /// A database that begins as a copy of a file, for the nodes that follow.
-fn lead_with_file() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused } {
+fn lead_with_file() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
     {
-        let d = minidb.databases.open("/old", 1_048_576, .Alone)?
+        let d = firecrest.databases.open("/old", 1_048_576, .Alone)?
         defer d.close()
         d.ready()?
         say(d, "main", ["+x"])?
         say(d, "x", ["CREATE TABLE u (id INT, t TEXT)", "INSERT INTO u VALUES (1, '${"y".repeat(3000)}')"])?
     }
-    let d = minidb.databases.open("/a", 1_048_576, .Alone)?
+    let d = firecrest.databases.open("/a", 1_048_576, .Alone)?
     defer d.close()
     d.ready()?
     d.share_with_others()
@@ -179,13 +179,13 @@ fn lead_with_file() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError,
     let p = d.enter("main")?
     defer d.leave(p)
     let db = d.handle(p)?
-    defer minidb.store.close(move db)
+    defer firecrest.store.close(move db)
     d.create(p, mut db, "x", .Some("/old/x.db"))?
 }
 
 priv layer LoadCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
     fn setup() fails { std.sys.IoError } {
-        try { lead_with_file()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, minidb.databases.Refused { msg, .. } => fail std.sys.IoError { path: move msg, kind: .Invalid }, e => fail io(e) }
+        try { lead_with_file()? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, firecrest.databases.Refused { msg, .. } => fail std.sys.IoError { path: move msg, kind: .Invalid }, e => fail io(e) }
     }
     fn run() fails { std.sys.IoError } { try { follow(2)? } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, e => fail io(e) } }
     fn verify() -> bool fails { std.sys.IoError } { found() == WHOLE }
@@ -205,14 +205,14 @@ fn keep_without_room() -> str needs { std.sim.Disk, std.sys.Fs } {
         let file = std.sys.Fs.open("/s/x.db", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move file)
         let _ = std.sys.Fs.write_at(file, 0, [0u8; 40960])?
-        let shelf = minidb.shelf.new("/s")
+        let shelf = firecrest.shelf.new("/s")
         defer shelf.close()
         shelf.begin(0, "/s/x.db", 10)
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 50_000 })
         let pages = std.bytes.Bytes.new()
         for n in 0..10u32 { pages.push_u32_le(n); pages.push_bytes([1u8; 4096]) }
         shelf.keep("/s/x.db", file, pages.view_of())
-        let said = try { let _ = shelf.read(0, file)?; "read" } catch { minidb.store.Error.Corrupt(m) => m, _ => "other" }
+        let said = try { let _ = shelf.read(0, file)?; "read" } catch { firecrest.store.Error.Corrupt(m) => m, _ => "other" }
         "$said, ${std.sys.Fs.exists("/s/shelf.pages")?}"
     } catch { std.sys.IoError { path, kind } => "$path $kind" }
 }

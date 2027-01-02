@@ -1,11 +1,11 @@
-// Command lab runs real minidb servers on this machine and serves a page to watch them and to make
+// Command lab runs real Firecrest servers on this machine and serves a page to watch them and to make
 // them fail:
 //
-//	blood build -o minidb && cd lab && go run .
+//	blood build -o firecrest && cd lab && go run .
 //
 // The page also shows runs of the simulator of the decisions, which is another program:
 //
-//	blood build minidb.sim.main -o sim
+//	blood build firecrest.sim.main -o sim
 //
 // Without the page it can also have anything happen to the nodes for as long as it is told, and stop
 // at the first thing that is wrong:
@@ -88,8 +88,8 @@ func handler(l *Lab) http.Handler {
 }
 
 func run() error {
-	program := flag.String("minidb", "../minidb", "the server to run")
-	sim := flag.String("sim", "../sim", "the simulator, made with: blood build minidb.sim.main -o sim")
+	program := flag.String("firecrest", "../firecrest", "the server to run")
+	sim := flag.String("sim", "../sim", "the simulator, made with: blood build firecrest.sim.main -o sim")
 	older := flag.String("older", olderCommit, "the earlier commit that `version older` runs")
 	port := flag.Int("port", 7070, "where the page is, on this machine only")
 	folder := flag.String("folder", "", "where the nodes keep their files; a temporary one when empty")
@@ -105,7 +105,7 @@ func run() error {
 		return err
 	}
 	if *folder == "" {
-		if *folder, err = os.MkdirTemp("", "minidb-lab"); err != nil {
+		if *folder, err = os.MkdirTemp("", "firecrest-lab"); err != nil {
 			return err
 		}
 	}

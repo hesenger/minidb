@@ -3,11 +3,11 @@
 /// not agree, and an arbiter that is away, late, or does something and its answer is lost. All of
 /// it comes from a seed, so that what went wrong once can be seen again:
 ///
-///     blood build minidb.sim.main -o sim && ./sim 1 2000       # many seeds
+///     blood build firecrest.sim.main -o sim && ./sim 1 2000       # many seeds
 ///     ./sim --show 7                                           # one, step by step
 ///
 /// The log here is a list of numbers, copied and cut by the rules of `cluster.blood`.
-namespace minidb.sim
+namespace firecrest.sim
 
 const STEP: u64 = 10
 /// Everything fails until then, and after it nothing does.
@@ -28,12 +28,12 @@ pub enum Kind {
 }
 
 enum Wire {
-    Say(minidb.decide.Message)
+    Say(firecrest.decide.Message)
     /// Entries from `at` on, after the one that is `before`. `session` is of the one that leads.
     Append { epoch: u64, session: u64, at: u64, before: u64, entries: Vec<u64>, confirmed: u64 }
     Have { session: u64, count: u64, agrees: bool }
-    Ask(minidb.decide.Request)
-    Answer(minidb.decide.Reply)
+    Ask(firecrest.decide.Request)
+    Answer(firecrest.decide.Reply)
 }
 
 struct Letter { from: u64, to: u64, at: u64, what: Wire }
@@ -41,13 +41,13 @@ struct Letter { from: u64, to: u64, at: u64, what: Wire }
 struct Machine {
     me: u64
     up: bool
-    node: minidb.decide.Node
+    node: firecrest.decide.Node
     until: u64
     frozen: u64
     /// Since when its clock is stopped too, as in a machine that sleeps.
     asleep: u64
     /// The disk.
-    saved: minidb.decide.Saved
+    saved: firecrest.decide.Saved
     log: Vec<u64>
     durable: u64
     /// What is known to be confirmed: it never goes away.
@@ -75,7 +75,7 @@ pub struct Run {
     r: std.rand.Rng
     nodes: Vec<Machine>
     letters: Vec<Letter>
-    arbiter: Option<minidb.decide.State>
+    arbiter: Option<firecrest.decide.State>
     arbiter_down: u64
     /// Until when each pair does not reach each other.
     cut: Vec<(u64, u64, u64)>
@@ -107,29 +107,29 @@ fn Run.chance(mut w: Run, of: u64) -> bool { w.r.below(1000) < of }
 
 fn Run.local(w: Run, i: u64) -> u64 { w.nodes[i].offset + w.now * w.nodes[i].rate / 1000 }
 
-fn short(s: minidb.decide.State) -> str {
+fn short(s: firecrest.decide.State) -> str {
     let names: Vec<str> = []
     for n in s.in_sync { names.push("$n") }
-    "epoch ${minidb.decide.epoch_text(s.epoch)}, leader ${s.leader}, in sync ${std.text.join(names, " ")}"
+    "epoch ${firecrest.decide.epoch_text(s.epoch)}, leader ${s.leader}, in sync ${std.text.join(names, " ")}"
 }
 
 pub fn new(seed: u64, kind: Kind, show: bool) -> Run {
     let r = std.rand.seeded(seed * 4 + match kind { .Arbiter => 0, .Later => 1, .Without => 2, .ByHand => 3 })
     let count: u64 = if r.below(3) == 0 { 3 } else { 2 }
-    let members: Vec<minidb.decide.Member> = []
+    let members: Vec<firecrest.decide.Member> = []
     let all: Vec<u64> = []
-    for i in 1..count + 1 { members.push(minidb.decide.Member { node: i, id: "", address: "" }); all.push(i) }
-    let state = minidb.decide.State { epoch: 1, leader: 1, in_sync: move all, members: move members, arbiter: if kind == .Arbiter { "here" } else { "" } }
+    for i in 1..count + 1 { members.push(firecrest.decide.Member { node: i, id: "", address: "" }); all.push(i) }
+    let state = firecrest.decide.State { epoch: 1, leader: 1, in_sync: move all, members: move members, arbiter: if kind == .Arbiter { "here" } else { "" } }
     let nodes: Vec<Machine> = []
     for i in 1..count + 1 {
         nodes.push(Machine {
-            me: i, up: false, node: minidb.decide.begin(i, minidb.decide.Saved { state: state.clone(), wary: [], waits: false }, 0), until: r.below(1000), frozen: 0, asleep: 0, saved: minidb.decide.Saved { state: state.clone(), wary: [], waits: false },
+            me: i, up: false, node: firecrest.decide.begin(i, firecrest.decide.Saved { state: state.clone(), wary: [], waits: false }, 0), until: r.below(1000), frozen: 0, asleep: 0, saved: firecrest.decide.Saved { state: state.clone(), wary: [], waits: false },
             log: [], durable: 0, confirmed: 0, session: 0, first: 0, has: Vec.filled(count + 1, 0u64), next: Vec.filled(count + 1, 0u64), sent: 0, owes: .None, sync: 0,
             rate: 960 + r.below(81), offset: 1_000_000 + r.below(1_000_000), was_open: false, doom: 0,
         })
     }
     Run {
-        seed, kind, now: 0, nodes: move nodes, letters: [], arbiter: if kind == .Arbiter { .Some(state.clone()) } else { Option<minidb.decide.State>.None }, arbiter_down: 0, cut: [],
+        seed, kind, now: 0, nodes: move nodes, letters: [], arbiter: if kind == .Arbiter { .Some(state.clone()) } else { Option<firecrest.decide.State>.None }, arbiter_down: 0, cut: [],
         loss: r.below(200), delay: 5 + r.below(300), trouble: 1 + r.below(8), truth: [], ids: 0, promoted: false, given: [1], wrong: "", turns: 0, confirmed: 0, show, lines: [], r: move r,
     }
 }
@@ -150,7 +150,7 @@ fn Run.post(mut w: Run, from: u64, to: u64, what: Wire) {
     w.letters.push(Letter { from, to, at, what: what.clone() })
 }
 
-fn Run.act(mut w: Run, i: u64, actions: Vec<minidb.decide.Action>) {
+fn Run.act(mut w: Run, i: u64, actions: Vec<firecrest.decide.Action>) {
     let me = w.nodes[i].me
     for a in actions {
         match a {
@@ -169,7 +169,7 @@ fn Run.act(mut w: Run, i: u64, actions: Vec<minidb.decide.Action>) {
 }
 
 /// Lets node `i` decide something, and does it.
-fn Run.decide(mut w: Run, i: u64, what: |mut minidb.decide.Node, u64| -> Vec<minidb.decide.Action>) {
+fn Run.decide(mut w: Run, i: u64, what: |mut firecrest.decide.Node, u64| -> Vec<firecrest.decide.Action>) {
     let now = w.local(i)
     if !w.nodes[i].up { return }
     let led = w.nodes[i].node.leads()
@@ -190,7 +190,7 @@ fn Run.begin_to_lead(mut w: Run, i: u64) {
 
 fn Run.start(mut w: Run, i: u64) {
     let now = w.local(i)
-    let n = minidb.decide.begin(w.nodes[i].me, w.nodes[i].saved, now)
+    let n = firecrest.decide.begin(w.nodes[i].me, w.nodes[i].saved, now)
     let leads = n.leads()
     w.nodes[i].node = move n
     w.nodes[i].up = true
@@ -254,10 +254,10 @@ fn Run.receive(mut w: Run, i: u64, from: u64, what: Wire) {
 }
 
 /// The arbiter: only who knows its epoch changes it.
-fn Run.ask_arbiter(mut w: Run, from: u64, q: minidb.decide.Request) {
+fn Run.ask_arbiter(mut w: Run, from: u64, q: firecrest.decide.Request) {
     if w.now < w.arbiter_down { return }
     let there = w.arbiter.clone()
-    let answer: minidb.decide.Reply = match q {
+    let answer: firecrest.decide.Reply = match q {
         .Read => if there is .Some(s) { .Is(s.clone()) } else { .Empty }
         .Swap { expect, state } => {
             let epoch = if there is .Some(s) { s.epoch } else { 0 }

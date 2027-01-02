@@ -1,6 +1,6 @@
 /// Conditions tested on a stored row, before anything is read from it: the ones that only need
 /// numbers, dates and which columns are null.
-namespace minidb.gates
+namespace firecrest.gates
 
 /// Instead of a number of bytes, when each row has its own.
 const VARIES: u64 = std.u64.MAX
@@ -35,7 +35,7 @@ pub struct Gates { priv ranges: Vec<Range>, priv checks: Vec<Check>, priv roots:
 
 pub fn new() -> Gates { Gates { ranges: [], checks: [], roots: [] } }
 
-pub fn spot(columns: Vec<minidb.sql.Column>, column: u64) -> Spot {
+pub fn spot(columns: Vec<firecrest.sql.Column>, column: u64) -> Spot {
     let before: Vec<u64> = []
     let skip: u64 = 0
     for i in 0..column {

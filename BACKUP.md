@@ -9,10 +9,10 @@ A copy outside the machines that run the databases, at most a minute behind, tha
 Turning it on, and starting from it, take one argument each:
 
 ```sh
-minidb data --backup /mnt/disk/minidb              # a folder
-minidb data --backup s3://bucket/minidb            # S3, or R2 with its endpoint in the environment
-minidb new-data --restore s3://bucket/minidb       # everything there is
-minidb new-data --restore s3://bucket/minidb --until '2027-01-01 14:30:00'
+firecrest data --backup /mnt/disk/firecrest              # a folder
+firecrest data --backup s3://bucket/firecrest            # S3, or R2 with its endpoint in the environment
+firecrest new-data --restore s3://bucket/firecrest       # everything there is
+firecrest new-data --restore s3://bucket/firecrest --until '2027-01-01 14:30:00'
 ```
 
 Both destinations can be given at once.
@@ -53,7 +53,7 @@ The log of the server is not removed before it is in the backup, up to the limit
 
 ## Testing
 
-The same log over the same full backup gives the same files, byte by byte. So a full backup, with the log up to the next one, has to become the next one. `minidb FOLDER --verify PLACE` restores the full backup before the newest one into an empty folder and goes through all the log. At the entry where the newest one has each database, it compares the two, byte by byte. It also reads every file of the newest one, and every page of what came out at the end. If anything differs, is missing or is damaged, it ends with an error. If not, it leaves a mark in the place, and `sys_backups` shows when that was. The folder is empty again at the end, and needs room for the databases and their indexes.
+The same log over the same full backup gives the same files, byte by byte. So a full backup, with the log up to the next one, has to become the next one. `firecrest FOLDER --verify PLACE` restores the full backup before the newest one into an empty folder and goes through all the log. At the entry where the newest one has each database, it compares the two, byte by byte. It also reads every file of the newest one, and every page of what came out at the end. If anything differs, is missing or is damaged, it ends with an error. If not, it leaves a mark in the place, and `sys_backups` shows when that was. The folder is empty again at the end, and needs room for the databases and their indexes.
 
 Older full backups than those two, and the log before them, are not read again. Each was the newest once.
 
@@ -61,7 +61,7 @@ It should run on a machine of its own, on a schedule, that is on only for that. 
 
 ## Removing old ones
 
-Only minidb removes, once a day, and only files with the names that it writes. Any moment of the last 35 days can come back: so everything stays from the newest full backup that is older than that. Everything also stays from the last full backup that passed `--verify`, and that still has all its files and its log. Until one did, nothing is removed, and `sys_alerts` says so. It also does when what was verified last is older than the 35 days, because then it holds everything after it.
+Only Firecrest removes, once a day, and only files with the names that it writes. Any moment of the last 35 days can come back: so everything stays from the newest full backup that is older than that. Everything also stays from the last full backup that passed `--verify`, and that still has all its files and its log. Until one did, nothing is removed, and `sys_alerts` says so. It also does when what was verified last is older than the 35 days, because then it holds everything after it.
 
 The list of a full backup goes first, then the files that only it needs, and then the log, from its beginning. So when this stops in the middle, what is left can be restored like before, and the next time it goes on.
 
@@ -75,8 +75,8 @@ The credential of the servers should not be able to delete or replace, or the bu
 
 ## Choices made
 
-- **Turning it on** is a command that ends, like `--token`: `minidb data --backup PLACE`. It leaves `backup.txt` in the folder, which only its owner can read, and the server notices, running or not. It says all the places there are from then on, two at most, and `--backup off` ends the backups. `every`, `full`, `old` and `keep` in that file are how many seconds the log waits, how many seconds later there is another full backup, for how many seconds old ones stay, and how many megabytes of it stay for a place that is away, in a server without a cluster.
-- **The key** is made by the first `--backup` and shown there, once. The server only keeps it in `backup.txt`. `MINIDB_BACKUP_KEY`, or a file with `--key-file`, gives one that exists. An alert stays until a person says that it is stored in another place, with `--key-stored`. The last part of the name of each history tells which key it is of, without saying anything about the key.
+- **Turning it on** is a command that ends, like `--token`: `firecrest data --backup PLACE`. It leaves `backup.txt` in the folder, which only its owner can read, and the server notices, running or not. It says all the places there are from then on, two at most, and `--backup off` ends the backups. `every`, `full`, `old` and `keep` in that file are how many seconds the log waits, how many seconds later there is another full backup, for how many seconds old ones stay, and how many megabytes of it stay for a place that is away, in a server without a cluster.
+- **The key** is made by the first `--backup` and shown there, once. The server only keeps it in `backup.txt`. `FIRECREST_BACKUP_KEY`, or a file with `--key-file`, gives one that exists. An alert stays until a person says that it is stored in another place, with `--key-stored`. The last part of the name of each history tells which key it is of, without saying anything about the key.
 - **How a file is sealed.** AES-256-GCM, with a key for each file that comes from the key of the backups, the whole name of the file, and its header. The name and the header have checksums of the contents that only the owner of the key can make. So a key never seals two different things, no number used once has to be remembered, and a file that is cut, changed, renamed, or taken from another place, backup or history does not open.
 - **Packed first**, with the zstd of the standard library of Blood, because what is encrypted does not get smaller any more. The header says how, and how much comes out. Nothing is unpacked before it is known to be as it was written, and never to more than it may be: 8 MB for a part of a data file. Each file is unpacked again before it leaves, and when that does not give the same, or is not smaller, it goes as it is. What comes out of a part is also compared with its checksum in the full backup.
 - **Indexes do not go.** `NAME.idx` has nothing that the data does not, so a restore makes them again, and `sys_events` says how long it took for each database. Their definitions are in the data.
@@ -86,7 +86,7 @@ The credential of the servers should not be able to delete or replace, or the bu
 - **A hole** is the same: when the place was away for so long that the log passed its limit, the entries that it lacks are gone, `sys_events` says which, and a new history begins.
 - **Large databases** go in files of 8 MB, so nothing needs the multipart of S3, and little memory is used. A full backup that stops goes on under the same name: the files that are there, and would be the same, are not sent again. The databases are read again, because their files changed.
 - **An entry** of the log is never cut, so a commit of more than 16 MB makes a piece as large as it is.
-- **A folder** has to have `minidb-backups.txt`, which `--backup` leaves there. So when its disk is not there the server does not write in the folder below it. There is an alert when it is on the same disk as the databases.
+- **A folder** has to have `firecrest-backups.txt`, which `--backup` leaves there. So when its disk is not there the server does not write in the folder below it. There is an alert when it is on the same disk as the databases.
 - **`CREATE DATABASE ... FROM`** sends the file through the log while there are backups, as in a cluster.
 - **A restore** works in `restore/`, in a folder that was empty. It brings the data files of the newest full backup that is whole at the moment asked, and goes after it through the log as a node that follows a leader does, so there is no second way of doing what the log says. Every piece has to open, have the entries that its name says, and follow from the one before. Stopped at any point, the same command goes on. Parts that are there are checked and not brought again. A server refuses the folder until the restore ends.
 - **The moment** of `--until` is in UTC and is part of what comes back. The entries are taken in their order until the first one that is later, so also when the clock of the server went back, nothing comes without what was before it.

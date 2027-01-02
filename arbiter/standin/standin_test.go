@@ -26,8 +26,8 @@ func ask(t *testing.T, url, key, cluster, question string) (int, string) {
 	t.Helper()
 	number, path := hexOf(16), "/v1/"+cluster
 	r, _ := http.NewRequest("POST", url+path, strings.NewReader(question))
-	r.Header.Set("x-minidb-number", number)
-	r.Header.Set("x-minidb-sign", Sign(key, "question\n"+number+"\n"+path+"\n"+question))
+	r.Header.Set("x-firecrest-number", number)
+	r.Header.Set("x-firecrest-sign", Sign(key, "question\n"+number+"\n"+path+"\n"+question))
 	a, err := http.DefaultClient.Do(r)
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +37,7 @@ func ask(t *testing.T, url, key, cluster, question string) (int, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.StatusCode == 200 && a.Header.Get("x-minidb-sign") != Sign(key, "answer\n"+number+"\n"+string(body)) {
+	if a.StatusCode == 200 && a.Header.Get("x-firecrest-sign") != Sign(key, "answer\n"+number+"\n"+string(body)) {
 		t.Error("the answer is not signed")
 	}
 	return a.StatusCode, string(body)

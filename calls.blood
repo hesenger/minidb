@@ -1,13 +1,13 @@
 /// The functions: their names, what they take and what they give.
-namespace minidb.calls
+namespace firecrest.calls
 
 @derive(Copy, Eq)
 pub enum Function {
     Concat, ConcatWs, Substring, Left, Right, Len, Replace, Ltrim, Rtrim, Trim, Upper, Lower
     CharIndex, Char, Replicate, Translate, Abs
-    DateAdd { part: minidb.dates.Part }
-    DateDiff { part: minidb.dates.Part }
-    DatePart { part: minidb.dates.Part }
+    DateAdd { part: firecrest.dates.Part }
+    DateDiff { part: firecrest.dates.Part }
+    DatePart { part: firecrest.dates.Part }
     DateFromParts
     Format
 }
@@ -42,7 +42,7 @@ pub fn named(name: str) -> Option<(Function, u64, u64)> {
 }
 
 /// The ones whose first argument is a part of a date. Counts the others.
-pub fn named_with_part(name: str, part: minidb.dates.Part) -> Option<(Function, u64)> {
+pub fn named_with_part(name: str, part: firecrest.dates.Part) -> Option<(Function, u64)> {
     match name {
         "dateadd" => .Some((.DateAdd(part), 2))
         "datediff" => .Some((.DateDiff(part), 2))
@@ -57,7 +57,7 @@ pub fn wants_date(f: Function, i: u64) -> bool {
 }
 
 /// The type that the argument `i` must have when it is not a date.
-pub fn wanted(f: Function, i: u64) -> minidb.sql.Type {
+pub fn wanted(f: Function, i: u64) -> firecrest.sql.Type {
     let number = match f {
         .Substring | .Left | .Right | .Replicate => i > 0
         .CharIndex => i == 2
@@ -68,60 +68,60 @@ pub fn wanted(f: Function, i: u64) -> minidb.sql.Type {
 }
 
 /// The type of what it gives. `ABS` and `DATEADD` give the one of their argument instead.
-pub fn gives(f: Function) -> minidb.sql.Type {
+pub fn gives(f: Function) -> firecrest.sql.Type {
     match f { .Len | .CharIndex | .DateDiff(_) | .DatePart(_) => .Int, .DateFromParts => .Date, _ => .Text }
 }
 
-fn text(v: minidb.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
+fn text(v: firecrest.row.Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
 
-fn int(v: minidb.row.Value) -> i64 { if v is .Int(n) { n } else { 0 } }
+fn int(v: firecrest.row.Value) -> i64 { if v is .Int(n) { n } else { 0 } }
 
 /// In seconds, also for a date.
-fn moment(v: minidb.row.Value) -> i64 { match v { .DateTime(t) => t, .Date(days) => days * minidb.dates.DAY, _ => 0 } }
+fn moment(v: firecrest.row.Value) -> i64 { match v { .DateTime(t) => t, .Date(days) => days * firecrest.dates.DAY, _ => 0 } }
 
 /// A number of characters.
-fn count(v: minidb.row.Value) -> u64 fails { minidb.store.Error } {
+fn count(v: firecrest.row.Value) -> u64 fails { firecrest.store.Error } {
     if int(v) < 0 { fail .Sql("a length cannot be negative") }
     int(v).to_u64()
 }
 
 /// What `f` gives for these arguments, which have the types it wants.
-pub fn run(f: Function, args: Vec<minidb.row.Value>) -> minidb.row.Value fails { minidb.store.Error } {
+pub fn run(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value fails { firecrest.store.Error } {
     if f is .Concat | .ConcatWs { return joined(f, args) }
     for a in args { if a is .Null { return .Null } }
     let s = text(args[0])
     match f {
-        .Substring => .Text(minidb.texts.slice(s, int(args[1]), count(args[2])?))
-        .Left => .Text(minidb.texts.left(s, count(args[1])?))
+        .Substring => .Text(firecrest.texts.slice(s, int(args[1]), count(args[2])?))
+        .Left => .Text(firecrest.texts.left(s, count(args[1])?))
         .Right => {
             let n = count(args[1])?
-            let length = minidb.texts.length(s)
-            .Text(if n >= length { s } else { minidb.texts.slice(s, (length - n).to_i64() + 1, n) })
+            let length = firecrest.texts.length(s)
+            .Text(if n >= length { s } else { firecrest.texts.slice(s, (length - n).to_i64() + 1, n) })
         }
-        .Len => .Int(minidb.texts.length(minidb.texts.trimmed(s, false, true)).to_i64())
+        .Len => .Int(firecrest.texts.length(firecrest.texts.trimmed(s, false, true)).to_i64())
         .Replace => { let what = text(args[1]); .Text(if what.is_empty() { s } else { s.replace(what, text(args[2])) }) }
-        .Ltrim => .Text(minidb.texts.trimmed(s, true, false))
-        .Rtrim => .Text(minidb.texts.trimmed(s, false, true))
-        .Trim => .Text(minidb.texts.trimmed(s, true, true))
+        .Ltrim => .Text(firecrest.texts.trimmed(s, true, false))
+        .Rtrim => .Text(firecrest.texts.trimmed(s, false, true))
+        .Trim => .Text(firecrest.texts.trimmed(s, true, true))
         .Upper => .Text(std.text.upper(s))
         .Lower => .Text(std.text.lower(s))
-        .CharIndex => .Int(minidb.texts.place(s, text(args[1]), if args.len() == 3 { int(args[2]) } else { 1 }).to_i64())
-        .Char => minidb.texts.character(int(args[0]))?
-        .Replicate => if int(args[1]) < 0 { .Null } else { .Text(minidb.texts.repeated(s, int(args[1]).to_u64())) }
-        .Translate => .Text(minidb.texts.translated(s, text(args[1]), text(args[2]))?)
+        .CharIndex => .Int(firecrest.texts.place(s, text(args[1]), if args.len() == 3 { int(args[2]) } else { 1 }).to_i64())
+        .Char => firecrest.texts.character(int(args[0]))?
+        .Replicate => if int(args[1]) < 0 { .Null } else { .Text(firecrest.texts.repeated(s, int(args[1]).to_u64())) }
+        .Translate => .Text(firecrest.texts.translated(s, text(args[1]), text(args[2]))?)
         .Abs => match args[0] {
-            .Int(n) => if n < 0 { minidb.numbers.calculate(.Subtract, .Int(0), .Int(n), .Int)? } else { .Int(n) }
+            .Int(n) => if n < 0 { firecrest.numbers.calculate(.Subtract, .Int(0), .Int(n), .Int)? } else { .Int(n) }
             .Decimal { units, scale } => .Decimal { units: if units < 0 { -units } else { units }, scale }
-            _ => fail .Sql("${minidb.row.show(args[0])} is not a number")
+            _ => fail .Sql("${firecrest.row.show(args[0])} is not a number")
         }
         .Format => .Text(formatted(args[0], text(args[1]), if args.len() == 3 { text(args[2]) } else { "en-us" })?)
         .DateAdd(part) => {
-            let t = minidb.dates.add(part, int(args[0]), moment(args[1])) ?? fail .Sql("DATEADD leaves the years 1 to 9999")
-            if args[1] is .Date(_) { .Date(minidb.dates.day_of(t)) } else { .DateTime(t) }
+            let t = firecrest.dates.add(part, int(args[0]), moment(args[1])) ?? fail .Sql("DATEADD leaves the years 1 to 9999")
+            if args[1] is .Date(_) { .Date(firecrest.dates.day_of(t)) } else { .DateTime(t) }
         }
-        .DateDiff(part) => .Int(minidb.dates.between(part, moment(args[0]), moment(args[1])))
-        .DatePart(part) => .Int(minidb.dates.part_of(part, moment(args[0])))
-        .DateFromParts => .Date(minidb.dates.from_parts(int(args[0]), int(args[1]), int(args[2])) ?? fail .Sql("there is no date ${int(args[0])}-${int(args[1])}-${int(args[2])}"))
+        .DateDiff(part) => .Int(firecrest.dates.between(part, moment(args[0]), moment(args[1])))
+        .DatePart(part) => .Int(firecrest.dates.part_of(part, moment(args[0])))
+        .DateFromParts => .Date(firecrest.dates.from_parts(int(args[0]), int(args[1]), int(args[2])) ?? fail .Sql("there is no date ${int(args[0])}-${int(args[1])}-${int(args[2])}"))
         _ => fail .Sql("this function is not ready")
     }
 }
@@ -132,17 +132,17 @@ pub fn is_date_pattern(pattern: str) -> bool {
     false
 }
 
-fn formatted(v: minidb.row.Value, pattern: str, culture: str) -> str fails { minidb.store.Error } {
+fn formatted(v: firecrest.row.Value, pattern: str, culture: str) -> str fails { firecrest.store.Error } {
     let portuguese = match std.text.ascii_lower_str(culture) { "pt-br" => true, "en-us" => false, _ => fail .Sql("FORMAT does not support the culture $culture") }
     let out = match v {
-        .Date(_) | .DateTime(_) => minidb.dates.format(moment(v), pattern, portuguese)
-        _ => minidb.numbers.format(v, pattern, portuguese)?
+        .Date(_) | .DateTime(_) => firecrest.dates.format(moment(v), pattern, portuguese)
+        _ => firecrest.numbers.format(v, pattern, portuguese)?
     }
     out ?? fail .Sql("FORMAT does not support the pattern $pattern")
 }
 
 /// `CONCAT` takes `NULL` as an empty text, and `CONCAT_WS` leaves it out, with its separator.
-fn joined(f: Function, args: Vec<minidb.row.Value>) -> minidb.row.Value {
+fn joined(f: Function, args: Vec<firecrest.row.Value>) -> firecrest.row.Value {
     if f is .Concat { return .Text(std.text.join([text(a) for a in args], "")) }
     let parts: Vec<str> = []
     for i in 1..args.len() { if !(args[i] is .Null) { parts.push(text(args[i])) } }

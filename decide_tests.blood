@@ -1,23 +1,23 @@
-namespace minidb.decide.tests
+namespace firecrest.decide.tests
 
-fn state(epoch: u64, leader: u64, in_sync: Vec<u64>, arbiter: str) -> minidb.decide.State {
-    let members: Vec<minidb.decide.Member> = []
-    for n in [1u64, 2] { members.push(minidb.decide.Member { node: n, id: "", address: "" }) }
-    minidb.decide.State { epoch, leader, in_sync: in_sync.clone(), members: move members, arbiter: arbiter.clone() }
+fn state(epoch: u64, leader: u64, in_sync: Vec<u64>, arbiter: str) -> firecrest.decide.State {
+    let members: Vec<firecrest.decide.Member> = []
+    for n in [1u64, 2] { members.push(firecrest.decide.Member { node: n, id: "", address: "" }) }
+    firecrest.decide.State { epoch, leader, in_sync: in_sync.clone(), members: move members, arbiter: arbiter.clone() }
 }
 
-fn node(me: u64, s: minidb.decide.State, now: u64) -> minidb.decide.Node { minidb.decide.begin(me, minidb.decide.Saved { state: s.clone(), wary: [], waits: false }, now) }
+fn node(me: u64, s: firecrest.decide.State, now: u64) -> firecrest.decide.Node { firecrest.decide.begin(me, firecrest.decide.Saved { state: s.clone(), wary: [], waits: false }, now) }
 
 /// The swap among the actions, if there is one.
-fn swap(actions: Vec<minidb.decide.Action>) -> Option<minidb.decide.State> {
+fn swap(actions: Vec<firecrest.decide.Action>) -> Option<firecrest.decide.State> {
     for a in actions { if a is .Ask(q) { if q is .Swap { state, .. } { return .Some(state.clone()) } } }
     .None
 }
 
-fn sync_of(s: Option<minidb.decide.State>) -> Vec<u64> { if s is .Some(x) { x.in_sync.clone() } else { [] } }
+fn sync_of(s: Option<firecrest.decide.State>) -> Vec<u64> { if s is .Some(x) { x.in_sync.clone() } else { [] } }
 
 test "many seeds of everything that fails" {
-    let (wrong, _) = minidb.sim.many(1, 60)
+    let (wrong, _) = firecrest.sim.many(1, 60)
     if !wrong.is_empty() { dbg(wrong.clone()) }
     assert wrong.is_empty()
 }
@@ -25,8 +25,8 @@ test "many seeds of everything that fails" {
 test "a node in sync takes the place of the leader, after its promise" {
     let b = node(2, state(5, 1, [1, 2], "x"), 0)
     let _ = b.hears(1, .Beat { state: state(5, 1, [1, 2], "x"), sent: 0 }, 10_000)
-    assert swap(b.tick(10_000 + minidb.decide.PROMISE - 1)) is .None
-    let asked = swap(b.tick(10_000 + minidb.decide.PROMISE))
+    assert swap(b.tick(10_000 + firecrest.decide.PROMISE - 1)) is .None
+    let asked = swap(b.tick(10_000 + firecrest.decide.PROMISE))
     assert sync_of(asked) == [2]
     let .Some(s) = asked else { return }
     let _ = b.answered(.Done(s.clone()), 14_100)
@@ -48,7 +48,7 @@ test "a place that came late waits for the promise, also after a crash" {
     let _ = b.hears(1, .Beat { state: state(5, 1, [1, 2], "x"), sent: 7 }, 5000)
     let _ = b.answered(.Done(asked.clone()), 5500)
     assert b.leads() && !b.serves(5500) && !b.confirms(8999) && b.saved.waits
-    let again = minidb.decide.begin(2, b.saved, 100)
+    let again = firecrest.decide.begin(2, b.saved, 100)
     assert !again.serves(100) && !again.serves(4000)
     let _ = again.tick(4200)
     assert again.serves(4200) && !again.saved.waits
@@ -66,7 +66,7 @@ test "a proposed node is needed until an answer says that it is not" {
     assert sync_of(swap(actions)) == [1, 2]
     // It goes away, and the arbiter says nothing: it may have accepted.
     for t in 2..60u64 { let _ = a.tick(t * 100); assert a.needs() == [2] }
-    assert !a.serves(6000) && !minidb.decide.begin(1, a.saved, 0).serves(0)
+    assert !a.serves(6000) && !firecrest.decide.begin(1, a.saved, 0).serves(0)
     let _ = a.answered(.Done(state(6, 1, [1], "x")), 6000)
     assert a.needs() == [] && a.serves(6000)
 }
@@ -109,7 +109,7 @@ test "handing over and promoting" {
     let old = node(1, state(5, 1, [1, 2], ""), 0)
     let _ = b.promote(400)
     for x in b.hears(1, .Beat { state: old.saved.state.clone(), sent: 1 }, 500) { if x is .Send(_, m) { let _ = old.hears(2, m, 600) } }
-    assert !old.leads() && old.saved.state.leader == 2 && minidb.decide.epoch_text(old.saved.state.epoch) == "1.0"
+    assert !old.leads() && old.saved.state.leader == 2 && firecrest.decide.epoch_text(old.saved.state.epoch) == "1.0"
 }
 
 test "a leader that slept believes nothing that was said before" {

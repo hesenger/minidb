@@ -1,37 +1,37 @@
-namespace minidb.types_tests
+namespace firecrest.types_tests
 
-fn run(mut db: minidb.store.Db, s: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    let _ = minidb.exec(mut db, minidb.sql.parse(s)?)?
+fn run(mut db: firecrest.store.Db, s: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let _ = firecrest.exec(mut db, firecrest.sql.parse(s)?)?
 }
 
-fn all(db: minidb.store.Db, s: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let rows = minidb.select(db, minidb.sql.parse(s)?)?
+fn all(db: firecrest.store.Db, s: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let rows = firecrest.select(db, firecrest.sql.parse(s)?)?
     defer rows.close()
     let out: Vec<str> = []
-    while rows.next(db)? is .Some(v) { out.push(std.text.join([minidb.row.show(x) for x in v], "|")) }
+    while rows.next(db)? is .Some(v) { out.push(std.text.join([firecrest.row.show(x) for x in v], "|")) }
     std.text.join(out, ";")
 }
 
 /// What a statement answers or says.
-fn said(mut db: minidb.store.Db, s: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn said(mut db: firecrest.store.Db, s: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     try { if s.starts_with("SELECT") { all(db, s)? } else { run(mut db, s)?; "ok" } } catch {
-        minidb.store.Error.Sql(msg) => "error: $msg"
+        firecrest.store.Error.Sql(msg) => "error: $msg"
         _ => "another error"
     }
 }
 
 /// How the columns of an answer are called.
-fn called(db: minidb.store.Db, s: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let columns = try { minidb.answer_columns(db, minidb.sql.parse(s)?)? } catch { minidb.store.Error.Sql(msg) | minidb.store.Error.Missing { msg, .. } => return "error: $msg", e => fail e }
-    std.text.join([minidb.sql.show_named(c.kind, c.named) for c in columns], " ")
+fn called(db: firecrest.store.Db, s: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let columns = try { firecrest.answer_columns(db, firecrest.sql.parse(s)?)? } catch { firecrest.store.Error.Sql(msg) | firecrest.store.Error.Missing { msg, .. } => return "error: $msg", e => fail e }
+    std.text.join([firecrest.sql.show_named(c.kind, c.named) for c in columns], " ")
 }
 
 const MAKE: str = "CREATE TABLE t (i INT, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(3), x NVARCHAR(MAX), c CHAR(4), u UNIQUEIDENTIFIER, d DATETIME2(7), q SMALLDATETIME, z TIMESTAMP, p NUMERIC(6,1), w TEXT)"
 const KEPT: str = "i INTEGER, b BIGINT, s SMALLINT, y TINYINT, f BIT, m MONEY, v VARCHAR(5), n NVARCHAR(3), x NVARCHAR(MAX), c CHAR(4), u UNIQUEIDENTIFIER, d DATETIME2, q SMALLDATETIME, z TIMESTAMP, p DECIMAL(6,1), w TEXT"
 
-fn make_two() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    let db = minidb.store.open("/t.db")?
-    defer minidb.store.close(move db)
+fn make_two() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let db = firecrest.store.open("/t.db")?
+    defer firecrest.store.close(move db)
     run(mut db, MAKE)?
     run(mut db, "CREATE TABLE o (a integer, b int8, c boolean, d character varying(7), e timestamp(3) without time zone, f uuid, g nchar, h dec(3), i datetime2)")?
 }
@@ -39,14 +39,14 @@ fn make_two() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minid
 test "the catalog keeps the names and the limits of the types" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         make_two()?
-        let again = minidb.store.open("/t.db")?
-        defer minidb.store.close(move again)
+        let again = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move again)
         assert all(again, "SELECT columns FROM sys_tables ORDER BY name DESC")? == "$KEPT;a INTEGER, b BIGINT, c BIT, d VARCHAR(7), e TIMESTAMP, f UNIQUEIDENTIFIER, g NCHAR(1), h DECIMAL(3,0), i DATETIME2"
         // What was kept is read as the same.
-        assert minidb.sql.show_columns(minidb.sql.parse_columns(KEPT)?) == KEPT
+        assert firecrest.sql.show_columns(firecrest.sql.parse_columns(KEPT)?) == KEPT
         // And an INT that was there before has 64 bits and no name.
-        let old = minidb.sql.parse_columns("id INT, t TEXT")?
-        assert old[0].named == .Plain && old[0].kind == .Int && minidb.sql.show_columns(old) == "id INT, t TEXT"
+        let old = firecrest.sql.parse_columns("id INT, t TEXT")?
+        assert old[0].named == .Plain && old[0].kind == .Int && firecrest.sql.show_columns(old) == "id INT, t TEXT"
         for c in [
             ("a FLOAT", "type FLOAT is not supported: it rounds without saying so; use DECIMAL(p,s)"), ("a real", "type REAL is not supported: it rounds without saying so; use DECIMAL(p,s)")
             ("a datetimeoffset(3)", "type DATETIMEOFFSET is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamp with time zone", "type TIMESTAMP WITH TIME ZONE is not supported: there are no time zones; use DATETIME, in UTC"), ("a timestamptz", "type TIMESTAMPTZ is not supported: there are no time zones; use DATETIME, in UTC")
@@ -57,8 +57,8 @@ test "the catalog keeps the names and the limits of the types" {
 
 test "what does not fit the name of a type is refused" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, MAKE)?
         let id = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
         let cases: Vec<(str, str, str)> = [
@@ -96,8 +96,8 @@ test "what does not fit the name of a type is refused" {
 
 test "an answer has the types that follow from the ones declared" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         run(mut db, MAKE)?
         run(mut db, "CREATE TABLE g (i INT, b BIGINT, v VARCHAR(5))")?
         let cases: Vec<(str, str)> = [
@@ -112,9 +112,9 @@ test "an answer has the types that follow from the ones declared" {
         ]
         for c in cases { assert "${c.0}: ${called(db, c.0)?}" == "${c.0}: ${c.1}" }
         // A parameter says the same with a value as without one, as when a client asks before it gives it.
-        for v in [minidb.row.Value.Null, .Int(1), .Int(3000000000)] {
-            let p = minidb.sql.prepare("SELECT i + $$1, $$2 + 1, COALESCE($$3, i) FROM t", [v.clone(), v.clone(), v.clone()])?
-            assert std.text.join([minidb.sql.show_named(c.kind, c.named) for c in minidb.answer_columns(db, p.stmt)?], " ") == "BIGINT BIGINT BIGINT"
+        for v in [firecrest.row.Value.Null, .Int(1), .Int(3000000000)] {
+            let p = firecrest.sql.prepare("SELECT i + $$1, $$2 + 1, COALESCE($$3, i) FROM t", [v.clone(), v.clone(), v.clone()])?
+            assert std.text.join([firecrest.sql.show_named(c.kind, c.named) for c in firecrest.answer_columns(db, p.stmt)?], " ") == "BIGINT BIGINT BIGINT"
         }
         // More than the type of the answer is an error, and never another number.
         run(mut db, "INSERT INTO g VALUES (2147483647, 1, 'a'), (1, 1, 'b')")?

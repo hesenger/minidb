@@ -1,81 +1,81 @@
 /// What a `SELECT` has to work out, over which tables, before any row is read.
-namespace minidb.plan
+namespace firecrest.plan
 
 pub struct Plan {
     /// The tables, and their columns side by side as one row.
-    pub scope: Vec<minidb.filter.Source>
+    pub scope: Vec<firecrest.filter.Source>
     pub from: Vec<From>
     /// The conditions of each `ON`, and the ones of `WHERE`. All of them must be true.
-    pub on: Vec<Vec<minidb.sql.Expr>>
-    pub conds: minidb.filter.Filter
+    pub on: Vec<Vec<firecrest.sql.Expr>>
+    pub conds: firecrest.filter.Filter
     pub names: Vec<str>
     /// What is answered and what it is sorted by. With `grouped`, over the columns of a group: first
     /// what it is grouped by, and then the totals. Otherwise over the joined row.
-    pub outputs: Vec<minidb.sql.Expr>
-    pub order: Vec<(minidb.sql.Expr, bool)>
+    pub outputs: Vec<firecrest.sql.Expr>
+    pub order: Vec<(firecrest.sql.Expr, bool)>
     /// Over the same as `outputs`.
-    pub having: minidb.filter.Filter
+    pub having: firecrest.filter.Filter
     pub distinct: bool
-    pub limit: Option<minidb.sql.Expr>
+    pub limit: Option<firecrest.sql.Expr>
     pub grouped: bool
     /// These are always over the joined row.
-    pub keys: Vec<minidb.sql.Expr>
-    pub totals: Vec<minidb.sql.Expr>
+    pub keys: Vec<firecrest.sql.Expr>
+    pub totals: Vec<firecrest.sql.Expr>
 }
 
 /// A table of the query. `derived` has the subquery whose rows it is, instead of pages, or nothing.
-pub struct From { pub table: minidb.indexes.Table, pub left: bool, pub derived: Vec<minidb.sql.Expr> }
+pub struct From { pub table: firecrest.indexes.Table, pub left: bool, pub derived: Vec<firecrest.sql.Expr> }
 
 /// A table that the statement names, or the query of a view.
-pub struct Known { pub name: str, pub table: Vec<minidb.indexes.Table>, pub view: Vec<minidb.sql.Source> }
+pub struct Known { pub name: str, pub table: Vec<firecrest.indexes.Table>, pub view: Vec<firecrest.sql.Source> }
 
 /// A subquery. Only the rows of a table have more than one part, with `UNION` between them, and
 /// `all` is whether each one keeps the rows that the ones before have.
-pub struct Sub { pub how: minidb.sql.How, pub parts: Vec<Plan>, pub all: Vec<bool>, pub tied: Option<Tied> }
+pub struct Sub { pub how: firecrest.sql.How, pub parts: Vec<Plan>, pub all: Vec<bool>, pub tied: Option<Tied> }
 
 /// A subquery that only reads the row outside to say that some of its own values are equal to
 /// others. `all` is the query without that, for every row outside at once: first it answers those
 /// values, and then the same as before. `by` is what they are equal to, over the row outside.
-pub struct Tied { pub all: Plan, pub by: Vec<minidb.sql.Expr> }
+pub struct Tied { pub all: Plan, pub by: Vec<firecrest.sql.Expr> }
 
 /// Gives a query its meaning. `outer` is what the parts before it, in a `UNION`, read of the row
 /// outside, and is answered with what this one adds.
-pub fn of(mut b: minidb.expr.Binder, q: minidb.sql.Query, move outer: Vec<minidb.sql.Expr>) -> (Plan, Vec<minidb.sql.Expr>) fails { minidb.store.Error } {
+pub fn of(mut b: firecrest.expr.Binder, q: firecrest.sql.Query, move outer: Vec<firecrest.sql.Expr>) -> (Plan, Vec<firecrest.sql.Expr>) fails { firecrest.store.Error } {
     let level = b.levels.len()
     let place = b.place.clone()
     // Views over views can be deeper than what a statement says.
     if level > 64 { fail .Sql("more than 64 queries one inside another") }
-    b.levels.push(minidb.expr.Level { scope: [], outer: move outer })
+    b.levels.push(firecrest.expr.Level { scope: [], outer: move outer })
     // A subquery in FROM does not see the tables next to it.
     let from: Vec<From> = [table_of(mut b, q.from, false)?]
     for j in q.joins { from.push(table_of(mut b, j.source, j.left)?) }
-    let scope: Vec<minidb.filter.Source> = []
+    let scope: Vec<firecrest.filter.Source> = []
     let width: u64 = 0
     for i in 0..from.len() {
         let alias = if i == 0 { q.from.alias.clone() } else { q.joins[i - 1].source.alias.clone() }
         for s in scope { if s.alias == alias { fail .Sql("table $alias appears twice; give it an alias") } }
-        scope.push(minidb.filter.Source { alias: move alias, columns: from[i].table.columns.clone(), offset: width })
+        scope.push(firecrest.filter.Source { alias: move alias, columns: from[i].table.columns.clone(), offset: width })
         width += from[i].table.columns.len()
     }
     b.place = "ON"
-    let on: Vec<Vec<minidb.sql.Expr>> = []
+    let on: Vec<Vec<firecrest.sql.Expr>> = []
     // What an inner ON says of the row outside is the same in WHERE.
-    let conds: Vec<minidb.sql.Expr> = []
+    let conds: Vec<firecrest.sql.Expr> = []
     for j in 0..q.joins.len() {
         b.levels[level].scope = scope.slice(0, j + 2)
-        let parts = minidb.expr.parts(b.condition(q.joins[j].on)?)
-        if !q.joins[j].left { for e in parts { if minidb.expr.is_tied(e) { conds.push(e.clone()) } }; parts.retain { e => !minidb.expr.is_tied(e) } }
+        let parts = firecrest.expr.parts(b.condition(q.joins[j].on)?)
+        if !q.joins[j].left { for e in parts { if firecrest.expr.is_tied(e) { conds.push(e.clone()) } }; parts.retain { e => !firecrest.expr.is_tied(e) } }
         on.push(move parts)
     }
     b.levels[level].scope = scope.clone()
     b.place = "WHERE"
-    if q.conds is .Some(e) { for c in minidb.expr.parts(b.condition(e)?) { conds.push(c.clone()) } }
+    if q.conds is .Some(e) { for c in firecrest.expr.parts(b.condition(e)?) { conds.push(c.clone()) } }
     b.place = "GROUP BY"
-    let keys: Vec<minidb.sql.Expr> = []
+    let keys: Vec<firecrest.sql.Expr> = []
     for e in q.group { keys.push(b.value(e)?) }
     b.place = ""
     let names: Vec<str> = []
-    let outputs: Vec<minidb.sql.Expr> = []
+    let outputs: Vec<firecrest.sql.Expr> = []
     for o in q.outputs {
         names.push(o.name.clone())
         outputs.push(b.value(o.item)?)
@@ -85,12 +85,12 @@ pub fn of(mut b: minidb.expr.Binder, q: minidb.sql.Query, move outer: Vec<minidb
         for s in scope {
             for i in 0..s.columns.len() {
                 names.push(s.columns[i].name.clone())
-                outputs.push(minidb.expr.column(s.offset + i, s.columns[i]))
+                outputs.push(firecrest.expr.column(s.offset + i, s.columns[i]))
             }
         }
     }
-    let having: Vec<minidb.sql.Expr> = if q.having is .Some(e) { minidb.expr.parts(b.condition(e)?) } else { [] }
-    let order: Vec<(minidb.sql.Expr, bool)> = []
+    let having: Vec<firecrest.sql.Expr> = if q.having is .Some(e) { firecrest.expr.parts(b.condition(e)?) } else { [] }
+    let order: Vec<(firecrest.sql.Expr, bool)> = []
     for o in q.order {
         // The name of an answered column comes before the ones of the tables.
         // A number is its place.
@@ -104,12 +104,12 @@ pub fn of(mut b: minidb.expr.Binder, q: minidb.sql.Query, move outer: Vec<minidb
         order.push((move by, o.descending))
     }
     b.place = "LIMIT or TOP"
-    let limit: Option<minidb.sql.Expr> = .None
+    let limit: Option<firecrest.sql.Expr> = .None
     if q.limit is .Some(e) { limit = .Some(b.param(e, .Int)?) }
     b.place = move place
-    let out: Vec<minidb.sql.Expr> = b.levels[level].outer.clone()
+    let out: Vec<firecrest.sql.Expr> = b.levels[level].outer.clone()
     b.levels.truncate(level)
-    let p = Plan { scope: move scope, from: move from, on: move on, conds: minidb.filter.Filter { parts: move conds }, names: move names, outputs: move outputs, order: move order, having: minidb.filter.Filter { parts: move having }, distinct: q.distinct, limit: move limit, grouped: !keys.is_empty() || q.having is .Some(_), keys: move keys, totals: [] }
+    let p = Plan { scope: move scope, from: move from, on: move on, conds: firecrest.filter.Filter { parts: move conds }, names: move names, outputs: move outputs, order: move order, having: firecrest.filter.Filter { parts: move having }, distinct: q.distinct, limit: move limit, grouped: !keys.is_empty() || q.having is .Some(_), keys: move keys, totals: [] }
     for e in p.outputs { if has_total(e) { p.grouped = true } }
     for o in p.order { if has_total(o.0) { p.grouped = true } }
     if p.grouped {
@@ -121,7 +121,7 @@ pub fn of(mut b: minidb.expr.Binder, q: minidb.sql.Query, move outer: Vec<minidb
 }
 
 /// Where the rows of a source are.
-fn table_of(mut b: minidb.expr.Binder, s: minidb.sql.Source, left: bool) -> From fails { minidb.store.Error } {
+fn table_of(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -> From fails { firecrest.store.Error } {
     if !s.parts.is_empty() { return derived(mut b, s, left)? }
     // Without a name it is the one row of a SELECT without FROM.
     if s.table.is_empty() { return From { table: listing([]), left, derived: [] } }
@@ -137,14 +137,14 @@ fn table_of(mut b: minidb.expr.Binder, s: minidb.sql.Source, left: bool) -> From
 }
 
 /// A table that is not in pages.
-pub fn listing(move columns: Vec<minidb.sql.Column>) -> minidb.indexes.Table {
-    minidb.indexes.Table { name: "", columns: move columns, first: minidb.STATUS, since: 0, indexes: [] }
+pub fn listing(move columns: Vec<firecrest.sql.Column>) -> firecrest.indexes.Table {
+    firecrest.indexes.Table { name: "", columns: move columns, first: firecrest.STATUS, since: 0, indexes: [] }
 }
 
 /// A subquery in `FROM`. Its parts answer the same types.
-fn derived(mut b: minidb.expr.Binder, s: minidb.sql.Source, left: bool) -> From fails { minidb.store.Error } {
+fn derived(mut b: firecrest.expr.Binder, s: firecrest.sql.Source, left: bool) -> From fails { firecrest.store.Error } {
     let sub = Sub { how: .Rows, parts: [], all: [], tied: .None }
-    let outer: Vec<minidb.sql.Expr> = []
+    let outer: Vec<firecrest.sql.Expr> = []
     for part in s.parts {
         let (p, all) = of(mut b, part.q, move outer)?
         outer = move all
@@ -153,98 +153,98 @@ fn derived(mut b: minidb.expr.Binder, s: minidb.sql.Source, left: bool) -> From 
         sub.parts.push(move p)
         sub.all.push(part.all)
     }
-    let columns: Vec<minidb.sql.Column> = []
+    let columns: Vec<firecrest.sql.Column> = []
     for i in 0..sub.parts[0].outputs.len() {
-        let kind: Option<minidb.sql.Type> = .None
+        let kind: Option<firecrest.sql.Type> = .None
         for p in sub.parts {
-            if minidb.expr.is_plain_null(p.outputs[i]) { continue }
-            kind = .Some(if kind is .Some(k) { minidb.expr.stronger(k, p.outputs[i].kind) } else { p.outputs[i].kind })
+            if firecrest.expr.is_plain_null(p.outputs[i]) { continue }
+            kind = .Some(if kind is .Some(k) { firecrest.expr.stronger(k, p.outputs[i].kind) } else { p.outputs[i].kind })
         }
         let of = kind ?? .Int
-        let names: Vec<minidb.sql.Alias> = []
-        for p in sub.parts { if !minidb.expr.is_plain_null(p.outputs[i]) { names.push(minidb.expr.names_of([p.outputs[i].clone()], of).get_cloned(0) ?? .Plain) } }
-        for k in 0..sub.parts.len() { sub.parts[k].outputs[i] = minidb.expr.converted(sub.parts[k].outputs[i].clone(), of) }
-        columns.push(minidb.sql.Column { name: sub.parts[0].names[i].clone(), kind: of, named: minidb.sql.together(names, of) })
+        let names: Vec<firecrest.sql.Alias> = []
+        for p in sub.parts { if !firecrest.expr.is_plain_null(p.outputs[i]) { names.push(firecrest.expr.names_of([p.outputs[i].clone()], of).get_cloned(0) ?? .Plain) } }
+        for k in 0..sub.parts.len() { sub.parts[k].outputs[i] = firecrest.expr.converted(sub.parts[k].outputs[i].clone(), of) }
+        columns.push(firecrest.sql.Column { name: sub.parts[0].names[i].clone(), kind: of, named: firecrest.sql.together(names, of) })
     }
     if !s.titles.is_empty() {
         if s.titles.len() != columns.len() { fail .Sql("${s.titles.len()} names for the ${columns.len()} columns of ${s.alias}") }
         for i in 0..columns.len() { columns[i].name = s.titles[i].clone() }
     }
     b.subs.push(move sub)
-    From { table: listing(move columns), left, derived: [minidb.expr.make(.Answer { n: b.subs.len() - 1, how: .Rows }, move outer)] }
+    From { table: listing(move columns), left, derived: [firecrest.expr.make(.Answer { n: b.subs.len() - 1, how: .Rows }, move outer)] }
 }
 
 /// A subquery in an expression. For `.In`, `of` has the value to look for.
-pub fn subquery(mut b: minidb.expr.Binder, how: minidb.sql.How, q: minidb.sql.Query, of: Vec<minidb.sql.Expr>) -> minidb.sql.Expr fails { minidb.store.Error } {
+pub fn subquery(mut b: firecrest.expr.Binder, how: firecrest.sql.How, q: firecrest.sql.Query, of: Vec<firecrest.sql.Expr>) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     if b.tables is .None { fail .Sql("subqueries are only supported in SELECT") }
     let (p, args) = of_one(mut b, q)?
-    let kind: minidb.sql.Type = .Int
-    let named: minidb.sql.Alias = .Plain
+    let kind: firecrest.sql.Type = .Int
+    let named: firecrest.sql.Alias = .Plain
     if how == .Exists {
         // It is enough to know that there is a row.
-        if !p.distinct && !p.grouped { p.outputs = [minidb.expr.constant(.Int(1), .Int)]; p.names = [""]; p.order = [] }
-        if p.limit is .None { p.limit = .Some(minidb.expr.constant(.Int(1), .Int)) }
+        if !p.distinct && !p.grouped { p.outputs = [firecrest.expr.constant(.Int(1), .Int)]; p.names = [""]; p.order = [] }
+        if p.limit is .None { p.limit = .Some(firecrest.expr.constant(.Int(1), .Int)) }
     } else {
         if p.outputs.len() != 1 { fail .Sql("a subquery here answers one column, not ${p.outputs.len()}") }
         if p.limit is .None && how == .In { p.order = [] }
         kind = p.outputs[0].kind
-        if how == .Value { named = minidb.expr.name_of(p.outputs[0]) }
+        if how == .Value { named = firecrest.expr.name_of(p.outputs[0]) }
     }
     if how == .In {
         let left = b.param(of[0], kind)?
-        if minidb.expr.is_plain_null(of[0]) { left.kind = kind }
-        if left.kind != kind && !(minidb.numbers.is_number(left.kind) && minidb.numbers.is_number(kind)) {
-            let both = minidb.expr.stronger(left.kind, kind)
-            left = minidb.expr.converted(move left, both)
-            p.outputs[0] = minidb.expr.converted(p.outputs[0].clone(), both)
+        if firecrest.expr.is_plain_null(of[0]) { left.kind = kind }
+        if left.kind != kind && !(firecrest.numbers.is_number(left.kind) && firecrest.numbers.is_number(kind)) {
+            let both = firecrest.expr.stronger(left.kind, kind)
+            left = firecrest.expr.converted(move left, both)
+            p.outputs[0] = firecrest.expr.converted(p.outputs[0].clone(), both)
         }
         args.push(move left)
         kind = .Int
     }
     let tied = tie(p, how)
     b.subs.push(Sub { how, parts: [move p], all: [true], tied: move tied })
-    minidb.sql.Expr { what: .Answer { n: b.subs.len() - 1, how }, args: move args, kind, named }
+    firecrest.sql.Expr { what: .Answer { n: b.subs.len() - 1, how }, args: move args, kind, named }
 }
 
-fn of_one(mut b: minidb.expr.Binder, q: minidb.sql.Query) -> (Plan, Vec<minidb.sql.Expr>) fails { minidb.store.Error } { of(mut b, q, [])? }
+fn of_one(mut b: firecrest.expr.Binder, q: firecrest.sql.Query) -> (Plan, Vec<firecrest.sql.Expr>) fails { firecrest.store.Error } { of(mut b, q, [])? }
 
 /// Turns the query of a subquery into one for every row outside, when it can be done.
-fn tie(p: Plan, how: minidb.sql.How) -> Option<Tied> {
+fn tie(p: Plan, how: firecrest.sql.How) -> Option<Tied> {
     let all = p.clone()
-    let keys: Vec<minidb.sql.Expr> = []
-    let by: Vec<minidb.sql.Expr> = []
+    let keys: Vec<firecrest.sql.Expr> = []
+    let by: Vec<firecrest.sql.Expr> = []
     all.conds.parts = []
     for e in p.conds.parts {
-        if !minidb.expr.is_tied(e) { all.conds.parts.push(e.clone()); continue }
+        if !firecrest.expr.is_tied(e) { all.conds.parts.push(e.clone()); continue }
         if e.what != .Compare(.Eq) { return .None }
-        let (own, other) = if minidb.expr.is_tied(e.args[0]) { (e.args[1].clone(), e.args[0].clone()) } else { (e.args[0].clone(), e.args[1].clone()) }
+        let (own, other) = if firecrest.expr.is_tied(e.args[0]) { (e.args[1].clone(), e.args[0].clone()) } else { (e.args[0].clone(), e.args[1].clone()) }
         let used: Vec<u64> = []
-        minidb.expr.columns(other, mut used)
-        if minidb.expr.is_tied(own) || !used.is_empty() || minidb.expr.asks(e) { return .None }
-        if own.kind != other.kind && !(minidb.numbers.is_number(own.kind) && minidb.numbers.is_number(other.kind)) { return .None }
+        firecrest.expr.columns(other, mut used)
+        if firecrest.expr.is_tied(own) || !used.is_empty() || firecrest.expr.asks(e) { return .None }
+        if own.kind != other.kind && !(firecrest.numbers.is_number(own.kind) && firecrest.numbers.is_number(other.kind)) { return .None }
         keys.push(move own)
         by.push(move other)
     }
     // A total gives a row even when there is none to add up, which IN would have to look at.
     if by.is_empty() || (how == .In && p.grouped && p.keys.is_empty()) { return .None }
     // Nothing else may read the row outside.
-    for e in all.every() { if minidb.expr.is_tied(e) { return .None } }
+    for e in all.every() { if firecrest.expr.is_tied(e) { return .None } }
     if p.limit is .Some(e) {
         // With a limit of one, the first row for each value is the one.
         let one = e.what == .Value(.Int(1))
         if !one || how == .In { return .None }
         all.limit = .None
     }
-    let outputs: Vec<minidb.sql.Expr> = []
+    let outputs: Vec<firecrest.sql.Expr> = []
     if p.grouped {
         // The groups have these values before their other columns.
         let more = keys.len()
-        for i in 0..more { outputs.push(minidb.sql.Expr { what: .Column(i), args: [], kind: keys[i].kind }) }
+        for i in 0..more { outputs.push(firecrest.sql.Expr { what: .Column(i), args: [], kind: keys[i].kind }) }
         for k in p.keys { keys.push(k.clone()) }
         all.keys = move keys
-        for i in 0..all.outputs.len() { minidb.expr.move_on(mut all.outputs[i], more) }
-        for i in 0..all.having.parts.len() { minidb.expr.move_on(mut all.having.parts[i], more) }
-        for i in 0..all.order.len() { minidb.expr.move_on(mut all.order[i].0, more) }
+        for i in 0..all.outputs.len() { firecrest.expr.move_on(mut all.outputs[i], more) }
+        for i in 0..all.having.parts.len() { firecrest.expr.move_on(mut all.having.parts[i], more) }
+        for i in 0..all.order.len() { firecrest.expr.move_on(mut all.order[i].0, more) }
     } else { outputs = move keys }
     for e in all.outputs { outputs.push(e.clone()) }
     all.outputs = move outputs
@@ -253,7 +253,7 @@ fn tie(p: Plan, how: minidb.sql.How) -> Option<Tied> {
 }
 
 /// Every expression of the query.
-fn Plan.every(p: Plan) -> Vec<minidb.sql.Expr> {
+fn Plan.every(p: Plan) -> Vec<firecrest.sql.Expr> {
     let out = p.conds.parts.clone()
     for f in p.from { for e in f.derived { out.push(e.clone()) } }
     for on in p.on { for e in on { out.push(e.clone()) } }
@@ -267,13 +267,13 @@ fn Plan.every(p: Plan) -> Vec<minidb.sql.Expr> {
 }
 
 /// The types of what it reads of the row outside.
-pub fn outer_kinds(p: Plan) -> Vec<minidb.sql.Type> {
-    let out: Vec<minidb.sql.Type> = []
+pub fn outer_kinds(p: Plan) -> Vec<firecrest.sql.Type> {
+    let out: Vec<firecrest.sql.Type> = []
     for e in p.every() { outer_in(e, mut out) }
     out
 }
 
-fn outer_in(e: minidb.sql.Expr, mut out: Vec<minidb.sql.Type>) {
+fn outer_in(e: firecrest.sql.Expr, mut out: Vec<firecrest.sql.Type>) {
     if e.what is .Outer(at) {
         while out.len() <= at { out.push(.Int) }
         out[at] = e.kind
@@ -285,33 +285,33 @@ fn outer_in(e: minidb.sql.Expr, mut out: Vec<minidb.sql.Type>) {
 pub fn Plan.asks(p: Plan) -> bool {
     let bare = p.clone()
     for i in 0..bare.from.len() { bare.from[i].derived = [] }
-    for e in bare.every() { if minidb.expr.asks(e) { return true } }
+    for e in bare.every() { if firecrest.expr.asks(e) { return true } }
     false
 }
 
 /// The query for one row outside, with these values of it.
-pub fn Plan.with(p: Plan, values: Vec<minidb.sql.Expr>) -> Plan {
+pub fn Plan.with(p: Plan, values: Vec<firecrest.sql.Expr>) -> Plan {
     let out = p.clone()
     if values.is_empty() { return out }
-    let none: Vec<minidb.sql.Expr> = []
-    out.conds.parts = [minidb.expr.replaced(e, values, none) for e in p.conds.parts]
-    for i in 0..out.from.len() { out.from[i].derived = [minidb.expr.replaced(e, values, none) for e in p.from[i].derived] }
-    for i in 0..out.on.len() { out.on[i] = [minidb.expr.replaced(e, values, none) for e in p.on[i]] }
-    out.outputs = [minidb.expr.replaced(e, values, none) for e in p.outputs]
-    out.having.parts = [minidb.expr.replaced(e, values, none) for e in p.having.parts]
-    out.keys = [minidb.expr.replaced(e, values, none) for e in p.keys]
-    out.totals = [minidb.expr.replaced(e, values, none) for e in p.totals]
-    for i in 0..out.order.len() { out.order[i].0 = minidb.expr.replaced(p.order[i].0, values, none) }
-    if p.limit is .Some(e) { out.limit = .Some(minidb.expr.replaced(e, values, none)) }
+    let none: Vec<firecrest.sql.Expr> = []
+    out.conds.parts = [firecrest.expr.replaced(e, values, none) for e in p.conds.parts]
+    for i in 0..out.from.len() { out.from[i].derived = [firecrest.expr.replaced(e, values, none) for e in p.from[i].derived] }
+    for i in 0..out.on.len() { out.on[i] = [firecrest.expr.replaced(e, values, none) for e in p.on[i]] }
+    out.outputs = [firecrest.expr.replaced(e, values, none) for e in p.outputs]
+    out.having.parts = [firecrest.expr.replaced(e, values, none) for e in p.having.parts]
+    out.keys = [firecrest.expr.replaced(e, values, none) for e in p.keys]
+    out.totals = [firecrest.expr.replaced(e, values, none) for e in p.totals]
+    for i in 0..out.order.len() { out.order[i].0 = firecrest.expr.replaced(p.order[i].0, values, none) }
+    if p.limit is .Some(e) { out.limit = .Some(firecrest.expr.replaced(e, values, none)) }
     out
 }
 
 /// Adds to the query of a table a condition on the rows that it answers, or says that it would not
 /// mean the same inside.
-pub fn Plan.take(mut p: Plan, e: minidb.sql.Expr) -> bool {
+pub fn Plan.take(mut p: Plan, e: firecrest.sql.Expr) -> bool {
     if p.limit is .Some(_) { return false }
     let used: Vec<u64> = []
-    minidb.expr.columns(e, mut used)
+    firecrest.expr.columns(e, mut used)
     let values = p.outputs.clone()
     if p.grouped {
         // Only on what it is grouped by, which is the same in every row of a group.
@@ -322,57 +322,57 @@ pub fn Plan.take(mut p: Plan, e: minidb.sql.Expr) -> bool {
         }
         if used.is_empty() { return false }
     }
-    for c in minidb.expr.parts(minidb.expr.replaced(e, [], values)) { p.conds.parts.push(c.clone()) }
+    for c in firecrest.expr.parts(firecrest.expr.replaced(e, [], values)) { p.conds.parts.push(c.clone()) }
     true
 }
 
 /// How many rows can be answered.
 /// What each row answers, and then what the rows are sorted by.
-pub fn Plan.answer(p: Plan) -> Vec<minidb.sql.Expr> {
+pub fn Plan.answer(p: Plan) -> Vec<firecrest.sql.Expr> {
     let out = p.outputs.clone()
     for o in p.order { out.push(o.0.clone()) }
     out
 }
 
 /// What the groups need of each joined row.
-pub fn Plan.inputs(p: Plan) -> Vec<minidb.sql.Expr> {
+pub fn Plan.inputs(p: Plan) -> Vec<firecrest.sql.Expr> {
     let out = p.keys.clone()
     for t in p.totals { if !t.args.is_empty() { out.push(t.args[0].clone()) } }
     out
 }
 
-pub fn Plan.most(p: Plan) -> u64 fails { minidb.store.Error } {
+pub fn Plan.most(p: Plan) -> u64 fails { firecrest.store.Error } {
     let .Some(e) = p.limit else { return std.u64.MAX }
     if e.what is .Value(.Int(n)) { if n >= 0 { return n.to_u64() } }
     fail .Sql("LIMIT and TOP need a whole number, not negative")
 }
 
-fn has_total(e: minidb.sql.Expr) -> bool {
+fn has_total(e: firecrest.sql.Expr) -> bool {
     if e.what is .Total(_) { return true }
     for a in e.args { if has_total(a) { return true } }
     false
 }
 
 /// Turns an expression over the joined row into one over the columns of a group.
-fn Plan.over_groups(mut p: Plan, move e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn Plan.over_groups(mut p: Plan, move e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let key = p.keys.find_index { k => k == e }
-    if key is .Some(i) { return minidb.sql.Expr { what: .Column(i), args: [], kind: e.kind, named: minidb.expr.name_of(e) } }
+    if key is .Some(i) { return firecrest.sql.Expr { what: .Column(i), args: [], kind: e.kind, named: firecrest.expr.name_of(e) } }
     if e.what is .Total(_) {
         let at = p.totals.find_index { t => t == e }
         let i = at ?? p.totals.len()
-        let (kind, named) = (e.kind, minidb.expr.name_of(e))
+        let (kind, named) = (e.kind, firecrest.expr.name_of(e))
         if at is .None { p.totals.push(move e) }
-        return minidb.sql.Expr { what: .Column(p.keys.len() + i), args: [], kind, named }
+        return firecrest.sql.Expr { what: .Column(p.keys.len() + i), args: [], kind, named }
     }
-    if e.what is .Column(at) { fail .Sql("column ${minidb.filter.column_at(p.scope, at).name} must be in GROUP BY") }
+    if e.what is .Column(at) { fail .Sql("column ${firecrest.filter.column_at(p.scope, at).name} must be in GROUP BY") }
     for i in 0..e.args.len() { e.args[i] = p.over_groups(e.args[i].clone())? }
     e
 }
 
 /// Expressions as columns of a row: the ones that are not already in it are computed.
-pub struct Shape { pub columns: Vec<u64>, priv computed: Vec<(u64, minidb.sql.Expr)> }
+pub struct Shape { pub columns: Vec<u64>, priv computed: Vec<(u64, firecrest.sql.Expr)> }
 
-pub fn shape(mut row: minidb.cells.Row, es: Vec<minidb.sql.Expr>) -> Shape {
+pub fn shape(mut row: firecrest.cells.Row, es: Vec<firecrest.sql.Expr>) -> Shape {
     let s = Shape { columns: [], computed: [] }
     for e in es {
         if e.what is .Column(at) { s.columns.push(at); continue }
@@ -386,6 +386,6 @@ pub fn shape(mut row: minidb.cells.Row, es: Vec<minidb.sql.Expr>) -> Shape {
 }
 
 /// Works out the computed columns for where the row stands.
-pub fn Shape.fill(s: Shape, mut row: minidb.cells.Row) fails { minidb.store.Error } {
-    for c in s.computed { row.set(c.0, minidb.expr.value(c.1, row)?) }
+pub fn Shape.fill(s: Shape, mut row: firecrest.cells.Row) fails { firecrest.store.Error } {
+    for c in s.computed { row.set(c.0, firecrest.expr.value(c.1, row)?) }
 }

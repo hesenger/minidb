@@ -5,7 +5,7 @@
 /// in the lines after it. The answer is `done`, `is` or `empty`, and the state in the lines after
 /// it. Both sides sign what they say with a key that both know, over HTTPS. The answer also signs
 /// the number that came in the question, so an old one cannot be given again.
-namespace minidb.arbiter
+namespace firecrest.arbiter
 
 /// How long an answer may take, in milliseconds.
 const PATIENCE: u64 = 2000
@@ -28,15 +28,15 @@ pub fn parts(arbiter: str) -> Option<(str, str)> {
 fn sign(key: str, what: str) -> str { std.text.to_hex(std.crypto.hmac_sha256(std.bytes.of_str(key).view_of(), std.bytes.of_str(what).view_of()).to_vec()) }
 
 /// One question. The state in the answer has this arbiter in it.
-pub fn ask(arbiter: str, cluster: str, q: minidb.decide.Request) -> minidb.decide.Reply needs { http.Client, std.sys.Random } fails { Away } {
+pub fn ask(arbiter: str, cluster: str, q: firecrest.decide.Request) -> firecrest.decide.Reply needs { http.Client, std.sys.Random } fails { Away } {
     let .Some((address, key)) = parts(arbiter) else { fail Away { why: "its address makes no sense" } }
     let number = std.text.to_hex(std.sys.Random.bytes(16) catch { _ => fail Away { why: "this machine gives no random numbers" } })
     let path = "/v1/$cluster"
     let body = match q { .Read => "read\n", .Swap { expect, state } => "swap $expect\n${state.text()}" }
     let reply = try {
         let r = http.ClientRequest.post("$address$path").with_text_body(body)
-            .with_header("x-minidb-number", number)?
-            .with_header("x-minidb-sign", sign(key, "question\n$number\n$path\n$body"))?
+            .with_header("x-firecrest-number", number)?
+            .with_header("x-firecrest-sign", sign(key, "question\n$number\n$path\n$body"))?
             .with_timeout(http.ClientTimeout { connect_ms: PATIENCE, headers_ms: PATIENCE, total_ms: PATIENCE, idle_ms: PATIENCE })
             .with_max_response_bytes(LARGEST)
         http.Client.execute(r)?
@@ -47,15 +47,15 @@ pub fn ask(arbiter: str, cluster: str, q: minidb.decide.Request) -> minidb.decid
     }
     if reply.status != 200 { fail Away { why: if reply.status == 401 { "it has another key" } else { "it answered with ${reply.status}" } } }
     let text = std.bytes.Bytes.from_vec(reply.body.clone()).to_str() ?? ""
-    let signed = reply.headers.get("x-minidb-sign") ?? ""
+    let signed = reply.headers.get("x-firecrest-sign") ?? ""
     if !std.crypto.ct_eq(std.bytes.of_str(signed).view_of(), std.bytes.of_str(sign(key, "answer\n$number\n$text")).view_of()) { fail Away { why: "its answer is not signed with the key" } }
     read(text, arbiter) ?? fail Away { why: "its answer makes no sense" }
 }
 
-fn read(text: str, arbiter: str) -> Option<minidb.decide.Reply> {
+fn read(text: str, arbiter: str) -> Option<firecrest.decide.Reply> {
     let lines = text.split("\n")
     if lines[0] == "empty" { return .Some(.Empty) }
-    let s = minidb.decide.no_state()
+    let s = firecrest.decide.no_state()
     s.arbiter = arbiter.clone()
     for i in 1..lines.len() { if !lines[i].is_empty() { if !s.read(lines[i]) { return .None } } }
     if s.epoch == 0 || s.leader == 0 || s.members.is_empty() { return .None }

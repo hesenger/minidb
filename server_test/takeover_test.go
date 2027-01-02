@@ -15,7 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"minidb/arbiter/standin"
+	"firecrest/arbiter/standin"
 )
 
 // register watches one row while nodes come and go. One client makes it larger, in whichever node
@@ -175,7 +175,7 @@ func TestTakingOver(t *testing.T) {
 	}
 	// The place of the client is the same.
 	old := a.folder
-	a = startWith(t, "../minidb", old)
+	a = startWith(t, "../firecrest", old)
 	leadsNow(t, b, secondLeads)
 	happened(t, a.folder, "node 2 leads")
 	nodes(t, a, secondLeads)

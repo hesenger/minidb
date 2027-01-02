@@ -104,8 +104,8 @@ func (a *Arbiter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too large", 413)
 		return
 	}
-	number, question := r.Header.Get("x-minidb-number"), string(body)
-	if !aNumber.MatchString(number) || !hmac.Equal([]byte(r.Header.Get("x-minidb-sign")), []byte(Sign(a.key, "question\n"+number+"\n"+r.URL.Path+"\n"+question))) {
+	number, question := r.Header.Get("x-firecrest-number"), string(body)
+	if !aNumber.MatchString(number) || !hmac.Equal([]byte(r.Header.Get("x-firecrest-sign")), []byte(Sign(a.key, "question\n"+number+"\n"+r.URL.Path+"\n"+question))) {
 		http.Error(w, "not signed with the key", 401)
 		return
 	}
@@ -122,7 +122,7 @@ func (a *Arbiter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if a.mode == Forged {
 		key = "another"
 	}
-	w.Header().Set("x-minidb-sign", Sign(key, "answer\n"+number+"\n"+answer))
+	w.Header().Set("x-firecrest-sign", Sign(key, "answer\n"+number+"\n"+answer))
 	fmt.Fprint(w, answer)
 }
 

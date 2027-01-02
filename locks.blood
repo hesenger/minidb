@@ -1,10 +1,10 @@
 /// Locks on rows and on the keys of unique indexes, held until a transaction ends. Reads take none.
 ///
 /// Whoever waits is served in order of arrival: the lock passes to the next one directly.
-namespace minidb.locks
+namespace firecrest.locks
 
 /// Handles of one database, among them the clients.
-pub const HANDLES: u64 = 2 * minidb.queue.THREADS
+pub const HANDLES: u64 = 2 * firecrest.queue.THREADS
 /// How long a client waits for a lock, in milliseconds, until it says otherwise.
 const TIMEOUT: u64 = 10_000
 /// How often who waits looks whether it has to end, in milliseconds.
@@ -61,7 +61,7 @@ pub fn new() -> Locks {
     Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), stops: Shared.new(move stops), me: 0, mine: [], timeout: TIMEOUT }
 }
 
-pub fn Locks.share(l: Locks) -> Locks fails { minidb.store.Error } {
+pub fn Locks.share(l: Locks) -> Locks fails { firecrest.store.Error } {
     let me = Shared.with_mutex(l.table) { mut t =>
         let free = t.taken.find_index { x => !x }
         if free is .Some(i) { t.taken[i] = true }
@@ -89,7 +89,7 @@ pub fn Locks.stop(l: Locks, who: u64, on: bool) { Shared.with(l.stops) { s => s[
 /// Takes a lock, waiting while another transaction has it, and answers whether it is new here.
 /// Fails when waiting would never end, because someone ahead waits for this one, or when it takes
 /// longer than `timeout`.
-pub fn Locks.take(mut l: Locks, what: u64) -> bool fails { minidb.store.Error } {
+pub fn Locks.take(mut l: Locks, what: u64) -> bool fails { firecrest.store.Error } {
     let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me) }
     if answer == .Had { return false }
     if answer == .Deadlock { fail .Deadlock }

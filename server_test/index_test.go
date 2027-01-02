@@ -176,13 +176,13 @@ func work(c *pgx.Conn, seed int) {
 }
 
 // The server dies at any moment, and the indexes are as their tables when it is back. Without
-// MINIDB_LONG it dies a few times.
+// FIRECREST_LONG it dies a few times.
 func TestIndexesAfterKill(t *testing.T) {
 	folder := t.TempDir()
 	s := start(t, folder)
 	exec1(t, s, "main", "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)", "CREATE INDEX by_a ON t (a, b)")
 	times := 6
-	if os.Getenv("MINIDB_LONG") != "" {
+	if os.Getenv("FIRECREST_LONG") != "" {
 		times = 40
 	}
 	for range times {

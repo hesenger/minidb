@@ -7,7 +7,7 @@
 ///
 /// A full backup goes before the files that it needs, and the log from its beginning on. So whatever
 /// stops this in the middle, what is left is the same as if it had ended, and some files more.
-namespace minidb.backup
+namespace firecrest.backup
 
 /// For how long any moment can come back, in seconds.
 const OLD: u64 = 35 * 86_400
@@ -20,29 +20,29 @@ const HOUR: u64 = 3_600_000
 pub struct Check { pub name: str, pub full: str, pub until: u64, pub made: u64 }
 
 /// Writes down that a full backup could be restored.
-pub fn note_check(place: minidb.vault.Place, key: minidb.seal.Key, history: str, full: Full, until: u64) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
-    let made = minidb.databases.wall()
-    let text = "minidb check 1\nprogram ${minidb.status.VERSION}\nfull ${full.name}\nuntil $until\nmade $made\nend\n"
-    let name = "$history/checked/${digits(made)}-${digits(full.to.lsn)}-${minidb.seal.hex(key.sum(std.bytes.of_str(text).view_of()))}"
+pub fn note_check(place: firecrest.vault.Place, key: firecrest.seal.Key, history: str, full: Full, until: u64) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
+    let made = firecrest.databases.wall()
+    let text = "firecrest check 1\nprogram ${firecrest.status.VERSION}\nfull ${full.name}\nuntil $until\nmade $made\nend\n"
+    let name = "$history/checked/${digits(made)}-${digits(full.to.lsn)}-${firecrest.seal.hex(key.sum(std.bytes.of_str(text).view_of()))}"
     place.put(name, key.close(name, std.bytes.of_str(text).view_of()).view_of())?
 }
 
-fn is_check(name: str) -> bool { let w = name.split("-"); w.len() == 3 && is_number(w[0]) && is_number(w[1]) && minidb.seal.mark_of(w[2]) is .Some(_) }
+fn is_check(name: str) -> bool { let w = name.split("-"); w.len() == 3 && is_number(w[0]) && is_number(w[1]) && firecrest.seal.mark_of(w[2]) is .Some(_) }
 
 fn read_check(name: str, text: str) -> Option<Check> {
     let l = text.split("\n")
-    if l.len() != 7 || l[0] != "minidb check 1" || l[5] != "end" || !l[2].starts_with("full ") || !l[3].starts_with("until ") || !l[4].starts_with("made ") { return .None }
+    if l.len() != 7 || l[0] != "firecrest check 1" || l[5] != "end" || !l[2].starts_with("full ") || !l[3].starts_with("until ") || !l[4].starts_with("made ") { return .None }
     .Some(Check { name: name.clone(), full: l[2][5..l[2].len()].clone(), until: number(l[3][6..l[3].len()].clone()), made: number(l[4][5..l[4].len()].clone()) })
 }
 
 /// The marks of a history that are as `--verify` wrote them, newest first.
-pub fn checks(place: minidb.vault.Place, key: minidb.seal.Key, history: str, most: u64) -> Vec<Check> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+pub fn checks(place: firecrest.vault.Place, key: firecrest.seal.Key, history: str, most: u64) -> Vec<Check> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let names = [f.name.clone() for f in place.list("$history/checked", "")? if is_check(f.name)]
     names.reverse()
     let out: Vec<Check> = []
     for name in names {
         if out.len() >= most { break }
-        let plain = fetch(place, key, "$history/checked/$name", 65_536) catch { minidb.vault.Error.Damaged(_) | minidb.vault.Error.Other(_) => continue, e => fail e }
+        let plain = fetch(place, key, "$history/checked/$name", 65_536) catch { firecrest.vault.Error.Damaged(_) | firecrest.vault.Error.Other(_) => continue, e => fail e }
         if read_check(name, plain.to_str() ?? "") is .Some(c) { out.push(c.clone()) }
     }
     out
@@ -54,13 +54,13 @@ fn is_number(text: str) -> bool {
     true
 }
 
-/// Only names that minidb writes. What else there is in the place is of someone else, and stays.
+/// Only names that Firecrest writes. What else there is in the place is of someone else, and stays.
 fn is_part(name: str) -> bool {
     let w = name.split("-")
-    w.len() == 3 && minidb.databases.is_name(w[0]) && part_name(w[0], number(w[1]), w[2]) == name && minidb.seal.mark_of(w[2]) is .Some(_)
+    w.len() == 3 && firecrest.databases.is_name(w[0]) && part_name(w[0], number(w[1]), w[2]) == name && firecrest.seal.mark_of(w[2]) is .Some(_)
 }
 
-fn is_full(name: str) -> bool { let w = name.split("-"); (w.len() == 3 || w.len() == 6) && is_number(w[0]) && is_number(w[1]) && minidb.seal.mark_of(w[2]) is .Some(_) }
+fn is_full(name: str) -> bool { let w = name.split("-"); (w.len() == 3 || w.len() == 6) && is_number(w[0]) && is_number(w[1]) && firecrest.seal.mark_of(w[2]) is .Some(_) }
 
 fn first_of(full: str) -> u64 { number(full.split("-")[0]) }
 
@@ -71,9 +71,9 @@ pub fn to_of(full: str) -> u64 { number(full.split("-")[1]) }
 struct Kept { history: str, fulls: Vec<str>, pieces: Vec<Piece> }
 
 /// Reads a full backup if all that it needs is there.
-fn whole(s: minidb.restore.Source, k: Kept, name: str) -> Option<Full> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
-    let full = get_full(s.place, s.key, k.history, name) catch { minidb.vault.Error.Damaged(_) | minidb.vault.Error.Other(_) => return .None, e => fail e }
-    let _ = minidb.restore.before(k.pieces, full) catch { minidb.vault.Error.Damaged(_) => return .None, e => fail e }
+fn whole(s: firecrest.restore.Source, k: Kept, name: str) -> Option<Full> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
+    let full = get_full(s.place, s.key, k.history, name) catch { firecrest.vault.Error.Damaged(_) | firecrest.vault.Error.Other(_) => return .None, e => fail e }
+    let _ = firecrest.restore.before(k.pieces, full) catch { firecrest.vault.Error.Damaged(_) => return .None, e => fail e }
     let there: Map<str, bool> = Map.new()
     for f in s.place.list(data_folder(k.history, full.from, maker_of(name).format), "")? { there.insert(f.name.clone(), true) }
     for d in full.databases { for i in 0..d.parts.len() { if !there.contains(part_name(d.name, i, d.parts[i])) { return .None } } }
@@ -81,8 +81,8 @@ fn whole(s: minidb.restore.Source, k: Kept, name: str) -> Option<Full> needs { s
 }
 
 /// Whether nothing was written in the history of another server since `since`.
-fn is_over(s: minidb.restore.Source, k: Kept, since: u64) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
-    let began = minidb.status.moment(since)[0..19].clone()
+fn is_over(s: firecrest.restore.Source, k: Kept, since: u64) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
+    let began = firecrest.status.moment(since)[0..19].clone()
     if k.history >= began.replace(":", "").replace("-", "").replace(" ", "T") { return false }
     try {
         for name in k.fulls { if get_full(s.place, s.key, k.history, name)?.made > since { return false } }
@@ -90,14 +90,14 @@ fn is_over(s: minidb.restore.Source, k: Kept, since: u64) -> bool needs { std.sy
         true
     } catch {
         // What cannot be read cannot be told to be old.
-        minidb.vault.Error.Damaged(_) | minidb.vault.Error.Other(_) => false
+        firecrest.vault.Error.Damaged(_) | firecrest.vault.Error.Other(_) => false
         e => fail e
     }
 }
 
 /// The files to remove, in order, and what cannot be removed yet, and why. A name that ends in `/` is a
 /// folder, for when it is empty.
-fn to_remove(s: minidb.restore.Source, own: str, filling: u64, since: u64) -> (Vec<str>, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+fn to_remove(s: firecrest.restore.Source, own: str, filling: u64, since: u64) -> (Vec<str>, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let all: Vec<Kept> = []
     for h in histories(s.place, s.key)? { all.push(Kept { history: h.clone(), fulls: fulls(s.place, h)?, pieces: s.pieces(h)? }) }
     // The last one that was surely good, and still has everything.
@@ -136,13 +136,13 @@ fn to_remove(s: minidb.restore.Source, own: str, filling: u64, since: u64) -> (V
         add_old(s, k, first, if k.history == own && filling > 0 { filling } else { std.u64.MAX }, mut out)?
     }
     if out.is_empty() && !is_held { return (out, "") }
-    let .Some(g) = good else { return ([], "no backup there was ever verified, so nothing old is removed; do it with: minidb EMPTY-FOLDER --verify ${s.text}") }
-    (out, if is_held { "nothing after the backup that was verified on ${minidb.status.moment(g.2)} is removed, until a later one is: minidb EMPTY-FOLDER --verify ${s.text}" } else { "" })
+    let .Some(g) = good else { return ([], "no backup there was ever verified, so nothing old is removed; do it with: firecrest EMPTY-FOLDER --verify ${s.text}") }
+    (out, if is_held { "nothing after the backup that was verified on ${firecrest.status.moment(g.2)} is removed, until a later one is: firecrest EMPTY-FOLDER --verify ${s.text}" } else { "" })
 }
 
 /// What a history has of before its full backup `first`, with the log that only that needed. `filling`
 /// is the first entry of a full backup that is being made.
-fn add_old(s: minidb.restore.Source, k: Kept, first: u64, filling: u64, mut out: Vec<str>) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+fn add_old(s: firecrest.restore.Source, k: Kept, first: u64, filling: u64, mut out: Vec<str>) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let from = filling
     let to = std.u64.MAX
     let needed: Vec<str> = []
@@ -166,9 +166,9 @@ fn add_old(s: minidb.restore.Source, k: Kept, first: u64, filling: u64, mut out:
 }
 
 /// Removes what is not needed any more in the place.
-fn Work.clean(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { minidb.vault.Error } {
-    let since = minidb.databases.wall() - std.num.min(minidb.databases.wall(), c.old * 1000)
-    let s = minidb.restore.Source { place: w.place.clone(), key: w.key.clone(), text: w.text.clone(), until: std.u64.MAX }
+fn Work.clean(mut w: Work, dbs: firecrest.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { firecrest.vault.Error } {
+    let since = firecrest.databases.wall() - std.num.min(firecrest.databases.wall(), c.old * 1000)
+    let s = firecrest.restore.Source { place: w.place.clone(), key: w.key.clone(), text: w.text.clone(), until: std.u64.MAX }
     let (files, why) = to_remove(s, w.history, w.filling, since)?
     let count: u64 = 0
     let is_allowed = true
@@ -178,23 +178,23 @@ fn Work.clean(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { s
         if !is_allowed { break }
         count += 1
     }
-    if count > 0 { dbs.status.note("old backups removed", "${w.text}: $count files that only what was before ${minidb.status.moment(since)} needed") }
+    if count > 0 { dbs.status.note("old backups removed", "${w.text}: $count files that only what was before ${firecrest.status.moment(since)} needed") }
     dbs.status.alert("${alert_of(w.text)} verified", if why.is_empty() { .None } else { .Some(why.clone()) })
     dbs.status.alert("${alert_of(w.text)} removal", if is_allowed { .None } else { .Some("old backups stay there, because who asks may not remove them; if something else does, say so with \"old 0\" in backup.txt") })
 }
 
 /// When `--verify` last went well there, for `sys_backups`.
-fn Work.look_checks(mut w: Work) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { minidb.vault.Error } {
+fn Work.look_checks(mut w: Work) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { firecrest.vault.Error } {
     for h in histories(w.place, w.key)? { for c in checks(w.place, w.key, h, 1)? { w.verified = std.num.max(w.verified, c.made) } }
 }
 
-fn Work.look_checks_now(mut w: Work, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { minidb.vault.Error } {
+fn Work.look_checks_now(mut w: Work, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { firecrest.vault.Error } {
     let now = clock()
     if w.looked == 0 || now >= w.looked + std.num.min(HOUR, std.num.max(c.old, 1) * 1000) { w.looked = now; w.look_checks()? }
 }
 
 /// From time to time, after the work that matters more, also in a node that does not make the backups.
-fn Work.tidy(mut w: Work, dbs: minidb.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { minidb.vault.Error } {
+fn Work.tidy(mut w: Work, dbs: firecrest.databases.Databases, c: Config) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.Client } fails { firecrest.vault.Error } {
     w.look_checks_now(c)?
     // The one that leads removes, because it is there that a person sees the alerts.
     if dbs.is_following() { return }

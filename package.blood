@@ -1,7 +1,7 @@
 Package {
-    name: "minidb"
+    name: "firecrest"
     version: "0.1.0"
-    entry: "minidb.main"
+    entry: "firecrest.main"
     deps: [
         // Only to talk to the arbiter of a cluster. The TLS is the one of AWS-LC, in C, which comes
         // built and is checked by its hash.

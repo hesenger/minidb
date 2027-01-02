@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"sync"
 
-	"minidb/arbiter/standin"
+	"firecrest/arbiter/standin"
 )
 
 // Arbiter is the one of the lab: the stand-in of the tests, on this machine. It lasts as long as

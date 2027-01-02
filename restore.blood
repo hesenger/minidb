@@ -8,22 +8,22 @@
 ///
 /// What comes out is a server alone, whose log begins after the last entry that was restored. It has
 /// none of the entries of the backup, so it never goes on with the history that it came from.
-namespace minidb.restore
+namespace firecrest.restore
 
 const MEMORY: u64 = 128 * 1_048_576
 /// How long until it says again how far it is, in milliseconds.
 const QUIET: u64 = 10_000
 
 /// From where, and until when: the last time that counts, or the largest number.
-pub struct Source { pub place: minidb.vault.Place, pub key: minidb.seal.Key, pub text: str, pub until: u64 }
+pub struct Source { pub place: firecrest.vault.Place, pub key: firecrest.seal.Key, pub text: str, pub until: u64 }
 
 /// What the log of a backup gave so far.
 struct Progress { lsn: u64, time: u64, said: u64 }
 
 /// Whether it got to the moment asked, so that what is missing later does not matter.
-fn Progress.reaches(p: Progress, full: minidb.backup.Full, until: u64) -> bool { p.lsn >= full.to.lsn && p.time >= until }
+fn Progress.reaches(p: Progress, full: firecrest.backup.Full, until: u64) -> bool { p.lsn >= full.to.lsn && p.time >= until }
 
-fn clock() -> u64 { minidb.databases.clock() }
+fn clock() -> u64 { firecrest.databases.clock() }
 
 fn plan_file(folder: str) -> str { "$folder/restore/plan.txt" }
 
@@ -50,43 +50,43 @@ pub fn moment_of(text: str) -> Option<u64> {
 }
 
 /// The place and the key that a person gave.
-pub fn source_of(target: minidb.bucket.Bucket, key: str, until: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if key.trim().is_empty() { fail .Sql("give the key of the backups, in MINIDB_BACKUP_KEY or in a file, with --key-file") }
-    let .Some(k) = minidb.seal.key_of(key) else { fail .Sql("the key of the backups has 64 hexadecimal digits") }
-    let .Some(place) = minidb.vault.place_of(target) else { fail .Sql("${target.text} is not a place for backups") }
-    let at = if until.is_empty() { std.u64.MAX } else { moment_of(until) ?? fail minidb.store.Error.Sql("\"$until\" is not a moment such as 2027-01-31 14:30:00, in UTC") }
+pub fn source_of(target: firecrest.bucket.Bucket, key: str, until: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if key.trim().is_empty() { fail .Sql("give the key of the backups, in FIRECREST_BACKUP_KEY or in a file, with --key-file") }
+    let .Some(k) = firecrest.seal.key_of(key) else { fail .Sql("the key of the backups has 64 hexadecimal digits") }
+    let .Some(place) = firecrest.vault.place_of(target) else { fail .Sql("${target.text} is not a place for backups") }
+    let at = if until.is_empty() { std.u64.MAX } else { moment_of(until) ?? fail firecrest.store.Error.Sql("\"$until\" is not a moment such as 2027-01-31 14:30:00, in UTC") }
     Source { place: move place, key: move k, text: target.text.clone(), until: at }
 }
 
 /// The pieces of the log in a history.
-pub fn Source.pieces(s: Source, history: str) -> Vec<minidb.backup.Piece> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
-    let out: Vec<minidb.backup.Piece> = []
-    for f in s.place.list("$history/log", "")? { if minidb.backup.piece_of(f.name) is .Some(p) { if p.name() == f.name { out.push(p.clone()) } } }
+pub fn Source.pieces(s: Source, history: str) -> Vec<firecrest.backup.Piece> needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
+    let out: Vec<firecrest.backup.Piece> = []
+    for f in s.place.list("$history/log", "")? { if firecrest.backup.piece_of(f.name) is .Some(p) { if p.name() == f.name { out.push(p.clone()) } } }
     out
 }
 
 /// A piece of the log as it was written, with everything its name says.
-fn Source.piece(s: Source, history: str, p: minidb.backup.Piece) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+fn Source.piece(s: Source, history: str, p: firecrest.backup.Piece) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let name = "$history/log/${p.name()}"
-    let bytes = minidb.backup.fetch(s.place, s.key, name, minidb.backup.LARGEST)?
+    let bytes = firecrest.backup.fetch(s.place, s.key, name, firecrest.backup.LARGEST)?
     let now = p.before
     let at: u64 = 0
-    while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
+    while firecrest.wal.record_at(bytes.view_of(), at) is .Some(r) {
         if r.lsn != now.lsn + 1 { break }
-        now = minidb.seal.Spot { lsn: r.lsn, mark: s.key.next(now.mark, bytes.view_range(at, r.next)) }
+        now = firecrest.seal.Spot { lsn: r.lsn, mark: s.key.next(now.mark, bytes.view_range(at, r.next)) }
         at = r.next
     }
-    if at != bytes.len() || now != p.end { fail minidb.vault.Error.Damaged("$name does not have what its name says") }
+    if at != bytes.len() || now != p.end { fail firecrest.vault.Error.Damaged("$name does not have what its name says") }
     bytes
 }
 
-fn text_of(s: minidb.seal.Spot) -> str { "${s.lsn} ${minidb.seal.hex(s.mark)}" }
+fn text_of(s: firecrest.seal.Spot) -> str { "${s.lsn} ${firecrest.seal.hex(s.mark)}" }
 
 /// The pieces that lead to where a full backup is whole, from the first entry that it needs.
-pub fn before(pieces: Vec<minidb.backup.Piece>, full: minidb.backup.Full) -> Vec<minidb.backup.Piece> fails { minidb.vault.Error } {
+pub fn before(pieces: Vec<firecrest.backup.Piece>, full: firecrest.backup.Full) -> Vec<firecrest.backup.Piece> fails { firecrest.vault.Error } {
     let ends: Map<str, u64> = Map.new()
     for i in 0..pieces.len() { ends.insert(text_of(pieces[i].end), i) }
-    let out: Vec<minidb.backup.Piece> = []
+    let out: Vec<firecrest.backup.Piece> = []
     let now = full.to
     while now.lsn >= full.from {
         let .Some(i) = ends.lookup(text_of(now)) else { fail .Damaged("the piece of the log that ends at entry ${now.lsn} is missing") }
@@ -98,11 +98,11 @@ pub fn before(pieces: Vec<minidb.backup.Piece>, full: minidb.backup.Full) -> Vec
 }
 
 /// Whether a piece that began before a place has it on its way, and not another past.
-fn Source.goes_by(s: Source, history: str, p: minidb.backup.Piece, place: minidb.seal.Spot) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+fn Source.goes_by(s: Source, history: str, p: firecrest.backup.Piece, place: firecrest.seal.Spot) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let bytes = s.piece(history, p)?
     let mark = p.before.mark
     let at: u64 = 0
-    while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
+    while firecrest.wal.record_at(bytes.view_of(), at) is .Some(r) {
         mark = s.key.next(mark, bytes.view_range(at, r.next))
         if r.lsn == place.lsn { return mark == place.mark }
         at = r.next
@@ -113,7 +113,7 @@ fn Source.goes_by(s: Source, history: str, p: minidb.backup.Piece, place: minidb
 /// The pieces that go on from a place, as far as they go, and the first entry that is missing when
 /// there are others after a hole, or 0. Two nodes may have cut the same log in other pieces, so the
 /// first one may begin before the place.
-fn Source.after(s: Source, history: str, pieces: Vec<minidb.backup.Piece>, from: minidb.seal.Spot) -> (Vec<minidb.backup.Piece>, u64) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+fn Source.after(s: Source, history: str, pieces: Vec<firecrest.backup.Piece>, from: firecrest.seal.Spot) -> (Vec<firecrest.backup.Piece>, u64) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let all = [p.clone() for p in pieces if p.end.lsn > from.lsn]
     // Each one begins where another ended, which comes first.
     all.sort_by { a, b => std.slice.cmp([a.before.lsn], [b.before.lsn]) }
@@ -128,7 +128,7 @@ fn Source.after(s: Source, history: str, pieces: Vec<minidb.backup.Piece>, from:
         let is_on = p.before == from || way.contains(text_of(p.before))
         if p.before.lsn < from.lsn {
             // One that is damaged is as one that is missing.
-            is_on = s.goes_by(history, p, from) catch { minidb.vault.Error.Damaged(_) => { lost = std.num.max(lost, p.end.lsn); false }, e => fail e }
+            is_on = s.goes_by(history, p, from) catch { firecrest.vault.Error.Damaged(_) => { lost = std.num.max(lost, p.end.lsn); false }, e => fail e }
         }
         if is_on {
             if !way.contains(text_of(p.end)) { way.insert(text_of(p.end), i) }
@@ -138,7 +138,7 @@ fn Source.after(s: Source, history: str, pieces: Vec<minidb.backup.Piece>, from:
         if is_on || p.before.lsn <= from.lsn || known.contains(text_of(p.before)) { known.insert(text_of(p.end), true) } else { lost = std.num.max(lost, p.end.lsn) }
     }
     let hole = if lost > last.lsn { last.lsn + 1 } else { 0 }
-    let out: Vec<minidb.backup.Piece> = []
+    let out: Vec<firecrest.backup.Piece> = []
     let now = last
     while now.lsn > from.lsn {
         let .Some(i) = way.lookup(text_of(now)) else { break }
@@ -150,25 +150,25 @@ fn Source.after(s: Source, history: str, pieces: Vec<minidb.backup.Piece>, from:
 }
 
 /// The time of the last entry in a piece.
-pub fn Source.last_time(s: Source, history: str, p: minidb.backup.Piece) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+pub fn Source.last_time(s: Source, history: str, p: firecrest.backup.Piece) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let bytes = s.piece(history, p)?
     let at: u64 = 0
     let time: u64 = 0
-    while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) { time = r.time; at = r.next }
+    while firecrest.wal.record_at(bytes.view_of(), at) is .Some(r) { time = r.time; at = r.next }
     time
 }
 
 /// The newest full backup of a history that is whole at the moment asked, other than `not` and the
 /// ones after it, and what is wrong with the ones that were passed over.
-fn Source.full(s: Source, history: str, not: str) -> (Option<minidb.backup.Full>, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
-    let names = minidb.backup.fulls(s.place, history)?
+fn Source.full(s: Source, history: str, not: str) -> (Option<firecrest.backup.Full>, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
+    let names = firecrest.backup.fulls(s.place, history)?
     names.reverse()
     let wrong = ""
     let is_before = not.is_empty()
     for name in names {
         if !is_before { is_before = name == not; continue }
-        if minidb.backup.maker_of(name).at > s.until { continue }
-        let full = minidb.backup.get_full(s.place, s.key, history, name) catch { minidb.vault.Error.Damaged(m) => { wrong = move m; continue }, e => fail e }
+        if firecrest.backup.maker_of(name).at > s.until { continue }
+        let full = firecrest.backup.get_full(s.place, s.key, history, name) catch { firecrest.vault.Error.Damaged(m) => { wrong = move m; continue }, e => fail e }
         if full.at <= s.until { return (.Some(move full), wrong) }
     }
     (.None, wrong)
@@ -176,8 +176,8 @@ fn Source.full(s: Source, history: str, not: str) -> (Option<minidb.backup.Full>
 
 /// The history to restore from, and its full backup. It fails when this program does not read the one
 /// that it would have to use.
-fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, minidb.store.Error } {
-    let all = minidb.backup.histories(s.place, s.key)?
+fn Source.choose(s: Source, wanted: str) -> (str, firecrest.backup.Full) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error, firecrest.store.Error } {
+    let all = firecrest.backup.histories(s.place, s.key)?
     if all.is_empty() {
         let others = s.place.folders("")?
         others.retain { h => h.split("-").len() == 3 }
@@ -185,7 +185,7 @@ fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { st
         fail .Sql("this is not the key of the backups in ${s.text}: it is key ${s.key.id}, and they were made with ${others[others.len() - 1].split("-")[2]}")
     }
     if !wanted.is_empty() { all.retain { h => h == wanted }; if all.is_empty() { fail .Sql("there is no history $wanted in ${s.text}") } }
-    let best: Option<(str, minidb.backup.Full)> = .None
+    let best: Option<(str, firecrest.backup.Full)> = .None
     let most: u64 = 0
     let wrong = ""
     let unread = ""
@@ -194,7 +194,7 @@ fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { st
         let (found, bad) = s.full(h, "") catch {
             // An old history may be there for long after the updates. What is newer than this program says
             // that this is not the one to use.
-            minidb.vault.Error.Other(m) => { if s.has_newer(h)? { fail minidb.vault.Error.Other(m) }; unread = move m; continue }
+            firecrest.vault.Error.Other(m) => { if s.has_newer(h)? { fail firecrest.vault.Error.Other(m) }; unread = move m; continue }
             e => fail e
         }
         if !bad.is_empty() { wrong = move bad }
@@ -202,49 +202,49 @@ fn Source.choose(s: Source, wanted: str) -> (str, minidb.backup.Full) needs { st
         // How close to the moment it gets. Of two that get there, the one that began later.
         let (pieces, _) = s.after(h, s.pieces(h)?, f.to)?
         let reach = f.at
-        if !pieces.is_empty() { reach = std.num.max(reach, s.last_time(h, pieces[pieces.len() - 1]) catch { minidb.vault.Error.Damaged(_) => f.at, minidb.vault.Error.Other(m) => if s.until == std.u64.MAX { fail minidb.vault.Error.Other(m) } else { f.at }, e => fail e }) }
-        others.push("$h goes until ${minidb.status.moment(reach)}")
+        if !pieces.is_empty() { reach = std.num.max(reach, s.last_time(h, pieces[pieces.len() - 1]) catch { firecrest.vault.Error.Damaged(_) => f.at, firecrest.vault.Error.Other(m) => if s.until == std.u64.MAX { fail firecrest.vault.Error.Other(m) } else { f.at }, e => fail e }) }
+        others.push("$h goes until ${firecrest.status.moment(reach)}")
         if best is .None || std.num.min(reach, s.until) > most { most = std.num.min(reach, s.until); best = .Some((h.clone(), move f)) }
     }
-    if best is .None && !unread.is_empty() { fail minidb.vault.Error.Other(unread) }
+    if best is .None && !unread.is_empty() { fail firecrest.vault.Error.Other(unread) }
     if !unread.is_empty() { std.sys.Stdio.eprintln("Left out: $unread") }
-    let .Some(b) = best else { fail .Sql("there is no full backup ${if wrong.is_empty() { if s.until < std.u64.MAX { "before ${minidb.status.moment(s.until)}" } else { "in ${s.text}" } } else { "that can be used: $wrong" }}") }
+    let .Some(b) = best else { fail .Sql("there is no full backup ${if wrong.is_empty() { if s.until < std.u64.MAX { "before ${firecrest.status.moment(s.until)}" } else { "in ${s.text}" } } else { "that can be used: $wrong" }}") }
     if others.len() > 1 { std.sys.Stdio.eprintln("There is more than one history, and this uses ${b.0}. To use another, in an empty folder: --history NAME\n  ${std.text.join(others, "\n  ")}") }
     (b.0.clone(), b.1.clone())
 }
 
 /// Whether a version after this one wrote in a history.
-fn Source.has_newer(s: Source, history: str) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
-    for name in minidb.backup.fulls(s.place, history)? { if minidb.backup.maker_of(name).format > minidb.seal.FORMAT { return true } }
+fn Source.has_newer(s: Source, history: str) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
+    for name in firecrest.backup.fulls(s.place, history)? { if firecrest.backup.maker_of(name).format > firecrest.seal.FORMAT { return true } }
     false
 }
 
 /// Part `i` of a data file in a full backup, as its name and its place say that it is.
-fn Source.part(s: Source, history: str, full: minidb.backup.Full, d: minidb.backup.Table, i: u64) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
-    let name = "${minidb.backup.data_folder(history, full.from, minidb.backup.maker_of(full.name).format)}/${minidb.backup.part_name(d.name, i, d.parts[i])}"
-    let part = minidb.backup.fetch(s.place, s.key, name, minidb.backup.PART)?
-    let size = d.pages * minidb.page.SIZE
-    if part.len() != std.num.min(minidb.backup.PART, size - std.num.min(i * minidb.backup.PART, size)) || minidb.seal.hex(s.key.sum(part.view_of())) != d.parts[i] { fail .Damaged("$name does not have what its name says") }
+fn Source.part(s: Source, history: str, full: firecrest.backup.Full, d: firecrest.backup.Table, i: u64) -> std.bytes.Bytes needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
+    let name = "${firecrest.backup.data_folder(history, full.from, firecrest.backup.maker_of(full.name).format)}/${firecrest.backup.part_name(d.name, i, d.parts[i])}"
+    let part = firecrest.backup.fetch(s.place, s.key, name, firecrest.backup.PART)?
+    let size = d.pages * firecrest.page.SIZE
+    if part.len() != std.num.min(firecrest.backup.PART, size - std.num.min(i * firecrest.backup.PART, size)) || firecrest.seal.hex(s.key.sum(part.view_of())) != d.parts[i] { fail .Damaged("$name does not have what its name says") }
     part
 }
 
 /// Brings the data files of a full backup, except the parts that are there already.
-fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError } {
+fn Source.bring_files(s: Source, history: str, full: firecrest.backup.Full, to: str) needs { std.sys.Fs, std.sys.Stdio, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError } {
     let total: u64 = 0
-    for d in full.databases { total += d.pages * minidb.page.SIZE }
+    for d in full.databases { total += d.pages * firecrest.page.SIZE }
     let done: u64 = 0
     let said = clock()
     for d in full.databases {
         let file = std.sys.Fs.open("$to/${d.name}.db", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move file)
-        let size = d.pages * minidb.page.SIZE
+        let size = d.pages * firecrest.page.SIZE
         for i in 0..d.parts.len() {
-            let at = i * minidb.backup.PART
-            let len = std.num.min(minidb.backup.PART, size - std.num.min(at, size))
+            let at = i * firecrest.backup.PART
+            let len = std.num.min(firecrest.backup.PART, size - std.num.min(at, size))
             let here = std.bytes.Bytes.with_capacity(len)
             let _ = std.sys.Fs.read_at(file, at, len, mut here)?
             done += len
-            if here.len() == len && minidb.seal.hex(s.key.sum(here.view_of())) == d.parts[i] { continue }
+            if here.len() == len && firecrest.seal.hex(s.key.sum(here.view_of())) == d.parts[i] { continue }
             let part = s.part(history, full, d, i)?
             let _ = std.sys.Fs.write_at(file, at, part.view_of())?
             if clock() > said + QUIET { said = clock(); std.sys.Stdio.eprintln("${done / 1_048_576} of ${total / 1_048_576} MB") }
@@ -257,26 +257,26 @@ fn Source.bring_files(s: Source, history: str, full: minidb.backup.Full, to: str
 
 /// How far this history surely went once, by what was written there after that: full backups and marks
 /// of `--verify`. Who took the last pieces of the log away would have to take those too.
-fn Source.went_to(s: Source, history: str, from: u64) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+fn Source.went_to(s: Source, history: str, from: u64) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let out = from
-    for name in minidb.backup.fulls(s.place, history)? {
-        if minidb.backup.to_of(name) <= from { continue }
-        let full = minidb.backup.get_full(s.place, s.key, history, name) catch { minidb.vault.Error.Damaged(_) | minidb.vault.Error.Other(_) => continue, e => fail e }
+    for name in firecrest.backup.fulls(s.place, history)? {
+        if firecrest.backup.to_of(name) <= from { continue }
+        let full = firecrest.backup.get_full(s.place, s.key, history, name) catch { firecrest.vault.Error.Damaged(_) | firecrest.vault.Error.Other(_) => continue, e => fail e }
         out = std.num.max(out, full.to.lsn)
     }
-    for c in minidb.backup.checks(s.place, s.key, history, 1)? { out = std.num.max(out, c.until) }
+    for c in firecrest.backup.checks(s.place, s.key, history, 1)? { out = std.num.max(out, c.until) }
     out
 }
 
 /// Makes the databases follow the log of a backup, until the moment asked or the end, and compares
 /// them with the goal on the way.
-fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, full: minidb.backup.Full, mut goal: Goal) -> Progress
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+fn Source.bring_log(s: Source, dbs: firecrest.databases.Databases, history: str, full: firecrest.backup.Full, mut goal: Goal) -> Progress
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
     let all = s.pieces(history)?
     let way = before(all, full)?
     let (rest, hole) = s.after(history, all, full.to)?
     for p in rest { way.push(p.clone()) }
-    let reader = minidb.wal.read_from("", dbs.log.first())
+    let reader = firecrest.wal.read_from("", dbs.log.first())
     let now = Progress { lsn: dbs.log.last(), time: dbs.log.time_of(dbs.log.last())?, said: clock() }
     dbs.log.confirm_to(now.lsn)
     dbs.follow(mut reader)?
@@ -287,14 +287,14 @@ fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, fu
     for p in way {
         if p.end.lsn <= now.lsn { continue }
         let bytes = s.piece(history, p) catch {
-            minidb.vault.Error.Damaged(m) => { if now.reaches(full, until) { return now }; fail minidb.vault.Error.Damaged("$m. ${s.how_far(full, now)}") }
+            firecrest.vault.Error.Damaged(m) => { if now.reaches(full, until) { return now }; fail firecrest.vault.Error.Damaged("$m. ${s.how_far(full, now)}") }
             e => fail e
         }
         let at: u64 = 0
         let start: u64 = 0
         let is_end = false
         let was = now.lsn
-        while minidb.wal.record_at(bytes.view_of(), at) is .Some(r) {
+        while firecrest.wal.record_at(bytes.view_of(), at) is .Some(r) {
             // The first commit after the moment ends it, even if the clock went back later.
             if r.time > until { is_end = true; break }
             at = r.next
@@ -310,27 +310,27 @@ fn Source.bring_log(s: Source, dbs: minidb.databases.Databases, history: str, fu
             }
             dbs.log.confirm_to(now.lsn)
             dbs.follow(mut reader)?
-            if !dbs.left_out().is_empty() { fail minidb.store.Error.Corrupt("database ${std.text.join(dbs.left_out(), ", ")} cannot be restored") }
+            if !dbs.left_out().is_empty() { fail firecrest.store.Error.Corrupt("database ${std.text.join(dbs.left_out(), ", ")} cannot be restored") }
         }
         if is_end { return now }
-        if clock() > now.said + QUIET { now.said = clock(); std.sys.Stdio.eprintln("until ${minidb.status.moment(now.time)}") }
+        if clock() > now.said + QUIET { now.said = clock(); std.sys.Stdio.eprintln("until ${firecrest.status.moment(now.time)}") }
     }
-    if hole > 0 && !now.reaches(full, until) { fail minidb.vault.Error.Damaged("entries from $hole on are missing in $history, and there are later ones. ${s.how_far(full, now)}") }
+    if hole > 0 && !now.reaches(full, until) { fail firecrest.vault.Error.Damaged("entries from $hole on are missing in $history, and there are later ones. ${s.how_far(full, now)}") }
     if !now.reaches(full, until) {
         let went = s.went_to(history, now.lsn)?
-        if went > now.lsn { fail minidb.vault.Error.Damaged("the log in $history ends at entry ${now.lsn}, and it had the ones until $went. ${s.how_far(full, now)}") }
+        if went > now.lsn { fail firecrest.vault.Error.Damaged("the log in $history ends at entry ${now.lsn}, and it had the ones until $went. ${s.how_far(full, now)}") }
     }
     now
 }
 
 /// Until when a backup can be restored, when it stops before the end.
-fn Source.how_far(s: Source, full: minidb.backup.Full, now: Progress) -> str {
+fn Source.how_far(s: Source, full: firecrest.backup.Full, now: Progress) -> str {
     if now.lsn < full.to.lsn { return "This full backup cannot be used" }
-    "It can go until then, in an empty folder, with: --until '${minidb.status.moment(now.time)}'"
+    "It can go until then, in an empty folder, with: --until '${firecrest.status.moment(now.time)}'"
 }
 
 /// Restores into a folder that is empty, or that has a restore of the same that stopped.
-pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
     let asked = "from ${s.text}\nuntil ${s.until}\nwanted $wanted\n"
     let here = "$folder/restore"
     let goes_on = std.sys.Fs.exists(plan_file(folder)) catch { _ => false }
@@ -346,7 +346,7 @@ pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, s
     }
     // Nothing is written before it is known what to restore, and that this program reads it.
     let history = ""
-    let full: Option<minidb.backup.Full> = .None
+    let full: Option<firecrest.backup.Full> = .None
     if !goes_on {
         s.place.check()?
         let (h, f) = s.choose(wanted)?
@@ -362,7 +362,7 @@ pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, s
             s.place.check()?
             let lines = read(plan_file(folder))?.split("\n")
             history = lines[3].split(" ")[1].clone()
-            full = .Some(minidb.backup.get_full(s.place, s.key, history, lines[4].split(" ")[1])?)
+            full = .Some(firecrest.backup.get_full(s.place, s.key, history, lines[4].split(" ")[1])?)
         }
         while full is .Some(f) {
             full = .None
@@ -374,8 +374,8 @@ pub fn restore(folder: str, s: Source, wanted: str) -> str needs { std.sys.Fs, s
 }
 
 /// Restores with one full backup. When that one is damaged, answers the one before it.
-fn Source.bring(s: Source, folder: str, asked: str, history: str, full: minidb.backup.Full) -> Option<minidb.backup.Full>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { minidb.vault.Error, std.sys.IoError, minidb.store.Error } {
+fn Source.bring(s: Source, folder: str, asked: str, history: str, full: firecrest.backup.Full) -> Option<firecrest.backup.Full>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } fails { firecrest.vault.Error, std.sys.IoError, firecrest.store.Error } {
     let here = "$folder/restore"
     let data = "$here/data"
     if !std.sys.Fs.exists(plan_file(folder))? || !read(plan_file(folder))?.contains("full ${full.name}\n") {
@@ -383,51 +383,51 @@ fn Source.bring(s: Source, folder: str, asked: str, history: str, full: minidb.b
         if std.sys.Fs.exists(data)? { std.sys.Fs.remove_tree(data)? }
         if std.sys.Fs.exists("$here/files.txt")? { std.sys.Fs.remove("$here/files.txt")? }
         sync_folder(here)?
-        minidb.cluster.write_private(here, plan_file(folder), "${asked}history $history\nfull ${full.name}\n")?
+        firecrest.cluster.write_private(here, plan_file(folder), "${asked}history $history\nfull ${full.name}\n")?
         sync_folder(folder)?
     }
-    std.sys.Stdio.eprintln("Restoring $history, from the full backup of ${minidb.status.moment(full.made)}")
+    std.sys.Stdio.eprintln("Restoring $history, from the full backup of ${firecrest.status.moment(full.made)}")
     std.sys.Fs.make_dir_all(data)?
     if !std.sys.Fs.exists("$here/files.txt")? {
-        let problem = try { let _ = before(s.pieces(history)?, full)?; s.bring_files(history, full, data)?; "" } catch { minidb.vault.Error.Damaged(m) => move m, e => fail e }
+        let problem = try { let _ = before(s.pieces(history)?, full)?; s.bring_files(history, full, data)?; "" } catch { firecrest.vault.Error.Damaged(m) => move m, e => fail e }
         if !problem.is_empty() {
             let (older, _) = s.full(history, full.name)?
-            if older is .None { fail minidb.vault.Error.Damaged("$problem, and there is no other full backup before it") }
+            if older is .None { fail firecrest.vault.Error.Damaged("$problem, and there is no other full backup before it") }
             std.sys.Stdio.eprintln("$problem. The full backup before that one is used")
             return older
         }
         // From here on they change.
-        minidb.cluster.write_private(here, "$here/files.txt", "")?
+        firecrest.cluster.write_private(here, "$here/files.txt", "")?
     }
     {
-        let log = minidb.wal.open("$data/log")?
+        let log = firecrest.wal.open("$data/log")?
         defer log.close()
         if log.is_new() { log.begin(full.from)? }
     }
     let now = {
-        let dbs = minidb.databases.open(data, MEMORY, .Follows)?
+        let dbs = firecrest.databases.open(data, MEMORY, .Follows)?
         defer dbs.close()
-        let goal = Goal { full: minidb.backup.Full { name: "", from: 0, to: full.to, at: 0, made: 0, databases: [] }, same: 0 }
+        let goal = Goal { full: firecrest.backup.Full { name: "", from: 0, to: full.to, at: 0, made: 0, databases: [] }, same: 0 }
         let got = s.bring_log(dbs, history, full, mut goal)?
         dbs.end_alone()?
         got
     }
-    minidb.cluster.write_private(here, done_file(folder), "history $history\nentry ${now.lsn}\ntime ${now.time}\n")?
+    firecrest.cluster.write_private(here, done_file(folder), "history $history\nentry ${now.lsn}\ntime ${now.time}\n")?
     .None
 }
 
 /// Puts in its place what is ready. Done again, it goes on.
-fn finish(folder: str, place: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn finish(folder: str, place: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let data = "$folder/restore/data"
     let w = [l.split(" ") for l in read(done_file(folder))?.split("\n")]
-    let entry = std.num.parse_u64(w[1][1]) catch { _ => fail minidb.store.Error.Corrupt("${done_file(folder)} makes no sense") }
+    let entry = std.num.parse_u64(w[1][1]) catch { _ => fail firecrest.store.Error.Corrupt("${done_file(folder)} makes no sense") }
     let time = std.num.parse_u64(w[2][1]) catch { _ => 0 }
     let count: u64 = 0
     // The log goes last, so when it is there everything is.
     if !std.sys.Fs.exists("$folder/log")? {
         if std.sys.Fs.exists("$data/log")? { std.sys.Fs.remove_tree("$data/log")? }
         {
-            let log = minidb.wal.open("$data/log")?
+            let log = firecrest.wal.open("$data/log")?
             defer log.close()
             log.begin(entry + 1)?
         }
@@ -439,13 +439,13 @@ fn finish(folder: str, place: str) -> str needs { std.sys.Fs, std.sys.Clock } fa
         sync_folder(folder)?
     }
     for e in std.sys.Fs.list(folder)? { if e.name.ends_with(".db") { count += 1 } }
-    let what = "$count databases, until entry $entry, of ${minidb.status.moment(time)}, from ${w[0][1]} in $place"
-    let status = minidb.status.new(folder)
+    let what = "$count databases, until entry $entry, of ${firecrest.status.moment(time)}, from ${w[0][1]} in $place"
+    let status = firecrest.status.new(folder)
     defer status.close()
     status.note("restored", what)
     if std.sys.Fs.exists(data)? { std.sys.Fs.remove_tree(data)? }
     std.sys.Fs.remove(plan_file(folder))?
     sync_folder("$folder/restore")?
     std.sys.Fs.remove_tree("$folder/restore")?
-    "Restored $what.\nIt is a new server, alone and without backups:\n\n    minidb $folder --backup PLACE\n    minidb $folder"
+    "Restored $what.\nIt is a new server, alone and without backups:\n\n    firecrest $folder --backup PLACE\n    firecrest $folder"
 }

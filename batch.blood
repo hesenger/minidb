@@ -1,39 +1,39 @@
 /// Batches: several statements in one text, as the clients of SQL Server send them, with parameters
-/// that have names and what a connection can set. Only `minidb.tds` uses them.
-namespace minidb.sql
+/// that have names and what a connection can set. Only `firecrest.tds` uses them.
+namespace firecrest.sql
 
 /// A parameter of a batch.
 pub struct Given {
     /// Without the first `@` and in lower case. `@@TRANCOUNT` is the one named `@trancount`.
     pub name: str
-    pub value: minidb.row.Value
+    pub value: firecrest.row.Value
     /// The type that the client declared, which a `NULL` also has.
     pub kind: Option<Type>
     pub named: Alias = .Plain
     /// What it is when it is stored or converted, for a time that came with its zone: there it is the
     /// time of that place, and when it is compared it is the moment, in UTC.
-    pub local: minidb.row.Value
+    pub local: firecrest.row.Value
 }
 
 pub struct Batch { pub given: Vec<Given> }
 
 /// The number of the parameter, from 1.
-fn Batch.number(b: Batch, written: str) -> u64 fails { minidb.store.Error } {
+fn Batch.number(b: Batch, written: str) -> u64 fails { firecrest.store.Error } {
     let name = std.text.ascii_lower_str(written)
     for i in 0..b.given.len() { if b.given[i].name == name { return i + 1 } }
     fail bad("there is no parameter or variable @$written here; DECLARE is not supported")
 }
 
-fn Batch.stored(b: Batch, n: u64) -> minidb.row.Value fails { minidb.store.Error } { b.given[n - 1].local.clone() }
+fn Batch.stored(b: Batch, n: u64) -> firecrest.row.Value fails { firecrest.store.Error } { b.given[n - 1].local.clone() }
 
-fn Batch.typed(b: Batch, n: u64) -> Expr fails { minidb.store.Error } {
+fn Batch.typed(b: Batch, n: u64) -> Expr fails { firecrest.store.Error } {
     let v = b.given[n - 1].value.clone()
     if v is .Null { if b.given[n - 1].kind is .Some(kind) { return Expr { what: .Convert { to: .Plain }, args: [expr(.Value(.Null), [])], kind, named: b.given[n - 1].named } } }
     Expr { what: .Param { n, v: move v }, args: [], named: b.given[n - 1].named }
 }
 
 /// What `CAST` and `CONVERT` take.
-fn Parser.before_conversion(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.before_conversion(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let of = p.expr()?
     if p.batch is .Some(b) { if of.what is .Param { n, .. } { return expr(.Param { n, v: b.given[n - 1].local.clone() }, []) } }
     of
@@ -64,7 +64,7 @@ fn begins_statement(word: str) -> bool {
 }
 
 /// Reads all of a batch before any of it runs, as SQL Server does.
-pub fn parse_batch(text: str, batch: Batch, now: i64) -> Vec<Step> fails { minidb.store.Error } {
+pub fn parse_batch(text: str, batch: Batch, now: i64) -> Vec<Step> fails { firecrest.store.Error } {
     let p = Parser.new(text, [], false, now, .Some(batch.clone()))?
     let out: Vec<Step> = []
     while true {
@@ -89,7 +89,7 @@ pub fn parse_batch(text: str, batch: Batch, now: i64) -> Vec<Step> fails { minid
     out
 }
 
-fn Parser.step(mut p: Parser) -> Step fails { minidb.store.Error } {
+fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
     if p.take("begin") {
         if !p.take("tran") && !p.take("transaction") { fail bad("BEGIN is only supported to begin a TRANSACTION") }
         // Its name means nothing, as in SQL Server.
@@ -120,20 +120,20 @@ fn titles_of(q: Query) -> Vec<str> {
     titles_of(q.from.parts[0].q)
 }
 
-fn Parser.on(mut p: Parser) -> bool fails { minidb.store.Error } {
+fn Parser.on(mut p: Parser) -> bool fails { firecrest.store.Error } {
     if p.take("on") { return true }
     if p.take("off") { return false }
     fail p.fail_at("ON or OFF")
 }
 
 /// A number that can be negative.
-fn Parser.number(mut p: Parser) -> i64 fails { minidb.store.Error } {
+fn Parser.number(mut p: Parser) -> i64 fails { firecrest.store.Error } {
     if p.literal()? is .Int(n) { return n }
     fail p.fail_at("a number")
 }
 
 /// What follows `SET`. An option that would change answers, and is not as it always is here, is an error.
-fn Parser.setting(mut p: Parser) -> Step fails { minidb.store.Error } {
+fn Parser.setting(mut p: Parser) -> Step fails { firecrest.store.Error } {
     if p.peek() is .Param(_) { fail bad("variables are not supported: SET @..") }
     if p.take("transaction") {
         p.expect("isolation")?
@@ -177,7 +177,7 @@ fn Parser.setting(mut p: Parser) -> Step fails { minidb.store.Error } {
 
 /// The declarations of `sp_executesql`, `@a INT, @b NVARCHAR(40)`: each name, without the `@` and in
 /// lower case, and its type when it is one of the ones here.
-pub fn declared(text: str) -> Vec<(str, Option<Expr>)> fails { minidb.store.Error } {
+pub fn declared(text: str) -> Vec<(str, Option<Expr>)> fails { firecrest.store.Error } {
     let out: Vec<(str, Option<Expr>)> = []
     let at: u64 = 0
     while at < text.len() {

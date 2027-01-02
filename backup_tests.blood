@@ -1,13 +1,13 @@
-namespace minidb.backup.tests
+namespace firecrest.backup.tests
 
 const KEY: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 test "a sealed file opens only whole, with its name and its key" {
-    let .Some(k) = minidb.seal.key_of(KEY) else { assert false; return }
-    let .Some(other) = minidb.seal.key_of("1${KEY[1..64]}") else { assert false; return }
+    let .Some(k) = firecrest.seal.key_of(KEY) else { assert false; return }
+    let .Some(other) = firecrest.seal.key_of("1${KEY[1..64]}") else { assert false; return }
     let text = std.bytes.of_str("what is in it, which is not short")
     let sealed = k.close("h/data/1/a", text.view_of())
-    assert sealed.len() == text.len() + minidb.seal.MORE
+    assert sealed.len() == text.len() + firecrest.seal.MORE
     assert k.open("h/data/1/a", sealed.view_of(), 1000) is .Some(p) && p.view_of() == text.view_of()
     assert k.open("h/data/1/b", sealed.view_of(), 1000) is .None
     assert k.open("g/data/1/a", sealed.view_of(), 1000) is .None
@@ -22,7 +22,7 @@ test "a sealed file opens only whole, with its name and its key" {
         if k.open("h/data/1/a", changed.view_of(), 1000) is .Some(_) { opened += 1 }
     }
     assert opened == 0
-    for bad in ["", "abc", KEY[0..62].clone(), "${KEY}00", "x${KEY[1..64]}"] { assert minidb.seal.key_of(bad) is .None }
+    for bad in ["", "abc", KEY[0..62].clone(), "${KEY}00", "x${KEY[1..64]}"] { assert firecrest.seal.key_of(bad) is .None }
 }
 
 fn of(seed: u64, size: u64, kinds: u64) -> std.bytes.Bytes {
@@ -38,13 +38,13 @@ fn of(seed: u64, size: u64, kinds: u64) -> std.bytes.Bytes {
 }
 
 test "what is packed comes back the same, and never larger than it may be" {
-    let .Some(k) = minidb.seal.key_of(KEY) else { assert false; return }
+    let .Some(k) = firecrest.seal.key_of(KEY) else { assert false; return }
     let wrong: u64 = 0
     for size in [0u64, 1, 15, 4096, 131_071, 131_072, 131_073, 1_000_000, 9_000_000] {
         for kinds in [0u64, 2, 9] {
             let plain = of(size + kinds, size, kinds)
             let sealed = k.close("a", plain.view_of())
-            if sealed.len() > size + minidb.seal.MORE { wrong += 1 }
+            if sealed.len() > size + firecrest.seal.MORE { wrong += 1 }
             if kinds == 9 && size > 4000 && sealed.len() > size / 3 { wrong += 1 }
             let same = if k.open("a", sealed.view_of(), size) is .Some(p) { p.view_of() == plain.view_of() } else { false }
             if !same { wrong += 1 }
@@ -55,25 +55,25 @@ test "what is packed comes back the same, and never larger than it may be" {
 }
 
 test "the marks tell the order, and not how the log was cut" {
-    let .Some(k) = minidb.seal.key_of(KEY) else { assert false; return }
+    let .Some(k) = firecrest.seal.key_of(KEY) else { assert false; return }
     let a = std.bytes.of_str("one")
     let b = std.bytes.of_str("two")
     let start = k.first("h")
     assert k.next(k.next(start, a.view_of()), b.view_of()) != k.next(k.next(start, b.view_of()), a.view_of())
     assert k.first("h") != k.first("g")
-    let p = minidb.backup.Piece { before: minidb.seal.Spot { lsn: 6, mark: start }, end: minidb.seal.Spot { lsn: 8, mark: k.next(start, a.view_of()) } }
+    let p = firecrest.backup.Piece { before: firecrest.seal.Spot { lsn: 6, mark: start }, end: firecrest.seal.Spot { lsn: 8, mark: k.next(start, a.view_of()) } }
     assert p.name().starts_with("00000000000000000007-00000000000000000008-")
-    assert minidb.backup.piece_of(p.name()) is .Some(q) && q.before == p.before && q.end == p.end
-    for bad in ["", "1-2", "0-1-${minidb.seal.hex(start)}-${minidb.seal.hex(start)}", "9-8-${minidb.seal.hex(start)}-${minidb.seal.hex(start)}", "1-2-x-y"] { assert minidb.backup.piece_of(bad) is .None }
+    assert firecrest.backup.piece_of(p.name()) is .Some(q) && q.before == p.before && q.end == p.end
+    for bad in ["", "1-2", "0-1-${firecrest.seal.hex(start)}-${firecrest.seal.hex(start)}", "9-8-${firecrest.seal.hex(start)}-${firecrest.seal.hex(start)}", "1-2-x-y"] { assert firecrest.backup.piece_of(bad) is .None }
 }
 
 test "what a full backup says is read again, and nothing that was cut" {
-    let f = minidb.backup.Full { name: "n", from: 5, to: minidb.seal.Spot { lsn: 9, mark: [7; 16] }, at: 1000, made: 2000, databases: [minidb.backup.Table { name: "main", lsn: 4, pages: 3, parts: ["aa", "bb"] }, minidb.backup.Table { name: "x", lsn: 8, pages: 1, parts: ["cc"] }] }
+    let f = firecrest.backup.Full { name: "n", from: 5, to: firecrest.seal.Spot { lsn: 9, mark: [7; 16] }, at: 1000, made: 2000, databases: [firecrest.backup.Table { name: "main", lsn: 4, pages: 3, parts: ["aa", "bb"] }, firecrest.backup.Table { name: "x", lsn: 8, pages: 1, parts: ["cc"] }] }
     let text = f.text()
-    let .Some(g) = minidb.backup.read_full("n", text) else { assert false; return }
+    let .Some(g) = firecrest.backup.read_full("n", text) else { assert false; return }
     assert g.text() == text && g.databases.len() == 2 && g.databases[0].parts.len() == 2 && g.to == f.to
     let read: u64 = 0
-    for i in 0..text.len() { if minidb.backup.read_full("n", text[0..i].clone()) is .Some(_) { read += 1 } }
+    for i in 0..text.len() { if firecrest.backup.read_full("n", text[0..i].clone()) is .Some(_) { read += 1 } }
     assert read == 0
 }
 
@@ -81,7 +81,7 @@ const PLACE: str = "/b"
 const NAME: str = "h/log/a"
 
 fn put() needs { std.sys.Fs } fails { std.sys.IoError } {
-    minidb.vault.put_in(PLACE, NAME, std.bytes.of_str("all of it").view_of()) catch { minidb.vault.Error.Away(m) | minidb.vault.Error.Damaged(m) | minidb.vault.Error.Other(m) => fail std.sys.IoError { path: m, kind: .Invalid } }
+    firecrest.vault.put_in(PLACE, NAME, std.bytes.of_str("all of it").view_of()) catch { firecrest.vault.Error.Away(m) | firecrest.vault.Error.Damaged(m) | firecrest.vault.Error.Other(m) => fail std.sys.IoError { path: m, kind: .Invalid } }
 }
 
 fn is_whole() -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$PLACE/$NAME")?.view_of() == std.bytes.of_str("all of it").view_of() }
@@ -105,14 +105,14 @@ test "a file in a folder of backups is whole or not there, whenever the power go
 }
 
 test "requests are signed as the examples of AWS are" {
-    let b = minidb.bucket.Bucket { text: "s3://examplebucket/x", endpoint: "", zone: "us-east-1", access: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", token: "" }
+    let b = firecrest.bucket.Bucket { text: "s3://examplebucket/x", endpoint: "", zone: "us-east-1", access: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", token: "" }
     let nothing = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     let headers: Vec<(str, str)> = [("host", "examplebucket.s3.amazonaws.com"), ("x-amz-content-sha256", nothing.clone()), ("x-amz-date", "20130524T000000Z")]
     assert b.sign("GET", "/", "lifecycle=", headers, nothing, "20130524T000000Z").ends_with("Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543")
     assert b.sign("GET", "/", "max-keys=2&prefix=J", headers, nothing, "20130524T000000Z").ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
 }
 
-fn bucket(text: str, endpoint: str, zone: str) -> minidb.bucket.Bucket { minidb.bucket.Bucket { text: text.clone(), endpoint: endpoint.clone(), zone: zone.clone(), access: "a", secret: "s", token: "" } }
+fn bucket(text: str, endpoint: str, zone: str) -> firecrest.bucket.Bucket { firecrest.bucket.Bucket { text: text.clone(), endpoint: endpoint.clone(), zone: zone.clone(), access: "a", secret: "s", token: "" } }
 
 test "only a bucket that can be used is taken" {
     for good in [bucket("s3://b/c", "", "eu-west-1"), bucket("s3://b", "https://x.r2.cloudflarestorage.com", ""), bucket("s3://b.c/d/e-f_g", "https://x:9000/", "auto"), bucket("s3://b", "http://127.0.0.1:9000", "")] { assert good.problem() == "" }

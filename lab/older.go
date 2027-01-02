@@ -24,7 +24,7 @@ func buildOlder(repository, commit string) (string, error) {
 	}
 	building.Lock()
 	defer building.Unlock()
-	folder := filepath.Join(os.TempDir(), "minidb-older")
+	folder := filepath.Join(os.TempDir(), "firecrest-older")
 	out := filepath.Join(folder, commit)
 	if _, err := os.Stat(out); err == nil {
 		return out, nil
@@ -40,7 +40,7 @@ func buildOlder(repository, commit string) (string, error) {
 	for _, args := range [][]string{
 		{"git", "-C", repository, "archive", "--output", filepath.Join(source, "all.tar"), commit},
 		{"tar", "-xf", filepath.Join(source, "all.tar"), "-C", source},
-		{"blood", "build", "-o", "minidb", "--release"},
+		{"blood", "build", "-o", "firecrest", "--release"},
 	} {
 		cmd := exec.Command(args[0], args[1:]...)
 		if args[0] == "blood" {
@@ -51,5 +51,5 @@ func buildOlder(repository, commit string) (string, error) {
 		}
 	}
 	// Whoever finds it there finds all of it.
-	return out, os.Rename(filepath.Join(source, "minidb"), out)
+	return out, os.Rename(filepath.Join(source, "firecrest"), out)
 }

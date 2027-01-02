@@ -3,12 +3,12 @@
 ///
 /// It only has to keep files by name. A file gets its name when all of it is there, and never changes
 /// after that.
-namespace minidb.vault
+namespace firecrest.vault
 
 /// How many places can get the same backups.
 pub const MOST: u64 = 2
 /// Is in a folder that was given for backups. Without it, it may be a disk that is not there now.
-const SIGN: str = "minidb-backups.txt"
+const SIGN: str = "firecrest-backups.txt"
 
 pub enum Error {
     /// It did not do what was asked, and may do it later.
@@ -21,18 +21,18 @@ pub enum Error {
 
 pub struct File { pub name: str, pub size: u64 }
 
-pub enum Place { Folder(str), Bucket(minidb.bucket.Bucket) }
+pub enum Place { Folder(str), Bucket(firecrest.bucket.Bucket) }
 
 /// The place that this is. For a folder, only `text` counts.
-pub fn place_of(t: minidb.bucket.Bucket) -> Option<Place> {
+pub fn place_of(t: firecrest.bucket.Bucket) -> Option<Place> {
     if t.text.starts_with("/") { return .Some(.Folder(t.text.clone())) }
     if t.problem().is_empty() { .Some(.Bucket(t.clone())) } else { .None }
 }
 
 /// What a person wrote, and for a bucket what the environment says about it.
-pub fn target_of(text: str) -> minidb.bucket.Bucket needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, minidb.store.Error } {
+pub fn target_of(text: str) -> firecrest.bucket.Bucket needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, firecrest.store.Error } {
     if !text.starts_with("s3://") { return folder_of(std.sys.Fs.resolve(text)?) }
-    let t = minidb.bucket.Bucket {
+    let t = firecrest.bucket.Bucket {
         text: if text.ends_with("/") { text[0..text.len() - 1].clone() } else { text.clone() },
         endpoint: (std.sys.Env.var("AWS_ENDPOINT_URL_S3") ?? std.sys.Env.var("AWS_ENDPOINT_URL") ?? "").trim(),
         zone: (std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "").trim(),
@@ -43,24 +43,24 @@ pub fn target_of(text: str) -> minidb.bucket.Bucket needs { std.sys.Fs, std.sys.
     t
 }
 
-pub fn folder_of(path: str) -> minidb.bucket.Bucket { minidb.bucket.Bucket { text: path.clone(), endpoint: "", zone: "", access: "", secret: "", token: "" } }
+pub fn folder_of(path: str) -> firecrest.bucket.Bucket { firecrest.bucket.Bucket { text: path.clone(), endpoint: "", zone: "", access: "", secret: "", token: "" } }
 
 fn away(e: std.sys.IoError) -> Error { .Away("${e.path}: ${e.kind}") }
 
-const SIGNED: str = "Backups of minidb. Only minidb removes what is here, when it is not needed any more.\n"
+const SIGNED: str = "Backups of firecrest. Only firecrest removes what is here, when it is not needed any more.\n"
 
 /// Gets a place ready to be used for the first time.
-pub fn Place.prepare(p: Place) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error, std.sys.IoError, minidb.store.Error } {
+pub fn Place.prepare(p: Place) needs { std.sys.Fs, http.Client, std.sys.Clock, std.tasks.Tasks } fails { Error, std.sys.IoError, firecrest.store.Error } {
     match p {
         .Folder(path) => {
             if !std.sys.Fs.exists(std.path.parent(path) ?? "/")? { fail .Sql("there is no folder ${std.path.parent(path) ?? "/"}; is the disk there?") }
             std.sys.Fs.make_dir_all(path)?
             if std.sys.Fs.exists("$path/$SIGN")? { return }
-            if !std.sys.Fs.list(path)?.is_empty() { fail .Sql("$path is not empty, and has no backups of minidb") }
+            if !std.sys.Fs.list(path)?.is_empty() { fail .Sql("$path is not empty, and has no backups of firecrest") }
             std.sys.Fs.write("$path/$SIGN", std.bytes.of_str(SIGNED))?
         }
         .Bucket(b) => {
-            if b.get(SIGN)? is .None && !(b.list("", "", false)?.is_empty() && b.list("", "", true)?.is_empty()) { fail .Sql("${b.text} is not empty, and has no backups of minidb") }
+            if b.get(SIGN)? is .None && !(b.list("", "", false)?.is_empty() && b.list("", "", true)?.is_empty()) { fail .Sql("${b.text} is not empty, and has no backups of firecrest") }
             // Also when it is there, to know that it can be written.
             b.put(SIGN, std.bytes.of_str(SIGNED).view_of())?
         }
@@ -72,9 +72,9 @@ pub fn Place.check(p: Place) needs { std.sys.Fs, http.Client, std.sys.Clock, std
     match p {
         .Folder(root) => {
             let is_there = std.sys.Fs.exists("$root/$SIGN") catch { e => fail away(e) }
-            if !is_there { fail .Away("$root has no backups of minidb; is the disk there?") }
+            if !is_there { fail .Away("$root has no backups of firecrest; is the disk there?") }
         }
-        .Bucket(b) => if b.get(SIGN)? is .None { fail .Away("${b.text} has no backups of minidb; is the name right?") }
+        .Bucket(b) => if b.get(SIGN)? is .None { fail .Away("${b.text} has no backups of firecrest; is the name right?") }
     }
 }
 

@@ -4,7 +4,7 @@
 ///
 /// `next` links the pages of one table (0 ends the list). `last` counts only in the table's first
 /// page. A slot is `(offset u16, size u16)`; size 0 marks a deleted row, so slot numbers never move.
-namespace minidb.page
+namespace firecrest.page
 
 /// 4096, 8192 or 16384. A database only opens with the size it was created with.
 pub const SIZE: u64 = 4096

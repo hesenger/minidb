@@ -1,22 +1,22 @@
 /// `GROUP BY` and totals. Groups are held in memory.
-namespace minidb.report
+namespace firecrest.report
 
 /// What each group has so far, in the order the groups appeared: what it is grouped by, and then the
 /// totals. At the end `row` stands on one group after another.
 pub struct Groups {
     priv keys: u64
-    priv totals: Vec<minidb.sql.Total>
+    priv totals: Vec<firecrest.sql.Total>
     /// Which of the columns given to `add` is for each total. `COUNT(*)` has none.
     priv inputs: Vec<Option<u64>>
-    priv groups: Vec<Vec<minidb.row.Value>>
+    priv groups: Vec<Vec<firecrest.row.Value>>
     priv by_key: Map<Vec<u8>, u64>
     priv key: std.bytes.Bytes
-    pub row: minidb.cells.Row
+    pub row: firecrest.cells.Row
     priv at: u64
 }
 
-pub fn new(keys: Vec<minidb.sql.Expr>, totals: Vec<minidb.sql.Expr>) -> Groups {
-    let g = Groups { keys: keys.len(), totals: [], inputs: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: minidb.cells.new([], []), at: 0 }
+pub fn new(keys: Vec<firecrest.sql.Expr>, totals: Vec<firecrest.sql.Expr>) -> Groups {
+    let g = Groups { keys: keys.len(), totals: [], inputs: [], groups: [], by_key: Map.new(), key: std.bytes.Bytes.new(), row: firecrest.cells.new([], []), at: 0 }
     for k in keys { let _ = g.row.compute(k.kind) }
     let next = keys.len()
     for t in totals {
@@ -27,16 +27,16 @@ pub fn new(keys: Vec<minidb.sql.Expr>, totals: Vec<minidb.sql.Expr>) -> Groups {
     g
 }
 
-fn Groups.start(mut g: Groups, move keys: Vec<minidb.row.Value>) {
+fn Groups.start(mut g: Groups, move keys: Vec<firecrest.row.Value>) {
     let first = move keys
     for total in g.totals { first.push(if total == .Count { .Int(0) } else { .Null }) }
     g.groups.push(move first)
 }
 
 /// Adds a row that has in `columns` what it is grouped by, and then the arguments of the totals.
-pub fn Groups.add(mut g: Groups, row: minidb.cells.Row, columns: [u64]) fails { minidb.store.Error } {
+pub fn Groups.add(mut g: Groups, row: firecrest.cells.Row, columns: [u64]) fails { firecrest.store.Error } {
     g.key.clear()
-    for i in 0..g.keys { minidb.row.push_key(mut g.key, row.value(columns[i])?) }
+    for i in 0..g.keys { firecrest.row.push_key(mut g.key, row.value(columns[i])?) }
     // Groups enter the map in order and never leave it, so the place there is the number.
     let n = g.groups.len()
     if g.by_key.index_of_slice_opt(g.key.view_of()) is .Some(found) { n = found } else {
@@ -66,17 +66,17 @@ pub fn Groups.next(mut g: Groups) -> bool {
 }
 
 /// `NULL` counts for nothing in every total.
-fn totalled(total: minidb.sql.Total, so_far: minidb.row.Value, v: minidb.row.Value) -> minidb.row.Value fails { minidb.store.Error } {
+fn totalled(total: firecrest.sql.Total, so_far: firecrest.row.Value, v: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
     if v is .Null { return so_far.clone() }
     if total is .Count { return plus(so_far, .Int(1))? }
     if so_far is .Null { return v.clone() }
     if total is .Sum { return plus(so_far, v)? }
     let wanted: Ordering = if total is .Min { .Less } else { .Greater }
-    if minidb.row.compare(v, so_far) == .Some(wanted) { v.clone() } else { so_far.clone() }
+    if firecrest.row.compare(v, so_far) == .Some(wanted) { v.clone() } else { so_far.clone() }
 }
 
 /// Both come from one column, so decimals have the same scale.
-fn plus(a: minidb.row.Value, b: minidb.row.Value) -> minidb.row.Value fails { minidb.store.Error } {
+fn plus(a: firecrest.row.Value, b: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
     match (a, b) {
         (.Int(x), .Int(y)) => .Int(checked_add(x, y)?)
         (.Decimal { units: x, scale }, .Decimal { units: y, .. }) => .Decimal { units: checked_add(x, y)?, scale }
@@ -84,6 +84,6 @@ fn plus(a: minidb.row.Value, b: minidb.row.Value) -> minidb.row.Value fails { mi
     }
 }
 
-fn checked_add(x: i64, y: i64) -> i64 fails { minidb.store.Error } {
+fn checked_add(x: i64, y: i64) -> i64 fails { firecrest.store.Error } {
     std.i64.checked_add(x, y) catch { _ => fail .Sql("SUM is too large") }
 }

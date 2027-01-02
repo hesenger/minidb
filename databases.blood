@@ -2,18 +2,18 @@
 ///
 /// `main` is always there, and its table `sys_databases` lists the others. A file that is not in
 /// the list is never opened, replaced or removed. Databases open when a client first asks for them.
-namespace minidb.databases
+namespace firecrest.databases
 
 pub const MAIN: str = "main"
 /// A log longer than this is being kept by a database that cannot be saved.
-const LONG: u64 = 16 * minidb.wal.SEGMENT
+const LONG: u64 = 16 * firecrest.wal.SEGMENT
 /// How long a statement waits until this node can answer, in milliseconds.
 const PATIENCE: u64 = 5000
 /// Room for every client, for a copy and for the backups.
-const SLOTS: u64 = minidb.server.THREADS + minidb.tds.THREADS + 2 + minidb.vault.MOST
+const SLOTS: u64 = firecrest.server.THREADS + firecrest.tds.THREADS + 2 + firecrest.vault.MOST
 /// Before the pages in an entry of the log that has some, and how many go in each.
 const LOADING: u64 = 17
-const SOME: u64 = 1_048_576 / minidb.page.SIZE
+const SOME: u64 = 1_048_576 / firecrest.page.SIZE
 
 /// What the server cannot do now, with its Postgres code.
 pub struct Refused { pub code: str, pub msg: str }
@@ -40,17 +40,17 @@ struct Registry {
 
 pub linear struct Databases {
     priv folder: str
-    priv log: minidb.wal.Log
-    pub status: minidb.status.Status
-    pub stops: minidb.stops.Stops
-    priv pages: minidb.pool.Pool
+    priv log: firecrest.wal.Log
+    pub status: firecrest.status.Status
+    pub stops: firecrest.stops.Stops
+    priv pages: firecrest.pool.Pool
     /// The databases that are open, and room for more. Each client has its own handle.
-    priv slots: Vec<Mutex<Option<minidb.store.Db>>>
+    priv slots: Vec<Mutex<Option<firecrest.store.Db>>>
     priv registry: Mutex<Registry>
     /// Creating and dropping, one at a time.
-    priv admin: minidb.queue.Queue
+    priv admin: firecrest.queue.Queue
     /// Saving databases to shorten the log, one client at a time.
-    priv saving: minidb.queue.Queue
+    priv saving: firecrest.queue.Queue
     /// Why clients cannot enter yet, or empty.
     priv closed: Mutex<str>
     /// Whether other nodes have the same databases, and whether this one only repeats their log.
@@ -78,16 +78,16 @@ pub enum Role { Alone, Leads, Follows }
 
 /// Opens the folder, creating it and `main` when they are not there. `memory` is for the pages.
 /// Clients enter after `ready`.
-pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) {
-        fail .Sql("$folder is a file, and minidb serves a folder")
+        fail .Sql("$folder is a file, and firecrest serves a folder")
     }
     std.sys.Fs.make_dir_all(folder)?
-    let log = minidb.wal.open(minidb.store.log_folder("$folder/$MAIN.db"))?
-    let slots = Vec.new_linear<Mutex<Option<minidb.store.Db>>>()
-    for _ in 0..SLOTS { slots.push_linear(Mutex.new(Option<minidb.store.Db>.None)) }
+    let log = firecrest.wal.open(firecrest.store.log_folder("$folder/$MAIN.db"))?
+    let slots = Vec.new_linear<Mutex<Option<firecrest.store.Db>>>()
+    for _ in 0..SLOTS { slots.push_linear(Mutex.new(Option<firecrest.store.Db>.None)) }
     let d = Databases {
-        folder: folder.clone(), log: move log, status: minidb.status.new(folder), stops: minidb.stops.new(), pages: minidb.pool.new(memory), slots: move slots, admin: minidb.queue.new(), saving: minidb.queue.new(), closed: Mutex.new("the server is starting"), 
+        folder: folder.clone(), log: move log, status: firecrest.status.new(folder), stops: firecrest.stops.new(), pages: firecrest.pool.new(memory), slots: move slots, admin: firecrest.queue.new(), saving: firecrest.queue.new(), closed: Mutex.new("the server is starting"), 
         shared: std.sync.Atomic.new(role != .Alone), follows: std.sync.Atomic.new(role != .Alone),
         until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64), lack: Mutex.new(""), all_load: std.sync.Atomic.new(false), backed: std.sync.Atomic.new(false),
         registry: Mutex.new(Registry { making: [], known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
@@ -105,14 +105,14 @@ pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.F
 
 /// Brings every database up to the last entry of the log, all of them confirmed, and lets clients
 /// in.
-pub fn Databases.ready(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.ready(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     d.follows.store(false, .Release)
     d.log.passed(std.u64.MAX - 1)
-    d.slots[0].with { mut held => if held is .Some(db) { minidb.store.catch_up_shared(db)? } }
+    d.slots[0].with { mut held => if held is .Some(db) { firecrest.store.catch_up_shared(db)? } }
     let known = d.listed()?
     d.registry.with { mut r => r.known = known.clone() }
     d.recover()
-    d.status.note(if d.shared.load(.Acquire) { "serving" } else { "started" }, "version ${minidb.status.VERSION}, ${known.len() + 1} databases, log at entry ${d.log.last()}")
+    d.status.note(if d.shared.load(.Acquire) { "serving" } else { "started" }, "version ${firecrest.status.VERSION}, ${known.len() + 1} databases, log at entry ${d.log.last()}")
     d.look_after()
     d.close_to_clients("")
 }
@@ -163,32 +163,32 @@ pub fn Databases.share_with_others(d: Databases) { d.shared.store(true, .Release
 /// The last entry that any file here has.
 pub fn Databases.saved_up_to(d: Databases) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let last: u64 = 0
-    for e in std.sys.Fs.list(d.folder)? { if e.name.ends_with(".db") { last = std.num.max(last, minidb.store.saved_in("${d.folder}/${e.name}")?) } }
+    for e in std.sys.Fs.list(d.folder)? { if e.name.ends_with(".db") { last = std.num.max(last, firecrest.store.saved_in("${d.folder}/${e.name}")?) } }
     last
 }
 
 /// In a node that follows: does the confirmed entries that `reader` did not see yet. Going over
 /// one again does no harm.
-pub fn Databases.follow(d: Databases, mut reader: minidb.wal.Reader) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.follow(d: Databases, mut reader: firecrest.wal.Reader) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let next = d.log.next(mut reader)?
     while next is .Some(e) {
         next = match e.kind {
-            minidb.wal.CREATE => { d.follow_create(e)?; d.done_with(e.lsn, mut reader)? }
-            minidb.wal.DROP => { d.follow_drop(e)?; d.done_with(e.lsn, mut reader)? }
-            minidb.wal.LOAD => { d.follow_load(e)?; d.done_with(e.lsn, mut reader)? }
+            firecrest.wal.CREATE => { d.follow_create(e)?; d.done_with(e.lsn, mut reader)? }
+            firecrest.wal.DROP => { d.follow_drop(e)?; d.done_with(e.lsn, mut reader)? }
+            firecrest.wal.LOAD => { d.follow_load(e)?; d.done_with(e.lsn, mut reader)? }
             _ => d.follow_changes(e, mut reader)?
         }
     }
 }
 
 /// The entry after one that was followed.
-fn Databases.done_with(d: Databases, lsn: u64, mut reader: minidb.wal.Reader) -> Option<minidb.wal.Entry> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.done_with(d: Databases, lsn: u64, mut reader: firecrest.wal.Reader) -> Option<firecrest.wal.Entry> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     d.log.passed(lsn)
     d.tidy()?
     d.log.next(mut reader)?
 }
 
-fn Databases.follow_create(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.follow_create(d: Databases, e: firecrest.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let path = d.path(e.name)
     d.registry.with { mut r => r.making.retain { m => m.0 != e.name }; r.making.push((e.name.clone(), e.lsn)) }
     if d.is_past(e)? { return }
@@ -203,21 +203,21 @@ fn Databases.follow_create(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs
     remove_files("${path}.new")?
     // Its pages come next.
     if how == 2 { return }
-    minidb.store.write_empty("${path}.new", e.lsn)?
+    firecrest.store.write_empty("${path}.new", e.lsn)?
     finish(path)?
 }
 
 /// Pages of a new database. Each time they are on the disk before the next ones, because the log may
 /// go away after that.
-fn Databases.follow_load(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.follow_load(d: Databases, e: firecrest.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let path = d.path(e.name)
     let b = e.rest.view_of()
     if b.len < LOADING { fail .Corrupt("the log has pages of ${e.name} that make no sense") }
-    if std.sys.Fs.exists(path)? && minidb.store.saved_in(path)? >= std.bytes.load_u64_le(b, 0) { return }
+    if std.sys.Fs.exists(path)? && firecrest.store.saved_in(path)? >= std.bytes.load_u64_le(b, 0) { return }
     {
         let file = std.sys.Fs.open("${path}.new", .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move file)
-        let _ = std.sys.Fs.write_at(file, std.bytes.load_u64_le(b, 8) * minidb.page.SIZE, b[LOADING..b.len])?
+        let _ = std.sys.Fs.write_at(file, std.bytes.load_u64_le(b, 8) * firecrest.page.SIZE, b[LOADING..b.len])?
         std.sys.Fs.sync(file, .Stable)?
     }
     sync_folder(path)?
@@ -225,19 +225,19 @@ fn Databases.follow_load(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, 
 }
 
 /// Puts the file of a new database in the log, for the nodes that follow.
-fn Databases.load(d: Databases, name: str, path: str, begins: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.load(d: Databases, name: str, path: str, begins: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let file = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move file)
-    let pages = std.sys.Fs.size(file)? / minidb.page.SIZE
+    let pages = std.sys.Fs.size(file)? / firecrest.page.SIZE
     let at: u64 = 0
     while at < pages {
         let some = std.num.min(pages - at, SOME)
-        let rest = std.bytes.Bytes.with_capacity(LOADING + some * minidb.page.SIZE)
+        let rest = std.bytes.Bytes.with_capacity(LOADING + some * firecrest.page.SIZE)
         rest.push_u64_le(begins)
         rest.push_u64_le(at)
         rest.push_byte(if at + some == pages { 1 } else { 0 })
-        rest.push_bytes(std.sys.Fs.read_exact_at(file, at * minidb.page.SIZE, some * minidb.page.SIZE)?.view_of())
-        let lsn = d.log.add(minidb.wal.LOAD, name, rest.view_of())
+        rest.push_bytes(std.sys.Fs.read_exact_at(file, at * firecrest.page.SIZE, some * firecrest.page.SIZE)?.view_of())
+        let lsn = d.log.add(firecrest.wal.LOAD, name, rest.view_of())
         // No faster than the other disks take it, so that commits do not wait for all of it.
         d.log.flush(lsn)?
         d.log.settle(lsn)?
@@ -259,7 +259,7 @@ pub fn Databases.left_out(d: Databases) -> Vec<str> { d.registry.with { mut r =>
 
 /// Ends following the log of others. Everything is in the files of the databases after this, and only
 /// of those that are in `sys_databases`: one may have been on its way when the log ends.
-pub fn Databases.end_alone(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.end_alone(d: Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     d.follows.store(false, .Release)
     d.log.passed(std.u64.MAX - 1)
     d.log.lead()
@@ -292,7 +292,7 @@ pub fn Databases.names(d: Databases) -> Vec<str> {
 /// From which entry on a full backup that begins now needs the log, and the databases that it copies.
 /// In a node that follows, what is in `sys_databases` and not in the files, or the other way, is in the
 /// log from there on.
-pub fn Databases.start_of_copy(d: Databases) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.start_of_copy(d: Databases) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     d.save()
     if !d.follows.load(.Acquire) { return d.log.start_of_copy()? }
     let done = d.log.followed()
@@ -309,7 +309,7 @@ pub fn Databases.start_of_copy(d: Databases) -> u64 needs { std.sys.Fs, std.sys.
 }
 
 /// The databases that a backup has to have now.
-pub fn Databases.names_to_copy(d: Databases) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.names_to_copy(d: Databases) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if !d.follows.load(.Acquire) { return d.names() }
     let out: Vec<str> = [MAIN.clone()]
     for n in d.listed()? { out.push(n.clone()) }
@@ -321,7 +321,7 @@ pub fn Databases.size_of(d: Databases, name: str) -> u64 needs { std.sys.Fs } { 
 
 /// The data file of a database, for `reader` to read from the shelf of the log as it is now, or nothing when
 /// there is no such database any more.
-pub fn Databases.freeze(d: Databases, name: str, reader: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.freeze(d: Databases, name: str, reader: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     // `drop` waits for this turn, and does not take the copy for a client.
     let ticket = d.saving.enter()
     defer d.saving.leave(ticket)
@@ -338,11 +338,11 @@ pub fn Databases.freeze(d: Databases, name: str, reader: u64) -> Option<std.os.F
     }
     defer d.leave(p)
     let db = d.handle(p)?
-    defer minidb.store.close(move db)
-    .Some(minidb.store.freeze(db, reader)?)
+    defer firecrest.store.close(move db)
+    .Some(firecrest.store.freeze(db, reader)?)
 }
 
-fn Databases.follow_drop(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.follow_drop(d: Databases, e: firecrest.wal.Entry) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     d.registry.with { mut r => r.making.retain { m => m.0 != e.name } }
     if d.is_past(e)? { return }
     d.registry.with { mut r => d.stop_named(mut r, e.name) }
@@ -352,14 +352,14 @@ fn Databases.follow_drop(d: Databases, e: minidb.wal.Entry) needs { std.sys.Fs, 
 }
 
 /// Whether the file of the database comes from a later entry.
-fn Databases.is_past(d: Databases, e: minidb.wal.Entry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Databases.is_past(d: Databases, e: firecrest.wal.Entry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = d.path(e.name)
-    std.sys.Fs.exists(path)? && minidb.store.saved_in(path)? >= e.lsn
+    std.sys.Fs.exists(path)? && firecrest.store.saved_in(path)? >= e.lsn
 }
 
 /// Makes the commit `e` again, and the ones after it in the same database: taking up a database costs
 /// more than a small commit does. Answers the first entry that it did not follow.
-fn Databases.follow_changes(d: Databases, e: minidb.wal.Entry, mut reader: minidb.wal.Reader) -> Option<minidb.wal.Entry> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.follow_changes(d: Databases, e: firecrest.wal.Entry, mut reader: firecrest.wal.Reader) -> Option<firecrest.wal.Entry> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let place = d.registry.with { mut r =>
         if r.skipped.contains(e.name) { return Option<Place>.None }
         let at = r.names.find_index { n => n == e.name }
@@ -370,7 +370,7 @@ fn Databases.follow_changes(d: Databases, e: minidb.wal.Entry, mut reader: minid
         if !std.sys.Fs.exists(d.path(e.name))? { return Option<Place>.None }
         // One that is damaged does not stop the others. `main` has its own place.
         try { if e.name == MAIN { d.start(mut r, 0, MAIN)? } else { let _ = d.take_slot(mut r, e.name)? } } catch {
-            minidb.store.Error.Corrupt(_) => { r.skipped.push(e.name.clone()); return Option<Place>.None }
+            firecrest.store.Error.Corrupt(_) => { r.skipped.push(e.name.clone()); return Option<Place>.None }
             _ => ?
         }
         r.stay(e.name)
@@ -382,12 +382,12 @@ fn Databases.follow_changes(d: Databases, e: minidb.wal.Entry, mut reader: minid
     }
     defer d.leave(p)
     let db = d.handle(p)?
-    defer minidb.store.close(move db)
-    minidb.store.follow(mut db, e.lsn, e.rest.view_of())?
+    defer firecrest.store.close(move db)
+    firecrest.store.follow(mut db, e.lsn, e.rest.view_of())?
     let next = d.done_with(e.lsn, mut reader)?
     while next is .Some(n) {
-        if n.kind != minidb.wal.CHANGES || n.name != e.name { break }
-        minidb.store.follow(mut db, n.lsn, n.rest.view_of())?
+        if n.kind != firecrest.wal.CHANGES || n.name != e.name { break }
+        firecrest.store.follow(mut db, n.lsn, n.rest.view_of())?
         next = d.done_with(n.lsn, mut reader)?
     }
     next
@@ -430,9 +430,9 @@ pub fn Databases.close(move d: Databases) needs { std.sys.Fs } {
     log.close()
 }
 
-fn close_db(move db: Option<minidb.store.Db>) needs { std.sys.Fs } {
+fn close_db(move db: Option<firecrest.store.Db>) needs { std.sys.Fs } {
     match move db {
-        .Some(old) => minidb.store.retire(move old)
+        .Some(old) => firecrest.store.retire(move old)
         .None => {}
     }
 }
@@ -440,21 +440,21 @@ fn close_db(move db: Option<minidb.store.Db>) needs { std.sys.Fs } {
 fn Databases.path(d: Databases, name: str) -> str { "${d.folder}/${name}.db" }
 
 /// The names in `sys_databases`, which is created the first time.
-fn Databases.listed(d: Databases) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.listed(d: Databases) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     d.slots[0].with { mut held =>
-        let .Some(db) = std.mem.replace(mut held, .None) else { fail minidb.store.Error.Corrupt("main is not open") }
+        let .Some(db) = std.mem.replace(mut held, .None) else { fail firecrest.store.Error.Corrupt("main is not open") }
         defer close_db(std.mem.replace(mut held, .Some(move db)))
-        if !minidb.has_table(db, "sys_databases")? {
+        if !firecrest.has_table(db, "sys_databases")? {
             // The one that leads makes it.
             if d.follows.load(.Acquire) { return Vec.new<str>() }
-            minidb.exec(mut db, minidb.sql.parse("CREATE TABLE sys_databases (name TEXT PRIMARY KEY, created DATE)")?, true)?
+            firecrest.exec(mut db, firecrest.sql.parse("CREATE TABLE sys_databases (name TEXT PRIMARY KEY, created DATE)")?, true)?
         }
         names_in(db)?
     }
 }
 
-fn names_in(main: minidb.store.Db) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let rows = minidb.select(main, minidb.sql.parse("SELECT name FROM sys_databases")?)?
+fn names_in(main: firecrest.store.Db) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let rows = firecrest.select(main, firecrest.sql.parse("SELECT name FROM sys_databases")?)?
     defer rows.close()
     let out: Vec<str> = []
     while rows.next(main)? is .Some(row) { if row[0] is .Text(name) { out.push(name.clone()) } }
@@ -462,12 +462,12 @@ fn names_in(main: minidb.store.Db) -> Vec<str> needs { std.sys.Fs } fails { std.
 }
 
 /// Opens a database in a free slot. While one cannot be opened there is an alert.
-fn Databases.start(d: Databases, mut r: Registry, slot: u64, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.start(d: Databases, mut r: Registry, slot: u64, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let what = "database $name"
     try { d.start_it(mut r, slot, name)? } catch {
         std.sys.IoError { path, kind } => { d.status.alert(what, .Some("$path: $kind")); fail std.sys.IoError { path, kind } }
-        minidb.store.Error.Corrupt(m) => { d.status.alert(what, .Some(m.clone())); fail minidb.store.Error.Corrupt(move m) }
-        minidb.store.Error.Sql(m) => { d.status.alert(what, .Some(m.clone())); fail minidb.store.Error.Sql(move m) }
+        firecrest.store.Error.Corrupt(m) => { d.status.alert(what, .Some(m.clone())); fail firecrest.store.Error.Corrupt(move m) }
+        firecrest.store.Error.Sql(m) => { d.status.alert(what, .Some(m.clone())); fail firecrest.store.Error.Sql(move m) }
         e => { d.status.alert(what, .Some("it could not be opened")); fail e }
     }
     d.status.alert(what, .None)
@@ -475,7 +475,7 @@ fn Databases.start(d: Databases, mut r: Registry, slot: u64, name: str) needs { 
     if !why.is_empty() { d.status.note("indexes made again", "$name: $why") }
 }
 
-fn Databases.start_it(d: Databases, mut r: Registry, slot: u64, name: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.start_it(d: Databases, mut r: Registry, slot: u64, name: str) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let path = d.path(name)
     if name != MAIN {
         // A server that stopped while creating it may have left only this step to do.
@@ -483,11 +483,11 @@ fn Databases.start_it(d: Databases, mut r: Registry, slot: u64, name: str) needs
         if !std.sys.Fs.exists(path)? { fail .Corrupt("the file of database $name is missing") }
     }
     r.owners += 1
-    let db = minidb.store.open_in(path, name, d.log, d.status, d.pages, r.owners)?
+    let db = firecrest.store.open_in(path, name, d.log, d.status, d.pages, r.owners)?
     {
-        errdefer minidb.store.retire_as_is(move db)
+        errdefer firecrest.store.retire_as_is(move db)
         // A node that follows goes entry by entry.
-        if !d.follows.load(.Acquire) { minidb.store.catch_up(mut db)? }
+        if !d.follows.load(.Acquire) { firecrest.store.catch_up(mut db)? }
     }
     d.slots[slot].with { mut held => close_db(std.mem.replace(mut held, .Some(move db))) }
     r.names[slot] = name.clone()
@@ -500,7 +500,7 @@ fn Databases.stop(d: Databases, mut r: Registry, slot: u64) needs { std.sys.Fs }
 }
 
 /// Finds or opens the database for one more client, who must `leave` it.
-pub fn Databases.enter(d: Databases, name: str) -> Place needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, Refused } {
+pub fn Databases.enter(d: Databases, name: str) -> Place needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, Refused } {
     let why = d.closed.with { mut c => c.clone() }
     if !why.is_empty() { fail Refused { code: "57P03", msg: move why } }
     d.registry.with { mut r =>
@@ -509,7 +509,7 @@ pub fn Databases.enter(d: Databases, name: str) -> Place needs { std.sys.Fs, std
     }
 }
 
-fn Databases.take(d: Databases, mut r: Registry, name: str) -> Place needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.take(d: Databases, mut r: Registry, name: str) -> Place needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let at = r.names.find_index { n => n == name }
     if at is .Some(i) {
         // After a failed write, opening again recovers it.
@@ -521,7 +521,7 @@ fn Databases.take(d: Databases, mut r: Registry, name: str) -> Place needs { std
 }
 
 /// Opens a database in a free slot, or in the place of an idle one.
-fn Databases.take_slot(d: Databases, mut r: Registry, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn Databases.take_slot(d: Databases, mut r: Registry, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let free = r.names.find_index { n => n.is_empty() }
     let slot: u64 = 1
     if free is .Some(i) { slot = i } else {
@@ -540,7 +540,7 @@ fn Registry.stay(mut r: Registry, name: str) -> Option<Place> {
 }
 
 /// Saves the databases that keep old parts of the log, when it is long. Call it after writing.
-pub fn Databases.tidy(d: Databases) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.tidy(d: Databases) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !d.log.is_long() { return }
     let ticket = d.saving.enter()
     defer d.saving.leave(ticket)
@@ -565,8 +565,8 @@ fn Databases.save_open(d: Databases) needs { std.sys.Fs } {
             // What is wrong with one does not concern the others, nor who called.
             try {
                 let db = d.handle(p)?
-                defer minidb.store.close(move db)
-                minidb.store.checkpoint(mut db)?
+                defer firecrest.store.close(move db)
+                firecrest.store.checkpoint(mut db)?
             } catch { _ => {} }
         }
     }
@@ -576,14 +576,14 @@ pub fn Databases.leave(d: Databases, p: Place) { d.registry.with { mut r => r.us
 
 fn Databases.broken(d: Databases, slot: u64) -> bool {
     d.slots[slot].with { mut held =>
-        if held is .Some(db) { minidb.store.needs_reopening(db) } else { false }
+        if held is .Some(db) { firecrest.store.needs_reopening(db) } else { false }
     }
 }
 
 /// A handle for one client.
-pub fn Databases.handle(d: Databases, p: Place) -> minidb.store.Db needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Databases.handle(d: Databases, p: Place) -> firecrest.store.Db needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     d.slots[p.slot].with { mut held =>
-        if held is .Some(db) { minidb.store.share(db)? } else { fail minidb.store.Error.Corrupt("the database is not open") }
+        if held is .Some(db) { firecrest.store.share(db)? } else { fail firecrest.store.Error.Corrupt("the database is not open") }
     }
 }
 
@@ -608,7 +608,7 @@ fn only_from_main(p: Place) fails { Refused } {
 ///
 /// The files are made as `NAME.db.new`, which counts for nothing, and only take their name after
 /// the commit in `main`. If the server stops in between, `start` finishes it.
-pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, name: str, from: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, Refused } {
+pub fn Databases.create(d: Databases, p: Place, mut client: firecrest.store.Db, name: str, from: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, Refused } {
     only_from_main(p)?
     if !is_name(name) { fail Refused { code: "42602", msg: "a database name has up to 63 letters, digits or _, and does not begin with a digit" } }
     // The file is only on this machine, so its pages go through the log.
@@ -631,16 +631,16 @@ pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, nam
     }
     let fresh = "${path}.new"
     remove_files(fresh)?
-    if from is .Some(source) { if !minidb.store.is_database(source)? { fail Refused { code: "58P01", msg: "$source is not a minidb file" } } }
+    if from is .Some(source) { if !firecrest.store.is_database(source)? { fail Refused { code: "58P01", msg: "$source is not a firecrest file" } } }
     // The file is whole on the disk before `main` can have it.
-    let begins = d.log.add(minidb.wal.CREATE, name, [if goes { 2 } else if from is .Some(_) { 1 } else { 0 }])
-    if from is .Some(source) { minidb.store.copy(source, fresh, begins, d.log, d.status, d.pages)? } else { minidb.store.write_empty(fresh, begins)? }
+    let begins = d.log.add(firecrest.wal.CREATE, name, [if goes { 2 } else if from is .Some(_) { 1 } else { 0 }])
+    if from is .Some(source) { firecrest.store.copy(source, fresh, begins, d.log, d.status, d.pages)? } else { firecrest.store.write_empty(fresh, begins)? }
     // The nodes that follow make the file when they see the entry.
     let listed = false
-    errdefer { if !listed { let _ = d.log.add(minidb.wal.DROP, name, []) } }
+    errdefer { if !listed { let _ = d.log.add(firecrest.wal.DROP, name, []) } }
     if goes { d.load(name, fresh, begins)? }
     let today = std.time.format_date(std.time.at_offset(std.sys.Clock.wall(), 0).date)
-    let _ = minidb.exec(mut client, minidb.sql.parse("INSERT INTO sys_databases VALUES (?, ?)", [.Text(name.clone()), .Text(today)])?, true)?
+    let _ = firecrest.exec(mut client, firecrest.sql.parse("INSERT INTO sys_databases VALUES (?, ?)", [.Text(name.clone()), .Text(today)])?, true)?
     listed = true
     finish(path)?
     d.registry.with { mut r => r.known.push(name.clone()) }
@@ -650,7 +650,7 @@ pub fn Databases.create(d: Databases, p: Place, mut client: minidb.store.Db, nam
 /// Gives the file of a new database its name. What may be beside it has nothing.
 fn finish(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for beside in [".new.pages", ".pages"] { if std.sys.Fs.exists("$path$beside")? { std.sys.Fs.remove("$path$beside")? } }
-    let indexes = minidb.store.index_path(path)
+    let indexes = firecrest.store.index_path(path)
     if std.sys.Fs.exists(indexes)? { std.sys.Fs.remove(indexes)? }
     std.sys.Fs.rename("${path}.new", path)?
     sync_folder(path)?
@@ -659,7 +659,7 @@ fn finish(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 /// What is beside goes first: left alone, it would be brought into a new database of the same name.
 fn remove_files(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists("${path}.pages")? { std.sys.Fs.remove("${path}.pages")? }
-    let indexes = minidb.store.index_path(path)
+    let indexes = firecrest.store.index_path(path)
     if std.sys.Fs.exists(indexes)? { std.sys.Fs.remove(indexes)? }
     if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
     sync_folder(path)?
@@ -670,7 +670,7 @@ fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// Removes a database no client is in, for good.
-pub fn Databases.drop(d: Databases, p: Place, mut client: minidb.store.Db, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, Refused } {
+pub fn Databases.drop(d: Databases, p: Place, mut client: firecrest.store.Db, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, Refused } {
     only_from_main(p)?
     if name == MAIN { fail Refused { code: "0A000", msg: "main cannot be dropped" } }
     let ticket = d.admin.enter()
@@ -688,10 +688,10 @@ pub fn Databases.drop(d: Databases, p: Place, mut client: minidb.store.Db, name:
         }
         r.known.retain { n => n != name }
     }
-    let _ = minidb.exec(mut client, minidb.sql.parse("DELETE FROM sys_databases WHERE name = ?", [.Text(name.clone())])?, true) catch {
+    let _ = firecrest.exec(mut client, firecrest.sql.parse("DELETE FROM sys_databases WHERE name = ?", [.Text(name.clone())])?, true) catch {
         e => { d.registry.with { mut r => r.known.push(name.clone()) }; fail e }
     }
-    let _ = d.log.add(minidb.wal.DROP, name, [])
+    let _ = d.log.add(firecrest.wal.DROP, name, [])
     let path = d.path(name)
     d.log.shelf.let_go(path)
     remove_files("${path}.new")?

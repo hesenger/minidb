@@ -1,49 +1,49 @@
 /// What an expression means: names become places in the joined row, every value gets a type, and
 /// what can be known before reading is worked out. Then it is evaluated for each row.
-namespace minidb.expr
+namespace firecrest.expr
 
 /// Gives expressions their meaning, one after another.
 pub struct Binder {
     /// The query being read, and before it the ones it is inside of.
     pub levels: Vec<Level>
     /// The type that the statement gives to each parameter.
-    pub params: Vec<Option<minidb.sql.Column>>
+    pub params: Vec<Option<firecrest.sql.Column>>
     /// Where totals cannot be, for the error, or empty.
     pub place: str
     /// The tables that the statement reads, and its subqueries so far. Without the first, it is not
     /// a `SELECT`, and cannot have subqueries.
-    pub tables: Option<Vec<minidb.plan.Known>>
-    pub subs: Vec<minidb.plan.Sub>
+    pub tables: Option<Vec<firecrest.plan.Known>>
+    pub subs: Vec<firecrest.plan.Sub>
 }
 
 pub struct Level {
-    pub scope: Vec<minidb.filter.Source>
+    pub scope: Vec<firecrest.filter.Source>
     /// What it reads of the level before, as expressions there.
-    pub outer: Vec<minidb.sql.Expr>
+    pub outer: Vec<firecrest.sql.Expr>
 }
 
-pub fn binder(scope: Vec<minidb.filter.Source>, place: str) -> Binder {
+pub fn binder(scope: Vec<firecrest.filter.Source>, place: str) -> Binder {
     Binder { levels: [Level { scope: scope.clone(), outer: [] }], params: [], place: place.clone(), tables: .None, subs: [] }
 }
 
 /// The column `c` as the query of this level sees it. The names of the query come before the ones outside.
-fn Binder.name(mut b: Binder, c: minidb.sql.ColumnRef, level: u64) -> minidb.sql.Expr fails { minidb.store.Error } {
-    if minidb.filter.find(b.levels[level].scope, c)? is .Some(at) { return column(at, minidb.filter.column_at(b.levels[level].scope, at)) }
-    for s in b.levels[level].scope { if s.alias == c.table { fail minidb.filter.no_column(c) } }
-    if level == 0 { fail minidb.filter.no_column(c) }
+fn Binder.name(mut b: Binder, c: firecrest.sql.ColumnRef, level: u64) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    if firecrest.filter.find(b.levels[level].scope, c)? is .Some(at) { return column(at, firecrest.filter.column_at(b.levels[level].scope, at)) }
+    for s in b.levels[level].scope { if s.alias == c.table { fail firecrest.filter.no_column(c) } }
+    if level == 0 { fail firecrest.filter.no_column(c) }
     let e = b.name(c, level - 1)?
     let (kind, named) = (e.kind, e.named)
     let found = b.levels[level].outer.find_index { o => o == e }
-    if found is .Some(at) { return minidb.sql.Expr { what: .Outer(at), args: [], kind, named } }
+    if found is .Some(at) { return firecrest.sql.Expr { what: .Outer(at), args: [], kind, named } }
     b.levels[level].outer.push(move e)
-    minidb.sql.Expr { what: .Outer(b.levels[level].outer.len() - 1), args: [], kind, named }
+    firecrest.sql.Expr { what: .Outer(b.levels[level].outer.len() - 1), args: [], kind, named }
 }
 
-pub fn column(at: u64, c: minidb.sql.Column) -> minidb.sql.Expr { minidb.sql.Expr { what: .Column(at), args: [], kind: c.kind, named: c.named } }
+pub fn column(at: u64, c: firecrest.sql.Column) -> firecrest.sql.Expr { firecrest.sql.Expr { what: .Column(at), args: [], kind: c.kind, named: c.named } }
 
 /// What a client is told that the type of an expression is. A column, a parameter and a `CAST` are what
 /// they say. Integers worked out from others have 64 bits when one of them has, and 32 otherwise.
-pub fn name_of(e: minidb.sql.Expr) -> minidb.sql.Alias {
+pub fn name_of(e: firecrest.sql.Expr) -> firecrest.sql.Alias {
     if e.named != .Plain { return e.named }
     match e.what {
         .Convert { to } => to
@@ -51,54 +51,54 @@ pub fn name_of(e: minidb.sql.Expr) -> minidb.sql.Alias {
         .Value(.Null) => if e.kind is .Int { .Int } else { .Plain }
         .Total(.Min) | .Total(.Max) => name_of(e.args[0])
         .Total(.Count) => .Int
-        .Total(.Sum) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) => minidb.sql.calculated(names_of(e.args, e.kind), e.kind)
+        .Total(.Sum) | .Add | .Subtract | .Multiply | .Divide | .Modulo | .Negate | .Average | .Call(.Abs) => firecrest.sql.calculated(names_of(e.args, e.kind), e.kind)
         .Call(_) => if e.kind is .Int { .Int } else { .Plain }
-        .Coalesce | .Isnull => minidb.sql.together(names_of(e.args, e.kind), e.kind)
+        .Coalesce | .Isnull => firecrest.sql.together(names_of(e.args, e.kind), e.kind)
         .Case => {
-            let values: Vec<minidb.sql.Expr> = []
+            let values: Vec<firecrest.sql.Expr> = []
             for i in 0..e.args.len() { if i % 2 == 1 || i + 1 == e.args.len() { values.push(e.args[i].clone()) } }
-            minidb.sql.together(names_of(values, e.kind), e.kind)
+            firecrest.sql.together(names_of(values, e.kind), e.kind)
         }
         _ => .Plain
     }
 }
 
 /// The ones of some values, without the nulls that say nothing of a type, that are or become of the type `kind`.
-pub fn names_of(es: Vec<minidb.sql.Expr>, kind: minidb.sql.Type) -> Vec<minidb.sql.Alias> {
-    [if e.kind == kind { name_of(e) } else { minidb.sql.Alias.Plain } for e in es if !is_null(e) || e.named != .Plain]
+pub fn names_of(es: Vec<firecrest.sql.Expr>, kind: firecrest.sql.Type) -> Vec<firecrest.sql.Alias> {
+    [if e.kind == kind { name_of(e) } else { firecrest.sql.Alias.Plain } for e in es if !is_null(e) || e.named != .Plain]
 }
 
-pub fn make(move what: minidb.sql.What, move args: Vec<minidb.sql.Expr>, kind: minidb.sql.Type = .Int) -> minidb.sql.Expr {
-    minidb.sql.Expr { what: move what, args: move args, kind }
+pub fn make(move what: firecrest.sql.What, move args: Vec<firecrest.sql.Expr>, kind: firecrest.sql.Type = .Int) -> firecrest.sql.Expr {
+    firecrest.sql.Expr { what: move what, args: move args, kind }
 }
 
-pub fn constant(move v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.sql.Expr { make(.Value(move v), [], kind) }
+pub fn constant(move v: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.sql.Expr { make(.Value(move v), [], kind) }
 
-pub fn is_condition(e: minidb.sql.Expr) -> bool {
+pub fn is_condition(e: firecrest.sql.Expr) -> bool {
     if e.what is .Answer { how, .. } { return how != .Value }
     e.what is .And | .Or | .Not | .Compare(_) | .IsNull | .In | .Like | .Known(_) | .Cell { .. } | .Among { .. }
 }
 
-fn is_null(e: minidb.sql.Expr) -> bool { if e.what is .Value(v) { v is .Null } else { false } }
+fn is_null(e: firecrest.sql.Expr) -> bool { if e.what is .Value(v) { v is .Null } else { false } }
 
 /// The word `NULL`, which has no type. A `NULL` that was worked out has one.
-pub fn is_plain_null(source: minidb.sql.Expr) -> bool { source.what == .Value(.Null) }
+pub fn is_plain_null(source: firecrest.sql.Expr) -> bool { source.what == .Value(.Null) }
 
 /// Of two types, the one that SQL Server converts the other to.
-pub fn stronger(a: minidb.sql.Type, b: minidb.sql.Type) -> minidb.sql.Type {
+pub fn stronger(a: firecrest.sql.Type, b: firecrest.sql.Type) -> firecrest.sql.Type {
     if a is .Decimal { precision: p, scale: s } {
         if b is .Decimal { precision: q, scale: t } {
             let scale = std.num.max(s, t)
-            return .Decimal { precision: std.num.min(std.num.max(p - s, q - t) + scale, minidb.row.MAX_DIGITS), scale }
+            return .Decimal { precision: std.num.min(std.num.max(p - s, q - t) + scale, firecrest.row.MAX_DIGITS), scale }
         }
     }
     if rank(a) >= rank(b) { a } else { b }
 }
 
-fn rank(kind: minidb.sql.Type) -> u64 { match kind { .Text => 0, .Int => 1, .Decimal { .. } => 2, .Date => 3, .DateTime => 4 } }
+fn rank(kind: firecrest.sql.Type) -> u64 { match kind { .Text => 0, .Int => 1, .Decimal { .. } => 2, .Date => 3, .DateTime => 4 } }
 
 /// The type of a value that came without one.
-pub fn type_of(v: minidb.row.Value) -> minidb.sql.Type {
+pub fn type_of(v: firecrest.row.Value) -> firecrest.sql.Type {
     match v {
         .Null | .Int(_) => .Int
         .Text(_) => .Text
@@ -109,37 +109,37 @@ pub fn type_of(v: minidb.row.Value) -> minidb.sql.Type {
 }
 
 /// A value, of the type it has by itself.
-pub fn Binder.value(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+pub fn Binder.value(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let out = b.bind(e)?
     if is_condition(out) { fail .Sql("expected a value, found a condition") }
     out
 }
 
-pub fn Binder.condition(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+pub fn Binder.condition(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let out = b.bind(e)?
     if !is_condition(out) { fail .Sql("expected a condition, found a value") }
     out
 }
 
-fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let out = match e.what {
         .Name(c) => b.name(c, b.levels.len() - 1)?
-        .Subquery { how, of } => minidb.plan.subquery(mut b, how, of[0], e.args)?
+        .Subquery { how, of } => firecrest.plan.subquery(mut b, how, of[0], e.args)?
         .Value(v) => {
             let c = constant(v.clone(), type_of(v))
-            if v is .Int(_) { c.named = if minidb.convert.limited(v.clone(), .Int) is .Some(_) { .Int } else { .BigInt } }
+            if v is .Int(_) { c.named = if firecrest.convert.limited(v.clone(), .Int) is .Some(_) { .Int } else { .BigInt } }
             c
         }
         .Param { .. } => b.param(e, .Text)?
         .Add | .Subtract | .Multiply | .Divide | .Modulo => {
             let args = b.alike(e.args)?
             if e.what is .Add && args[0].kind is .Text && args[1].kind is .Text { return folded(make(.Append, move args, .Text)) }
-            for a in args { if !minidb.numbers.is_number(a.kind) { fail .Sql("arithmetic needs numbers, not ${minidb.sql.show_type(a.kind)}") } }
-            make(e.what.clone(), args.clone(), minidb.numbers.kind_of(e.what, args[0], args[1]))
+            for a in args { if !firecrest.numbers.is_number(a.kind) { fail .Sql("arithmetic needs numbers, not ${firecrest.sql.show_type(a.kind)}") } }
+            make(e.what.clone(), args.clone(), firecrest.numbers.kind_of(e.what, args[0], args[1]))
         }
         .Negate => {
             let a = b.value(e.args[0])?
-            if !minidb.numbers.is_number(a.kind) { fail .Sql("arithmetic needs numbers, not ${minidb.sql.show_type(a.kind)}") }
+            if !firecrest.numbers.is_number(a.kind) { fail .Sql("arithmetic needs numbers, not ${firecrest.sql.show_type(a.kind)}") }
             let kind = a.kind
             make(.Negate, [move a], kind)
         }
@@ -166,13 +166,13 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
         }
         .Total(total) => b.total(e, total)?
         .Average => {
-            let args: Vec<minidb.sql.Expr> = [b.value(e.args[0])?, b.value(e.args[1])?]
+            let args: Vec<firecrest.sql.Expr> = [b.value(e.args[0])?, b.value(e.args[1])?]
             // https://learn.microsoft.com/sql/t-sql/functions/avg-transact-sql
-            let kind: minidb.sql.Type = if args[0].kind is .Decimal { scale, .. } { .Decimal { precision: minidb.row.MAX_DIGITS, scale: std.num.max(scale, 6) } } else { .Int }
+            let kind: firecrest.sql.Type = if args[0].kind is .Decimal { scale, .. } { .Decimal { precision: firecrest.row.MAX_DIGITS, scale: std.num.max(scale, 6) } } else { .Int }
             make(.Average, move args, kind)
         }
         .And | .Or | .Not => {
-            let args: Vec<minidb.sql.Expr> = []
+            let args: Vec<firecrest.sql.Expr> = []
             for a in e.args { args.push(b.condition(a)?) }
             settled(make(e.what.clone(), move args))
         }
@@ -186,7 +186,7 @@ fn Binder.bind(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { min
 }
 
 /// What a parameter is worth where a value of type `kind` goes.
-pub fn Binder.param(mut b: Binder, e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
+pub fn Binder.param(mut b: Binder, e: firecrest.sql.Expr, kind: firecrest.sql.Type) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let .Param { n, v } = e.what else { return b.value(e)? }
     let out = b.given(n, v, kind)?
     // The same with any value and with NULL, because a client is told of it before it gives one.
@@ -194,18 +194,18 @@ pub fn Binder.param(mut b: Binder, e: minidb.sql.Expr, kind: minidb.sql.Type) ->
     out
 }
 
-fn Binder.given(mut b: Binder, n: u64, v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn Binder.given(mut b: Binder, n: u64, v: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     b.seen(n, kind)
     // A date is not a text, nor one with time only a day, so the others change and not this one.
-    if !(v is .Null | .Text(_)) && rank(type_of(v)) > rank(kind) && !minidb.numbers.is_number(kind) { return constant(v.clone(), type_of(v)) }
+    if !(v is .Null | .Text(_)) && rank(type_of(v)) > rank(kind) && !firecrest.numbers.is_number(kind) { return constant(v.clone(), type_of(v)) }
     // Rounding it here would go unnoticed.
-    if minidb.row.for_store(v, kind) is .Some(exact) { return constant(exact.clone(), kind) }
-    constant(if v is .Text(_) | .Decimal { .. } && kind is .Decimal { .. } | .Int { fail .Sql("parameter $n does not fit ${minidb.sql.show_type(kind)}; use CAST") } else { minidb.convert.to(v, kind)? }, kind)
+    if firecrest.row.for_store(v, kind) is .Some(exact) { return constant(exact.clone(), kind) }
+    constant(if v is .Text(_) | .Decimal { .. } && kind is .Decimal { .. } | .Int { fail .Sql("parameter $n does not fit ${firecrest.sql.show_type(kind)}; use CAST") } else { firecrest.convert.to(v, kind)? }, kind)
 }
 
-fn Binder.seen(mut b: Binder, n: u64, kind: minidb.sql.Type, named: minidb.sql.Alias = .Plain) {
+fn Binder.seen(mut b: Binder, n: u64, kind: firecrest.sql.Type, named: firecrest.sql.Alias = .Plain) {
     while b.params.len() < n { b.params.push(.None) }
-    let c = minidb.sql.Column { name: "", kind, named }
+    let c = firecrest.sql.Column { name: "", kind, named }
     if b.params[n - 1] is .Some(other) {
         c.kind = stronger(other.kind, kind)
         if named is .Plain { c.named = other.named }
@@ -215,16 +215,16 @@ fn Binder.seen(mut b: Binder, n: u64, kind: minidb.sql.Type, named: minidb.sql.A
 
 /// Values that must have one type between them, still each with its own. `NULL` and the parameters
 /// take the type of the others.
-fn Binder.alike(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr> fails { minidb.store.Error } {
-    let kind: Option<minidb.sql.Type> = .None
-    let ready: Vec<Option<minidb.sql.Expr>> = []
+fn Binder.alike(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
+    let kind: Option<firecrest.sql.Type> = .None
+    let ready: Vec<Option<firecrest.sql.Expr>> = []
     for e in es {
         if e.what is .Param { .. } { ready.push(.None); continue }
         let a = b.value(e)?
         if !is_plain_null(e) { kind = .Some(if kind is .Some(k) { stronger(k, a.kind) } else { a.kind }) }
         ready.push(.Some(move a))
     }
-    let out: Vec<minidb.sql.Expr> = []
+    let out: Vec<firecrest.sql.Expr> = []
     for i in 0..es.len() {
         out.push(if ready[i] is .Some(a) { a.clone() } else { b.param(es[i], kind ?? .Text)? })
     }
@@ -238,40 +238,40 @@ fn Binder.alike(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr>
 }
 
 /// `alike`, and all of the same type.
-fn Binder.unified(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr> fails { minidb.store.Error } {
+fn Binder.unified(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
     let args = b.alike(es)?
-    let kind: Option<minidb.sql.Type> = .None
+    let kind: Option<firecrest.sql.Type> = .None
     for i in 0..args.len() { if !is_plain_null(es[i]) { kind = .Some(if kind is .Some(k) { stronger(k, args[i].kind) } else { args[i].kind }) } }
     [converted(a.clone(), kind ?? a.kind) for a in args]
 }
 
-fn Binder.call(mut b: Binder, e: minidb.sql.Expr, f: minidb.calls.Function) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     if f is .Abs {
         let a = b.value(e.args[0])?
-        if !minidb.numbers.is_number(a.kind) { fail .Sql("ABS needs a number, not ${minidb.sql.show_type(a.kind)}") }
+        if !firecrest.numbers.is_number(a.kind) { fail .Sql("ABS needs a number, not ${firecrest.sql.show_type(a.kind)}") }
         let kind = a.kind
         return make(.Call(f), [move a], kind)
     }
-    let args: Vec<minidb.sql.Expr> = []
+    let args: Vec<firecrest.sql.Expr> = []
     if f is .Format {
         // The pattern says what a parameter is.
-        let date = if e.args[1].what is .Value(.Text(pattern)) { minidb.calls.is_date_pattern(pattern) } else { false }
-        let a = b.param(e.args[0], if date { .DateTime } else { .Decimal { precision: minidb.row.MAX_DIGITS, scale: 2 } })?
+        let date = if e.args[1].what is .Value(.Text(pattern)) { firecrest.calls.is_date_pattern(pattern) } else { false }
+        let a = b.param(e.args[0], if date { .DateTime } else { .Decimal { precision: firecrest.row.MAX_DIGITS, scale: 2 } })?
         if a.kind is .Text { fail .Sql("FORMAT needs a number or a date, not TEXT") }
         // What it does not support is an error also when there is no row.
-        let sample: minidb.row.Value = if a.kind is .Date | .DateTime { .Date(0) } else { .Int(0) }
+        let sample: firecrest.row.Value = if a.kind is .Date | .DateTime { .Date(0) } else { .Int(0) }
         args.push(move a)
         for i in 1..e.args.len() { args.push(b.value(e.args[i])?) }
-        let samples: Vec<minidb.row.Value> = [move sample]
+        let samples: Vec<firecrest.row.Value> = [move sample]
         for i in 1..args.len() {
             if args[i].what is .Value(v) { samples.push(v.clone()) } else { fail .Sql("FORMAT needs its pattern and culture written in the statement") }
         }
-        let _ = minidb.calls.run(f, samples)?
+        let _ = firecrest.calls.run(f, samples)?
         return make(.Call(f), move args, .Text)
     }
     for i in 0..e.args.len() {
-        if minidb.calls.wants_date(f, i) { args.push(b.moment(e.args[i])?); continue }
-        let kind = minidb.calls.wanted(f, i)
+        if firecrest.calls.wants_date(f, i) { args.push(b.moment(e.args[i])?); continue }
+        let kind = firecrest.calls.wanted(f, i)
         args.push(converted(b.param(e.args[i], kind)?, kind))
     }
     if f is .DateAdd(part) {
@@ -279,21 +279,21 @@ fn Binder.call(mut b: Binder, e: minidb.sql.Expr, f: minidb.calls.Function) -> m
         if kind is .Date && part is .Hour | .Minute | .Second { fail .Sql("DATEADD cannot add hours, minutes or seconds to a DATE; use CAST(.. AS DATETIME)") }
         return make(.Call(f), move args, kind)
     }
-    make(.Call(f), move args, minidb.calls.gives(f))
+    make(.Call(f), move args, firecrest.calls.gives(f))
 }
 
 /// A date, with or without time. A text is one with time.
-fn Binder.moment(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn Binder.moment(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let a = b.param(e, .DateTime)?
     if a.kind is .Date | .DateTime { return a }
-    if !(a.kind is .Text) && !is_plain_null(e) { fail .Sql("expected a date, found ${minidb.sql.show_type(a.kind)}") }
+    if !(a.kind is .Text) && !is_plain_null(e) { fail .Sql("expected a date, found ${firecrest.sql.show_type(a.kind)}") }
     converted(move a, .DateTime)
 }
 
 /// The conditions stay where they are and the values get one type.
-fn Binder.cases(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
-    let args: Vec<minidb.sql.Expr> = []
-    let values: Vec<minidb.sql.Expr> = []
+fn Binder.cases(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let args: Vec<firecrest.sql.Expr> = []
+    let values: Vec<firecrest.sql.Expr> = []
     for i in 0..e.args.len() {
         if i % 2 == 1 || i + 1 == e.args.len() { values.push(e.args[i].clone()) }
     }
@@ -306,24 +306,24 @@ fn Binder.cases(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { mi
 }
 
 /// `e` as a value of type `kind`.
-pub fn converted(move e: minidb.sql.Expr, kind: minidb.sql.Type) -> minidb.sql.Expr {
+pub fn converted(move e: firecrest.sql.Expr, kind: firecrest.sql.Type) -> firecrest.sql.Expr {
     if e.kind == kind { return e }
     folded(make(.Convert { to: .Plain }, [move e], kind))
 }
 
-fn Binder.total(mut b: Binder, e: minidb.sql.Expr, total: minidb.sql.Total) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn Binder.total(mut b: Binder, e: firecrest.sql.Expr, total: firecrest.sql.Total) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let name = match total { .Count => "COUNT", .Sum => "SUM", .Min => "MIN", .Max => "MAX" }
     if !b.place.is_empty() { fail .Sql("$name cannot be in ${b.place}") }
     if e.args.is_empty() { return make(.Total(total), []) }
     b.place = "another total"
     let of = b.value(e.args[0])?
     b.place = ""
-    let kind: minidb.sql.Type = match (total, of.kind) {
+    let kind: firecrest.sql.Type = match (total, of.kind) {
         (.Count, _) => .Int
         (.Sum, .Int) => .Int
         // A sum has more digits than each value.
-        (.Sum, .Decimal { scale, .. }) => .Decimal { precision: minidb.row.MAX_DIGITS, scale }
-        (.Sum, _) => fail .Sql("cannot SUM ${minidb.sql.show_type(of.kind)}")
+        (.Sum, .Decimal { scale, .. }) => .Decimal { precision: firecrest.row.MAX_DIGITS, scale }
+        (.Sum, _) => fail .Sql("cannot SUM ${firecrest.sql.show_type(of.kind)}")
         _ => of.kind
     }
     make(.Total(total), [move of], kind)
@@ -333,29 +333,29 @@ fn Binder.total(mut b: Binder, e: minidb.sql.Expr, total: minidb.sql.Total) -> m
 /// them, and it is an error when it cannot. Here a parameter keeps all its decimals and its time,
 /// and only the statement's own types say how it is announced.
 /// https://learn.microsoft.com/sql/t-sql/data-types/data-type-precedence-transact-sql
-fn Binder.matched(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Expr> fails { minidb.store.Error } {
-    let out: Vec<minidb.sql.Expr> = []
-    let kind: Option<minidb.sql.Type> = .None
+fn Binder.matched(mut b: Binder, es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
+    let out: Vec<firecrest.sql.Expr> = []
+    let kind: Option<firecrest.sql.Type> = .None
     for e in es {
         out.push(if e.what is .Param { v, .. } { constant(v.clone(), type_of(v)) } else { b.value(e)? })
         let last = out.len() - 1
         if !(e.what is .Param { .. }) && !is_null(out[last]) { kind = .Some(if kind is .Some(k) { stronger(k, out[last].kind) } else { out[last].kind }) }
     }
     // A client only has to know of the ones that it sends in a way of their own.
-    let named: minidb.sql.Alias = .Plain
+    let named: firecrest.sql.Alias = .Plain
     for a in out { if name_of(a) is .Bit | .Uuid { named = name_of(a) } }
     for e in es { if e.what is .Param { n, .. } { b.seen(n, kind ?? .Text, named) } }
     // An identifier is kept in one way, and can be written in others.
-    if named is .Uuid { for i in 0..out.len() { if out[i].what is .Value(.Text(s)) { if minidb.convert.uuid(s) is .Some(u) { out[i] = constant(.Text(u), .Text) } } } }
+    if named is .Uuid { for i in 0..out.len() { if out[i].what is .Value(.Text(s)) { if firecrest.convert.uuid(s) is .Some(u) { out[i] = constant(.Text(u), .Text) } } } }
     for a in out { if !is_null(a) { kind = .Some(if kind is .Some(k) { stronger(k, a.kind) } else { a.kind }) } }
     let .Some(k) = kind else { return out }
     if k is .Text { return out }
-    let first: Option<minidb.sql.Type> = .None
+    let first: Option<firecrest.sql.Type> = .None
     for i in 0..out.len() {
         if is_null(out[i]) { continue }
         if out[i].kind is .Text { out[i] = as_other(out[i].clone(), k, es[i].what is .Param { .. })?; continue }
         let f = first ?? out[i].kind
-        if minidb.numbers.is_number(f) != minidb.numbers.is_number(out[i].kind) { fail .Sql("cannot compare ${minidb.sql.show_type(f)} with ${minidb.sql.show_type(out[i].kind)}") }
+        if firecrest.numbers.is_number(f) != firecrest.numbers.is_number(out[i].kind) { fail .Sql("cannot compare ${firecrest.sql.show_type(f)} with ${firecrest.sql.show_type(out[i].kind)}") }
         first = .Some(f)
     }
     out
@@ -363,18 +363,18 @@ fn Binder.matched(mut b: Binder, es: Vec<minidb.sql.Expr>) -> Vec<minidb.sql.Exp
 
 /// A text compared with something else. A client may send any parameter as a text, and then a
 /// decimal is not rounded.
-fn as_other(move e: minidb.sql.Expr, kind: minidb.sql.Type, sent: bool) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn as_other(move e: firecrest.sql.Expr, kind: firecrest.sql.Type, sent: bool) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     if e.what is .Value(v) {
-        let exact: Option<minidb.row.Value> = if sent && kind is .Decimal { .. } { minidb.row.for_compare(v, kind) } else { .None }
-        let plain = exact ?? minidb.convert.to(v, kind)?
+        let exact: Option<firecrest.row.Value> = if sent && kind is .Decimal { .. } { firecrest.row.for_compare(v, kind) } else { .None }
+        let plain = exact ?? firecrest.convert.to(v, kind)?
         return constant(plain.clone(), type_of(plain))
     }
     converted(move e, kind)
 }
 
-fn mirrored(op: minidb.sql.Op) -> minidb.sql.Op { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op } }
+fn mirrored(op: firecrest.sql.Op) -> firecrest.sql.Op { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op } }
 
-fn Binder.compared(mut b: Binder, op: minidb.sql.Op, x: minidb.sql.Expr, y: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn Binder.compared(mut b: Binder, op: firecrest.sql.Op, x: firecrest.sql.Expr, y: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let both = b.matched([x.clone(), y.clone()])?
     let (a, c) = (both[0].clone(), both[1].clone())
     if is_null(a) || is_null(c) { return make(.Known(.None), []) }
@@ -384,14 +384,14 @@ fn Binder.compared(mut b: Binder, op: minidb.sql.Op, x: minidb.sql.Expr, y: mini
 }
 
 /// Compares cells when the column could hold the value exactly, and values otherwise.
-fn against(op: minidb.sql.Op, move a: minidb.sql.Expr, move c: minidb.sql.Expr) -> minidb.sql.Expr {
+fn against(op: firecrest.sql.Op, move a: firecrest.sql.Expr, move c: firecrest.sql.Expr) -> firecrest.sql.Expr {
     if a.what is .Column(_) { if c.what is .Value(v) { if cell_of(v, a.kind) is .Some(cell) { return make(.Cell { op, cell }, [move a]) } } }
     make(.Compare(op), [move a, move c])
 }
 
 /// What a column of this type would keep in its cell.
-fn cell_of(v: minidb.row.Value, kind: minidb.sql.Type) -> Option<i64> {
-    match minidb.row.for_store(v, kind) {
+fn cell_of(v: firecrest.row.Value, kind: firecrest.sql.Type) -> Option<i64> {
+    match firecrest.row.for_store(v, kind) {
         .Some(.Int(n)) => .Some(n)
         .Some(.Date(days)) => .Some(days)
         .Some(.DateTime(seconds)) => .Some(seconds)
@@ -400,7 +400,7 @@ fn cell_of(v: minidb.row.Value, kind: minidb.sql.Type) -> Option<i64> {
     }
 }
 
-fn Binder.among(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { minidb.store.Error } {
+fn Binder.among(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let args = b.matched(e.args)?
     if is_null(args[0]) { return make(.Known(.None), []) }
     let cells: Vec<i64> = []
@@ -418,11 +418,11 @@ fn Binder.among(mut b: Binder, e: minidb.sql.Expr) -> minidb.sql.Expr fails { mi
 }
 
 /// `AND` and `OR` without the arguments that are known already, and `NOT` of a known one.
-fn settled(move e: minidb.sql.Expr) -> minidb.sql.Expr {
+fn settled(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
     if e.what is .Not { return e }
     // The one that decides, and the one that changes nothing.
     let decides = e.what is .Or
-    let args: Vec<minidb.sql.Expr> = []
+    let args: Vec<firecrest.sql.Expr> = []
     for a in e.args {
         if a.what is .Known(t) {
             if t == .Some(decides) { return a.clone() }
@@ -435,10 +435,10 @@ fn settled(move e: minidb.sql.Expr) -> minidb.sql.Expr {
 }
 
 /// The value itself when it does not depend on any row. One that fails is left for when a row needs it.
-fn folded(move e: minidb.sql.Expr) -> minidb.sql.Expr {
+fn folded(move e: firecrest.sql.Expr) -> firecrest.sql.Expr {
     if e.args.is_empty() || e.what is .Total(_) { return e }
     for a in e.args { if !(a.what is .Value(_) | .Known(_)) { return e } }
-    let none = minidb.cells.new([], [])
+    let none = firecrest.cells.new([], [])
     let out = try {
         if is_condition(e) { make(.Known(truth(e, none)?), []) } else { let c = constant(value(e, none)?, e.kind); c.named = name_of(e); c }
     } catch { _ => return e }
@@ -446,21 +446,21 @@ fn folded(move e: minidb.sql.Expr) -> minidb.sql.Expr {
 }
 
 /// Whether some part of it is like this.
-pub fn has(e: minidb.sql.Expr, what: fn(minidb.sql.What) -> bool) -> bool {
+pub fn has(e: firecrest.sql.Expr, what: fn(firecrest.sql.What) -> bool) -> bool {
     if what(e.what) { return true }
     for a in e.args { if has(a, what) { return true } }
     false
 }
 
 /// Whether it needs what a subquery gives, and whether it reads the row outside.
-pub fn asks(e: minidb.sql.Expr) -> bool { has(e, { w => w is .Answer { .. } }) }
-pub fn is_tied(e: minidb.sql.Expr) -> bool { has(e, { w => w is .Outer(_) }) }
+pub fn asks(e: firecrest.sql.Expr) -> bool { has(e, { w => w is .Answer { .. } }) }
+pub fn is_tied(e: firecrest.sql.Expr) -> bool { has(e, { w => w is .Outer(_) }) }
 
 /// Some value of a type.
-pub fn sample(kind: minidb.sql.Type) -> minidb.row.Value { if kind is .Text { .Text("") } else { value_of(0, kind) } }
+pub fn sample(kind: firecrest.sql.Type) -> firecrest.row.Value { if kind is .Text { .Text("") } else { value_of(0, kind) } }
 
 /// What a cell of a column of this type is worth.
-fn value_of(cell: i64, kind: minidb.sql.Type) -> minidb.row.Value {
+fn value_of(cell: i64, kind: firecrest.sql.Type) -> firecrest.row.Value {
     match kind {
         .Int | .Text => .Int(cell)
         .Date => .Date(cell)
@@ -471,7 +471,7 @@ fn value_of(cell: i64, kind: minidb.sql.Type) -> minidb.row.Value {
 
 /// `e` with these expressions in the place of what it reads of the row outside and of its columns.
 /// An empty list leaves them as they are.
-pub fn replaced(e: minidb.sql.Expr, outer: Vec<minidb.sql.Expr>, columns: Vec<minidb.sql.Expr>) -> minidb.sql.Expr {
+pub fn replaced(e: firecrest.sql.Expr, outer: Vec<firecrest.sql.Expr>, columns: Vec<firecrest.sql.Expr>) -> firecrest.sql.Expr {
     if e.what is .Outer(at) { if !outer.is_empty() { let v = outer[at].clone(); v.kind = e.kind; return v } }
     if e.what is .Column(at) { if !columns.is_empty() { return columns[at].clone() } }
     if e.args.is_empty() { return e.clone() }
@@ -494,33 +494,33 @@ pub fn replaced(e: minidb.sql.Expr, outer: Vec<minidb.sql.Expr>, columns: Vec<mi
 }
 
 /// Every column it reads.
-pub fn columns(e: minidb.sql.Expr, mut out: Vec<u64>) {
+pub fn columns(e: firecrest.sql.Expr, mut out: Vec<u64>) {
     if e.what is .Column(at) { out.push(at) }
     for a in e.args { columns(a, mut out) }
 }
 
 /// Moves its columns `by` places on.
-pub fn move_on(mut e: minidb.sql.Expr, by: u64) {
+pub fn move_on(mut e: firecrest.sql.Expr, by: u64) {
     if e.what is .Column(at) { e.what = .Column(at + by) }
     for i in 0..e.args.len() { move_on(mut e.args[i], by) }
 }
 
 /// Moves its columns `by` places back.
-pub fn shift(mut e: minidb.sql.Expr, by: u64) {
+pub fn shift(mut e: firecrest.sql.Expr, by: u64) {
     if e.what is .Column(at) { e.what = .Column(at - by) }
     for i in 0..e.args.len() { shift(mut e.args[i], by) }
 }
 
 /// The parts joined by `AND` at the top, which can be tested apart.
-pub fn parts(move e: minidb.sql.Expr) -> Vec<minidb.sql.Expr> {
+pub fn parts(move e: firecrest.sql.Expr) -> Vec<firecrest.sql.Expr> {
     if e.what is .Known(t) { if t == .Some(true) { return [] } }
     if !(e.what is .And) { return [move e] }
-    let out: Vec<minidb.sql.Expr> = []
+    let out: Vec<firecrest.sql.Expr> = []
     for a in e.args { for p in parts(a.clone()) { out.push(p.clone()) } }
     out
 }
 
-pub fn holds(op: minidb.sql.Op, order: Ordering) -> bool {
+pub fn holds(op: firecrest.sql.Op, order: Ordering) -> bool {
     match op {
         .Eq => order is .Equal
         .Ne => !(order is .Equal)
@@ -531,10 +531,10 @@ pub fn holds(op: minidb.sql.Op, order: Ordering) -> bool {
     }
 }
 
-fn not_ready() -> minidb.store.Error { .Sql("an expression was not prepared") }
+fn not_ready() -> firecrest.store.Error { .Sql("an expression was not prepared") }
 
 /// The value of `e` in the row `row` stands on.
-pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fails { minidb.store.Error } {
+pub fn value(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> firecrest.row.Value fails { firecrest.store.Error } {
     match e.what {
         .Column(at) => row.value(at)?
         .Value(v) => v.clone()
@@ -543,15 +543,15 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
         .Add | .Subtract | .Multiply | .Divide | .Modulo => {
             let a = value(e.args[0], row)?
             let b = value(e.args[1], row)?
-            if a is .Null || b is .Null { .Null } else { minidb.numbers.calculate(e.what, a, b, e.kind)? }
+            if a is .Null || b is .Null { .Null } else { firecrest.numbers.calculate(e.what, a, b, e.kind)? }
         }
         .Average => {
             let sum = value(e.args[0], row)?
-            if sum is .Null { .Null } else { minidb.numbers.calculate(.Divide, sum, value(e.args[1], row)?, e.kind)? }
+            if sum is .Null { .Null } else { firecrest.numbers.calculate(.Divide, sum, value(e.args[1], row)?, e.kind)? }
         }
         .Negate => match value(e.args[0], row)? {
             .Null => .Null
-            .Int(n) => minidb.numbers.calculate(.Subtract, .Int(0), .Int(n), .Int)?
+            .Int(n) => firecrest.numbers.calculate(.Subtract, .Int(0), .Int(n), .Int)?
             .Decimal { units, scale } => .Decimal { units: -units, scale }
             _ => fail not_ready()
         }
@@ -568,9 +568,9 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
             if i < e.args.len() { value(e.args[i], row)? } else { .Null }
         }
         .Call(f) => {
-            let args: Vec<minidb.row.Value> = []
+            let args: Vec<firecrest.row.Value> = []
             for a in e.args { args.push(value(a, row)?) }
-            minidb.calls.run(f, args)?
+            firecrest.calls.run(f, args)?
         }
         .Coalesce | .Isnull => {
             for a in e.args {
@@ -579,22 +579,22 @@ pub fn value(e: minidb.sql.Expr, row: minidb.cells.Row) -> minidb.row.Value fail
             }
             .Null
         }
-        .Convert { to } => minidb.convert.cast(value(e.args[0], row)?, e.kind, to)?
+        .Convert { to } => firecrest.convert.cast(value(e.args[0], row)?, e.kind, to)?
         _ => fail not_ready()
     }
 }
 
 /// What subquery `n` gave for this row. For a condition, 1 is true and 0 is false.
-fn answered(e: minidb.sql.Expr, n: u64, row: minidb.cells.Row) -> minidb.row.Value fails { minidb.store.Error } {
+fn answered(e: firecrest.sql.Expr, n: u64, row: firecrest.cells.Row) -> firecrest.row.Value fails { firecrest.store.Error } {
     if row.answer(n) is .Some(v) { return v.clone() }
-    let args: Vec<minidb.row.Value> = []
+    let args: Vec<firecrest.row.Value> = []
     for a in e.args { args.push(value(a, row)?) }
     fail .Unanswered { n, args: move args }
 }
 
 /// Whether the condition `e` is true in this row. `.None` is unknown, which any comparison with
 /// `NULL` gives.
-pub fn truth(e: minidb.sql.Expr, row: minidb.cells.Row) -> Option<bool> fails { minidb.store.Error } {
+pub fn truth(e: firecrest.sql.Expr, row: firecrest.cells.Row) -> Option<bool> fails { firecrest.store.Error } {
     match e.what {
         .Known(t) => t
         .Answer { n, .. } => match answered(e, n, row)? { .Int(x) => .Some(x == 1), _ => .None }
@@ -605,7 +605,7 @@ pub fn truth(e: minidb.sql.Expr, row: minidb.cells.Row) -> Option<bool> fails { 
         .Among { cells, unknown } => {
             let .Column(at) = e.args[0].what else { fail not_ready() }
             if row.is_null(at) { return .None }
-            if minidb.gates.has(cells, row.cell(at)) { return .Some(true) }
+            if firecrest.gates.has(cells, row.cell(at)) { return .Some(true) }
             if unknown { .None } else { .Some(false) }
         }
         .Compare(op) => if compare(e.args[0], e.args[1], row)? is .Some(order) { .Some(holds(op, order)) } else { .None }
@@ -621,7 +621,7 @@ pub fn truth(e: minidb.sql.Expr, row: minidb.cells.Row) -> Option<bool> fails { 
             if unknown { .None } else { .Some(false) }
         }
         .Like => match (value(e.args[0], row)?, value(e.args[1], row)?) {
-            (.Text(s), .Text(pattern)) => .Some(minidb.texts.like(s, pattern)?)
+            (.Text(s), .Text(pattern)) => .Some(firecrest.texts.like(s, pattern)?)
             _ => .None
         }
         .Not => if truth(e.args[0], row)? is .Some(x) { .Some(!x) } else { .None }
@@ -639,7 +639,7 @@ pub fn truth(e: minidb.sql.Expr, row: minidb.cells.Row) -> Option<bool> fails { 
     }
 }
 
-fn compare(a: minidb.sql.Expr, b: minidb.sql.Expr, row: minidb.cells.Row) -> Option<Ordering> fails { minidb.store.Error } {
+fn compare(a: firecrest.sql.Expr, b: firecrest.sql.Expr, row: firecrest.cells.Row) -> Option<Ordering> fails { firecrest.store.Error } {
     // Without copying a text out of the row.
     if a.what is .Column(at) {
         if b.what is .Value(v) { return row.compare(at, v)? }
@@ -649,8 +649,8 @@ fn compare(a: minidb.sql.Expr, b: minidb.sql.Expr, row: minidb.cells.Row) -> Opt
 }
 
 /// Values of different types would pass for a `NULL`.
-fn comparable(a: minidb.row.Value, b: minidb.row.Value) -> Option<Ordering> fails { minidb.store.Error } {
-    let out = minidb.row.compare(a, b)
-    if out is .None && !(a is .Null) && !(b is .Null) { fail .Sql("cannot compare ${minidb.sql.show_type(type_of(a))} with ${minidb.sql.show_type(type_of(b))}") }
+fn comparable(a: firecrest.row.Value, b: firecrest.row.Value) -> Option<Ordering> fails { firecrest.store.Error } {
+    let out = firecrest.row.compare(a, b)
+    if out is .None && !(a is .Null) && !(b is .Null) { fail .Sql("cannot compare ${firecrest.sql.show_type(type_of(a))} with ${firecrest.sql.show_type(type_of(b))}") }
     out
 }

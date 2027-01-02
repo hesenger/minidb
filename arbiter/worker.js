@@ -1,4 +1,4 @@
-// The arbiter of minidb clusters, as a Cloudflare Durable Object: one small object for each
+// The arbiter of Firecrest clusters, as a Cloudflare Durable Object: one small object for each
 // cluster, with who leads and who is in sync. It only changes for who knows its epoch, so of two
 // nodes that try, one wins. It holds no data of the databases.
 //
@@ -43,8 +43,8 @@ export default {
     if (!env.KEY || env.KEY.length < 32) return new Response("the secret KEY is missing or too short\n", { status: 500 });
     if (Number(request.headers.get("content-length") ?? LARGEST + 1) > LARGEST) return new Response("too large\n", { status: 413 });
 
-    const number = request.headers.get("x-minidb-number") ?? "";
-    const sign = request.headers.get("x-minidb-sign") ?? "";
+    const number = request.headers.get("x-firecrest-number") ?? "";
+    const sign = request.headers.get("x-firecrest-sign") ?? "";
     const question = await request.text();
     const key = await crypto.subtle.importKey("raw", bytes(env.KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
     const wellMade = /^[0-9a-f]{32}$/.test(number) && /^[0-9a-f]{64}$/.test(sign);
@@ -55,6 +55,6 @@ export default {
     const answer = await env.ARBITER.get(env.ARBITER.idFromName(cluster[1])).ask(question);
     if (answer === null) return new Response("that question makes no sense\n", { status: 400 });
     const signed = toHex(await crypto.subtle.sign("HMAC", key, bytes(`answer\n${number}\n${answer}`)));
-    return new Response(answer, { headers: { "content-type": "text/plain", "cache-control": "no-store", "x-minidb-sign": signed } });
+    return new Response(answer, { headers: { "content-type": "text/plain", "cache-control": "no-store", "x-firecrest-sign": signed } });
   },
 };

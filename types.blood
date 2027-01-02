@@ -1,7 +1,7 @@
 /// The names of the types. Inside there are only the five of `Type`, and every other name is one of
 /// them, with the limit that it puts on what is stored. The name is kept, for the clients: each protocol says of a
 /// column what was declared.
-namespace minidb.sql
+namespace firecrest.sql
 
 /// What a type was called. The number is how many characters fit, 0 for `MAX`.
 @derive(Copy, Eq)
@@ -32,7 +32,7 @@ fn why_not(name: str) -> str {
 
 /// A type by any of its names. `stored` is for the columns in the catalog, where `INT` is from before
 /// there were names. `cast` lets the size of a text be left out.
-fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) fails { minidb.store.Error } {
+fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) fails { firecrest.store.Error } {
     let name = p.name()?
     let (kind, named): (Type, Alias) = match name {
         "int" => (Type.Int, if stored { Alias.Plain } else { .Int })
@@ -42,7 +42,7 @@ fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) f
         "tinyint" => (.Int, .TinyInt)
         "bit" | "boolean" | "bool" => (.Int, .Bit)
         "decimal" | "numeric" | "dec" => (p.digits()?, .Plain)
-        "money" => (.Decimal { precision: minidb.row.MAX_DIGITS, scale: CENTS }, .Money)
+        "money" => (.Decimal { precision: firecrest.row.MAX_DIGITS, scale: CENTS }, .Money)
         "text" | "ntext" => (.Text, .Plain)
         "varchar" => (.Text, .VarChar(p.length(cast)?))
         "nvarchar" => (.Text, .NVarChar(p.length(cast)?))
@@ -73,7 +73,7 @@ fn Parser.named_type(mut p: Parser, stored: bool, cast: bool) -> (Type, Alias) f
 
 /// The `(n)` or `(MAX)` of a text, which is 0. SQL Server makes a column of one character when it does
 /// not say, and others one without a limit.
-fn Parser.length(mut p: Parser, cast: bool) -> u64 fails { minidb.store.Error } {
+fn Parser.length(mut p: Parser, cast: bool) -> u64 fails { firecrest.store.Error } {
     if p.peek() != .Symbol("(") {
         if cast { return TEXT_SIZE }
         fail bad("say how many characters fit, as in VARCHAR(50) or VARCHAR(MAX)")
@@ -84,14 +84,14 @@ fn Parser.length(mut p: Parser, cast: bool) -> u64 fails { minidb.store.Error } 
     n
 }
 
-fn Parser.fixed_length(mut p: Parser, cast: bool) -> u64 fails { minidb.store.Error } {
+fn Parser.fixed_length(mut p: Parser, cast: bool) -> u64 fails { firecrest.store.Error } {
     if !p.take("(") { return if cast { TEXT_SIZE } else { 1 } }
     let n = p.characters()?
     p.expect(")")?
     n
 }
 
-fn Parser.characters(mut p: Parser) -> u64 fails { minidb.store.Error } {
+fn Parser.characters(mut p: Parser) -> u64 fails { firecrest.store.Error } {
     let n = p.size()?
     if n == 0 || n > 8000 { fail bad("a text has from 1 to 8000 characters, or MAX") }
     n

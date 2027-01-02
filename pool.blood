@@ -3,7 +3,7 @@
 /// A page is never changed in place: whoever commits puts a new version of it, and the statements
 /// that began before go on reading the old one. So reading copies nothing and waits for no one.
 /// The data file only gets the new versions at a checkpoint; until then they stay here.
-namespace minidb.pool
+namespace firecrest.pool
 
 /// Unless the server is told another size.
 pub const MEMORY: u64 = 134_217_728
@@ -39,7 +39,7 @@ pub linear struct Pool { priv owner: u64, priv room: u64, priv shards: Vec<Share
 pub fn new(memory: u64) -> Pool {
     let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
     for _ in 0..SHARDS { shards.push_linear(Shared.new_mutex(Shard { places: Map.new(), frames: Vec.new_linear<Frame>(), turn: 0 })) }
-    Pool { owner: 0, room: std.num.max(memory / minidb.page.SIZE / SHARDS, 2), shards: move shards }
+    Pool { owner: 0, room: std.num.max(memory / firecrest.page.SIZE / SHARDS, 2), shards: move shards }
 }
 
 /// Another handle, for the database numbered `owner`, from 1 and in 32 bits.
@@ -55,7 +55,7 @@ pub fn Pool.share(p: Pool, owner: u64) -> Pool {
 pub fn Pool.again(p: Pool) -> Pool { p.share(p.owner) }
 
 /// The limit it was made with.
-pub fn Pool.memory(p: Pool) -> u64 { p.room * SHARDS * minidb.page.SIZE }
+pub fn Pool.memory(p: Pool) -> u64 { p.room * SHARDS * firecrest.page.SIZE }
 
 pub fn Pool.close(move p: Pool) {
     let Pool { shards, .. } = move p

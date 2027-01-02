@@ -23,7 +23,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"minidb/arbiter/standin"
+	"firecrest/arbiter/standin"
 )
 
 const arbiterKey = "a-key-of-tests-which-is-long-enough"

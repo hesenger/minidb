@@ -308,7 +308,7 @@ func (b *bucket) env(more ...string) []string {
 func (b *bucket) command(env []string, args ...string) (string, error) {
 	c, stop := context.WithTimeout(ctx, time.Minute)
 	defer stop()
-	cmd := exec.CommandContext(c, "../minidb", args...)
+	cmd := exec.CommandContext(c, "../firecrest", args...)
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
@@ -377,8 +377,8 @@ func TestBackupToABucket(t *testing.T) {
 			t.Fatal("it never ends")
 		}
 		c, stop := context.WithTimeout(ctx, time.Duration(200+rand.IntN(200)*(1+tries))*time.Millisecond)
-		cmd := exec.CommandContext(c, "../minidb", folder, "--restore", "s3://tests/some/where")
-		cmd.Env = b.env("MINIDB_BACKUP_KEY=" + k.text)
+		cmd := exec.CommandContext(c, "../firecrest", folder, "--restore", "s3://tests/some/where")
+		cmd.Env = b.env("FIRECREST_BACKUP_KEY=" + k.text)
 		out, err := cmd.CombinedOutput()
 		was := c.Err()
 		stop()

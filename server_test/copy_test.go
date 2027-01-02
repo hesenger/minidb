@@ -649,7 +649,7 @@ func smallDisk(t *testing.T, megabytes int) string {
 	}
 	image, at := filepath.Join(t.TempDir(), "disk.dmg"), t.TempDir()
 	for _, args := range [][]string{
-		{"create", "-quiet", "-size", fmt.Sprintf("%dm", megabytes), "-fs", "HFS+", "-volname", "minidb-test", image},
+		{"create", "-quiet", "-size", fmt.Sprintf("%dm", megabytes), "-fs", "HFS+", "-volname", "firecrest-test", image},
 		{"attach", "-quiet", "-nobrowse", "-mountpoint", at, image},
 	} {
 		if out, err := exec.Command("hdiutil", args...).CombinedOutput(); err != nil {

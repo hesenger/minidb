@@ -1,10 +1,10 @@
 # Cluster
 
-The plan for running minidb on two or more nodes, and how far it is. Nothing here works until its step is checked.
+The plan for running Firecrest on two or more nodes, and how far it is. Nothing here works until its step is checked.
 
 ## Goal
 
-Two machines, each with the application and minidb, and a tiny arbiter outside both. Losing one machine loses no confirmed commit, and the other goes on. A node can leave, be updated and come back while the cluster serves.
+Two machines, each with the application and Firecrest, and a tiny arbiter outside both. Losing one machine loses no confirmed commit, and the other goes on. A node can leave, be updated and come back while the cluster serves.
 
 ## How it works
 
@@ -32,16 +32,16 @@ A server without a cluster needs no arbiter and no configuration, and runs the s
 One command per node, and the nodes work out the rest:
 
 ```sh
-minidb data                            # a server alone, as always
-minidb data --token                    # asks the server of this folder for a token
-MINIDB_JOIN=TOKEN minidb data2         # on the second machine: makes the cluster
+firecrest data                            # a server alone, as always
+firecrest data --token                    # asks the server of this folder for a token
+FIRECREST_JOIN=TOKEN firecrest data2         # on the second machine: makes the cluster
 ```
 
 - **The token** has the address of the node and the shared key. It is a secret, and only shown when asked for. `--join TOKEN` works too, but arguments show in the list of processes, so it is also read from the environment or from a file, with `--join-file`.
-- **The node that joins** learns the members, the arbiter, the versions and the databases from the other. From then on `minidb data2` is enough, because the folder remembers its cluster.
+- **The node that joins** learns the members, the arbiter, the versions and the databases from the other. From then on `firecrest data2` is enough, because the folder remembers its cluster.
 - **Its folder** has to be empty or already belong to that cluster. Any other is refused and left as it was. Two different sets of data are never merged.
 - The first node leads at the beginning.
-- **The arbiter** is given once, to one node, with its address and credential. The others get it through the cluster. `minidb data --arbiter https://ADDRESS#KEY`, or `--arbiter-file FILE`, in the folder of the node that leads.
+- **The arbiter** is given once, to one node, with its address and credential. The others get it through the cluster. `firecrest data --arbiter https://ADDRESS#KEY`, or `--arbiter-file FILE`, in the folder of the node that leads.
 
 ## Without an arbiter
 
@@ -90,7 +90,7 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 - **A node that enters `in_sync`** is written down as needed on the disk of the leader before the arbiter is asked, and the arbiter has to have answered a moment before. Otherwise a leader that starts again could think that it is alone while the other takes over.
 - **Setting the arbiter later.** The leader puts the state there first, and the others only hear of it with that state. Nothing else changes what it has until then.
 - **Epochs** count the changes. A promotion by hand jumps ahead of all that the old leader may have done alone, and includes the number of the node, so that two promotions are never equal.
-- **The simulator** runs the same `decide.blood` as the nodes: `blood build minidb.sim.main -o sim --release && ./sim 1 3000` tries 12,000 runs of 100 seconds in some 90 seconds of this machine. `blood test` tries 240.
+- **The simulator** runs the same `decide.blood` as the nodes: `blood build firecrest.sim.main -o sim --release && ./sim 1 3000` tries 12,000 runs of 100 seconds in some 90 seconds of this machine. `blood test` tries 240.
 - **Clients of a follower.** Their bytes go through the link, encrypted and not looked at, to the server of the node that leads. So an application always uses `127.0.0.1`, and the limit of clients is that of the leader, whichever node they called. A statement takes some 0.06 ms more, besides the network. Without a leader, a new client waits up to 5 seconds for one and is then refused with `57P03`, and told which node should lead. When the leader changes, those connected through it are cut off, as its own are. A passed client is never passed again.
 - **A connection that says nothing** is not a client that left. Each side of a passed one says every second that it is there, and ends it after 4 seconds without a word. So a machine that lost its power leaves no transaction open on the leader.
 - **Giving the arbiter** leaves `arbiter.txt` in the folder, also with the server stopped. The server removes it when the arbiter has the state and the cluster has the arbiter. Another arbiter in place of a lost one needs promoting by hand first.
@@ -101,11 +101,11 @@ The simulator of step 5 confirms that without an arbiter only the leader changes
 
 ## Updating without stopping
 
-1. In the folder of the one that leads, `minidb FOLDER --drain NODE`. Stop the other, replace its program, start it, and wait until `sys_nodes` says `in sync`.
+1. In the folder of the one that leads, `firecrest FOLDER --drain NODE`. Stop the other, replace its program, start it, and wait until `sys_nodes` says `in sync`.
 2. Replace the program of the one that leads, while it runs. Move the new file over the old one, and do not write into it.
-3. `minidb FOLDER --hand-over`. Clients reconnect, and the one that led starts again by itself, with the new program. Whoever wants it to lead again hands over once more.
+3. `firecrest FOLDER --hand-over`. Clients reconnect, and the one that led starts again by itself, with the new program. Whoever wants it to lead again hands over once more.
 
-`minidb --version` says what a file is, and `started` in `sys_events` what runs. The lab does all this in `update.txt`, with two nodes of an earlier commit, built from the history of the repository, that go to this version while clients move money. Commits stopped for at most 0.23 seconds in six runs, on one Mac.
+`firecrest --version` says what a file is, and `started` in `sys_events` what runs. The lab does all this in `update.txt`, with two nodes of an earlier commit, built from the history of the repository, that go to this version while clients move money. Commits stopped for at most 0.23 seconds in six runs, on one Mac.
 
 So that this is always possible, every step below obeys:
 

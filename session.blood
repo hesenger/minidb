@@ -3,7 +3,7 @@
 ///
 /// A connection is for one request at a time, and one that sends something while its request runs,
 /// which is how a client cancels it, ends that request.
-namespace minidb.tds
+namespace firecrest.tds
 
 /// Apart from the clients of Postgres. It is how many a pool of SqlClient has.
 pub const MAX_CLIENTS: u64 = 100
@@ -13,7 +13,7 @@ const MAX_MESSAGE: u64 = 67_108_864
 const MAX_LOGIN: u64 = 131_071
 /// Answered bytes gathered before sending, and how many come at once.
 const GATHER: u64 = 65_536
-/// As `minidb.server`: who stops reading keeps old pages in memory, so it is dropped after this long.
+/// As `firecrest.server`: who stops reading keeps old pages in memory, so it is dropped after this long.
 const SEND_TIMEOUT_S: i64 = 30
 /// What the statements that a connection prepared can take.
 const MAX_PREPARED: u64 = 1000
@@ -159,7 +159,7 @@ fn told_of_refused(code: str, msg: str) -> Told {
     Told { number: match code { "3D000" => NO_DATABASE, "57P03" => NOT_AVAILABLE, _ => OTHER }, severity: 16, msg: msg.clone() }
 }
 
-fn told_of(e: minidb.store.Error) -> Told {
+fn told_of(e: firecrest.store.Error) -> Told {
     let (number, severity, msg): (u32, u8, str) = match e {
         .Sql(msg) => (OTHER, 16u8, msg.clone())
         .Missing { msg, column } => (if column { NO_COLUMN } else { NO_TABLE }, 16, msg.clone())
@@ -175,7 +175,7 @@ fn told_of(e: minidb.store.Error) -> Told {
 }
 
 /// Leaves everything as it was when the client connected.
-fn Session.reset(mut s: Session, mut db: minidb.store.Db, keep: bool) {
+fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
     // The client has to know that its transaction ended.
     if !keep && s.open > 0 { s.undo(mut db) }
     s.nocount = false
@@ -198,12 +198,12 @@ fn Session.begin(mut s: Session) {
     push_transaction(mut s.output, 8, s.transaction)
 }
 
-fn Session.commit(mut s: Session, dbs: minidb.databases.Databases, mut db: minidb.store.Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error, Fault } {
+fn Session.commit(mut s: Session, dbs: firecrest.databases.Databases, mut db: firecrest.store.Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, Fault } {
     if s.open == 0 { fail Fault.Refused { number: NOTHING_TO_COMMIT, msg: "COMMIT without a transaction" } }
     if s.failed { fail undone() }
     if s.open == 1 {
         s.ends = true
-        minidb.store.commit(mut db)?
+        firecrest.store.commit(mut db)?
         push_transaction(mut s.output, 9, s.transaction)
         s.open = 0
         s.ends = false
@@ -213,14 +213,14 @@ fn Session.commit(mut s: Session, dbs: minidb.databases.Databases, mut db: minid
     s.open -= 1
 }
 
-fn Session.rollback(mut s: Session, mut db: minidb.store.Db) fails { Fault } {
+fn Session.rollback(mut s: Session, mut db: firecrest.store.Db) fails { Fault } {
     if s.open == 0 { fail .Refused { number: NOTHING_TO_ROLL_BACK, msg: "ROLLBACK without a transaction" } }
     s.undo(mut db)
 }
 
 /// Undoes the transaction and tells the client that it ended.
-fn Session.undo(mut s: Session, mut db: minidb.store.Db) {
-    minidb.store.rollback(mut db)
+fn Session.undo(mut s: Session, mut db: firecrest.store.Db) {
+    firecrest.store.rollback(mut db)
     push_transaction(mut s.output, 10, s.transaction)
     s.open = 0
     s.failed = false
@@ -230,35 +230,35 @@ fn undone() -> Fault { .Refused { number: UNDONE, msg: "an error before this und
 
 /// After an error. SQL Server undoes only the statement unless `XACT_ABORT` is on. Here what changed
 /// something is undone with all of the transaction, so that one goes no further.
-fn Session.fell(mut s: Session, mut db: minidb.store.Db, deadlock: bool) {
-    if s.open == 0 { minidb.store.rollback(mut db); return }
-    if deadlock || s.ends || s.xact_abort { s.undo(mut db) } else if s.writes { minidb.store.rollback(mut db); s.failed = true }
+fn Session.fell(mut s: Session, mut db: firecrest.store.Db, deadlock: bool) {
+    if s.open == 0 { firecrest.store.rollback(mut db); return }
+    if deadlock || s.ends || s.xact_abort { s.undo(mut db) } else if s.writes { firecrest.store.rollback(mut db); s.failed = true }
     s.ends = false
 }
 
 /// `@@NAME`, with what it is now.
-fn Session.variables(s: Session, db: minidb.store.Db, mut given: Vec<minidb.sql.Given>) {
+fn Session.variables(s: Session, db: firecrest.store.Db, mut given: Vec<firecrest.sql.Given>) {
     let numbers: Vec<(str, i64)> = [
         ("trancount", s.open.to_i64()), ("rowcount", s.rows.to_i64()), ("error", 0), ("spid", (s.number & 0x7FFF).to_i64()),
         ("lock_timeout", if db.locks.timeout == 0 { -1 } else { db.locks.timeout.to_i64() }), ("max_precision", 18),
     ]
-    for n in numbers { let v = minidb.row.Value.Int(n.1); given.push(minidb.sql.Given { name: "@${n.0}", value: v.clone(), kind: .Some(.Int), named: .Int, local: v.clone() }) }
-    for t in [("version", "minidb ${minidb.status.VERSION}"), ("servername", "minidb")] { let v = minidb.row.Value.Text(t.1.clone()); given.push(minidb.sql.Given { name: "@${t.0}", value: v.clone(), kind: .Some(.Text), local: v.clone() }) }
+    for n in numbers { let v = firecrest.row.Value.Int(n.1); given.push(firecrest.sql.Given { name: "@${n.0}", value: v.clone(), kind: .Some(.Int), named: .Int, local: v.clone() }) }
+    for t in [("version", "firecrest ${firecrest.status.VERSION}"), ("servername", "firecrest")] { let v = firecrest.row.Value.Text(t.1.clone()); given.push(firecrest.sql.Given { name: "@${t.0}", value: v.clone(), kind: .Some(.Text), local: v.clone() }) }
 }
 
-fn read_batch(text: str, given: Vec<minidb.sql.Given>, now: i64) -> Vec<minidb.sql.Step> fails { minidb.store.Error, Fault } {
-    minidb.sql.parse_batch(text, minidb.sql.Batch { given: given.clone() }, now) catch {
+fn read_batch(text: str, given: Vec<firecrest.sql.Given>, now: i64) -> Vec<firecrest.sql.Step> fails { firecrest.store.Error, Fault } {
+    firecrest.sql.parse_batch(text, firecrest.sql.Batch { given: given.clone() }, now) catch {
         // All that it cannot read, which is also what it does not support.
-        minidb.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
+        firecrest.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
         e => fail e
     }
 }
 
 /// Runs the statements of a text. Each ends with `token`, and the last one says that nothing follows
 /// unless it is inside a call.
-fn run_text(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, text: str, given: Vec<minidb.sql.Given>, token: u8)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Fault, Left } {
-    let now = minidb.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
+fn run_text(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, text: str, given: Vec<firecrest.sql.Given>, token: u8)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
+    let now = firecrest.dates.floor(std.sys.Clock.wall().ns, 1_000_000_000)
     let asks = text.contains("@@")
     let all = given.clone()
     if asks { s.variables(db, mut all) }
@@ -272,14 +272,14 @@ fn run_text(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minid
             s.variables(db, mut all)
             steps = read_batch(text, all, now)?
         }
-        minidb.store.go_on(db)?
+        firecrest.store.go_on(db)?
         let more = if inside || i + 1 < steps.len() { MORE } else { 0 }
         run_step(sock, mut s, mut db, dbs, place, steps[i], token, more)?
     }
 }
 
-fn run_step(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, step: minidb.sql.Step, token: u8, more: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Fault, Left } {
+fn run_step(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, step: firecrest.sql.Step, token: u8, more: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
     s.writes = false
     let (stmt, titles) = match step {
         .Run { stmt, titles } => (stmt.clone(), titles.clone())
@@ -304,18 +304,18 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minid
     }
     if s.failed { fail undone() }
     // These take effect at once, so they cannot be undone with the rest.
-    if s.open > 0 && minidb.server.is_lasting(stmt) { fail Fault.Refused { number: OTHER, msg: "tables, views, indexes and databases are created and dropped outside a transaction" } }
-    let needs_lease = dbs.is_shared() && !minidb.server.is_status(stmt)
+    if s.open > 0 && firecrest.server.is_lasting(stmt) { fail Fault.Refused { number: OTHER, msg: "tables, views, indexes and databases are created and dropped outside a transaction" } }
+    let needs_lease = dbs.is_shared() && !firecrest.server.is_status(stmt)
     if needs_lease { dbs.wait_to_answer()? }
     let command: u64 = 0
     let count: Option<u64> = .None
     match stmt {
         .Select { .. } | .CheckIndexes | .Explain { .. } => {
-            minidb.store.begin(mut db)
-            defer minidb.store.end(mut db)
+            firecrest.store.begin(mut db)
+            defer firecrest.store.end(mut db)
             // What was true when it began stays a good answer, however long it takes.
-            if needs_lease && !dbs.answers() { fail minidb.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
-            let rows = minidb.select(db, stmt)?
+            if needs_lease && !dbs.answers() { fail firecrest.databases.Refused { code: "57P03", msg: "this node does not know whether it still leads" } }
+            let rows = firecrest.select(db, stmt)?
             defer rows.close()
             push_columns(mut s.output, rows.names, titles, rows.kinds, rows.named)
             let n: u64 = 0
@@ -332,7 +332,7 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minid
         .DropDatabase(name) => dbs.drop(place, mut db, name)?
         _ => {
             s.writes = true
-            let n = if s.open > 0 { minidb.change(mut db, stmt)? } else { let n = minidb.exec(mut db, stmt)?; dbs.tidy()?; n }
+            let n = if s.open > 0 { firecrest.change(mut db, stmt)? } else { let n = firecrest.exec(mut db, stmt)?; dbs.tidy()?; n }
             command = match stmt { .Insert { .. } => INSERT, .Update { .. } => UPDATE, .Delete { .. } => DELETE, _ => 0 }
             if command != 0 { count = .Some(n) }
         }
@@ -342,9 +342,9 @@ fn run_step(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minid
 }
 
 /// What a call gives to a statement, as its declarations say.
-fn bind(declarations: str, sent: [Sent]) -> Vec<minidb.sql.Given> fails { minidb.store.Error, Fault } {
-    let declared = minidb.sql.declared(declarations) catch {
-        minidb.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
+fn bind(declarations: str, sent: [Sent]) -> Vec<firecrest.sql.Given> fails { firecrest.store.Error, Fault } {
+    let declared = firecrest.sql.declared(declarations) catch {
+        firecrest.store.Error.Sql(msg) => fail Fault.Refused { number: SYNTAX, msg: move msg }
         e => fail e
     }
     let places: Vec<Option<u64>> = Vec.filled(declared.len(), .None)
@@ -355,10 +355,10 @@ fn bind(declarations: str, sent: [Sent]) -> Vec<minidb.sql.Given> fails { minidb
         let .Some(n) = at else { fail Fault.Refused { number: NO_PARAMETER, msg: "@${if sent[i].name.is_empty() { "${i + 1}" } else { sent[i].name.clone() }} is not a parameter of this statement" } }
         places[n] = .Some(i)
     }
-    let out: Vec<minidb.sql.Given> = []
+    let out: Vec<firecrest.sql.Given> = []
     for n in 0..declared.len() {
         let .Some(i) = places[n] else { fail Fault.Refused { number: MISSING_PARAMETER, msg: "the statement expects the parameter @${declared[n].0}, which was not supplied" } }
-        let given = minidb.sql.Given { name: declared[n].0.clone(), value: sent[i].value.clone(), kind: sent[i].kind, local: sent[i].local.clone() }
+        let given = firecrest.sql.Given { name: declared[n].0.clone(), value: sent[i].value.clone(), kind: sent[i].kind, local: sent[i].local.clone() }
         if declared[n].1 is .Some(e) {
             given.kind = .Some(e.kind)
             if e.what is .Convert { to } { given.named = to }
@@ -370,11 +370,11 @@ fn bind(declarations: str, sent: [Sent]) -> Vec<minidb.sql.Given> fails { minidb
     out
 }
 
-fn as_declared(v: minidb.row.Value, e: minidb.sql.Expr) -> minidb.row.Value fails { minidb.store.Error } {
+fn as_declared(v: firecrest.row.Value, e: firecrest.sql.Expr) -> firecrest.row.Value fails { firecrest.store.Error } {
     let .Convert { to } = e.what else { return v.clone() }
     // The scale of a number that already is one stays as it came.
     let same = match (v, e.kind) { (.Null, _) | (.Date(_), .Date) | (.DateTime(_), .DateTime) | (.Decimal { .. }, .Decimal { .. }) | (.Int(_), .Int) | (.Text(_), .Text) => true, _ => false }
-    minidb.convert.cast(v, if same && v is .Decimal { scale, .. } { .Decimal { precision: minidb.row.MAX_DIGITS, scale } } else { e.kind }, to)?
+    firecrest.convert.cast(v, if same && v is .Decimal { scale, .. } { .Decimal { precision: firecrest.row.MAX_DIGITS, scale } } else { e.kind }, to)?
 }
 
 fn text_at(c: Call, i: u64) -> str fails { Fault } {
@@ -392,8 +392,8 @@ fn Session.prepare(mut s: Session, text: str, declared: str) -> u64 fails { Faul
 }
 
 /// Runs one call, and answers the handle that it gives back in its first parameter, if it does.
-fn run_call(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, c: Call) -> Option<u64>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Fault, Left } {
+fn run_call(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, c: Call) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
     let name = std.text.ascii_lower_str(c.name)
     let what = if c.number > 0 { c.number } else {
         match if name.starts_with("sys.") { name[4..name.len()].clone() } else { name.clone() } { "sp_executesql" => 10u64, "sp_prepare" => 11, "sp_execute" => 12, "sp_prepexec" => 13, "sp_unprepare" => 15, _ => 0 }
@@ -410,7 +410,7 @@ fn run_call(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minid
             // Its text is read now, to say what is wrong with it.
             let declarations = text_at(c, 1)?
             let text = text_at(c, 2)?
-            let given = [minidb.sql.Given { name: d.0.clone(), value: .Null, kind: if d.1 is .Some(e) { .Some(e.kind) } else { .None }, local: .Null } for d in minidb.sql.declared(declarations)?]
+            let given = [firecrest.sql.Given { name: d.0.clone(), value: .Null, kind: if d.1 is .Some(e) { .Some(e.kind) } else { .None }, local: .Null } for d in firecrest.sql.declared(declarations)?]
             s.variables(db, mut given)
             let _ = read_batch(text, given, 0)?
             .Some(s.prepare(text, declarations)?)
@@ -435,8 +435,8 @@ fn run_call(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minid
 }
 
 /// What a batch or a request for transactions says. Answers the calls of an RPC, which are run apart.
-fn read(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, kind: u8, mut f: Input, ended: bool) -> Vec<Call>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error, minidb.databases.Refused, Fault, Left } {
+fn read(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, kind: u8, mut f: Input, ended: bool) -> Vec<Call>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Fault, Left } {
     let transaction = f.headers()?
     // One that ended by an error, which the client did not see yet: what comes is not for the next one.
     if !ended && transaction != 0 && (s.open == 0 || transaction != s.transaction) { fail Fault.Refused { number: TRANSACTION_ENDED, msg: "the transaction of this request has ended" } }
@@ -457,7 +457,7 @@ fn read(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.da
 enum Ended { Well, Failed, Cancelled }
 
 /// Tells the client what went wrong. Who cancelled only waits to hear that it ended.
-fn tell(mut s: Session, mut db: minidb.store.Db, t: Told) -> Ended {
+fn tell(mut s: Session, mut db: firecrest.store.Db, t: Told) -> Ended {
     let how = if t.number == CANCELLED { Ended.Cancelled } else { .Failed }
     if how == .Failed { push_error(mut s.output, t.number, t.severity, t.msg) }
     s.fell(mut db, t.number == DEADLOCK)
@@ -472,7 +472,7 @@ fn told_of_fault(f: Fault) -> Told fails { Fault } {
 }
 
 /// Answers one request.
-fn answer(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place, move m: Message)
+fn answer(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, move m: Message)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Fault, Left } {
     let ended = false
     if m.status & (RESET | RESET_KEEPING) != 0 {
@@ -493,7 +493,7 @@ fn answer(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.
     let calls: Vec<Call> = []
     let told: Option<Told> = try { calls = read(sock, mut s, mut db, dbs, place, kind, mut f, ended)?; .None } catch {
         Left {} => fail Left {}
-        minidb.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+        firecrest.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
         std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
         Fault.Refused { number, msg } => .Some(told_of_fault(.Refused { number, msg: move msg })?)
         Fault.Broken(msg) => fail Fault.Broken { msg: move msg }
@@ -509,7 +509,7 @@ fn answer(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.
         let handle: Option<u64> = .None
         let told: Option<Told> = try { handle = run_call(sock, mut s, mut db, dbs, place, calls[i])?; .None } catch {
             Left {} => fail Left {}
-            minidb.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+            firecrest.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
             std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
             Fault.Refused { number, msg } => .Some(told_of_fault(.Refused { number, msg: move msg })?)
             Fault.Broken(msg) => fail Fault.Broken { msg: move msg }
@@ -526,7 +526,7 @@ fn answer(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.
 }
 
 /// Talks to one client until it leaves.
-fn talk(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.databases.Databases, place: minidb.databases.Place)
+fn talk(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Left, Fault } {
     while true {
         let m = read_message(sock, mut s, MAX_MESSAGE)?
@@ -544,9 +544,9 @@ fn talk(sock: std.os.Fd, mut s: Session, mut db: minidb.store.Db, dbs: minidb.da
 }
 
 /// Attends a client of SQL Server, from its first byte.
-pub fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.databases.Databases, clients: std.sync.Atomic<u64>)
+pub fn attend(sock: std.os.Fd, cluster: firecrest.cluster.Cluster, dbs: firecrest.databases.Databases, clients: std.sync.Atomic<u64>)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
-    let passed = minidb.server.pass(sock, cluster, dbs, true)
+    let passed = firecrest.server.pass(sock, cluster, dbs, true)
     if passed is .Done { return }
     let s = Session {
         input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), packet: 4096, count: 0, database: "", number: 0, open: 0, transaction: 0, transactions: 0,
@@ -558,11 +558,11 @@ pub fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.data
         defer { let _ = clients.fetch_sub(1, .AcqRel) }
         if n >= MAX_CLIENTS { fail Fault.Refused { number: 17_809, msg: "too many clients; the limit is $MAX_CLIENTS" } }
         if passed is .Refused(why) { fail Fault.Refused { number: NOT_AVAILABLE, msg: why.clone() } }
-        s.database = if login.database.is_empty() { minidb.databases.MAIN.clone() } else { std.text.ascii_lower_str(login.database) }
+        s.database = if login.database.is_empty() { firecrest.databases.MAIN.clone() } else { std.text.ascii_lower_str(login.database) }
         let place = dbs.enter(s.database)?
         defer dbs.leave(place)
         let db = dbs.handle(place)?
-        defer minidb.store.close(move db)
+        defer firecrest.store.close(move db)
         s.number = dbs.stops.enter(place, db.locks.me, 0, sock.borrow().raw_fd())
         defer dbs.stops.leave(s.number)
         s.reset(mut db, false)
@@ -577,10 +577,10 @@ pub fn attend(sock: std.os.Fd, cluster: minidb.cluster.Cluster, dbs: minidb.data
         // It may not even speak this protocol, so there is nothing to tell it.
         Fault.Broken(_) => .None
         Fault.Refused { number, msg } => .Some(Told { number, severity: 16, msg: move msg })
-        minidb.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
+        firecrest.databases.Refused { code, msg } => .Some(told_of_refused(code, msg))
         std.sys.IoError { path, kind } => .Some(Told { number: OTHER, severity: 16, msg: "$path: $kind" })
-        minidb.store.Error.Sql(msg) | minidb.store.Error.Corrupt(msg) => .Some(Told { number: OTHER, severity: 16, msg: move msg })
-        minidb.store.Error.Duplicate { .. } | minidb.store.Error.Missing { .. } | minidb.store.Error.Deadlock | minidb.store.Error.LockTimeout | minidb.store.Error.Cancelled | minidb.store.Error.Poisoned | minidb.store.Error.Unanswered { .. } => .Some(Told { number: OTHER, severity: 16, msg: "a write failed" })
+        firecrest.store.Error.Sql(msg) | firecrest.store.Error.Corrupt(msg) => .Some(Told { number: OTHER, severity: 16, msg: move msg })
+        firecrest.store.Error.Duplicate { .. } | firecrest.store.Error.Missing { .. } | firecrest.store.Error.Deadlock | firecrest.store.Error.LockTimeout | firecrest.store.Error.Cancelled | firecrest.store.Error.Poisoned | firecrest.store.Error.Unanswered { .. } => .Some(Told { number: OTHER, severity: 16, msg: "a write failed" })
     }
     if last is .Some(t) {
         push_error(mut s.output, t.number, t.severity, t.msg)

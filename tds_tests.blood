@@ -1,4 +1,4 @@
-namespace minidb.tds
+namespace firecrest.tds
 
 fn utf16(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); push_utf16(mut b, s); b }
 
@@ -71,14 +71,14 @@ test "what arrives damaged is refused and nothing more" {
 }
 
 test "a batch can end anywhere" {
-    let given: Vec<minidb.sql.Given> = [minidb.sql.Given { name: "a", value: .Int(1), kind: .Some(.Int), local: .Int(1) }]
+    let given: Vec<firecrest.sql.Given> = [firecrest.sql.Given { name: "a", value: .Int(1), kind: .Some(.Int), local: .Int(1) }]
     let long = "SET NOCOUNT ON; BEGIN TRAN x INSERT INTO t VALUES (@a, 'x') UPDATE t SET a = @a WHERE b = @a; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCK_TIMEOUT -1 SELECT CAST(@a AS TEXT), @a AS [b c] FROM dbo.t x; SET QUOTED_IDENTIFIER, ANSI_NULLS ON; USE x ROLLBACK TRANSACTION; COMMIT WORK"
-    assert minidb.sql.parse_batch(long, minidb.sql.Batch { given: given.clone() }, 0)?.len() == 11
-    for n in 0..long.len() { try { let _ = minidb.sql.parse_batch(long[0..n].clone(), minidb.sql.Batch { given: given.clone() }, 0)? } catch { _ => {} } }
+    assert firecrest.sql.parse_batch(long, firecrest.sql.Batch { given: given.clone() }, 0)?.len() == 11
+    for n in 0..long.len() { try { let _ = firecrest.sql.parse_batch(long[0..n].clone(), firecrest.sql.Batch { given: given.clone() }, 0)? } catch { _ => {} } }
     for text in ["SELECT ?", "SELECT ?, ?", "SELECT CAST(? AS INT), CAST($$2 AS INT)", "INSERT INTO t VALUES (?, $$7)"] {
-        assert (try { let _ = minidb.sql.parse_batch(text, minidb.sql.Batch { given: [] }, 0)? }).is_err()
+        assert (try { let _ = firecrest.sql.parse_batch(text, firecrest.sql.Batch { given: [] }, 0)? }).is_err()
     }
     let types = "@a INT, @b NVARCHAR(40), @c DECIMAL(18, 2), @d VARCHAR(MAX), @e UNIQUEIDENTIFIER, @f DATETIMEOFFSET(7)"
-    assert minidb.sql.declared(types)?.len() == 6
-    for n in 0..types.len() { try { let _ = minidb.sql.declared(types[0..n].clone())? } catch { _ => {} } }
+    assert firecrest.sql.declared(types)?.len() == 6
+    for n in 0..types.len() { try { let _ = firecrest.sql.declared(types[0..n].clone())? } catch { _ => {} } }
 }

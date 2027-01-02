@@ -5,21 +5,21 @@
 /// In a leaf, at level 0, a record is an entry. Above, it is the lowest entry under a child and the
 /// number of the child's page, in 4 bytes. The first child takes everything below the second, so what
 /// its record says of it does not count. `used` is what the records take, without their slots.
-namespace minidb.node
+namespace firecrest.node
 
 const HEADER: u64 = 16
 const SLOT: u64 = 4
 /// What records and their slots can take.
-pub const ROOM: u64 = minidb.page.SIZE - HEADER
+pub const ROOM: u64 = firecrest.page.SIZE - HEADER
 /// The longest record. Two halves of a page with one more always fit in two pages.
 pub const MAX_RECORD: u64 = ROOM / 4 - SLOT
 
 fn u16_at(p: [u8], at: u64) -> u64 { std.bytes.load_u16_le(p, at).to_u64() }
 
 pub fn new(level: u64) -> std.bytes.Bytes {
-    let p = minidb.page.blank()
+    let p = firecrest.page.blank()
     p.put_u16_le(4, level.to_u16())
-    p.put_u16_le(8, minidb.page.SIZE.to_u16())
+    p.put_u16_le(8, firecrest.page.SIZE.to_u16())
     p
 }
 
@@ -98,7 +98,7 @@ pub fn remove(mut p: std.bytes.Bytes, i: u64) {
 /// Puts the records side by side, so that what was removed becomes free space.
 fn compact(mut p: std.bytes.Bytes) {
     let old = p.clone()
-    let end = minidb.page.SIZE
+    let end = firecrest.page.SIZE
     for i in 0..count(old.view_of()) {
         let r = record(old.view_of(), i)
         end -= r.len

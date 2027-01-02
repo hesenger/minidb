@@ -1,6 +1,6 @@
 /// Values and how a row is laid out: `[ncols u16][null bitmap][value]..`, without the null ones.
 /// `INT`, `DECIMAL` and `DATETIME` take 8 bytes, `DATE` 4, and `TEXT` its length in 4 bytes and then UTF-8.
-namespace minidb.row
+namespace firecrest.row
 
 /// The digits a `DECIMAL` can hold.
 pub const MAX_DIGITS: u64 = 18
@@ -47,7 +47,7 @@ pub fn encode(values: Vec<Value>) -> Vec<u8> {
 
 /// Reads a row of a table with these columns; the ones not `needed` come back as `NULL`.
 /// A row written before a column existed has `NULL` there.
-pub fn decode(bytes: [u8], columns: Vec<minidb.sql.Column>, needed: Vec<bool>) -> Vec<Value> fails { std.Malformed } {
+pub fn decode(bytes: [u8], columns: Vec<firecrest.sql.Column>, needed: Vec<bool>) -> Vec<Value> fails { std.Malformed } {
     let stored = std.bytes.load_u16_le(bytes, 0).to_u64()
     let at = 2 + (stored + 7) / 8
     let out: Vec<Value> = Vec.with_capacity(columns.len())
@@ -111,8 +111,8 @@ pub fn show(v: Value) -> str {
         .Null => "NULL"
         .Int(n) => "$n"
         .Text(s) => s.clone()
-        .Date(days) => minidb.dates.show_day(days)
-        .DateTime(seconds) => minidb.dates.show(seconds)
+        .Date(days) => firecrest.dates.show_day(days)
+        .DateTime(seconds) => firecrest.dates.show(seconds)
         .Decimal { units, scale } => {
             let digits = "${if units < 0 { -units } else { units }}"
             while digits.len() <= scale { digits = "0$digits" }
@@ -125,21 +125,21 @@ pub fn show(v: Value) -> str {
 
 /// `v` as a value that can be compared with a column of this type, or `.None`. Text becomes a
 /// date or a number when the column asks for one.
-pub fn for_compare(v: Value, kind: minidb.sql.Type) -> Option<Value> {
+pub fn for_compare(v: Value, kind: firecrest.sql.Type) -> Option<Value> {
     if v is .Null { return .Some(.Null) }
     match kind {
         .Text => if v is .Text(_) { .Some(v.clone()) } else { .None }
         .Date => match v {
             .Date(days) => .Some(.Date(days))
-            .Text(s) => if minidb.dates.parse(s) is .Some(t) { .Some(.Date(minidb.dates.day_of(t))) } else { .None }
+            .Text(s) => if firecrest.dates.parse(s) is .Some(t) { .Some(.Date(firecrest.dates.day_of(t))) } else { .None }
             // Not cut: no day is equal to the middle of it.
-            .DateTime(t) => .Some(if t % minidb.dates.DAY == 0 { .Date(t / minidb.dates.DAY) } else { .DateTime(t) })
+            .DateTime(t) => .Some(if t % firecrest.dates.DAY == 0 { .Date(t / firecrest.dates.DAY) } else { .DateTime(t) })
             _ => .None
         }
         .DateTime => match v {
-            .Date(days) => .Some(.DateTime(days * minidb.dates.DAY))
+            .Date(days) => .Some(.DateTime(days * firecrest.dates.DAY))
             .DateTime(t) => .Some(.DateTime(t))
-            .Text(s) => if minidb.dates.parse(s) is .Some(t) { .Some(.DateTime(t)) } else { .None }
+            .Text(s) => if firecrest.dates.parse(s) is .Some(t) { .Some(.DateTime(t)) } else { .None }
             _ => .None
         }
         _ => match v {
@@ -152,13 +152,13 @@ pub fn for_compare(v: Value, kind: minidb.sql.Type) -> Option<Value> {
 
 /// `v` as stored in a column of this type, or `.None` when it does not fit exactly. A decimal is
 /// never rounded: `1.005` does not fit `DECIMAL(10,2)`, and `1.500` does. Nor is the time cut off a date.
-pub fn for_store(v: Value, kind: minidb.sql.Type) -> Option<Value> {
+pub fn for_store(v: Value, kind: firecrest.sql.Type) -> Option<Value> {
     let .Some(plain) = for_compare(v, kind) else { return .None }
     let wanted: u64 = match kind {
         .Decimal { scale, .. } => scale
         .Int => 0
         .Date => {
-            let cut = if v is .Text(s) { (minidb.dates.parse(s) ?? 0) % minidb.dates.DAY != 0 } else { plain is .DateTime(_) }
+            let cut = if v is .Text(s) { (firecrest.dates.parse(s) ?? 0) % firecrest.dates.DAY != 0 } else { plain is .DateTime(_) }
             return if cut { .None } else { .Some(move plain) }
         }
         _ => return .Some(move plain)
@@ -209,8 +209,8 @@ pub fn compare(a: Value, b: Value) -> Option<Ordering> {
         (.Text(x), .Text(y)) => .Some(std.bytes.cmp(unpadded(x), unpadded(y)))
         (.Date(x), .Date(y)) => .Some(x.cmp(y))
         (.DateTime(x), .DateTime(y)) => .Some(x.cmp(y))
-        (.Date(x), .DateTime(y)) => .Some((x * minidb.dates.DAY).cmp(y))
-        (.DateTime(x), .Date(y)) => .Some(x.cmp(y * minidb.dates.DAY))
+        (.Date(x), .DateTime(y)) => .Some((x * firecrest.dates.DAY).cmp(y))
+        (.DateTime(x), .Date(y)) => .Some(x.cmp(y * firecrest.dates.DAY))
         (.Decimal { units: x, scale: s }, .Decimal { units: y, scale: t }) => .Some(compare_numbers(x, s, y, t))
         (.Int(x), .Decimal { units: y, scale: t }) => .Some(compare_numbers(x, 0, y, t))
         (.Decimal { units: x, scale: s }, .Int(y)) => .Some(compare_numbers(x, s, y, 0))

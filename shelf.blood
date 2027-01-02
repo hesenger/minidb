@@ -6,10 +6,10 @@
 ///
 /// What is set aside is only of use to this process, so it does not wait for the disk, and a
 /// checkpoint never fails because of it: who reads is told.
-namespace minidb.shelf
+namespace firecrest.shelf
 
 /// How many pages are read at a time.
-const SOME: u64 = 1_048_576 / minidb.page.SIZE
+const SOME: u64 = 1_048_576 / firecrest.page.SIZE
 
 /// While clients write, who reads rests after each piece for so many times what the piece took, so that
 /// the disk and the network are mostly theirs, but never for longer than `REST_MOST` milliseconds.
@@ -19,7 +19,7 @@ const REST_MOST: u64 = 100
 /// Who reads: a copy for another node, and a backup for each place that gets one.
 pub const COPY: u64 = 0
 pub const BACKUP: u64 = 1
-const READERS: u64 = 1 + minidb.vault.MOST
+const READERS: u64 = 1 + firecrest.vault.MOST
 
 struct State {
     file: str
@@ -82,11 +82,11 @@ fn State.keep(mut t: State, data: std.os.Fd, pages: [u8]) needs { std.sys.Fs } {
         let at: u64 = 0
         while at < pages.len {
             let n = std.bytes.load_u32_le(pages, at).to_u64()
-            at += 4 + minidb.page.SIZE
+            at += 4 + firecrest.page.SIZE
             // The ones of the indexes have larger numbers than any file has.
             if n < t.next || n >= t.pages || t.kept.contains(n) { continue }
-            let place = t.kept.len() * minidb.page.SIZE
-            let _ = std.sys.Fs.write_at(beside, place, std.sys.Fs.read_exact_at(data, n * minidb.page.SIZE, minidb.page.SIZE)?.view_of())?
+            let place = t.kept.len() * firecrest.page.SIZE
+            let _ = std.sys.Fs.write_at(beside, place, std.sys.Fs.read_exact_at(data, n * firecrest.page.SIZE, firecrest.page.SIZE)?.view_of())?
             t.kept.insert(n, place)
         }
     } catch {
@@ -99,28 +99,28 @@ fn State.keep(mut t: State, data: std.os.Fd, pages: [u8]) needs { std.sys.Fs } {
 }
 
 /// The next pages, one after another, or nothing after the last.
-pub fn Shelf.read(s: Shelf, reader: u64, data: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Shelf.read(s: Shelf, reader: u64, data: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let (first, bytes) = Shared.with_mutex(s.state) { mut all => all[reader].read(data)? }
-    for i in 0..bytes.len() / minidb.page.SIZE {
-        if !minidb.page.is_sound(bytes.view_range(i * minidb.page.SIZE, (i + 1) * minidb.page.SIZE)) { fail .Corrupt("page ${first + i} is damaged") }
+    for i in 0..bytes.len() / firecrest.page.SIZE {
+        if !firecrest.page.is_sound(bytes.view_range(i * firecrest.page.SIZE, (i + 1) * firecrest.page.SIZE)) { fail .Corrupt("page ${first + i} is damaged") }
     }
     bytes
 }
 
-fn State.read(mut t: State, data: std.os.Fd) -> (u64, std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if t.failed { fail minidb.store.Error.Corrupt("a page could not be kept for the copy") }
+fn State.read(mut t: State, data: std.os.Fd) -> (u64, std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if t.failed { fail firecrest.store.Error.Corrupt("a page could not be kept for the copy") }
     let some = std.num.min(SOME, t.pages - t.next)
     if some == 0 { return (0u64, std.bytes.Bytes.new()) }
     let first = t.next
-    let whole = std.sys.Fs.read_exact_at(data, first * minidb.page.SIZE, some * minidb.page.SIZE)?
-    let out = std.bytes.Bytes.with_capacity(some * minidb.page.SIZE)
+    let whole = std.sys.Fs.read_exact_at(data, first * firecrest.page.SIZE, some * firecrest.page.SIZE)?
+    let out = std.bytes.Bytes.with_capacity(some * firecrest.page.SIZE)
     for i in 0..some {
         let place = (try t.kept.get(first + i)).ok()
         if place is .Some(at) {
             let beside = std.sys.Fs.open(t.file, .Read)?
             defer std.sys.Fs.close_quiet(move beside)
-            out.push_bytes(std.sys.Fs.read_exact_at(beside, at, minidb.page.SIZE)?.view_of())
-        } else { out.push_bytes(whole.view_range(i * minidb.page.SIZE, (i + 1) * minidb.page.SIZE)) }
+            out.push_bytes(std.sys.Fs.read_exact_at(beside, at, firecrest.page.SIZE)?.view_of())
+        } else { out.push_bytes(whole.view_range(i * firecrest.page.SIZE, (i + 1) * firecrest.page.SIZE)) }
     }
     t.next += some
     (first, move out)
@@ -133,13 +133,13 @@ pub struct Pace {
     since: u64
 }
 
-pub fn pace(log: minidb.wal.Log) -> Pace { Pace { entry: log.last(), since: minidb.databases.clock() } }
+pub fn pace(log: firecrest.wal.Log) -> Pace { Pace { entry: log.last(), since: firecrest.databases.clock() } }
 
 /// Call it after each piece.
-pub fn Pace.yield(mut p: Pace, log: minidb.wal.Log) needs { std.tasks.Tasks } {
+pub fn Pace.yield(mut p: Pace, log: firecrest.wal.Log) needs { std.tasks.Tasks } {
     let entry = log.last()
     // With no one writing it goes as fast as it can.
-    if entry != p.entry { std.tasks.sleep(std.time.millis(std.num.min((minidb.databases.clock() - p.since + 1) * YIELD, REST_MOST).to_i64())) catch { _ => {} } }
+    if entry != p.entry { std.tasks.sleep(std.time.millis(std.num.min((firecrest.databases.clock() - p.since + 1) * YIELD, REST_MOST).to_i64())) catch { _ => {} } }
     p.entry = entry
-    p.since = minidb.databases.clock()
+    p.since = firecrest.databases.clock()
 }

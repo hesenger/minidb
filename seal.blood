@@ -7,14 +7,14 @@
 /// make. So a key never seals two things, also when another version packs the same in another way, no
 /// number has to be remembered, and a file that was cut, changed or renamed does not open.
 ///
-/// The first bytes: `"minidb backup 3\n"[how u8][size u64][checksum of what is sealed 16]`. `how` is 0
+/// The first bytes: `"firecrest backup 3\n"[how u8][size u64][checksum of what is sealed 16]`. `how` is 0
 /// for as it is and 1 for zstd, and `size` is what comes out. Format 2 is sealed in the same way, and its
 /// catalogs do not have the names of the types.
 ///
 /// The log goes in pieces, and each entry has a mark that comes from its bytes and the mark of the one
 /// before. So the mark at the end of a piece says everything that happened until there, however it was
 /// cut in pieces, and two logs that once differed never have the same mark again.
-namespace minidb.seal
+namespace firecrest.seal
 
 /// The format of what is in a backup: how files are sealed and named, and the pages and the entries of
 /// the log in them. It goes up by one when any of it changes, and the first line of every file says it.
@@ -27,15 +27,15 @@ pub fn can_read(format: u64) -> bool { format == FORMAT || format + 1 == FORMAT 
 pub fn format_of(sealed: [u8]) -> u64 {
     let start = std.bytes.Bytes.from_vec(sealed[0..std.num.min(sealed.len, 32)].to_vec())
     let n: u64 = 0
-    let i: u64 = 14
-    if sealed.len < 32 || start.view_range(0, i) != std.bytes.of_str("minidb backup ").view_of() { return 0 }
+    let i: u64 = 17
+    if sealed.len < 32 || start.view_range(0, i) != std.bytes.of_str("firecrest backup ").view_of() { return 0 }
     while i < 24 && start.byte(i) >= '0' && start.byte(i) <= '9' { n = n * 10 + (start.byte(i) - '0').to_u64(); i += 1 }
     if start.byte(i) == '\n' { n } else { 0 }
 }
 
-const BEFORE: str = "minidb backup 2\n"
-const MAGIC: str = "minidb backup 3\n"
-const HEADER: u64 = 41
+const BEFORE: str = "firecrest backup 2\n"
+const MAGIC: str = "firecrest backup 3\n"
+const HEADER: u64 = 44
 /// How much longer a sealed file is, at most.
 pub const MORE: u64 = HEADER + 16
 const AS_IT_IS: u8 = 0
@@ -57,7 +57,7 @@ pub fn key_of(text: str) -> Option<Key> {
     let t = std.text.ascii_lower_str(text.trim())
     if t.len() != 64 { return .None }
     let root = std.text.from_hex(t) catch { _ => return .None }
-    let keys = std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract("minidb backup", root.view_of()), "keys", 68) catch { _ => return .None }
+    let keys = std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract("firecrest backup", root.view_of()), "keys", 68) catch { _ => return .None }
     .Some(Key { id: std.text.to_hex(keys.slice(64, 68)), seal: keys.slice(0, 32), marks: keys.slice(32, 64) })
 }
 
@@ -130,8 +130,8 @@ pub fn Key.open(k: Key, name: str, sealed: [u8], most: u64) -> Option<std.bytes.
     let header = sealed[0..HEADER]
     std.crypto.aes_gcm_open(k.of_file("file $name ${std.text.to_hex(header.to_vec())}").view_of(), NO_NUMBER, header, sealed[HEADER..sealed.len], mut out) catch { _ => return .None }
     // From here on it is what someone with the key wrote. It still takes no more room than it may.
-    let size = std.bytes.load_u64_le(header, 17)
+    let size = std.bytes.load_u64_le(header, 20)
     if size > most { return .None }
-    if header[16] == ZSTD { out = std.bytes.Bytes.from_vec(std.compress.zstd.decompress(out.view_of(), size) catch { _ => return .None }) } else if header[16] != AS_IT_IS { return .None }
+    if header[19] == ZSTD { out = std.bytes.Bytes.from_vec(std.compress.zstd.decompress(out.view_of(), size) catch { _ => return .None }) } else if header[19] != AS_IT_IS { return .None }
     if out.len() == size { .Some(move out) } else { .None }
 }

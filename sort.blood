@@ -3,7 +3,7 @@
 /// Rows gather in memory. When they pass the limit they are sorted and written to a temporary
 /// file as one run, and at the end the runs are merged, reading a little of each at a time.
 /// With a `LIMIT` that fits in memory nothing is written: only the best rows so far are kept.
-namespace minidb.sort
+namespace firecrest.sort
 
 /// Memory for the rows of one `ORDER BY`.
 pub const MEMORY: u64 = 4_194_304
@@ -38,7 +38,7 @@ pub linear struct Sorter {
     priv file: Option<std.os.Fd>
     priv file_len: u64
     /// Columns answered: what they are, and their numbers in the joined row.
-    priv columns: Vec<minidb.sql.Column>
+    priv columns: Vec<firecrest.sql.Column>
     priv picked: Vec<u64>
     /// Numbers of the columns to sort by, and whether each descends.
     priv order: Vec<(u64, bool)>
@@ -60,7 +60,7 @@ pub linear struct Sorter {
     priv heap: Vec<u64>
 }
 
-pub fn new(path: str, columns: Vec<minidb.sql.Column>, picked: Vec<u64>, order: Vec<(u64, bool)>, limit: u64, memory: u64) -> Sorter {
+pub fn new(path: str, columns: Vec<firecrest.sql.Column>, picked: Vec<u64>, order: Vec<(u64, bool)>, limit: u64, memory: u64) -> Sorter {
     Sorter {
         path: path.clone(), file: .None, file_len: 0, columns: columns.clone(), picked: picked.clone(), order: order.clone(),
         limit, memory, entries: [], records: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), worst: std.bytes.Bytes.new(),
@@ -99,10 +99,10 @@ fn size_at(records: std.bytes.Bytes, at: u64) -> u64 {
     LENGTHS + std.bytes.load_u32_le(records.view_of(), at).to_u64() + std.bytes.load_u32_le(records.view_of(), at + 4).to_u64()
 }
 
-fn row_at(records: std.bytes.Bytes, at: u64, columns: Vec<minidb.sql.Column>) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
+fn row_at(records: std.bytes.Bytes, at: u64, columns: Vec<firecrest.sql.Column>) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
     let from = at + LENGTHS + std.bytes.load_u32_le(records.view_of(), at).to_u64()
-    minidb.row.decode(records.view_range(from, at + size_at(records, at)), columns, Vec.filled(columns.len(), true)) catch {
-        _ => fail minidb.store.Error.Corrupt("a text is not UTF-8")
+    firecrest.row.decode(records.view_range(from, at + size_at(records, at)), columns, Vec.filled(columns.len(), true)) catch {
+        _ => fail firecrest.store.Error.Corrupt("a text is not UTF-8")
     }
 }
 
@@ -115,7 +115,7 @@ fn compare(a: Entry, b: Entry, records: std.bytes.Bytes) -> Ordering {
 }
 
 /// Adds the row `row` stands on.
-pub fn Sorter.add(mut s: Sorter, row: minidb.cells.Row) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Sorter.add(mut s: Sorter, row: firecrest.cells.Row) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.key.clear()
     for o in s.order { row.push_order(o.0, o.1, mut s.key) }
     if !s.worst.is_empty() && !(std.bytes.cmp(s.key.view_of(), s.worst.view_of()) is .Less) { return }
@@ -202,7 +202,7 @@ fn Sorter.spill(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// No more rows: prepares to answer.
-pub fn Sorter.finish(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Sorter.finish(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     s.settle()
     if s.runs.is_empty() { return }
     s.spill()?
@@ -232,7 +232,7 @@ pub fn Sorter.finish(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 /// The next row in order. Call it at most `limit` times.
-pub fn Sorter.next(mut s: Sorter) -> Option<Vec<minidb.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Sorter.next(mut s: Sorter) -> Option<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if s.runs.is_empty() {
         if s.at == s.entries.len() { return .None }
         s.at += 1
@@ -246,7 +246,7 @@ pub fn Sorter.next(mut s: Sorter) -> Option<Vec<minidb.row.Value>> needs { std.s
 }
 
 /// Puts the next key in `out`, or answers `false` at the end.
-pub fn Sorter.next_key(mut s: Sorter, mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Sorter.next_key(mut s: Sorter, mut out: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if s.runs.is_empty() {
         if s.at == s.entries.len() { return false }
         s.at += 1
@@ -260,7 +260,7 @@ pub fn Sorter.next_key(mut s: Sorter, mut out: Vec<u8>) -> bool needs { std.sys.
     true
 }
 
-fn Sorter.start_merge(mut s: Sorter, runs: Vec<Run>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Sorter.start_merge(mut s: Sorter, runs: Vec<Run>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     s.cursors = []
     s.heap = []
     for i in 0..runs.len() {
@@ -272,7 +272,7 @@ fn Sorter.start_merge(mut s: Sorter, runs: Vec<Run>) needs { std.sys.Fs } fails 
 }
 
 /// Leaves the smallest record behind.
-fn Sorter.pass(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Sorter.pass(mut s: Sorter) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let first = s.heap[0]
     s.advance(first)?
     if s.cursors[first].whole == 0 {
@@ -309,7 +309,7 @@ fn Sorter.sink(mut s: Sorter, i: u64) {
 }
 
 /// Moves cursor `i` to its next record.
-fn Sorter.advance(mut s: Sorter, i: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Sorter.advance(mut s: Sorter, i: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     s.cursors[i].used += s.cursors[i].whole
     s.cursors[i].whole = 0
     if s.cursors[i].used == s.cursors[i].buffer.len() && s.cursors[i].run.at == s.cursors[i].run.end { return }
@@ -324,7 +324,7 @@ fn Sorter.advance(mut s: Sorter, i: u64) needs { std.sys.Fs } fails { std.sys.Io
 }
 
 /// Makes sure `n` bytes of cursor `i` are in memory.
-fn Sorter.fetch(mut s: Sorter, i: u64, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Sorter.fetch(mut s: Sorter, i: u64, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if s.cursors[i].buffer.len() - s.cursors[i].used >= n { return }
     let used = s.cursors[i].used
     s.cursors[i].buffer.consume(used)
@@ -332,7 +332,7 @@ fn Sorter.fetch(mut s: Sorter, i: u64, n: u64) needs { std.sys.Fs } fails { std.
     let run = s.cursors[i].run
     let missing = std.num.max(n - s.cursors[i].buffer.len(), CHUNK)
     let size = std.num.min(missing, run.end - run.at)
-    let .Some(fd) = s.file else { fail minidb.store.Error.Corrupt("no temporary file") }
+    let .Some(fd) = s.file else { fail firecrest.store.Error.Corrupt("no temporary file") }
     let bytes = std.sys.Fs.read_exact_at(fd, run.at, size)?
     s.cursors[i].buffer.push_bytes(bytes.view_of())
     s.cursors[i].run.at += size

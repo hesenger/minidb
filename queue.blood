@@ -1,6 +1,6 @@
 /// One thread at a time, in order of arrival. The locks of `std` let whoever is running take the
 /// turn again, and a client could wait for seconds.
-namespace minidb.queue
+namespace firecrest.queue
 
 /// The most threads that can be waiting.
 pub const THREADS: u64 = 256

@@ -16,8 +16,8 @@ import (
 )
 
 func restoring(k keys, folder, place string, args ...string) *exec.Cmd {
-	c := exec.Command("../minidb", append([]string{folder, "--restore", place}, args...)...)
-	c.Env = append(os.Environ(), "MINIDB_BACKUP_KEY="+k.text)
+	c := exec.Command("../firecrest", append([]string{folder, "--restore", place}, args...)...)
+	c.Env = append(os.Environ(), "FIRECREST_BACKUP_KEY="+k.text)
 	return c
 }
 
@@ -131,7 +131,7 @@ func TestRestoreGivesTheNextFull(t *testing.T) {
 		t.Errorf("nothing about the indexes:\n%s", events(t, from))
 	}
 	before := histories(t, place)
-	if out, err := exec.Command("../minidb", from, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
+	if out, err := exec.Command("../firecrest", from, "--backup", place, "--key-file", keyFile(t, k)).CombinedOutput(); err != nil {
 		t.Fatalf("%s", out)
 	}
 	setting(t, from, "every", "1")
@@ -357,7 +357,7 @@ func TestRestoreOfADamagedBackup(t *testing.T) {
 	if out, err := restoring(k, full, place).CombinedOutput(); err == nil || !strings.Contains(string(out), "not empty") {
 		t.Errorf("%v %s", err, out)
 	}
-	c := exec.Command("../minidb", filepath.Join(full, "new"), "--restore", place)
+	c := exec.Command("../firecrest", filepath.Join(full, "new"), "--restore", place)
 	if out, err := c.CombinedOutput(); err == nil || !strings.Contains(string(out), "give the key") {
 		t.Errorf("%v %s", err, out)
 	}
@@ -444,7 +444,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	for format, program := range map[string]string{strconv.Itoa(format - 2): "0.1.0", next: "9.8.7"} {
 		folder := filepath.Join(t.TempDir(), "restored")
 		out, err := restoring(k, folder, as(w[3], format, program)).CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "was made by minidb "+program+", with format "+format+" of the backups") {
+		if err == nil || !strings.Contains(string(out), "was made by firecrest "+program+", with format "+format+" of the backups") {
 			t.Errorf("format %s: %v %s", format, err, out)
 		}
 		if _, err := os.Stat(folder); !os.IsNotExist(err) {
@@ -455,7 +455,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	later := as("99999999999999", next, "9.8.7")
 	b, _ := os.ReadFile(filepath.Join(place, h, "full", full))
 	os.WriteFile(filepath.Join(later, h, "full", full), b, 0o644)
-	refused(t, "was made by minidb 9.8.7", k, later)
+	refused(t, "was made by firecrest 9.8.7", k, later)
 	restore(t, k, later, "--until", "2200-01-01 00:00:00")
 
 	// A piece of the log of a later version.
@@ -463,7 +463,7 @@ func TestBackupOfAnotherVersion(t *testing.T) {
 	bad := copyFolder(t, place)
 	file := filepath.Join(bad, h, "log", log[len(log)-1])
 	b, _ = os.ReadFile(file)
-	b[14] = next[0]
+	b[len("firecrest backup ")] = next[0]
 	os.WriteFile(file, b, 0o644)
 	refused(t, "with format "+next+" of the backups", k, bad)
 }
@@ -480,7 +480,7 @@ func TestBackupOfTheVersionBefore(t *testing.T) {
 	out, err := exec.Command(old, a.folder, "--backup", place).CombinedOutput()
 	m := keyLine.FindStringSubmatch(string(out))
 	if err != nil || m == nil {
-		t.Skipf("the program in MINIDB_BEFORE makes no backups: %s", out)
+		t.Skipf("the program in FIRECREST_BEFORE makes no backups: %s", out)
 	}
 	k := keysOf(t, m[1])
 	setting(t, a.folder, "every", "1")

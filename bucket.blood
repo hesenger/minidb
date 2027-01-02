@@ -5,7 +5,7 @@
 /// refuses what changed on the way. The name of the bucket goes in the path, which all of them take,
 /// and only names that need no escaping are used. What is asked can be asked again, because a name
 /// always has the same contents, so a request without an answer is made a few times.
-namespace minidb.bucket
+namespace firecrest.bucket
 
 const TRIES: u64 = 4
 /// The first wait before trying again, in milliseconds, which doubles each time.
@@ -110,8 +110,8 @@ pub fn Bucket.sign(b: Bucket, method: str, path: str, query: str, headers: Vec<(
 /// R2 has one, which is called so.
 fn Bucket.zone_name(b: Bucket) -> str { if b.zone.is_empty() { "auto" } else { b.zone.clone() } }
 
-fn Bucket.once(b: Bucket, method: http.Method, path: str, query: str, body: [u8]) -> Answer needs { http.Client, std.sys.Clock } fails { minidb.vault.Error } {
-    let moment = minidb.status.moment(minidb.databases.wall())
+fn Bucket.once(b: Bucket, method: http.Method, path: str, query: str, body: [u8]) -> Answer needs { http.Client, std.sys.Clock } fails { firecrest.vault.Error } {
+    let moment = firecrest.status.moment(firecrest.databases.wall())
     let now = "${moment[0..4]}${moment[5..7]}${moment[8..13]}${moment[14..16]}${moment[17..19]}Z"
     let sum = hash(body)
     let headers: Vec<(str, str)> = []
@@ -138,15 +138,15 @@ fn Bucket.once(b: Bucket, method: http.Method, path: str, query: str, body: [u8]
         if method is .Put { r = r.with_bytes_body(body.to_vec()) }
         http.Client.execute(r)?
     } catch {
-        http.ClientError.Request { kind, .. } => fail minidb.vault.Error.Away("${b.text}: ${minidb.arbiter.problem(kind)}")
-        http.ClientError.Response { .. } => fail minidb.vault.Error.Away("${b.text}: its answer could not be read")
-        _ => fail minidb.vault.Error.Away("${b.text}: its address makes no sense")
+        http.ClientError.Request { kind, .. } => fail firecrest.vault.Error.Away("${b.text}: ${firecrest.arbiter.problem(kind)}")
+        http.ClientError.Response { .. } => fail firecrest.vault.Error.Away("${b.text}: its answer could not be read")
+        _ => fail firecrest.vault.Error.Away("${b.text}: its address makes no sense")
     }
     Answer { status: reply.status.to_u64(), bytes: std.bytes.Bytes.from_vec(reply.body.clone()) }
 }
 
 /// Asks, and again when it may go better.
-fn Bucket.ask(b: Bucket, method: http.Method, path: str, query: str, body: [u8]) -> Answer needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+fn Bucket.ask(b: Bucket, method: http.Method, path: str, query: str, body: [u8]) -> Answer needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let wait = WAIT
     for _ in 1..TRIES {
         try {
@@ -167,7 +167,7 @@ fn inside(text: str, name: str, at: u64) -> Option<(str, u64)> {
     .Some((rest[from..to].clone(), at + to + name.len() + 3))
 }
 
-fn Bucket.wrong(b: Bucket, a: Answer) -> minidb.vault.Error {
+fn Bucket.wrong(b: Bucket, a: Answer) -> firecrest.vault.Error {
     let text = a.bytes.to_str() ?? ""
     let code = if inside(text, "Code", 0) is .Some(c) { " ${c.0}" } else { "" }
     let hint = match code {
@@ -180,13 +180,13 @@ fn Bucket.wrong(b: Bucket, a: Answer) -> minidb.vault.Error {
     .Away("${b.text} answered ${a.status}$code$hint")
 }
 
-pub fn Bucket.put(b: Bucket, name: str, bytes: [u8]) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+pub fn Bucket.put(b: Bucket, name: str, bytes: [u8]) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let a = b.ask(.Put, b.path(name), "", bytes)?
     if a.status != 200 { fail b.wrong(a) }
 }
 
 /// What is in a file, or nothing when it is not there.
-pub fn Bucket.get(b: Bucket, name: str) -> Option<std.bytes.Bytes> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+pub fn Bucket.get(b: Bucket, name: str) -> Option<std.bytes.Bytes> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let a = b.ask(.Get, b.path(name), "", [])?
     if a.status == 404 && (a.bytes.to_str() ?? "").contains("<Code>NoSuchKey</Code>") { return .None }
     if a.status != 200 { fail b.wrong(a) }
@@ -194,7 +194,7 @@ pub fn Bucket.get(b: Bucket, name: str) -> Option<std.bytes.Bytes> needs { http.
 }
 
 /// Removes a file, or says that who asks may not.
-pub fn Bucket.remove(b: Bucket, name: str) -> bool needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+pub fn Bucket.remove(b: Bucket, name: str) -> bool needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let a = b.ask(.Delete, b.path(name), "", [])?
     if a.status == 403 && (a.bytes.to_str() ?? "").contains("<Code>AccessDenied</Code>") { return false }
     if a.status != 204 && a.status != 200 && !(a.status == 404 && (a.bytes.to_str() ?? "").contains("<Code>NoSuchKey</Code>")) { fail b.wrong(a) }
@@ -203,10 +203,10 @@ pub fn Bucket.remove(b: Bucket, name: str) -> bool needs { http.Client, std.sys.
 
 /// The files in a folder whose names are not before `from`, or the folders in it, in the order of
 /// their names. `from` is the beginning of a name, and not a whole one.
-pub fn Bucket.list(b: Bucket, folder: str, from: str, is_folders: bool) -> Vec<minidb.vault.File> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { minidb.vault.Error } {
+pub fn Bucket.list(b: Bucket, folder: str, from: str, is_folders: bool) -> Vec<firecrest.vault.File> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { firecrest.vault.Error } {
     let bucket = b.path("")[1..b.path("").len()].clone().split("/")[0].clone()
     let prefix = b.key(if folder.is_empty() { "" } else { "$folder/" })
-    let out: Vec<minidb.vault.File> = []
+    let out: Vec<firecrest.vault.File> = []
     let token = ""
     loop {
         // In the order of their names, for the signature.
@@ -224,7 +224,7 @@ pub fn Bucket.list(b: Bucket, folder: str, from: str, is_folders: bool) -> Vec<m
             let name = key.0[prefix.len()..key.0.len()].clone()
             if is_folders { name = name.replace("/", "") }
             let size = if inside(c.0, "Size", 0) is .Some(s) { std.num.parse_u64(s.0) catch { _ => 0 } } else { 0 }
-            if !name.is_empty() && name >= from { out.push(minidb.vault.File { name: move name, size }) }
+            if !name.is_empty() && name >= from { out.push(firecrest.vault.File { name: move name, size }) }
         }
         let is_more = if inside(text, "IsTruncated", 0) is .Some(t) { t.0 == "true" } else { false }
         if !is_more { break }

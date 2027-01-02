@@ -1,21 +1,21 @@
-/// The expected results are worked out by hand, over the shop of `minidb.expr_tests`.
-namespace minidb.subquery_tests
+/// The expected results are worked out by hand, over the shop of `firecrest.expr_tests`.
+namespace firecrest.subquery_tests
 
-fn all(db: minidb.store.Db, text: str, params: Vec<minidb.row.Value> = []) -> str needs { std.sys.Fs } { minidb.expr_tests.all(db, text, params) }
+fn all(db: firecrest.store.Db, text: str, params: Vec<firecrest.row.Value> = []) -> str needs { std.sys.Fs } { firecrest.expr_tests.all(db, text, params) }
 
 /// The ones that answer something else.
-fn wrong(db: minidb.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+fn wrong(db: firecrest.store.Db, cases: Vec<(str, str)>) -> str needs { std.sys.Fs } {
     let out: Vec<str> = []
     for c in cases { let got = all(db, c.0); if got != c.1 { out.push("${c.0}: $got and not ${c.1}") } }
     std.text.join(out, "\n")
 }
 
-fn run(mut db: minidb.store.Db, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } { let _ = minidb.exec(mut db, minidb.sql.parse(text)?)? }
+fn run(mut db: firecrest.store.Db, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } { let _ = firecrest.exec(mut db, firecrest.sql.parse(text)?)? }
 
 test "a subquery as a value" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.expr_tests.shop()?
-        defer minidb.store.close(move db)
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
         assert wrong(db, [
             ("SELECT (SELECT MAX(id) FROM city)", "3"), ("SELECT id FROM sale WHERE amount = (SELECT MAX(amount) FROM sale)", "5")
             // None is NULL, and more than one is an error, but only where a row needs it.
@@ -45,7 +45,7 @@ test "a subquery as a value" {
         ]) == ""
         assert all(db, "SELECT id FROM sale WHERE customer = (SELECT id FROM customer WHERE name = @P0) AND amount > @P1", [.Text("Ann"), .Int(15)]) == "2"
         for text in ["DELETE FROM city WHERE id = (SELECT 1)", "UPDATE city SET id = 2 WHERE EXISTS (SELECT 1)"] {
-            let failed = try { run(mut db, text)?; "" } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" }
+            let failed = try { run(mut db, text)?; "" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" }
             assert failed == "subqueries are only supported in SELECT"
         }
     }
@@ -54,8 +54,8 @@ test "a subquery as a value" {
 // https://learn.microsoft.com/sql/t-sql/language-elements/in-transact-sql
 test "exists and in" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.expr_tests.shop()?
-        defer minidb.store.close(move db)
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
         assert wrong(db, [
             ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id)", "1;2;4"), ("SELECT id FROM customer c WHERE NOT EXISTS (SELECT * FROM sale s WHERE s.customer = c.id)", "3")
             ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id AND s.amount > 15)", "1"), ("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM sale s WHERE s.customer = c.id AND s.amount > c.credit)", "4")
@@ -85,8 +85,8 @@ test "exists and in" {
 
 test "subqueries in from, union and with" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.expr_tests.shop()?
-        defer minidb.store.close(move db)
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
         assert wrong(db, [
             ("SELECT t.twice FROM (SELECT id * 2 AS twice, name FROM city) AS t WHERE t.twice > 2", "4;6"), ("SELECT * FROM (SELECT id, name FROM city WHERE id < 3) t (a, b) ORDER BY b DESC", "2|Porto;1|Lisbon"), ("SELECT a FROM (SELECT id, name FROM city) t (a)", "error: 1 names for the 2 columns of t")
             ("SELECT c.name, t.sold FROM customer c JOIN (SELECT customer, SUM(amount) AS sold FROM sale GROUP BY customer) t ON t.customer = c.id", "Ann|30.55;Bob|-5.00;Dora|0.01"), ("SELECT c.name, t.sold FROM customer c LEFT JOIN (SELECT customer, SUM(amount) AS sold FROM sale GROUP BY customer) t ON t.customer = c.id AND t.sold > 0", "Ann|30.55;Bob|NULL;Cid|NULL;Dora|0.01")
@@ -109,7 +109,7 @@ test "subqueries in from, union and with" {
             ("WITH city AS (SELECT id FROM x.city WHERE id > 1) SELECT id FROM city", "2;3"), ("WITH a AS (SELECT id FROM city UNION ALL SELECT id FROM a) SELECT id FROM a", "error: WITH a, which reads itself, is not supported"), ("WITH a AS (SELECT 1 AS b) SELECT id FROM city WHERE id IN (SELECT b FROM a)", "1")
         ]) == ""
         assert all(db, "WITH a AS (SELECT id FROM sale WHERE amount > @P1) SELECT id FROM a WHERE id < @P0", [.Int(5), .Int(5)]) == "1;2"
-        let kinds = [minidb.sql.show_type(k.kind) for k in minidb.param_kinds(db, minidb.sql.prepare("SELECT id FROM (SELECT id FROM sale WHERE amount > @P1) t WHERE id IN (SELECT units FROM sale WHERE at < @P0)")?)?]
+        let kinds = [firecrest.sql.show_type(k.kind) for k in firecrest.param_kinds(db, firecrest.sql.prepare("SELECT id FROM (SELECT id FROM sale WHERE amount > @P1) t WHERE id IN (SELECT units FROM sale WHERE at < @P0)")?)?]
         assert std.text.join(kinds, ";") == "DATETIME;DECIMAL(10,2)"
         // Many levels, but not without end.
         let deep = "SELECT id FROM city"
@@ -124,8 +124,8 @@ test "subqueries in from, union and with" {
 
 test "explain says when a subquery runs" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.expr_tests.shop()?
-        defer minidb.store.close(move db)
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE big (id INT PRIMARY KEY, k INT, v INT)")?
         run(mut db, "INSERT INTO big VALUES ${std.text.join(["($i, ${i / 4}, ${i % 7})" for i in 0..3000], ", ")}")?
         assert wrong(db, [
@@ -146,27 +146,27 @@ test "explain says when a subquery runs" {
 
 test "a subquery sees what its transaction changed" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.expr_tests.shop()?
-        defer minidb.store.close(move db)
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE big (id INT PRIMARY KEY, v INT)")?
         run(mut db, "INSERT INTO big VALUES ${std.text.join(["($i, $i)" for i in 0..3000], ", ")}")?
-        for text in ["UPDATE big SET v = 50 WHERE id = 1", "DELETE FROM big WHERE id = 2", "INSERT INTO big VALUES (5000, 7)"] { let _ = minidb.change(mut db, minidb.sql.parse(text)?)? }
+        for text in ["UPDATE big SET v = 50 WHERE id = 1", "DELETE FROM big WHERE id = 2", "INSERT INTO big VALUES (5000, 7)"] { let _ = firecrest.change(mut db, firecrest.sql.parse(text)?)? }
         assert wrong(db, [
             ("SELECT c.id, (SELECT v FROM big WHERE id = c.id) FROM city c", "1|50;2|NULL;3|3"), ("SELECT id FROM city c WHERE EXISTS (SELECT 1 FROM big WHERE id = c.id)", "1;3"), ("SELECT (SELECT v FROM big WHERE id = c.id + 4999) FROM city c", "7;NULL;NULL")
             ("SELECT id FROM city WHERE id NOT IN (SELECT id FROM big)", "2"), ("SELECT t.v FROM city c JOIN (SELECT id, v FROM big) t ON t.id = c.id", "50;3")
         ]) == ""
-        minidb.store.rollback(mut db)
+        firecrest.store.rollback(mut db)
         assert all(db, "SELECT c.id, (SELECT v FROM big WHERE id = c.id) FROM city c") == "1|1;2|2;3|3"
     }
 }
 
-fn outcome(mut db: minidb.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } { try { run(mut db, text)?; "ok" } catch { minidb.store.Error.Sql(m) | minidb.store.Error.Missing { msg: m, .. } => m, _ => "other" } }
+fn outcome(mut db: firecrest.store.Db, text: str) -> str needs { std.sys.Fs, std.sys.Clock } { try { run(mut db, text)?; "ok" } catch { firecrest.store.Error.Sql(m) | firecrest.store.Error.Missing { msg: m, .. } => m, _ => "other" } }
 
 test "views" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         {
-            let db = minidb.expr_tests.shop()?
-            defer minidb.store.close(move db)
+            let db = firecrest.expr_tests.shop()?
+            defer firecrest.store.close(move db)
             run(mut db, "CREATE TABLE big (id INT PRIMARY KEY, k INT, v INT)")?
             run(mut db, "INSERT INTO big VALUES ${std.text.join(["($i, ${i / 4}, ${i % 7})" for i in 0..3000], ", ")}")?
             for c in [
@@ -182,8 +182,8 @@ test "views" {
                 ("EXPLAIN SELECT k FROM part WHERE id = 8", "part: a subquery;  big: the primary key by id, about 1 rows"), ("SELECT k FROM part WHERE id = 8", "2"), ("SELECT k FROM part WHERE id = 10", ""), ("EXPLAIN SELECT c.id FROM city c JOIN part p ON p.id = c.id", "c: scan;p: a subquery for 3 keys of c;  big: the primary key by id, about 3 rows")
             ]) == ""
         }
-        let again = minidb.store.open("/shop.db")?
-        defer minidb.store.close(move again)
+        let again = firecrest.store.open("/shop.db")?
+        defer firecrest.store.close(move again)
         assert all(again, "SELECT total FROM sold WHERE id = 1") == "30.55"
         run(mut again, "DROP VIEW sold")?
         assert all(again, "SELECT who FROM best") == "error: no table sold"
@@ -194,8 +194,8 @@ test "views" {
 
 test "more rows than what is looked for in the next table" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.expr_tests.shop()?
-        defer minidb.store.close(move db)
+        let db = firecrest.expr_tests.shop()?
+        defer firecrest.store.close(move db)
         run(mut db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)")?
         run(mut db, "CREATE TABLE a (id INT, g INT)")?
         for from in [0u64, 3000, 6000] {
@@ -218,8 +218,8 @@ test "more rows than what is looked for in the next table" {
 
 test "a join by one of two columns gives each pair once" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("shop.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("shop.db")?
+        defer firecrest.store.close(move db)
         for sql in [
             "CREATE TABLE person (id INT PRIMARY KEY, name TEXT)", "CREATE TABLE unit (id INT PRIMARY KEY, owner INT, payer INT, size INT, tax DECIMAL(9,2))"
             "INSERT INTO person VALUES (1, 'Ann'), (2, 'Bob'), (3, 'Cid'), (4, 'Dan')", "INSERT INTO unit VALUES (10, 1, 1, 5, 1.00), (11, 1, 2, 6, 2.00), (12, 2, NULL, 7, 3.5), (13, NULL, NULL, 8, NULL), (14, 9, 1, 9, 2)"

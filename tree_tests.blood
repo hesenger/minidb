@@ -1,19 +1,19 @@
-namespace minidb.tree_tests
+namespace firecrest.tree_tests
 
 /// Entry `i`, whose bytes order as the numbers, with a tail as long as its page says.
 fn entry(i: u64, long: bool) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_u32_be(i.to_u32())
-    if long { for _ in 0..std.hash.mix64(i) % (minidb.node.MAX_RECORD - 8) { b.push_byte((i % 256).to_u8()) } }
+    if long { for _ in 0..std.hash.mix64(i) % (firecrest.node.MAX_RECORD - 8) { b.push_byte((i % 256).to_u8()) } }
     b.into_vec()
 }
 
 fn number(e: [u8]) -> u64 { std.bytes.load_u32_be(e, 0).to_u64() }
 
 /// The numbers of the entries between two, in the order of the walk.
-fn walk(db: minidb.store.Db, root: u64, low: [u8], high: [u8], backwards: bool) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn walk(db: firecrest.store.Db, root: u64, low: [u8], high: [u8], backwards: bool) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let out: Vec<u64> = []
-    let c = minidb.tree.seek(db, root, low, high, backwards)?
+    let c = firecrest.tree.seek(db, root, low, high, backwards)?
     let more = true
     while more { more = c.read(db) { e => out.push(number(e)) }? }
     out
@@ -32,7 +32,7 @@ fn roll(mut seed: u64, below: u64) -> u64 {
 }
 
 /// The tree against a list: what is in `here` is in the tree, by number.
-fn compare(db: minidb.store.Db, root: u64, here: Vec<bool>, mut seed: u64, long: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn compare(db: firecrest.store.Db, root: u64, here: Vec<bool>, mut seed: u64, long: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     for turn in 0..6u64 {
         let low = if turn < 2 { 0 } else { roll(mut seed, here.len()) }
         let high = if turn < 2 { here.len() } else { roll(mut seed, here.len()) }
@@ -44,69 +44,69 @@ fn compare(db: minidb.store.Db, root: u64, here: Vec<bool>, mut seed: u64, long:
         if !same(walk(db, root, from.view_of(), to.view_of(), turn % 2 == 1)?, want, turn % 2 == 1) { return false }
     }
     let one = roll(mut seed, here.len())
-    minidb.tree.has(db, root, entry(one, long).view_of())? == here[one]
+    firecrest.tree.has(db, root, entry(one, long).view_of())? == here[one]
 }
 
 test "a tree is as a sorted list through any changes" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let long = seed % 2 == 1
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
-        let root = minidb.tree.create(mut db)?
-        let other = minidb.tree.create(mut db)?
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        let root = firecrest.tree.create(mut db)?
+        let other = firecrest.tree.create(mut db)?
         let state = seed
         let here: Vec<bool> = Vec.filled(3000, false)
-        let _ = minidb.tree.insert(mut db, other, entry(7, false).view_of())?
+        let _ = firecrest.tree.insert(mut db, other, entry(7, false).view_of())?
         // It grows, shrinks to nothing and grows again.
         let sizes: Vec<u64> = []
         for phase in 0..6u64 {
             for turn in 0..4000u64 {
                 let i = if seed < 2 && phase == 0 { turn % here.len() } else { roll(mut state, here.len()) }
                 if roll(mut state, 10) < (if phase % 2 == 0 { 9 } else { 1 }) {
-                    assert minidb.tree.insert(mut db, root, entry(i, long).view_of())? == !here[i]
+                    assert firecrest.tree.insert(mut db, root, entry(i, long).view_of())? == !here[i]
                     here[i] = true
                 } else {
-                    assert minidb.tree.remove(mut db, root, entry(i, long).view_of())? == here[i]
+                    assert firecrest.tree.remove(mut db, root, entry(i, long).view_of())? == here[i]
                     here[i] = false
                 }
                 if turn % 500 == 0 { assert compare(db, root, here, mut state, long)? }
             }
             if phase % 2 == 1 {
-                for i in 0..here.len() { if here[i] { assert minidb.tree.remove(mut db, root, entry(i, long).view_of())?; here[i] = false } }
+                for i in 0..here.len() { if here[i] { assert firecrest.tree.remove(mut db, root, entry(i, long).view_of())?; here[i] = false } }
                 assert walk(db, root, [], [], false)?.is_empty()
             } else { assert compare(db, root, here, mut state, long)? }
-            sizes.push(minidb.store.index_end(mut db)?)
+            sizes.push(firecrest.store.index_end(mut db)?)
         }
         // The pages that were free are used again.
-        assert sizes[5] < sizes[0] + (sizes[0] - minidb.store.INDEX) / 5 + 3
+        assert sizes[5] < sizes[0] + (sizes[0] - firecrest.store.INDEX) / 5 + 3
         assert same(walk(db, other, [], [], false)?, [7], false)
-        minidb.tree.drop(mut db, root)?
-        minidb.tree.drop(mut db, other)?
-        let end = minidb.store.index_end(mut db)?
+        firecrest.tree.drop(mut db, root)?
+        firecrest.tree.drop(mut db, other)?
+        let end = firecrest.store.index_end(mut db)?
         // All but the first page and the directory.
-        for _ in 0..end - minidb.store.INDEX - 2 { let _ = minidb.store.take_page(mut db, minidb.node.new(0))? }
-        assert minidb.store.index_end(mut db)? == end
+        for _ in 0..end - firecrest.store.INDEX - 2 { let _ = firecrest.store.take_page(mut db, firecrest.node.new(0))? }
+        assert firecrest.store.index_end(mut db)? == end
     }
 }
 
 test "a tree built in order is like one that grew" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = minidb.store.open("/t.db")?
-        defer minidb.store.close(move db)
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
         for long in [false, true] {
             for count in [0u64, 1, 300, 20_000] {
-                let b = minidb.tree.build(mut db)?
+                let b = firecrest.tree.build(mut db)?
                 let here: Vec<bool> = Vec.filled(count * 2 + 1, false)
                 for i in 0..count { b.add(mut db, entry(i * 2, long).view_of())?; here[i * 2] = true }
                 let root = b.finish(mut db)?
                 let state: u64 = count
                 assert compare(db, root, here, mut state, long)?
                 let middle = entry(count, false)
-                let g = minidb.tree.guess(db, root, middle.view_of(), [])?
+                let g = firecrest.tree.guess(db, root, middle.view_of(), [])?
                 if count > 1 { assert g.entries > count.to_f64() * 0.5 && g.entries < count.to_f64() * 2.0 && g.inside > g.entries * 0.35 && g.inside < g.entries * 0.65 }
                 for i in 0..count / 3 {
                     let at = roll(mut state, here.len())
-                    if here[at] { assert minidb.tree.remove(mut db, root, entry(at, long).view_of())? } else { assert minidb.tree.insert(mut db, root, entry(at, long).view_of())? }
+                    if here[at] { assert firecrest.tree.remove(mut db, root, entry(at, long).view_of())? } else { assert firecrest.tree.insert(mut db, root, entry(at, long).view_of())? }
                     here[at] = !here[at]
                 }
                 assert compare(db, root, here, mut state, long)?

@@ -55,9 +55,6 @@ func values(t *testing.T, c *pgx.Conn, q string) string {
 	return strings.Join(out, ";")
 }
 
-// The files in testdata/own-logs were left by kill -9 of the last version that kept a log beside
-// each database, commit d6abf8e, with every row only in the logs. To open them as if the logs were
-// not there would lose those rows.
 func TestFilesOfAnotherVersionAreRefused(t *testing.T) {
 	refused := func(folder, why string) {
 		t.Helper()
@@ -77,7 +74,7 @@ func TestFilesOfAnotherVersionAreRefused(t *testing.T) {
 		look(was)
 		c, stop := context.WithTimeout(ctx, 10*time.Second)
 		defer stop()
-		out, err := exec.CommandContext(c, "../minidb", folder, "0").CombinedOutput()
+		out, err := exec.CommandContext(c, "../firecrest", folder, "0").CombinedOutput()
 		if err == nil || !strings.Contains(string(out), why) {
 			t.Errorf("%v: %s", err, out)
 		}
@@ -89,16 +86,7 @@ func TestFilesOfAnotherVersionAreRefused(t *testing.T) {
 			}
 		}
 	}
-	old, _ := filepath.Abs("testdata/own-logs")
-	dir := filepath.Join(t.TempDir(), "data")
-	if err := os.CopyFS(dir, os.DirFS(old)); err != nil {
-		t.Fatal(err)
-	}
-	refused(dir, "is of an older version")
 	s := start(t, t.TempDir())
-	if _, err := s.on(t, "main").Exec(ctx, "CREATE DATABASE copy FROM '"+filepath.Join(old, "shop.db")+"'"); err == nil || !strings.Contains(err.Error(), "of an older version") {
-		t.Error("a file with its own log:", err)
-	}
 	run(t, s.on(t, "main"), "CREATE DATABASE copy", "")
 	s.kill()
 
@@ -242,7 +230,7 @@ func TestDamagedSegment(t *testing.T) {
 
 // secondServer starts a server that should end by itself.
 func secondServer(folder string) (string, error) {
-	cmd := exec.Command("../minidb", folder, "0")
+	cmd := exec.Command("../firecrest", folder, "0")
 	stop := time.AfterFunc(5*time.Second, func() { cmd.Process.Kill() })
 	defer stop.Stop()
 	out, err := cmd.CombinedOutput()

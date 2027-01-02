@@ -1,6 +1,6 @@
-// Package server tests the real minidb binary through pgx, the way an application uses it.
+// Package server tests the real Firecrest binary through pgx, the way an application uses it.
 //
-//	blood build -o minidb && cd server_test && go test -race -count=1 ./...
+//	blood build -o firecrest && cd server_test && go test -race -count=1 ./...
 package server
 
 import (
@@ -39,7 +39,7 @@ type server struct {
 
 func start(t *testing.T, folder string, args ...string) *server {
 	t.Helper()
-	return startWith(t, "../minidb", folder, args...)
+	return startWith(t, "../firecrest", folder, args...)
 }
 
 func startWith(t *testing.T, program, folder string, args ...string) *server {
@@ -49,7 +49,7 @@ func startWith(t *testing.T, program, folder string, args ...string) *server {
 
 func startAt(t *testing.T, folder, port string) *server {
 	t.Helper()
-	return startCommand(t, folder, exec.Command("../minidb", folder, port))
+	return startCommand(t, folder, exec.Command("../firecrest", folder, port))
 }
 
 func startCommand(t *testing.T, folder string, cmd *exec.Cmd) *server {

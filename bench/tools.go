@@ -52,7 +52,7 @@ func startWith(program, folder string, more ...string) server {
 	own := folder == ""
 	if own {
 		var err error
-		folder, err = os.MkdirTemp("", "minidb")
+		folder, err = os.MkdirTemp("", "firecrest")
 		check(err)
 	}
 	cmd := exec.Command(program, append([]string{folder, "0"}, more...)...)
@@ -82,29 +82,29 @@ func startWith(program, folder string, more ...string) server {
 	return s
 }
 
-// database is minidb or SQLite. A value is nil for NULL. minidb gives all others as the text it
+// database is Firecrest or SQLite. A value is nil for NULL. Firecrest gives all others as the text it
 // sent, and SQLite as int64, float64 or string, so nothing on the way changes them.
 type database interface {
 	query(sql string) (names []string, rows [][]any, err error)
 	close()
 }
 
-type minidb struct{ *pgconn.PgConn }
+type firecrest struct{ *pgconn.PgConn }
 
-func (s server) connect(name string) minidb {
+func (s server) connect(name string) firecrest {
 	c, err := pgconn.Connect(ctx, "postgres://tools@"+s.address+"/"+name+"?sslmode=disable")
 	check(err)
-	return minidb{c}
+	return firecrest{c}
 }
 
-func (s server) create(name string) minidb {
+func (s server) create(name string) firecrest {
 	c := s.connect("main")
 	must(c, "CREATE DATABASE "+name)
 	c.close()
 	return s.connect(name)
 }
 
-func (db minidb) query(sql string) (names []string, rows [][]any, err error) {
+func (db firecrest) query(sql string) (names []string, rows [][]any, err error) {
 	results, err := db.Exec(ctx, sql).ReadAll()
 	if err != nil {
 		return nil, nil, err
@@ -126,9 +126,9 @@ func (db minidb) query(sql string) (names []string, rows [][]any, err error) {
 	return names, rows, nil
 }
 
-func (db minidb) close() { db.Close(ctx) }
+func (db firecrest) close() { db.Close(ctx) }
 
-// tds is minidb through a driver of SQL Server.
+// tds is Firecrest through a driver of SQL Server.
 type tds struct{ *sql.DB }
 
 func (s server) createTDS(name string) tds {
@@ -138,7 +138,7 @@ func (s server) createTDS(name string) tds {
 	return tds{db}
 }
 
-// query gives the values as the text that minidb sends to the others.
+// query gives the values as the text that Firecrest sends to the others.
 func (db tds) query(sql string) (names []string, rows [][]any, err error) {
 	r, err := db.Query(sql)
 	if err != nil {
@@ -180,7 +180,7 @@ func (db tds) close() { db.Close() }
 
 type sqlite struct{ *sql.DB }
 
-// openLite opens a file, or ":memory:", with the same guarantees as minidb on a Mac.
+// openLite opens a file, or ":memory:", with the same guarantees as Firecrest on a Mac.
 func openLite(path string) sqlite {
 	db, err := sql.Open("sqlite3", path)
 	check(err)

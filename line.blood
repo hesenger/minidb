@@ -1,5 +1,5 @@
 /// Waiting for a number that only grows, such as the last entry on the disk, to get to a value.
-namespace minidb.line
+namespace firecrest.line
 
 struct Waiter { target: u64, bed: u64 }
 
@@ -11,7 +11,7 @@ pub linear struct Line { priv table: Shared<Mutex<Table>>, priv beds: Shared<Vec
 pub fn new() -> Line {
     let beds: Vec<std.sync.Semaphore> = []
     let free: Vec<u64> = []
-    for i in 0..minidb.queue.THREADS { beds.push(std.sync.Semaphore.new(0)); free.push(i) }
+    for i in 0..firecrest.queue.THREADS { beds.push(std.sync.Semaphore.new(0)); free.push(i) }
     Line { table: Shared.new_mutex(Table { waiting: [], free: move free }), beds: Shared.new(move beds) }
 }
 

@@ -10,7 +10,7 @@
 /// A node that follows becomes the leader while it works. One that led and lost its place writes
 /// that down and starts the whole program again, so that nothing of before is left: no client, no
 /// commit without an answer, no page in memory.
-namespace minidb.cluster
+namespace firecrest.cluster
 
 /// The port between nodes, unless another is given.
 pub const PORT: u64 = 7433
@@ -80,13 +80,13 @@ struct Plan {
     stopped: u64
     /// What this node confirmed while no other counted, up to this entry. It is never cut.
     sure: u64
-    saved: minidb.decide.Saved
+    saved: firecrest.decide.Saved
 }
 
 struct State {
     plan: Option<Plan>
     /// What decides, with what `plan` has saved.
-    mind: Option<minidb.decide.Node>
+    mind: Option<firecrest.decide.Node>
     /// Grows with each change, to tell the followers.
     version: u64
     /// For each connected node, which connection is the good one.
@@ -97,7 +97,7 @@ struct State {
     /// When a node was last turned away.
     refused: u64
     /// What to ask the arbiter next. A newer question takes the place of one that was not sent.
-    question: Option<minidb.decide.Request>
+    question: Option<firecrest.decide.Request>
     /// Why the arbiter did not answer the last one, and since when it does not.
     silence: str
     silent: u64
@@ -148,12 +148,12 @@ fn shared_text(p: Plan) -> str {
 /// one each time it starts.
 fn next_term(term: u64, epoch: u64) -> u64 { std.num.max(term + 1, epoch << 20) }
 
-fn no_saved() -> minidb.decide.Saved { minidb.decide.Saved { state: minidb.decide.no_state(), wary: [], waits: false } }
+fn no_saved() -> firecrest.decide.Saved { firecrest.decide.Saved { state: firecrest.decide.no_state(), wary: [], waits: false } }
 
-fn number(s: str) -> u64 fails { minidb.store.Error } { std.num.parse_u64(s) catch { _ => fail minidb.store.Error.Corrupt("cluster.txt has \"$s\" where a number goes") } }
+fn number(s: str) -> u64 fails { firecrest.store.Error } { std.num.parse_u64(s) catch { _ => fail firecrest.store.Error.Corrupt("cluster.txt has \"$s\" where a number goes") } }
 
 /// Reads the lines over what `p` has.
-fn Plan.read(mut p: Plan, text: str) fails { minidb.store.Error } {
+fn Plan.read(mut p: Plan, text: str) fails { firecrest.store.Error } {
     p.saved = no_saved()
     for line in text.split("\n") {
         let w = line.trim().split(" ")
@@ -180,7 +180,7 @@ fn Plan.read(mut p: Plan, text: str) fails { minidb.store.Error } {
     }
 }
 
-fn load(folder: str) -> Option<Plan> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn load(folder: str) -> Option<Plan> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !std.sys.Fs.exists(file_of(folder))? { return .None }
     let p = Plan { format: 1, cluster: "", key: "", node: 0, id: "", address: "", keep: KEEP, term: 0, stopped: 0, sure: 0, saved: no_saved() }
     p.read(std.bytes.Bytes.from_vec(std.sys.Fs.read(file_of(folder))?).to_str() ?? "")?
@@ -215,15 +215,15 @@ fn Plan.address_of(p: Plan, node: u64) -> str {
     ""
 }
 
-fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { minidb.store.Error } {
-    let b = std.sys.Random.bytes(bytes) catch { _ => fail minidb.store.Error.Sql("this machine gives no random numbers") }
+fn random_hex(bytes: u64) -> str needs { std.sys.Random } fails { firecrest.store.Error } {
+    let b = std.sys.Random.bytes(bytes) catch { _ => fail firecrest.store.Error.Sql("this machine gives no random numbers") }
     std.text.to_hex(b)
 }
 
 /// An address to listen on, by default port 7433 of the only address this machine has in a network.
-fn own_address(given: str) -> str needs { std.sys.Net } fails { std.sys.IoError, minidb.store.Error } {
+fn own_address(given: str) -> str needs { std.sys.Net } fails { std.sys.IoError, firecrest.store.Error } {
     if !given.is_empty() {
-        let a = std.sys.SocketAddr.parse(given) catch { _ => fail minidb.store.Error.Sql("\"$given\" is not an address such as 10.0.0.1:$PORT") }
+        let a = std.sys.SocketAddr.parse(given) catch { _ => fail firecrest.store.Error.Sql("\"$given\" is not an address such as 10.0.0.1:$PORT") }
         return a.text()
     }
     let found: Vec<str> = []
@@ -234,7 +234,7 @@ fn own_address(given: str) -> str needs { std.sys.Net } fails { std.sys.IoError,
 
 /// What another node needs to join: where this one is, the cluster and its key. The first time it
 /// makes the cluster, with this node alone in it. A server that is running notices by itself.
-pub fn token(folder: str, address: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, minidb.store.Error } {
+pub fn token(folder: str, address: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, firecrest.store.Error } {
     if !std.sys.Fs.exists(folder)? { fail .Sql("there is no folder $folder") }
     let known = load(folder)?
     if known is .Some(p) {
@@ -245,7 +245,7 @@ pub fn token(folder: str, address: str) -> str needs { std.sys.Fs, std.sys.Net, 
     let id = random_hex(8)?
     let p = Plan {
         format: FORMAT, cluster: random_hex(8)?, key: random_hex(32)?, node: 1, id: id.clone(), address: here.clone(), keep: KEEP, term: next_term(0, 1), stopped: 0, sure: 0,
-        saved: minidb.decide.Saved { state: minidb.decide.State { epoch: 1, leader: 1, in_sync: [1], members: [minidb.decide.Member { node: 1, id: move id, address: here.clone() }], arbiter: "" }, wary: [], waits: false },
+        saved: firecrest.decide.Saved { state: firecrest.decide.State { epoch: 1, leader: 1, in_sync: [1], members: [firecrest.decide.Member { node: 1, id: move id, address: here.clone() }], arbiter: "" }, wary: [], waits: false },
     }
     p.save(folder)?
     "${p.address}/${p.cluster}/${p.key}"
@@ -253,10 +253,10 @@ pub fn token(folder: str, address: str) -> str needs { std.sys.Fs, std.sys.Net, 
 
 /// Prepares the folder of a new node. One that is already in that cluster stays as it is, and one
 /// that has anything else is refused and not touched.
-pub fn join(folder: str, token: str, address: str) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, minidb.store.Error } {
+pub fn join(folder: str, token: str, address: str) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, firecrest.store.Error } {
     let parts = token.trim().split("/")
-    if parts.len() != 3 || parts[1].len() != 16 || parts[2].len() != 64 { fail .Sql("that is not a token; ask for one with: minidb FOLDER --token") }
-    let leader = std.sys.SocketAddr.parse(parts[0]) catch { _ => fail minidb.store.Error.Sql("that is not a token; ask for one with: minidb FOLDER --token") }
+    if parts.len() != 3 || parts[1].len() != 16 || parts[2].len() != 64 { fail .Sql("that is not a token; ask for one with: firecrest FOLDER --token") }
+    let leader = std.sys.SocketAddr.parse(parts[0]) catch { _ => fail firecrest.store.Error.Sql("that is not a token; ask for one with: firecrest FOLDER --token") }
     if std.sys.Fs.exists(folder)? {
         if load(folder)? is .Some(p) {
             if p.cluster != parts[1] { fail .Sql("$folder belongs to another cluster, and was not touched") }
@@ -268,7 +268,7 @@ pub fn join(folder: str, token: str, address: str) needs { std.sys.Fs, std.sys.N
     std.sys.Fs.make_dir_all(folder)?
     let p = Plan {
         format: FORMAT, cluster: parts[1].clone(), key: parts[2].clone(), node: 0, id: random_hex(8)?, address: move here, keep: KEEP, term: 0, stopped: 0, sure: 0,
-        saved: minidb.decide.Saved { state: minidb.decide.State { epoch: 0, leader: 1, in_sync: [1], members: [minidb.decide.Member { node: 1, id: "?", address: parts[0].clone() }], arbiter: "" }, wary: [], waits: false },
+        saved: firecrest.decide.Saved { state: firecrest.decide.State { epoch: 0, leader: 1, in_sync: [1], members: [firecrest.decide.Member { node: 1, id: "?", address: parts[0].clone() }], arbiter: "" }, wary: [], waits: false },
     }
     p.save(folder)?
 }
@@ -276,26 +276,26 @@ pub fn join(folder: str, token: str, address: str) needs { std.sys.Fs, std.sys.N
 fn order_file(folder: str) -> str { "$folder/order.txt" }
 
 /// Asks the server of this folder to hand over or to lead, and waits for it.
-pub fn ask_server(folder: str, order: str, is_sure: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, minidb.store.Error } {
+pub fn ask_server(folder: str, order: str, is_sure: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error } {
     let known = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
     let .Some(p) = known else { fail .Sql("$folder is not in a cluster") }
     let s = p.saved.state.clone()
     if order == "promote" {
         if !is_sure && p.leads() {
-            fail .Sql("This node already leads. Doing this leaves the cluster without its arbiter, to give it another when that one is lost.\nIf another node took the lead meanwhile, what it confirmed since then is lost.\nTo do it: minidb $folder --promote --sure")
+            fail .Sql("This node already leads. Doing this leaves the cluster without its arbiter, to give it another when that one is lost.\nIf another node took the lead meanwhile, what it confirmed since then is lost.\nTo do it: firecrest $folder --promote --sure")
         }
         if !is_sure {
-            fail .Sql("Use this only when the leader, node ${s.leader} at ${p.address_of(s.leader)}, is lost or cannot use its arbiter.\nCommits may be lost: it may have gone on without this node, and only its disk says so. ${if s.in_sync.contains(p.node) { "For what this node knows, it was in sync." } else { "This node was NOT in sync, so some are missing." }}\nThe old leader must not serve any more where it does not reach this node.\nThe cluster is left without an arbiter; give it again after this.\nTo do it: minidb $folder --promote --sure")
+            fail .Sql("Use this only when the leader, node ${s.leader} at ${p.address_of(s.leader)}, is lost or cannot use its arbiter.\nCommits may be lost: it may have gone on without this node, and only its disk says so. ${if s.in_sync.contains(p.node) { "For what this node knows, it was in sync." } else { "This node was NOT in sync, so some are missing." }}\nThe old leader must not serve any more where it does not reach this node.\nThe cluster is left without an arbiter; give it again after this.\nTo do it: firecrest $folder --promote --sure")
         }
     } else if !p.leads() { fail .Sql("node ${s.leader} leads, at ${p.address_of(s.leader)}; ask there") }
     let words = order.split(" ")
-    let node = if words.len() > 1 { std.num.parse_u64(words[1]) catch { _ => fail minidb.store.Error.Sql("\"${words[1]}\" is not the number of a node; sys_nodes has them") } } else { 0 }
+    let node = if words.len() > 1 { std.num.parse_u64(words[1]) catch { _ => fail firecrest.store.Error.Sql("\"${words[1]}\" is not the number of a node; sys_nodes has them") } } else { 0 }
     let goes = words[0] == "drain" || words[0] == "remove"
     if goes && node == p.node { fail .Sql("this node leads; hand over first, and ask the one that leads then") }
     if goes && p.address_of(node).is_empty() { fail .Sql("node $node is not in the cluster; sys_nodes has the ones that are") }
     let until = clock() + ORDER
     // With when it is too late, so that it is not done much later if this program is stopped.
-    write_private(folder, order_file(folder), "$order ${minidb.databases.wall() + ORDER}\n")?
+    write_private(folder, order_file(folder), "$order ${firecrest.databases.wall() + ORDER}\n")?
     while clock() < until {
         if !nap(50) { break }
         let .Some(q) = load(folder)? else { break }
@@ -304,7 +304,7 @@ pub fn ask_server(folder: str, order: str, is_sure: bool) -> str needs { std.sys
             if words[0] == "remove" { if q.address_of(node).is_empty() { return "node $node is not in the cluster any more; stop its server" } } else if !std.sys.Fs.exists(order_file(folder))? && !t.in_sync.contains(node) { return "commits go on without node $node until it connects again; stop it now" }
             continue
         }
-        if t.epoch > s.epoch && (t.leader == p.node) == (order == "promote") { return "node ${t.leader} leads, from epoch ${minidb.decide.epoch_text(t.epoch)}" }
+        if t.epoch > s.epoch && (t.leader == p.node) == (order == "promote") { return "node ${t.leader} leads, from epoch ${firecrest.decide.epoch_text(t.epoch)}" }
     }
     if std.sys.Fs.exists(order_file(folder))? { std.sys.Fs.remove(order_file(folder))?; if order == "promote" { fail .Sql("no server runs on $folder; nothing was done") } }
     fail .Sql("it did not happen: ${if order == "promote" || goes { "see sys_events" } else { "no node is in sync to take it, it is not the one that was asked for, or its databases still have much of the log to go through" }}")
@@ -313,10 +313,10 @@ pub fn ask_server(folder: str, order: str, is_sure: bool) -> str needs { std.sys
 fn request_file(folder: str) -> str { "$folder/arbiter.txt" }
 
 /// Leaves the arbiter for the server of this folder, which puts it to use now or when it starts.
-pub fn give_arbiter(folder: str, arbiter: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if minidb.arbiter.parts(arbiter) is .None { fail .Sql("the arbiter is given as https://ADDRESS#KEY, with a key of at least 32 letters") }
+pub fn give_arbiter(folder: str, arbiter: str) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if firecrest.arbiter.parts(arbiter) is .None { fail .Sql("the arbiter is given as https://ADDRESS#KEY, with a key of at least 32 letters") }
     let known = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
-    let .Some(p) = known else { fail .Sql("$folder is not in a cluster; make one first, with: minidb FOLDER --token") }
+    let .Some(p) = known else { fail .Sql("$folder is not in a cluster; make one first, with: firecrest FOLDER --token") }
     let has = p.saved.state.arbiter.clone()
     if has == arbiter.trim() { return }
     if !has.is_empty() { fail .Sql("the cluster already has the arbiter ${name_of(has)}") }
@@ -335,7 +335,7 @@ fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
 }
 
 /// The address of this machine that looks most like the one of the leader, and its port.
-fn nearest(leader: std.sys.SocketAddr) -> str needs { std.sys.Net } fails { std.sys.IoError, minidb.store.Error } {
+fn nearest(leader: std.sys.SocketAddr) -> str needs { std.sys.Net } fails { std.sys.IoError, firecrest.store.Error } {
     let text = leader.text()
     let best = ""
     let most: u64 = 0
@@ -350,7 +350,7 @@ fn nearest(leader: std.sys.SocketAddr) -> str needs { std.sys.Net } fails { std.
     "$best:${leader.port()}"
 }
 
-pub fn open(folder: str) -> Cluster needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn open(folder: str) -> Cluster needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let plan = if std.sys.Fs.exists(folder)? { load(folder)? } else { Option<Plan>.None }
     Cluster {
         folder: folder.clone(),
@@ -365,22 +365,22 @@ pub fn Cluster.close(move c: Cluster) {
 
 fn Cluster.plan(c: Cluster) -> Option<Plan> { c.state.with { mut s => s.plan.clone() } }
 
-pub fn Cluster.role(c: Cluster) -> minidb.databases.Role {
+pub fn Cluster.role(c: Cluster) -> firecrest.databases.Role {
     c.state.with { mut s => if s.plan is .Some(p) { if p.leads() { .Leads } else { .Follows } } else { .Alone } }
 }
 
 fn Plan.leads(p: Plan) -> bool { p.node != 0 && p.node == p.saved.state.leader }
 
-fn clock() -> u64 { minidb.databases.clock() }
+fn clock() -> u64 { firecrest.databases.clock() }
 
 /// What to start the program with when this node loses the lead.
 pub fn Cluster.starts_again_with(c: Cluster, args: Vec<str>, environment: std.sys.EnvMap) { c.state.with { mut s => s.args = args.clone(); s.environment = environment.clone() } }
 
 /// Lets `decide.blood` see something, and does what it answers. What has to be saved is on the disk
 /// before anything else knows of it, and when that fails it is as if nothing had been seen.
-fn Cluster.think(c: Cluster, dbs: minidb.databases.Databases, sees: |mut minidb.decide.Node, u64| -> Vec<minidb.decide.Action>) -> Vec<minidb.decide.Message>
+fn Cluster.think(c: Cluster, dbs: firecrest.databases.Databases, sees: |mut firecrest.decide.Node, u64| -> Vec<firecrest.decide.Action>) -> Vec<firecrest.decide.Message>
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let letters: Vec<minidb.decide.Message> = []
+    let letters: Vec<firecrest.decide.Message> = []
     let notes: Vec<(str, str)> = []
     c.state.with { mut s =>
         let .Some(p) = s.plan.clone() else { return }
@@ -390,7 +390,7 @@ fn Cluster.think(c: Cluster, dbs: minidb.databases.Databases, sees: |mut minidb.
         let was_alone = led && n.needs().is_empty()
         let before = n.saved.state.clone()
         let must_save = false
-        let apart = minidb.databases.wall().to_i64() - clock().to_i64()
+        let apart = firecrest.databases.wall().to_i64() - clock().to_i64()
         if apart - s.apart > JUMP || s.apart - apart > JUMP { n.woke(clock()) }
         s.apart = apart
         for a in sees(mut n, clock()) {
@@ -414,7 +414,7 @@ fn Cluster.think(c: Cluster, dbs: minidb.databases.Databases, sees: |mut minidb.
             s.version += 1
         }
         let after = n.saved.state.clone()
-        if after.leader != before.leader { notes.push(("leader", "node ${after.leader} leads from epoch ${minidb.decide.epoch_text(after.epoch)}, and not node ${before.leader}")) }
+        if after.leader != before.leader { notes.push(("leader", "node ${after.leader} leads from epoch ${firecrest.decide.epoch_text(after.epoch)}, and not node ${before.leader}")) }
         if led && !n.leads() { s.deposed = true }
         if n.leads() && !led { c.begin_to_lead(dbs, p, n) }
         if n.leads() && s.confirms != n.confirms(clock()) {
@@ -448,33 +448,33 @@ fn Cluster.think(c: Cluster, dbs: minidb.databases.Databases, sees: |mut minidb.
 }
 
 /// The same, where a disk that fails only needs an alert, because it will be tried again.
-fn Cluster.try_think(c: Cluster, dbs: minidb.databases.Databases, sees: |mut minidb.decide.Node, u64| -> Vec<minidb.decide.Action>) needs { std.sys.Fs, std.sys.Clock } {
+fn Cluster.try_think(c: Cluster, dbs: firecrest.databases.Databases, sees: |mut firecrest.decide.Node, u64| -> Vec<firecrest.decide.Action>) needs { std.sys.Fs, std.sys.Clock } {
     let problem = try { let _ = c.think(dbs, sees)?; "" } catch { std.sys.IoError { path, kind } => "cannot write $path: $kind" }
     dbs.status.alert("cluster", if problem.is_empty() { .None } else { .Some(move problem) })
 }
 
 /// Starts as what the plan says. What the one that leads makes from now on is never taken for what
 /// it made before a crash.
-pub fn Cluster.start(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+pub fn Cluster.start(c: Cluster, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(p) = c.plan() else { return }
     if p.leads() { p.term = next_term(p.term, p.saved.state.epoch) }
     p.save(c.folder)?
     // Said to a server that did not take it. Now it could be wrong.
     if std.sys.Fs.exists(order_file(c.folder))? { std.sys.Fs.remove(order_file(c.folder))? }
     c.take_up(dbs, p)
-    dbs.status.note("started", "version ${minidb.status.VERSION}, node ${p.node}, log at entry ${dbs.log.last()}")
+    dbs.status.note("started", "version ${firecrest.status.VERSION}, node ${p.node}, log at entry ${dbs.log.last()}")
     if !p.leads() { dbs.close_to_clients("this node is joining the cluster") }
 }
 
 /// Begins to work with a plan that is on the disk.
-fn Cluster.take_up(c: Cluster, dbs: minidb.databases.Databases, p: Plan) {
+fn Cluster.take_up(c: Cluster, dbs: firecrest.databases.Databases, p: Plan) {
     dbs.status.set_node(p.node, p.saved.state.epoch)
     dbs.log.keep(p.keep * 1_048_576)
     c.state.with { mut s => c.use_plan(dbs, mut s, p) }
 }
 
-fn Cluster.use_plan(c: Cluster, dbs: minidb.databases.Databases, mut s: State, p: Plan) {
-    let n = minidb.decide.begin(p.node, p.saved, clock())
+fn Cluster.use_plan(c: Cluster, dbs: firecrest.databases.Databases, mut s: State, p: Plan) {
+    let n = firecrest.decide.begin(p.node, p.saved, clock())
     n.id = p.id.clone()
     if p.leads() { c.begin_to_lead(dbs, p, n) }
     s.mind = .Some(move n)
@@ -483,7 +483,7 @@ fn Cluster.use_plan(c: Cluster, dbs: minidb.databases.Databases, mut s: State, p
 }
 
 /// The log is made here from now on.
-fn Cluster.begin_to_lead(c: Cluster, dbs: minidb.databases.Databases, p: Plan, n: minidb.decide.Node) {
+fn Cluster.begin_to_lead(c: Cluster, dbs: firecrest.databases.Databases, p: Plan, n: firecrest.decide.Node) {
     dbs.log.make(p.term)
     let needs = n.needs()
     let others: Vec<(u64, bool)> = []
@@ -493,7 +493,7 @@ fn Cluster.begin_to_lead(c: Cluster, dbs: minidb.databases.Databases, p: Plan, n
 
 /// Starts the program again, in the place of this one, after the lead was lost. Who is connected is
 /// cut off, as when the machine stops.
-fn Cluster.start_again(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+fn Cluster.start_again(c: Cluster, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
     let (args, environment) = c.state.with { mut s => (s.args.clone(), s.environment.clone()) }
     dbs.status.note("starting again", c.state.with { mut s => s.restarts.clone() })
     try {
@@ -511,7 +511,7 @@ fn Cluster.start_again(c: Cluster, dbs: minidb.databases.Databases) needs { std.
 fn nap(ms: u64) -> bool needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms.to_i64())) catch { _ => return false }; true }
 
 /// Waits until this server is in a cluster, which can happen while it works alone.
-fn Cluster.wait_plan(c: Cluster, dbs: minidb.databases.Databases) -> Option<Plan> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+fn Cluster.wait_plan(c: Cluster, dbs: firecrest.databases.Databases) -> Option<Plan> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while true {
         if c.plan() is .Some(p) { return .Some(move p) }
         if !nap(300) { return .None }
@@ -520,10 +520,10 @@ fn Cluster.wait_plan(c: Cluster, dbs: minidb.databases.Databases) -> Option<Plan
 }
 
 /// Notices that someone asked for a token.
-fn Cluster.look_for_plan(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock } {
+fn Cluster.look_for_plan(c: Cluster, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock } {
     if c.plan() is .Some(_) { return }
     let found = try { load(c.folder)? } catch {
-        minidb.store.Error.Sql(m) | minidb.store.Error.Corrupt(m) => { dbs.status.alert("cluster", .Some(move m)); return }
+        firecrest.store.Error.Sql(m) | firecrest.store.Error.Corrupt(m) => { dbs.status.alert("cluster", .Some(move m)); return }
         _ => return
     }
     if found is .Some(p) {
@@ -535,7 +535,7 @@ fn Cluster.look_for_plan(c: Cluster, dbs: minidb.databases.Databases) needs { st
 }
 
 /// Watches over the cluster until the process ends: who is away, and what there is to say.
-pub fn Cluster.watch(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys } {
+pub fn Cluster.watch(c: Cluster, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys } {
     let leaving = false
     let looked: u64 = 0
     while nap(if c.role() == .Alone { 400 } else if leaving { 5 } else { 50 }) {
@@ -563,7 +563,7 @@ fn Cluster.is_deposed(c: Cluster) -> bool { c.state.with { mut s => s.deposed } 
 fn Cluster.is_leaving(c: Cluster) -> bool { c.state.with { mut s => if s.mind is .Some(n) { n.is_leaving() } else { false } } }
 
 /// Notices what a person asked for.
-fn Cluster.look_for_order(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
+fn Cluster.look_for_order(c: Cluster, dbs: firecrest.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
     let path = order_file(c.folder)
     let text = try {
         if !std.sys.Fs.exists(path)? { return }
@@ -571,7 +571,7 @@ fn Cluster.look_for_order(c: Cluster, dbs: minidb.databases.Databases, p: Plan) 
     } catch { _ => return }
     let words = text.split(" ")
     let until = std.num.parse_u64(words[words.len() - 1]) catch { _ => 0 }
-    let is_late = minidb.databases.wall() > until || until > minidb.databases.wall() + ORDER
+    let is_late = firecrest.databases.wall() > until || until > firecrest.databases.wall() + ORDER
     let to: u64 = 0
     if words[0] == "hand-over" && words.len() == 3 && p.leads() && !is_late {
         to = std.num.parse_u64(words[1]) catch { _ => 0 }
@@ -609,13 +609,13 @@ fn Cluster.look_for_order(c: Cluster, dbs: minidb.databases.Databases, p: Plan) 
 }
 
 /// In the one that leads: notices that someone gave it an arbiter.
-fn Cluster.look_for_arbiter(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
+fn Cluster.look_for_arbiter(c: Cluster, dbs: firecrest.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
     let path = request_file(c.folder)
     try {
         if !std.sys.Fs.exists(path)? { return }
         let given = (std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?).to_str() ?? "").trim().clone()
         let has = p.saved.state.arbiter.clone()
-        if minidb.arbiter.parts(given) is .None || !has.is_empty() {
+        if firecrest.arbiter.parts(given) is .None || !has.is_empty() {
             if given == has { dbs.status.note("arbiter", "${name_of(has)} keeps the state of the cluster from now on") } else { dbs.status.note("arbiter", "the one that was given cannot be used") }
             std.sys.Fs.remove(path)?
             return
@@ -626,7 +626,7 @@ fn Cluster.look_for_arbiter(c: Cluster, dbs: minidb.databases.Databases, p: Plan
 
 /// Asks the arbiter what there is to ask, until the process ends. A node that follows only makes
 /// sure, from time to time, that it could.
-pub fn Cluster.consult(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, http.Client } {
+pub fn Cluster.consult(c: Cluster, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, http.Client } {
     let said = ""
     let asked: u64 = 0
     while nap(20) {
@@ -635,10 +635,10 @@ pub fn Cluster.consult(c: Cluster, dbs: minidb.databases.Databases) needs { std.
             (at, if s.plan is .Some(p) { p.cluster.clone() } else { "" }, if s.plan is .Some(p) { p.leads() } else { false }, std.mem.replace(mut s.question, .None), !s.silence.is_empty())
         }
         if at.is_empty() { if nap(200) { continue } else { return } }
-        let is_due = is_silent && clock() >= asked + 2 * minidb.decide.AGAIN || !leads && (asked == 0 || clock() >= asked + minidb.decide.LOOK)
-        let q = if question is .Some(x) { x.clone() } else if is_due { minidb.decide.Request.Read } else { continue }
+        let is_due = is_silent && clock() >= asked + 2 * firecrest.decide.AGAIN || !leads && (asked == 0 || clock() >= asked + firecrest.decide.LOOK)
+        let q = if question is .Some(x) { x.clone() } else if is_due { firecrest.decide.Request.Read } else { continue }
         asked = clock()
-        let (answer, silence) = try { (Option<minidb.decide.Reply>.Some(minidb.arbiter.ask(at, cluster, q)?), "") } catch { minidb.arbiter.Away { why } => (Option<minidb.decide.Reply>.None, move why) }
+        let (answer, silence) = try { (Option<firecrest.decide.Reply>.Some(firecrest.arbiter.ask(at, cluster, q)?), "") } catch { firecrest.arbiter.Away { why } => (Option<firecrest.decide.Reply>.None, move why) }
         c.state.with { mut s =>
             if s.silence.is_empty() { s.silent = clock() }
             s.silence = silence.clone()
@@ -670,11 +670,11 @@ fn Cluster.arbiter_problem(c: Cluster, p: Plan) -> Option<str> {
 }
 
 /// Keeps the alerts and `sys_nodes` as things are.
-fn Cluster.tell(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
+fn Cluster.tell(c: Cluster, dbs: firecrest.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Clock } {
     let leads = p.leads()
     let now = p.saved.state.clone()
     dbs.status.alert("arbiter", c.arbiter_problem(p))
-    let rows: Vec<Vec<minidb.row.Value>> = []
+    let rows: Vec<Vec<firecrest.row.Value>> = []
     let copies: u64 = 0
     for m in now.members {
         let is_leader = m.node == now.leader
@@ -684,7 +684,7 @@ fn Cluster.tell(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { st
         let left = c.state.with { mut s => if s.mind is .Some(n) { n.out.clone() } else { Vec.new<u64>() } }
         let (copies_to, done, size) = c.state.with { mut s => s.copying ?? (0, 0, 0) }
         let state = if leads && copies_to == m.node { "copying ${done * 100 / std.num.max(size, 1)}%" } else if !leads { if m.node == p.node { "here" } else { "unknown" } } else if !connected { "away" } else if in_sync { "in sync" } else if left.contains(m.node) { "left out" } else { "catching up" }
-        let behind: minidb.row.Value = if leads { .Int(if is_leader { 0 } else { (dbs.log.last() - std.num.min(dbs.log.last(), dbs.log.has(m.node))).to_i64() }) } else { .Null }
+        let behind: firecrest.row.Value = if leads { .Int(if is_leader { 0 } else { (dbs.log.last() - std.num.min(dbs.log.last(), dbs.log.has(m.node))).to_i64() }) } else { .Null }
         rows.push([.Int(m.node.to_i64()), .Text(m.address.clone()), .Text(if is_leader { "leader" } else { "follower" }), .Text(state), move behind])
         if leads && !is_leader { dbs.status.alert("node ${m.node}", if in_sync { .None } else if copies_to == m.node { .Some("it is getting a full copy, of ${size / 1_048_576} MB; commits do not wait for it") } else if left.contains(m.node) { .Some("it was left out by hand, and counts again when it connects again") } else if connected { .Some("it is catching up; commits do not wait for it") } else { .Some("it is away; commits go on without it") }) }
     }
@@ -703,7 +703,7 @@ fn Cluster.tell(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { st
 }
 
 /// Listens for the other nodes, as soon as it can.
-fn listen(dbs: minidb.databases.Databases, address: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+fn listen(dbs: firecrest.databases.Databases, address: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     while true {
         try {
             let a = std.sys.SocketAddr.parse(address) catch { _ => fail std.sys.io(.Invalid, address) }
@@ -715,7 +715,7 @@ fn listen(dbs: minidb.databases.Databases, address: str) -> Option<std.os.Fd> ne
 }
 
 /// Receives the other nodes, until the process ends.
-pub fn Cluster.serve(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub fn Cluster.serve(c: Cluster, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let .Some(p) = c.wait_plan(dbs) else { return }
     let .Some(listener) = listen(dbs, p.address) else { return }
     dbs.status.alert("address", .None)
@@ -730,8 +730,8 @@ pub fn Cluster.serve(c: Cluster, dbs: minidb.databases.Databases) needs { std.sy
     std.sys.Net.close_quiet(move listener)
 }
 
-fn hello(p: Plan) -> minidb.link.Hello {
-    minidb.link.Hello { cluster: p.cluster.clone(), node: p.node, program: minidb.status.VERSION.clone(), lowest: minidb.link.LOWEST, highest: minidb.link.HIGHEST }
+fn hello(p: Plan) -> firecrest.link.Hello {
+    firecrest.link.Hello { cluster: p.cluster.clone(), node: p.node, program: firecrest.status.VERSION.clone(), lowest: firecrest.link.LOWEST, highest: firecrest.link.HIGHEST }
 }
 
 fn key_of(p: Plan) -> Vec<u8> {
@@ -741,7 +741,7 @@ fn key_of(p: Plan) -> Vec<u8> {
 }
 
 /// What a message of a few numbers has in place `i`, or 0.
-fn number_at(m: minidb.link.Message, i: u64) -> u64 { if m.body.len() >= 8 * i + 8 { std.bytes.load_u64_le(m.body.view_of(), 8 * i) } else { 0 } }
+fn number_at(m: firecrest.link.Message, i: u64) -> u64 { if m.body.len() >= 8 * i + 8 { std.bytes.load_u64_le(m.body.view_of(), 8 * i) } else { 0 } }
 
 fn numbers(of: Vec<u64>) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
@@ -749,28 +749,28 @@ fn numbers(of: Vec<u64>) -> std.bytes.Bytes {
     b
 }
 
-fn why(e: minidb.link.Error) -> str { match e { .Gone(m) => m.clone(), .Timeout => "it did not answer in time", .Refused(m) => m.clone() } }
+fn why(e: firecrest.link.Error) -> str { match e { .Gone(m) => m.clone(), .Timeout => "it did not answer in time", .Refused(m) => m.clone() } }
 
 /// One connection from another node.
-fn Cluster.attend(c: Cluster, dbs: minidb.databases.Databases, move sock: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+fn Cluster.attend(c: Cluster, dbs: firecrest.databases.Databases, move sock: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let .Some(p) = c.plan() else { std.sys.Net.close_quiet(move sock); return }
     if c.is_deposed() { std.sys.Net.close_quiet(move sock); return }
-    let l = minidb.link.answer(move sock, key_of(p).view_of(), hello(p), 5) catch {
-        minidb.link.Error.Refused(m) => { c.note_refused(dbs, m); return }
+    let l = firecrest.link.answer(move sock, key_of(p).view_of(), hello(p), 5) catch {
+        firecrest.link.Error.Refused(m) => { c.note_refused(dbs, m); return }
         _ => return
     }
     defer l.close()
     if l.peer.node != 0 {
         if p.address_of(l.peer.node).is_empty() { l.refuse("node ${l.peer.node} is not in the cluster any more"); c.note_refused(dbs, "node ${l.peer.node} is not in the cluster any more"); return }
         let first = l.receive(ANSWER) catch { _ => return }
-        if first.kind == minidb.link.PASS { c.take_client(dbs, mut l, first.body.len() > 0); return }
+        if first.kind == firecrest.link.PASS { c.take_client(dbs, mut l, first.body.len() > 0); return }
         if first.kind == STATE && c.is_another(p, l.peer.node, first) {
             l.refuse("node ${l.peer.node} was removed, and another has its number now")
             c.note_refused(dbs, "one that was node ${l.peer.node} before it was removed")
             return
         }
         let problem = try { c.hear_state(dbs, l.peer.node, first)?; "" } catch {
-            minidb.link.Error.Refused(m) => move m
+            firecrest.link.Error.Refused(m) => move m
             _ => return
         }
         if !problem.is_empty() { l.refuse(problem); return }
@@ -788,16 +788,16 @@ fn Cluster.attend(c: Cluster, dbs: minidb.databases.Databases, move sock: std.os
         if q.address_of(node).is_empty() { l.refuse("node $node is not in the cluster any more"); c.note_refused(dbs, "node $node is not in the cluster any more"); return }
         c.feed(dbs, mut l, node)?
     } catch {
-        minidb.link.Error.Refused(m) => { l.refuse(m); c.note_refused(dbs, "node $node: $m") }
-        minidb.link.Error.Gone(_) | minidb.link.Error.Timeout => {}
+        firecrest.link.Error.Refused(m) => { l.refuse(m); c.note_refused(dbs, "node $node: $m") }
+        firecrest.link.Error.Gone(_) | firecrest.link.Error.Timeout => {}
         std.sys.IoError { path, kind } => dbs.status.note("node stopped following", "node $node: $path: $kind")
-        minidb.store.Error.Corrupt(m) => { l.refuse(m); c.note_refused(dbs, "node $node: $m") }
+        firecrest.store.Error.Corrupt(m) => { l.refuse(m); c.note_refused(dbs, "node $node: $m") }
         _ => {}
     }
 }
 
 /// In the one that leads: gives a client that another node passes to the server of this one.
-fn Cluster.take_client(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, tds: bool) needs { std.sys.Net, std.sys.Poll } {
+fn Cluster.take_client(c: Cluster, dbs: firecrest.databases.Databases, mut l: firecrest.link.Link, tds: bool) needs { std.sys.Net, std.sys.Poll } {
     // It must not be passed on again.
     if c.role() != .Leads || c.is_deposed() || !dbs.are_ready() { l.refuse("it does not take clients now"); return }
     let port = c.state.with { mut s =>
@@ -811,7 +811,7 @@ fn Cluster.take_client(c: Cluster, dbs: minidb.databases.Databases, mut l: minid
     defer c.state.with { mut s => s.passed -= 1 }
     let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => { l.refuse("its server does not answer"); return } }
     defer std.sys.Net.close_quiet(move sock)
-    l.send(minidb.link.PASS, [], ANSWER) catch { _ => return }
+    l.send(firecrest.link.PASS, [], ANSWER) catch { _ => return }
     l.pass(sock)
 }
 
@@ -823,23 +823,23 @@ pub fn Cluster.pass(c: Cluster, client: std.os.Fd, tds: bool) -> Option<str> nee
     if p.leads() { return .Some("this node leads and does not take clients yet") }
     let who = "node ${p.saved.state.leader}, at ${p.address_of(p.saved.state.leader)}, leads, and"
     try {
-        let to = std.sys.SocketAddr.parse(p.address_of(p.saved.state.leader)) catch { _ => fail minidb.link.Error.Gone("it has no address") }
-        let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
-        let l = minidb.link.call(move sock, key_of(p).view_of(), hello(p), 2)?
+        let to = std.sys.SocketAddr.parse(p.address_of(p.saved.state.leader)) catch { _ => fail firecrest.link.Error.Gone("it has no address") }
+        let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail firecrest.link.Error.Gone("${e.kind}") }
+        let l = firecrest.link.call(move sock, key_of(p).view_of(), hello(p), 2)?
         defer l.close()
-        if tds && l.version < minidb.link.PASSES_TDS { return .Some("$who its program is too old to take clients of SQL Server from here") }
+        if tds && l.version < firecrest.link.PASSES_TDS { return .Some("$who its program is too old to take clients of SQL Server from here") }
         // With something in it, for a client of SQL Server.
         let what = std.bytes.Bytes.new()
         if tds { what.push_byte(1) }
-        l.send(minidb.link.PASS, what.view_of(), ANSWER)?
-        if l.receive(ANSWER)?.kind != minidb.link.PASS { return .Some("$who did not take the client") }
+        l.send(firecrest.link.PASS, what.view_of(), ANSWER)?
+        if l.receive(ANSWER)?.kind != firecrest.link.PASS { return .Some("$who did not take the client") }
         l.pass(client)
         .None
     } catch { e => .Some("$who does not take the client: ${why(e)}") }
 }
 
 /// Says what this node knows, and whether it led until then.
-fn Cluster.say_state(c: Cluster, mut l: minidb.link.Link, p: Plan) needs { std.sys.Net, std.sys.Poll } fails { minidb.link.Error } {
+fn Cluster.say_state(c: Cluster, mut l: firecrest.link.Link, p: Plan) needs { std.sys.Net, std.sys.Poll } fails { firecrest.link.Error } {
     let b = numbers([if p.stopped > 0 && p.stopped == p.saved.state.epoch && !p.leads() { 1 } else { 0 }])
     b.push_str(shared_text(p))
     l.send(STATE, b.view_of(), ANSWER)?
@@ -847,7 +847,7 @@ fn Cluster.say_state(c: Cluster, mut l: minidb.link.Link, p: Plan) needs { std.s
 
 /// Whether who calls is not the node that has this number here. A number is given again after its
 /// node was removed, and who was removed may know it or not.
-fn Cluster.is_another(c: Cluster, p: Plan, node: u64, m: minidb.link.Message) -> bool {
+fn Cluster.is_another(c: Cluster, p: Plan, node: u64, m: firecrest.link.Message) -> bool {
     let says = p.clone()
     if m.body.len() < 8 { return false }
     try { says.read(std.bytes.Bytes.from_vec(m.body.view_range(8, m.body.len()).to_vec()).to_str() ?? "")? } catch { _ => return false }
@@ -862,34 +862,34 @@ fn id_of(p: Plan, node: u64) -> str {
 }
 
 /// Takes what the other node knows, if it is newer.
-fn Cluster.hear_state(c: Cluster, dbs: minidb.databases.Databases, from: u64, m: minidb.link.Message) needs { std.sys.Fs, std.sys.Clock } fails { minidb.link.Error } {
+fn Cluster.hear_state(c: Cluster, dbs: firecrest.databases.Databases, from: u64, m: firecrest.link.Message) needs { std.sys.Fs, std.sys.Clock } fails { firecrest.link.Error } {
     if m.kind != STATE || m.body.len() < 8 { fail .Refused("it did not say what it knows") }
     c.take_state(dbs, from, number_at(m, 0) == 1, std.bytes.Bytes.from_vec(m.body.view_range(8, m.body.len()).to_vec()).to_str() ?? "")?
 }
 
-fn Cluster.take_state(c: Cluster, dbs: minidb.databases.Databases, from: u64, stopped: bool, text: str) needs { std.sys.Fs, std.sys.Clock } fails { minidb.link.Error } {
+fn Cluster.take_state(c: Cluster, dbs: firecrest.databases.Databases, from: u64, stopped: bool, text: str) needs { std.sys.Fs, std.sys.Clock } fails { firecrest.link.Error } {
     let .Some(p) = c.plan() else { return }
     try {
         p.read(text)?
         let state = p.saved.state.clone()
         let _ = c.think(dbs) { mut n, now => n.hears(from, if stopped { .Take(state.clone()) } else { .No(state.clone()) }, now) }?
-    } catch { _ => fail minidb.link.Error.Refused("what it knows could not be read or written down") }
+    } catch { _ => fail firecrest.link.Error.Refused("what it knows could not be read or written down") }
 }
 
 /// Writes down who was turned away, but not more than one every few seconds.
-fn Cluster.note_refused(c: Cluster, dbs: minidb.databases.Databases, why: str) needs { std.sys.Fs, std.sys.Clock } {
+fn Cluster.note_refused(c: Cluster, dbs: firecrest.databases.Databases, why: str) needs { std.sys.Fs, std.sys.Clock } {
     let now = clock()
     let is_due = c.state.with { mut s => if s.refused > 0 && now < s.refused + 5000 { false } else { s.refused = now; true } }
     if is_due { dbs.status.note("node refused", why) }
 }
 
 /// Gives a number to a node that joins. One that asks again gets the same.
-fn Cluster.admit(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link) -> u64
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { minidb.link.Error, std.sys.IoError } {
+fn Cluster.admit(c: Cluster, dbs: firecrest.databases.Databases, mut l: firecrest.link.Link) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { firecrest.link.Error, std.sys.IoError } {
     let m = l.receive(ANSWER)?
-    let .Some((id, at)) = minidb.link.text_at(m.body.view_of(), 0) else { fail minidb.link.Error.Refused("its request to join makes no sense") }
-    let .Some((address, _)) = minidb.link.text_at(m.body.view_of(), at) else { fail minidb.link.Error.Refused("its request to join makes no sense") }
-    if m.kind != JOIN || id.len() != 16 || id.contains(" ") || address.contains(" ") || address.contains("\n") || id.contains("\n") { fail minidb.link.Error.Refused("its request to join makes no sense") }
+    let .Some((id, at)) = firecrest.link.text_at(m.body.view_of(), 0) else { fail firecrest.link.Error.Refused("its request to join makes no sense") }
+    let .Some((address, _)) = firecrest.link.text_at(m.body.view_of(), at) else { fail firecrest.link.Error.Refused("its request to join makes no sense") }
+    if m.kind != JOIN || id.len() != 16 || id.contains(" ") || address.contains(" ") || address.contains("\n") || id.contains("\n") { fail firecrest.link.Error.Refused("its request to join makes no sense") }
     let is_new = false
     let until = clock() + ANSWER - 500
     while clock() < until {
@@ -904,16 +904,16 @@ fn Cluster.admit(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link
             let members = n.saved.state.members.clone()
             let node: u64 = 1
             for m in members { node = std.num.max(node, m.node + 1) }
-            members.push(minidb.decide.Member { node, id: id.clone(), address: address.clone() })
+            members.push(firecrest.decide.Member { node, id: id.clone(), address: address.clone() })
             let (_, out) = n.set_members(members, now)
             out
         }?
         if !nap(20) { break }
     }
-    fail minidb.link.Error.Refused("it cannot be added now; try again")
+    fail firecrest.link.Error.Refused("it cannot be added now; try again")
 }
 
-fn Cluster.send_plan(c: Cluster, mut l: minidb.link.Link, node: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { minidb.link.Error } {
+fn Cluster.send_plan(c: Cluster, mut l: firecrest.link.Link, node: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { firecrest.link.Error } {
     let (version, text) = c.state.with { mut s => (s.version, if s.plan is .Some(p) { shared_text(p) } else { "" }) }
     let b = std.bytes.Bytes.new()
     b.push_u64_le(node)
@@ -925,21 +925,21 @@ fn Cluster.send_plan(c: Cluster, mut l: minidb.link.Link, node: u64) -> u64 need
 /// Where a node whose last entry is `last`, of an epoch that began there with `start`, goes on. Two
 /// logs with the same entry of the same epoch are the same up to it. `mark` is for a leader that
 /// was put back from an old copy of its folder, and then used an epoch again.
-fn agree(log: minidb.wal.Log, last: u64, epoch: u64, start: u64, mark: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn agree(log: firecrest.wal.Log, last: u64, epoch: u64, start: u64, mark: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if last > log.last() { return log.last() }
     let .Some((mine, _)) = log.epoch_at(last) else { return 0 }
     if mine == epoch { if log.mark(last)? == mark { last } else { std.num.max(start, 1) - 1 } } else if mine > epoch { std.num.min(log.end_of(epoch), last - 1) } else { std.num.max(start, 1) - 1 }
 }
 
 /// Sends the log to a follower while the connection lasts.
-fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, node: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+fn Cluster.feed(c: Cluster, dbs: firecrest.databases.Databases, mut l: firecrest.link.Link, node: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { firecrest.link.Error, std.sys.IoError, firecrest.store.Error } {
     let told = c.send_plan(mut l, node)?
     let from: u64 = 0
     while true {
         let m = l.receive(ANSWER)?
         if m.kind == WANT { c.give_copy(dbs, mut l, node, m.body.to_str() ?? "")?; return }
-        if m.kind != FOLLOW { fail minidb.link.Error.Refused("it did not say what it has") }
+        if m.kind != FOLLOW { fail firecrest.link.Error.Refused("it did not say what it has") }
         let last = number_at(m, 0)
         let mine = c.epoch()
         if number_at(m, 3) > mine { fail .Corrupt("it knows epoch ${number_at(m, 3)}, and this leader is of epoch $mine") }
@@ -953,7 +953,7 @@ fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.
         return
     }
     // It had them, and does not any more. Without an answer it is soon left behind, and can come back.
-    if from < dbs.log.confirmed() && c.is_needed(node) { fail minidb.link.Error.Refused("it only has up to entry $from, and commits counted on it up to ${dbs.log.confirmed()}") }
+    if from < dbs.log.confirmed() && c.is_needed(node) { fail firecrest.link.Error.Refused("it only has up to entry $from, and commits counted on it up to ${dbs.log.confirmed()}") }
 
     let me = c.state.with { mut s =>
         s.next += 1
@@ -965,7 +965,7 @@ fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.
     defer c.state.with { mut s => if session_in(s, node) == me { let _ = s.sessions.remove(node) } }
     l.send(GO, numbers([from]).view_of(), ANSWER)?
     dbs.status.note("following", "node $node, from entry ${from + 1}")
-    let feed = minidb.wal.feed_from(from + 1)
+    let feed = firecrest.wal.feed_from(from + 1)
     let rests: u64 = 0
     let backups = ""
     while c.session(node) == me && !c.is_deposed() {
@@ -986,7 +986,7 @@ fn Cluster.feed(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.
         let sent = clock()
         l.send(APPEND, body.view_of(), ANSWER)?
         let m = l.receive(ANSWER)?
-        if m.kind != HAVE || number_at(m, 0) >= feed.next { fail minidb.link.Error.Refused("it says that it has entries that were not sent") }
+        if m.kind != HAVE || number_at(m, 0) >= feed.next { fail firecrest.link.Error.Refused("it says that it has entries that were not sent") }
         dbs.log.got(node, number_at(m, 0))
         let lacks = dbs.log.confirmed() - std.num.min(dbs.log.confirmed(), number_at(m, 1))
         c.state.with { mut s => s.lag.insert(node, lacks) }
@@ -1015,10 +1015,10 @@ fn Cluster.has_arbiter(c: Cluster) -> bool { c.state.with { mut s => if s.mind i
 fn Cluster.is_needed(c: Cluster, node: u64) -> bool { c.state.with { mut s => if s.mind is .Some(n) { n.needs().contains(node) } else { false } } }
 
 /// Keeps commits waiting for a moment, if a node could be in sync after it.
-fn Cluster.make_room(c: Cluster, dbs: minidb.databases.Databases, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn Cluster.make_room(c: Cluster, dbs: firecrest.databases.Databases, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let can = false
     let _ = c.think(dbs) { mut n, now =>
-        let out: Vec<minidb.decide.Action> = []
+        let out: Vec<firecrest.decide.Action> = []
         can = n.can_let_in(node, now, mut out)
         out
     }?
@@ -1026,7 +1026,7 @@ fn Cluster.make_room(c: Cluster, dbs: minidb.databases.Databases, node: u64) nee
 }
 
 /// Lets a follower that has everything count: commits wait for it, and only then is it said.
-fn Cluster.let_in(c: Cluster, dbs: minidb.databases.Databases, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn Cluster.let_in(c: Cluster, dbs: firecrest.databases.Databases, node: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     errdefer dbs.log.stop_counting(node)
     let _ = c.think(dbs) { mut n, now =>
         if !dbs.log.let_count(node) { return [] }
@@ -1038,20 +1038,20 @@ fn Cluster.let_in(c: Cluster, dbs: minidb.databases.Databases, node: u64) needs 
 }
 
 /// In a node that follows: receives the log of the leader, until the process ends.
-pub fn Cluster.follow(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+pub fn Cluster.follow(c: Cluster, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let failures: u64 = 0
     while nap(if failures == 0 { 50 } else { 300 }) {
         let .Some(p) = c.plan() else { let _ = nap(300); continue }
         if c.is_deposed() || clock() < c.state.with({ mut s => s.rests }) { let _ = nap(300); continue }
-        if p.leads() { c.call_the_others(dbs, p); let _ = nap(minidb.decide.AGAIN); continue }
+        if p.leads() { c.call_the_others(dbs, p); let _ = nap(firecrest.decide.AGAIN); continue }
         let hint = c.state.with { mut s => std.mem.replace(mut s.hint, "") }
         let at = if !hint.is_empty() { move hint } else { p.address_of(p.saved.state.leader) }
         let problem = try { c.follow_at(dbs, p, at)?; "" } catch {
-            minidb.link.Error.Gone(m) => "the leader, at $at, is away: $m"
-            minidb.link.Error.Timeout => "the leader, at $at, does not answer"
-            minidb.link.Error.Refused(m) => "the leader, at $at, turned this node away: $m"
+            firecrest.link.Error.Gone(m) => "the leader, at $at, is away: $m"
+            firecrest.link.Error.Timeout => "the leader, at $at, does not answer"
+            firecrest.link.Error.Refused(m) => "the leader, at $at, turned this node away: $m"
             std.sys.IoError { path, kind } => "$path: $kind"
-            minidb.store.Error.Corrupt(m) => move m
+            firecrest.store.Error.Corrupt(m) => move m
             _ => "the log cannot be written; start the server again"
         }
         failures += 1
@@ -1061,13 +1061,13 @@ pub fn Cluster.follow(c: Cluster, dbs: minidb.databases.Databases) needs { std.s
 
 /// In the one that leads: looks for the members that are not connected. One of them may think that
 /// it leads, or know of a later leader.
-fn Cluster.call_the_others(c: Cluster, dbs: minidb.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+fn Cluster.call_the_others(c: Cluster, dbs: firecrest.databases.Databases, p: Plan) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     for m in p.saved.state.members {
         if m.node == p.node || c.state.with({ mut s => s.sessions.contains(m.node) }) { continue }
         try {
-            let to = std.sys.SocketAddr.parse(m.address) catch { _ => fail minidb.link.Error.Timeout }
-            let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => fail minidb.link.Error.Timeout }
-            let l = minidb.link.call(move sock, key_of(p).view_of(), hello(p), 3)?
+            let to = std.sys.SocketAddr.parse(m.address) catch { _ => fail firecrest.link.Error.Timeout }
+            let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { _ => fail firecrest.link.Error.Timeout }
+            let l = firecrest.link.call(move sock, key_of(p).view_of(), hello(p), 3)?
             defer l.close()
             c.say_state(mut l, p)?
             let r = l.receive(ANSWER)?
@@ -1076,21 +1076,21 @@ fn Cluster.call_the_others(c: Cluster, dbs: minidb.databases.Databases, p: Plan)
     }
 }
 
-fn Cluster.follow_at(c: Cluster, dbs: minidb.databases.Databases, p: Plan, at: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
-    let to = std.sys.SocketAddr.parse(at) catch { _ => fail minidb.link.Error.Gone("it has no address") }
-    let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail minidb.link.Error.Gone("${e.kind}") }
-    let l = minidb.link.call(move sock, key_of(p).view_of(), hello(p), 5)?
+fn Cluster.follow_at(c: Cluster, dbs: firecrest.databases.Databases, p: Plan, at: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { firecrest.link.Error, std.sys.IoError, firecrest.store.Error } {
+    let to = std.sys.SocketAddr.parse(at) catch { _ => fail firecrest.link.Error.Gone("it has no address") }
+    let sock = std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch { e => fail firecrest.link.Error.Gone("${e.kind}") }
+    let l = firecrest.link.call(move sock, key_of(p).view_of(), hello(p), 5)?
     defer l.close()
     if p.node == 0 {
         let b = std.bytes.Bytes.new()
-        minidb.link.push_text(mut b, p.id)
-        minidb.link.push_text(mut b, p.address)
+        firecrest.link.push_text(mut b, p.id)
+        firecrest.link.push_text(mut b, p.address)
         l.send(JOIN, b.view_of(), ANSWER)?
     } else { c.say_state(mut l, p)? }
     let last = dbs.log.last()
     let is_new = true
-    let told = minidb.decide.no_state()
+    let told = firecrest.decide.no_state()
     while true {
         let m = l.receive(ANSWER)?
         if c.role() != .Follows { return }
@@ -1134,14 +1134,14 @@ fn Cluster.follow_at(c: Cluster, dbs: minidb.databases.Databases, p: Plan, at: s
             APPEND => {
                 // From now on this node does not take its place for a while.
                 let letters = c.think(dbs) { mut n, now => n.hears(l.peer.node, .Beat { state: told.clone(), sent: 0 }, now) }?
-                for x in letters { if x is .No(_) { fail minidb.link.Error.Refused("it is of an older epoch") } }
+                for x in letters { if x is .No(_) { fail firecrest.link.Error.Refused("it is of an older epoch") } }
                 if told.leader != l.peer.node || !dbs.lacks().is_empty() { return }
                 if m.body.len() > 8 { dbs.log.flush(dbs.log.take(m.body.view_range(8, m.body.len()))?)? }
                 l.send(HAVE, numbers([dbs.log.durable(), dbs.log.followed()]).view_of(), ANSWER)?
                 dbs.log.confirm_to(number_at(m, 0))
             }
-            BACKUPS => minidb.backup.take_config(c.folder, dbs, l.peer.node, m.body.to_str() ?? "")?
-            _ => fail minidb.link.Error.Refused("it sent something unknown")
+            BACKUPS => firecrest.backup.take_config(c.folder, dbs, l.peer.node, m.body.to_str() ?? "")?
+            _ => fail firecrest.link.Error.Refused("it sent something unknown")
         }
     }
 }
@@ -1163,18 +1163,18 @@ pub fn Cluster.backs_up(c: Cluster) -> Option<(u64, u64)> {
 }
 
 /// Fails in the folder of a node that does not lead, where an order about all of them makes no sense.
-pub fn must_lead(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn must_lead(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if load(folder)? is .Some(p) { if !p.leads() { fail .Sql("the backups are of the whole cluster: give this to the node that leads, ${if p.saved.state.leader == 0 { "which this one does not know yet" } else { "node ${p.saved.state.leader}" }}, and the others get it from there") } }
 }
 
 /// Takes the plan that the leader sent, in the node `me`.
-fn Cluster.learn(c: Cluster, dbs: minidb.databases.Databases, me: u64, sent: Plan) needs { std.sys.Fs, std.sys.Clock } fails { minidb.link.Error, std.sys.IoError } {
+fn Cluster.learn(c: Cluster, dbs: firecrest.databases.Databases, me: u64, sent: Plan) needs { std.sys.Fs, std.sys.Clock } fails { firecrest.link.Error, std.sys.IoError } {
     let state = sent.saved.state.clone()
     let is_first = c.state.with { mut s =>
         let .Some(p) = s.plan.clone() else { return false }
-        if state.epoch < p.saved.state.epoch { fail minidb.link.Error.Refused("it is of epoch ${state.epoch}, and this node knows ${p.saved.state.epoch}") }
+        if state.epoch < p.saved.state.epoch { fail firecrest.link.Error.Refused("it is of epoch ${state.epoch}, and this node knows ${p.saved.state.epoch}") }
         // This node took the place of the leader meanwhile.
-        if p.leads() { fail minidb.link.Error.Refused("this node leads now") }
+        if p.leads() { fail firecrest.link.Error.Refused("this node leads now") }
         let is_first = p.node == 0
         if is_first || p.keep != sent.keep {
             p.node = me
@@ -1193,11 +1193,11 @@ fn Cluster.learn(c: Cluster, dbs: minidb.databases.Databases, me: u64, sent: Pla
 }
 
 /// Asks for a full copy. What is here stays until all of it has come.
-fn Cluster.want(c: Cluster, mut l: minidb.link.Link, why: str) needs { std.sys.Net, std.sys.Poll } fails { minidb.link.Error, minidb.store.Error } {
+fn Cluster.want(c: Cluster, mut l: firecrest.link.Link, why: str) needs { std.sys.Net, std.sys.Poll } fails { firecrest.link.Error, firecrest.store.Error } {
     l.send(WANT, std.bytes.of_str(why).view_of(), ANSWER)?
 }
 
-fn Cluster.say_last(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.link.Link, last: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { minidb.link.Error, std.sys.IoError, minidb.store.Error } {
+fn Cluster.say_last(c: Cluster, dbs: firecrest.databases.Databases, mut l: firecrest.link.Link, last: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { firecrest.link.Error, std.sys.IoError, firecrest.store.Error } {
     let lacks = dbs.lacks()
     if !lacks.is_empty() { c.want(mut l, lacks)?; return }
     let .Some((epoch, start)) = dbs.log.epoch_at(last) else { c.want(mut l, "the logs agree at entry $last, which this node does not have any more")?; return }
@@ -1206,11 +1206,11 @@ fn Cluster.say_last(c: Cluster, dbs: minidb.databases.Databases, mut l: minidb.l
 
 /// Does in the databases what is confirmed. When this node leads, or begins to, it does all that is
 /// left and opens to clients.
-pub fn Cluster.repeat(c: Cluster, dbs: minidb.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn Cluster.repeat(c: Cluster, dbs: firecrest.databases.Databases) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while c.role() == .Alone { if !nap(300) { return } }
     // It may have been alone until now, with everything open.
     if dbs.are_ready() { return }
-    let reader = minidb.wal.read_from("", dbs.log.first())
+    let reader = firecrest.wal.read_from("", dbs.log.first())
     while nap(0) {
         let leads = c.role() == .Leads && !c.is_deposed()
         let problem = try {
@@ -1220,14 +1220,14 @@ pub fn Cluster.repeat(c: Cluster, dbs: minidb.databases.Databases) needs { std.s
             ""
         } catch {
             std.sys.IoError { path, kind } => "$path: $kind"
-            minidb.store.Error.Corrupt(m) | minidb.store.Error.Sql(m) => move m
+            firecrest.store.Error.Corrupt(m) | firecrest.store.Error.Sql(m) => move m
             _ => "a write failed; start the server again"
         }
         dbs.status.alert("following", if problem.is_empty() { .None } else { .Some("the databases of this node stopped: $problem") })
         if !problem.is_empty() {
             if leads { dbs.close_to_clients("this node could not start: $problem") }
             if !nap(1000) { return }
-            reader = minidb.wal.read_from("", dbs.log.first())
+            reader = firecrest.wal.read_from("", dbs.log.first())
             continue
         }
         dbs.log.wait_confirmed(reader.last(), 100)

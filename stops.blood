@@ -3,7 +3,7 @@
 ///
 /// Who reads looks for it between pages and rows, and who waits for a lock while it waits. A commit
 /// that began always ends.
-namespace minidb.stops
+namespace firecrest.stops
 
 /// How often the connections are looked at, in milliseconds. A statement that takes less than this
 /// is never looked at, so the quick ones pay nothing.
@@ -11,7 +11,7 @@ pub const TICK: u64 = 50
 
 /// A client, and since when its statement runs, or 0 when none does.
 @derive(Copy)
-struct Seat { place: minidb.databases.Place, handle: u64, secret: u64, fd: i32, since: u64 }
+struct Seat { place: firecrest.databases.Place, handle: u64, secret: u64, fd: i32, since: u64 }
 
 /// By the number of the client, which is not given again.
 struct Table { seats: Map<u64, Seat>, last: u64 }
@@ -27,7 +27,7 @@ pub fn Stops.close(move s: Stops) {
 
 /// A new client, who works in `place` with the handle that has this number there. Anything that comes
 /// from `fd` while a statement runs ends it, unless that is -1.
-pub fn Stops.enter(s: Stops, place: minidb.databases.Place, handle: u64, secret: u64, fd: i32) -> u64 {
+pub fn Stops.enter(s: Stops, place: firecrest.databases.Place, handle: u64, secret: u64, fd: i32) -> u64 {
     s.table.with { mut t =>
         t.last += 1
         t.seats.insert(t.last, Seat { place, handle, secret, fd, since: 0 })
@@ -40,17 +40,17 @@ pub fn Stops.leave(s: Stops, n: u64) { s.table.with { mut t => let _ = t.seats.r
 
 /// A statement of the client begins now, or ends when it is not `on`.
 pub fn Stops.runs(s: Stops, n: u64, on: bool) {
-    let now = if on { minidb.databases.clock() } else { 0 }
+    let now = if on { firecrest.databases.clock() } else { 0 }
     s.table.with { mut t => if (try t.seats.get(n)).ok() is .Some(old) { let seat = old; seat.since = now; t.seats.insert(n, seat) } }
 }
 
 /// Stops what the client `n` runs, for who knows its secret.
-pub fn Stops.stop(s: Stops, n: u64, secret: u64, dbs: minidb.databases.Databases) {
+pub fn Stops.stop(s: Stops, n: u64, secret: u64, dbs: firecrest.databases.Databases) {
     s.table.with { mut t => if (try t.seats.get(n)).ok() is .Some(seat) { if seat.secret == secret && seat.since > 0 { dbs.stop_statement(seat.place, seat.handle) } } }
 }
 
 /// Stops the statements whose clients said something or left, until the process ends.
-pub fn Stops.watch(s: Stops, dbs: minidb.databases.Databases) needs { std.sys.Poll, std.tasks.Tasks } {
+pub fn Stops.watch(s: Stops, dbs: firecrest.databases.Databases) needs { std.sys.Poll, std.tasks.Tasks } {
     while true {
         try {
             let p = std.sys.Poll.open()?
@@ -66,8 +66,8 @@ pub fn Stops.watch(s: Stops, dbs: minidb.databases.Databases) needs { std.sys.Po
 
 /// Looks once at the connections of the statements that run for some time. While it does none of them
 /// can end, so each connection is still the one of its client.
-fn Stops.look(s: Stops, mut p: std.sys.Poller, dbs: minidb.databases.Databases) needs { std.sys.Poll } fails { std.sys.IoError } {
-    let now = minidb.databases.clock()
+fn Stops.look(s: Stops, mut p: std.sys.Poller, dbs: firecrest.databases.Databases) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let now = firecrest.databases.clock()
     s.table.with { mut t =>
         let slow: Vec<Seat> = []
         t.seats.for_each { _, seat => if seat.fd >= 0 && seat.since > 0 && now >= seat.since + TICK { slow.push(seat) } }

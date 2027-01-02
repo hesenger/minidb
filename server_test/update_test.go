@@ -10,12 +10,12 @@ import (
 	"time"
 )
 
-// before is the program of an earlier commit, given in MINIDB_BEFORE.
+// before is the program of an earlier commit, given in FIRECREST_BEFORE.
 func before(t *testing.T) string {
 	t.Helper()
-	p := os.Getenv("MINIDB_BEFORE")
+	p := os.Getenv("FIRECREST_BEFORE")
 	if p == "" {
-		t.Skip("MINIDB_BEFORE has no program of an earlier version")
+		t.Skip("FIRECREST_BEFORE has no program of an earlier version")
 	}
 	return p
 }

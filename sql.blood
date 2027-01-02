@@ -1,5 +1,5 @@
 /// A small SQL parser. One statement per call; `?` takes the next parameter and `$2` the second.
-namespace minidb.sql
+namespace firecrest.sql
 
 /// What the Postgres protocol can count.
 const MAX_PARAMS: u64 = 65_535
@@ -25,7 +25,7 @@ pub enum Op { Eq, Ne, Lt, Le, Gt, Ge }
 @derive(Eq)
 pub struct ColumnRef { pub table: str, pub name: str }
 
-pub struct Assign { pub column: str, pub value: minidb.row.Value }
+pub struct Assign { pub column: str, pub value: firecrest.row.Value }
 
 @derive(Eq)
 pub struct Source {
@@ -93,7 +93,7 @@ pub enum Stmt {
     /// Says how each table of a `SELECT` is read.
     Explain { query: Query }
     /// Empty `columns` means all, in table order.
-    Insert { table: str, columns: Vec<str>, rows: Vec<Vec<minidb.row.Value>> }
+    Insert { table: str, columns: Vec<str>, rows: Vec<Vec<firecrest.row.Value>> }
     Select { query: Query }
     Update { table: str, sets: Vec<Assign>, conds: Option<Expr> }
     Delete { table: str, conds: Option<Expr> }
@@ -130,13 +130,13 @@ pub enum Place {
 pub struct Slot { pub param: u64, pub place: Place }
 
 /// A statement read before its parameters are known; they are `NULL` in `stmt`. The ones in
-/// expressions are not in `slots`: `minidb.expr` finds their types.
+/// expressions are not in `slots`: `firecrest.expr` finds their types.
 pub struct Prepared { pub stmt: Stmt, pub params: u64, pub slots: Vec<Slot> }
 
 struct Parser {
     tokens: Vec<Token>
     at: u64
-    params: Vec<minidb.row.Value>
+    params: Vec<firecrest.row.Value>
     /// Parameters taken by `?`.
     used: u64
     /// Highest parameter named.
@@ -163,11 +163,11 @@ struct Parser {
     written: str
 }
 
-fn Parser.new(text: str, params: Vec<minidb.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None) -> Parser fails { minidb.store.Error } {
+fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None) -> Parser fails { firecrest.store.Error } {
     Parser { tokens: tokenize(text, batch)?, at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: batch.clone(), written: "" }
 }
 
-fn bad(msg: str) -> minidb.store.Error { .Sql(msg.clone()) }
+fn bad(msg: str) -> firecrest.store.Error { .Sql(msg.clone()) }
 
 /// Or a part of one that is not ASCII.
 fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' || c == '_' || c >= 128 }
@@ -176,7 +176,7 @@ fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 /// The space that does not break a line, which comes with text copied from a page.
 fn is_wide_space(s: str, i: u64) -> bool { s.byte(i) == 0xC2 && i + 1 < s.len() && s.byte(i + 1) == 0xA0 }
 
-fn tokenize(s: str, batch: Option<Batch> = .None) -> Vec<Token> fails { minidb.store.Error } {
+fn tokenize(s: str, batch: Option<Batch> = .None) -> Vec<Token> fails { firecrest.store.Error } {
     let out: Vec<Token> = []
     let i: u64 = 0
     while i < s.len() {
@@ -273,7 +273,7 @@ fn Token.show(t: Token) -> str {
 
 fn Parser.peek(p: Parser) -> Token { p.tokens[p.at].clone() }
 
-fn Parser.fail_at(p: Parser, wanted: str) -> minidb.store.Error {
+fn Parser.fail_at(p: Parser, wanted: str) -> firecrest.store.Error {
     let found = p.peek().show()
     .Sql("expected $wanted, found $found")
 }
@@ -289,12 +289,12 @@ fn Parser.take(mut p: Parser, word: str) -> bool {
     hit
 }
 
-fn Parser.expect(mut p: Parser, word: str) fails { minidb.store.Error } {
+fn Parser.expect(mut p: Parser, word: str) fails { firecrest.store.Error } {
     if !p.take(word) { fail p.fail_at(word) }
 }
 
 /// Names are case-insensitive and kept in lower case.
-fn Parser.name(mut p: Parser) -> str fails { minidb.store.Error } {
+fn Parser.name(mut p: Parser) -> str fails { firecrest.store.Error } {
     if p.peek() is .Word(s) | .Name(s) {
         p.at += 1
         p.written = s.clone()
@@ -304,7 +304,7 @@ fn Parser.name(mut p: Parser) -> str fails { minidb.store.Error } {
 }
 
 /// Takes a parameter and answers its number.
-fn Parser.parameter(mut p: Parser) -> Option<u64> fails { minidb.store.Error } {
+fn Parser.parameter(mut p: Parser) -> Option<u64> fails { firecrest.store.Error } {
     let n: u64 = 0
     if p.take("?") {
         p.used += 1
@@ -320,17 +320,17 @@ fn Parser.parameter(mut p: Parser) -> Option<u64> fails { minidb.store.Error } {
 }
 
 /// The value given to a parameter.
-fn Parser.given(p: Parser, n: u64) -> minidb.row.Value fails { minidb.store.Error } {
+fn Parser.given(p: Parser, n: u64) -> firecrest.row.Value fails { firecrest.store.Error } {
     p.params.get_cloned(n - 1) ?? fail bad("missing parameter $n")
 }
 
-fn Parser.literal(mut p: Parser) -> minidb.row.Value fails { minidb.store.Error } {
+fn Parser.literal(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.Error } {
     if p.take("null") { return .Null }
     let sign = if p.take("-") { "-" } else { "" }
     match p.peek() {
         .Number(s) => {
             p.at += 1
-            minidb.row.parse_number("$sign$s") ?? fail bad("$sign$s has too many digits")
+            firecrest.row.parse_number("$sign$s") ?? fail bad("$sign$s has too many digits")
         }
         .Text(s) if sign.is_empty() => {
             p.at += 1
@@ -341,7 +341,7 @@ fn Parser.literal(mut p: Parser) -> minidb.row.Value fails { minidb.store.Error 
 }
 
 /// A value of an `INSERT` or a `SET`.
-fn Parser.value(mut p: Parser) -> minidb.row.Value fails { minidb.store.Error } {
+fn Parser.value(mut p: Parser) -> firecrest.row.Value fails { firecrest.store.Error } {
     let .Some(n) = p.parameter()? else { return p.literal()? }
     if p.batch is .Some(b) { return b.stored(n)? }
     if !p.preparing { return p.given(n)? }
@@ -350,9 +350,9 @@ fn Parser.value(mut p: Parser) -> minidb.row.Value fails { minidb.store.Error } 
 }
 
 /// The values of one inserted row; `columns` is empty when the statement did not list them.
-fn Parser.row_values(mut p: Parser, columns: Vec<str>) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
+fn Parser.row_values(mut p: Parser, columns: Vec<str>) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
     p.expect("(")?
-    let out: Vec<minidb.row.Value> = []
+    let out: Vec<firecrest.row.Value> = []
     while true {
         let i = out.len()
         p.place = if i < columns.len() { .Column(ColumnRef { table: "", name: columns[i].clone() }) } else { .Position(i) }
@@ -363,7 +363,7 @@ fn Parser.row_values(mut p: Parser, columns: Vec<str>) -> Vec<minidb.row.Value> 
     out
 }
 
-fn Parser.names(mut p: Parser) -> Vec<str> fails { minidb.store.Error } {
+fn Parser.names(mut p: Parser) -> Vec<str> fails { firecrest.store.Error } {
     let out: Vec<str> = []
     while true {
         out.push(p.name()?)
@@ -372,7 +372,7 @@ fn Parser.names(mut p: Parser) -> Vec<str> fails { minidb.store.Error } {
     out
 }
 
-fn Parser.size(mut p: Parser) -> u64 fails { minidb.store.Error } {
+fn Parser.size(mut p: Parser) -> u64 fails { firecrest.store.Error } {
     if p.peek() is .Number(s) {
         p.at += 1
         return std.num.parse_u64(s) catch { _ => fail bad("$s is not a size") }
@@ -381,19 +381,19 @@ fn Parser.size(mut p: Parser) -> u64 fails { minidb.store.Error } {
 }
 
 /// The `(p,s)` of a decimal: 18 and 0 unless it says.
-fn Parser.digits(mut p: Parser) -> Type fails { minidb.store.Error } {
-    if !p.take("(") { return .Decimal { precision: minidb.row.MAX_DIGITS, scale: 0 } }
+fn Parser.digits(mut p: Parser) -> Type fails { firecrest.store.Error } {
+    if !p.take("(") { return .Decimal { precision: firecrest.row.MAX_DIGITS, scale: 0 } }
     let precision = p.size()?
     let scale = if p.take(",") { p.size()? } else { 0 }
     p.expect(")")?
-    if precision == 0 || precision > minidb.row.MAX_DIGITS || scale > precision {
-        fail bad("DECIMAL takes up to ${minidb.row.MAX_DIGITS} digits, and no more decimals than digits")
+    if precision == 0 || precision > firecrest.row.MAX_DIGITS || scale > precision {
+        fail bad("DECIMAL takes up to ${firecrest.row.MAX_DIGITS} digits, and no more decimals than digits")
     }
     .Decimal { precision, scale }
 }
 
 /// `stored` is for the ones that the catalog has.
-fn Parser.columns(mut p: Parser, stored: bool) -> Vec<Column> fails { minidb.store.Error } {
+fn Parser.columns(mut p: Parser, stored: bool) -> Vec<Column> fails { firecrest.store.Error } {
     let out: Vec<Column> = []
     while true {
         if p.key_list(mut out)? { if p.take(",") { continue } else { break } }
@@ -412,7 +412,7 @@ fn Parser.columns(mut p: Parser, stored: bool) -> Vec<Column> fails { minidb.sto
 }
 
 /// `[CONSTRAINT name] PRIMARY KEY (a, b)`, after the columns.
-fn Parser.key_list(mut p: Parser, mut columns: Vec<Column>) -> bool fails { minidb.store.Error } {
+fn Parser.key_list(mut p: Parser, mut columns: Vec<Column>) -> bool fails { firecrest.store.Error } {
     // A column can also have one of these names.
     let start = p.at
     if p.take("constraint") { p.at += 1 }
@@ -440,7 +440,7 @@ pub fn key_of(columns: Vec<Column>) -> Vec<u64> {
 }
 
 /// What follows `CREATE`: `[UNIQUE] [NONCLUSTERED] INDEX name ON table (a, b DESC) [INCLUDE (c)]`.
-fn Parser.index(mut p: Parser) -> IndexOf fails { minidb.store.Error } {
+fn Parser.index(mut p: Parser) -> IndexOf fails { firecrest.store.Error } {
     let unique = p.take("unique")
     if p.take("clustered") { fail bad("the rows are not kept in the order of an index: CLUSTERED is not supported") }
     let plain = p.take("nonclustered")
@@ -462,7 +462,7 @@ fn Parser.index(mut p: Parser) -> IndexOf fails { minidb.store.Error } {
 }
 
 /// `a, b DESC`.
-fn Parser.key_columns(mut p: Parser) -> Vec<(str, bool)> fails { minidb.store.Error } {
+fn Parser.key_columns(mut p: Parser) -> Vec<(str, bool)> fails { firecrest.store.Error } {
     let out: Vec<(str, bool)> = []
     while true {
         let name = p.name()?
@@ -477,18 +477,18 @@ fn Parser.key_columns(mut p: Parser) -> Vec<(str, bool)> fails { minidb.store.Er
 
 pub fn show_key(columns: Vec<(str, bool)>) -> str { std.text.join([if c.1 { "${show_name(c.0)} DESC" } else { show_name(c.0) } for c in columns], ", ") }
 
-pub fn parse_key(text: str) -> Vec<(str, bool)> fails { minidb.store.Error } {
+pub fn parse_key(text: str) -> Vec<(str, bool)> fails { firecrest.store.Error } {
     let p = Parser.new(text, [], false)?
     p.key_columns()?
 }
 
-fn Parser.column_ref(mut p: Parser) -> ColumnRef fails { minidb.store.Error } {
+fn Parser.column_ref(mut p: Parser) -> ColumnRef fails { firecrest.store.Error } {
     let first = p.name()?
     if p.take(".") { ColumnRef { table: move first, name: p.name()? } } else { ColumnRef { table: "", name: move first } }
 }
 
 /// Expressions separated by commas.
-fn Parser.exprs(mut p: Parser) -> Vec<Expr> fails { minidb.store.Error } {
+fn Parser.exprs(mut p: Parser) -> Vec<Expr> fails { firecrest.store.Error } {
     let out: Vec<Expr> = []
     while true {
         out.push(p.expr()?)
@@ -497,7 +497,7 @@ fn Parser.exprs(mut p: Parser) -> Vec<Expr> fails { minidb.store.Error } {
     out
 }
 
-fn Parser.output(mut p: Parser) -> Output fails { minidb.store.Error } {
+fn Parser.output(mut p: Parser) -> Output fails { firecrest.store.Error } {
     let item = p.expr()?
     let named = p.take("as")
     if p.peek() is .Text(s) {
@@ -532,7 +532,7 @@ fn Parser.ends_select(p: Parser) -> bool {
 const MAX_INSIDE: u64 = 32
 
 /// What follows `SELECT`, with what `UNION` adds to it.
-fn Parser.query(mut p: Parser) -> Query fails { minidb.store.Error } {
+fn Parser.query(mut p: Parser) -> Query fails { firecrest.store.Error } {
     p.inside += 1
     if p.inside > MAX_INSIDE { fail bad("more than $MAX_INSIDE queries one inside another") }
     let q = p.one_select()?
@@ -570,7 +570,7 @@ fn everything_of(move from: Source) -> Query {
 }
 
 /// The query between parentheses, when one comes.
-fn Parser.subquery(mut p: Parser) -> Option<Query> fails { minidb.store.Error } {
+fn Parser.subquery(mut p: Parser) -> Option<Query> fails { firecrest.store.Error } {
     if p.peek() != .Symbol("(") { return .None }
     let .Word(s) = p.tokens[p.at + 1] else { return .None }
     if !std.text.eq_ignore_ascii_case(s, "select") { return .None }
@@ -581,7 +581,7 @@ fn Parser.subquery(mut p: Parser) -> Option<Query> fails { minidb.store.Error } 
 }
 
 /// The names of columns between parentheses, or nothing.
-fn Parser.titles(mut p: Parser) -> Vec<str> fails { minidb.store.Error } {
+fn Parser.titles(mut p: Parser) -> Vec<str> fails { firecrest.store.Error } {
     if !p.take("(") { return [] }
     let names = p.names()?
     p.expect(")")?
@@ -589,7 +589,7 @@ fn Parser.titles(mut p: Parser) -> Vec<str> fails { minidb.store.Error } {
 }
 
 /// `SELECT ..` or `WITH a AS (SELECT ..), .. SELECT ..`.
-fn Parser.select(mut p: Parser) -> Query fails { minidb.store.Error } {
+fn Parser.select(mut p: Parser) -> Query fails { firecrest.store.Error } {
     if p.take("with") {
         while true {
             let name = p.name()?
@@ -610,7 +610,7 @@ fn Parser.select(mut p: Parser) -> Query fails { minidb.store.Error } {
 }
 
 /// One `SELECT`, until its `HAVING`.
-fn Parser.one_select(mut p: Parser) -> Query fails { minidb.store.Error } {
+fn Parser.one_select(mut p: Parser) -> Query fails { firecrest.store.Error } {
     let distinct = p.take("distinct")
     if !distinct { let _ = p.take("all") }
     let limit: Option<Expr> = .None
@@ -644,7 +644,7 @@ fn Parser.one_select(mut p: Parser) -> Query fails { minidb.store.Error } {
     Query { distinct, outputs: move outputs, from: move from, joins: move joins, conds: move conds, group: move group, having: move having, order: [], limit: move limit }
 }
 
-fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { minidb.store.Error } {
+fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { firecrest.store.Error } {
     if p.take("where") { .Some(p.expr()?) } else { .None }
 }
 
@@ -652,13 +652,13 @@ fn Parser.where_clause(mut p: Parser) -> Option<Expr> fails { minidb.store.Error
 fn Parser.at_name(p: Parser) -> bool { match p.peek() { .Word(s) => !is_reserved(s) && !(p.batch is .Some(_) && begins_statement(std.text.ascii_lower_str(s))), .Name(_) => true, _ => false } }
 
 /// The name of a table. A database has no schemas: in `x.table`, the `x` is read and ignored.
-fn Parser.table(mut p: Parser) -> str fails { minidb.store.Error } {
+fn Parser.table(mut p: Parser) -> str fails { firecrest.store.Error } {
     let name = p.name()?
     if p.take(".") { p.name()? } else { name }
 }
 
 /// `table [[AS] alias] [WITH (hint, ..)]`, or `(SELECT ..) [AS] alias [(names)]`.
-fn Parser.source(mut p: Parser) -> Source fails { minidb.store.Error } {
+fn Parser.source(mut p: Parser) -> Source fails { firecrest.store.Error } {
     if p.subquery()? is .Some(q) {
         let _ = p.take("as")
         if !p.at_name() { fail p.fail_at("a name for the subquery") }
@@ -686,7 +686,7 @@ fn Parser.source(mut p: Parser) -> Source fails { minidb.store.Error } {
 }
 
 /// A hint about how to read a table, when it does not change what is answered.
-fn Parser.hint(mut p: Parser) fails { minidb.store.Error } {
+fn Parser.hint(mut p: Parser) fails { firecrest.store.Error } {
     let name = p.name()?
     match name {
         "nolock" | "readuncommitted" | "readcommitted" | "rowlock" | "paglock" | "forcescan" => {}
@@ -704,7 +704,7 @@ fn Parser.hint(mut p: Parser) fails { minidb.store.Error } {
 }
 
 /// `OPTION (..)`, with what does not change the answer.
-fn Parser.options(mut p: Parser) fails { minidb.store.Error } {
+fn Parser.options(mut p: Parser) fails { firecrest.store.Error } {
     if !p.take("option") { return }
     p.expect("(")?
     while true {
@@ -714,7 +714,7 @@ fn Parser.options(mut p: Parser) fails { minidb.store.Error } {
     p.expect(")")?
 }
 
-fn Parser.joins(mut p: Parser) -> Vec<Join> fails { minidb.store.Error } {
+fn Parser.joins(mut p: Parser) -> Vec<Join> fails { firecrest.store.Error } {
     let out: Vec<Join> = []
     while true {
         for word in ["right", "full", "cross", "outer"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} ${std.text.ascii_upper_str(p.peek().show())} is not supported") } }
@@ -735,7 +735,7 @@ fn Parser.joins(mut p: Parser) -> Vec<Join> fails { minidb.store.Error } {
 const MAX_TIMEOUT: u64 = 86_400_000
 
 /// `BEGIN`, `COMMIT` or `ROLLBACK`, with the other names Postgres has for them.
-fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { minidb.store.Error } {
+fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { firecrest.store.Error } {
     let starting = p.take("start")
     let stmt: Stmt = if starting || p.take("begin") { .Begin } else if p.take("commit") || p.take("end") { .Commit } else if p.take("rollback") || p.take("abort") { .Rollback } else { return .None }
     if starting { p.expect("transaction")? } else if !p.take("transaction") { let _ = p.take("work") }
@@ -746,7 +746,7 @@ fn Parser.transaction(mut p: Parser) -> Option<Stmt> fails { minidb.store.Error 
     .Some(move stmt)
 }
 
-fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
+fn Parser.statement(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     if p.transaction()? is .Some(stmt) { return stmt.clone() }
     if p.take("set") {
         p.expect("lock_timeout")?
@@ -798,7 +798,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
             p.expect(")")?
         }
         p.expect("values")?
-        let rows: Vec<Vec<minidb.row.Value>> = []
+        let rows: Vec<Vec<firecrest.row.Value>> = []
         while true {
             rows.push(p.row_values(columns)?)
             if !p.take(",") { break }
@@ -838,7 +838,7 @@ fn Parser.statement(mut p: Parser) -> Stmt fails { minidb.store.Error } {
 }
 
 /// `now` is in seconds since 1970, for `GETDATE()`.
-pub fn parse(text: str, params: Vec<minidb.row.Value> = [], now: i64 = 0) -> Stmt fails { minidb.store.Error } {
+pub fn parse(text: str, params: Vec<firecrest.row.Value> = [], now: i64 = 0) -> Stmt fails { firecrest.store.Error } {
     let p = Parser.new(text, params, false, now)?
     let stmt = p.whole()?
     if p.highest < p.params.len() { fail bad("too many parameters") }
@@ -848,19 +848,19 @@ pub fn parse(text: str, params: Vec<minidb.row.Value> = [], now: i64 = 0) -> Stm
 
 /// Reads a statement whose parameters come later. `samples` has one of the type of each that is
 /// known already, and `NULL` for the others.
-pub fn prepare(text: str, samples: Vec<minidb.row.Value> = []) -> Prepared fails { minidb.store.Error } {
+pub fn prepare(text: str, samples: Vec<firecrest.row.Value> = []) -> Prepared fails { firecrest.store.Error } {
     let p = Parser.new(text, samples, true)?
     let stmt = p.whole()?
     Prepared { stmt: move stmt, params: p.highest, slots: p.slots.clone() }
 }
 
 /// Whether the text holds no statement: only spaces, comments or `;`.
-pub fn is_blank(text: str) -> bool fails { minidb.store.Error } {
+pub fn is_blank(text: str) -> bool fails { firecrest.store.Error } {
     for t in tokenize(text)? { if !(t is .End) && t != .Symbol(";") { return false } }
     true
 }
 
-fn Parser.whole(mut p: Parser) -> Stmt fails { minidb.store.Error } {
+fn Parser.whole(mut p: Parser) -> Stmt fails { firecrest.store.Error } {
     while p.take(";") {}
     let stmt = p.statement()?
     for word in ["over"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
@@ -898,7 +898,7 @@ pub fn show_columns(columns: Vec<Column>) -> str {
     std.text.join(parts, ", ")
 }
 
-pub fn parse_columns(text: str) -> Vec<Column> fails { minidb.store.Error } {
+pub fn parse_columns(text: str) -> Vec<Column> fails { firecrest.store.Error } {
     let p = Parser.new(text, [], false)?
     p.columns(true)?
 }

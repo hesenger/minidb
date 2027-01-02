@@ -17,7 +17,7 @@ npx wrangler secret put KEY         # asks for the key
 Then give it to the cluster, once, in the folder of the node that leads:
 
 ```sh
-./minidb data --arbiter https://ADDRESS#KEY      # or --arbiter-file FILE, with that in the file
+./firecrest data --arbiter https://ADDRESS#KEY      # or --arbiter-file FILE, with that in the file
 ```
 
 One arbiter can serve many clusters. Who has the key can change who leads in all of them.

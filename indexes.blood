@@ -1,5 +1,5 @@
 /// The tables of a database and their indexes, as the catalog has them. It stays in memory.
-namespace minidb.indexes
+namespace firecrest.indexes
 
 /// A commit that has no number yet.
 pub const NOW: u64 = std.u64.MAX - 1
@@ -8,28 +8,28 @@ pub const ALWAYS: u64 = std.u64.MAX
 /// The table that lists the indexes, except for the primary keys. The first `CREATE INDEX` makes it.
 pub const LIST: str = "sys_indexes"
 
-pub fn list_columns() -> Vec<minidb.sql.Column> {
+pub fn list_columns() -> Vec<firecrest.sql.Column> {
     [
-        minidb.sql.Column { name: "name", kind: .Text }, minidb.sql.Column { name: "table_name", kind: .Text }, minidb.sql.Column { name: "columns", kind: .Text },
-        minidb.sql.Column { name: "is_unique", kind: .Int }, minidb.sql.Column { name: "included", kind: .Text },
+        firecrest.sql.Column { name: "name", kind: .Text }, firecrest.sql.Column { name: "table_name", kind: .Text }, firecrest.sql.Column { name: "columns", kind: .Text },
+        firecrest.sql.Column { name: "is_unique", kind: .Int }, firecrest.sql.Column { name: "included", kind: .Text },
     ]
 }
 
 /// The row of an index in the list.
-pub fn list_row(x: minidb.sql.IndexOf) -> Vec<u8> {
-    let included = std.text.join([minidb.sql.show_name(c) for c in x.included], ", ")
-    minidb.row.encode([.Text(x.name.clone()), .Text(x.table.clone()), .Text(minidb.sql.show_key(x.columns)), .Int(if x.unique { 1 } else { 0 }), if x.included.is_empty() { .Null } else { .Text(move included) }])
+pub fn list_row(x: firecrest.sql.IndexOf) -> Vec<u8> {
+    let included = std.text.join([firecrest.sql.show_name(c) for c in x.included], ", ")
+    firecrest.row.encode([.Text(x.name.clone()), .Text(x.table.clone()), .Text(firecrest.sql.show_key(x.columns)), .Int(if x.unique { 1 } else { 0 }), if x.included.is_empty() { .Null } else { .Text(move included) }])
 }
 
 /// Adds the index of a row of the list to its table, without a tree, and answers where it is.
-pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails { minidb.store.Error } {
-    let values = minidb.row.decode(row, list_columns(), [true, true, true, true, true]) catch { _ => fail minidb.store.Error.Corrupt("bad row in $LIST") }
+pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails { firecrest.store.Error } {
+    let values = firecrest.row.decode(row, list_columns(), [true, true, true, true, true]) catch { _ => fail firecrest.store.Error.Corrupt("bad row in $LIST") }
     match (values[0], values[1], values[2], values[3]) {
         (.Text(name), .Text(table), .Text(columns), .Int(unique)) => {
-            let t = c.named(table) ?? fail minidb.store.Error.Corrupt("$LIST has one of $table, which is not there")
+            let t = c.named(table) ?? fail firecrest.store.Error.Corrupt("$LIST has one of $table, which is not there")
             let by: Vec<(u64, bool)> = []
-            for k in minidb.sql.parse_key(columns)? {
-                let at = c.tables[t].columns.find_index { x => x.name == k.0 } ?? fail minidb.store.Error.Corrupt("$LIST has one of the column ${k.0} of $table, which is not there")
+            for k in firecrest.sql.parse_key(columns)? {
+                let at = c.tables[t].columns.find_index { x => x.name == k.0 } ?? fail firecrest.store.Error.Corrupt("$LIST has one of the column ${k.0} of $table, which is not there")
                 by.push((at, k.1))
             }
             c.tables[t].indexes.push(Index { name: name.clone(), columns: move by, unique: unique == 1, root: 0, since, until: ALWAYS })
@@ -41,13 +41,13 @@ pub fn Catalog.list(mut c: Catalog, row: [u8], since: u64) -> (u64, u64) fails {
 
 /// Whether a row of the list is of this index.
 pub fn is_row_of(row: [u8], table: str, name: str) -> bool {
-    let values = (try minidb.row.decode(row, list_columns(), [true, true, false, false, false])).ok() ?? return false
+    let values = (try firecrest.row.decode(row, list_columns(), [true, true, false, false, false])).ok() ?? return false
     match (values[0], values[1]) { (.Text(a), .Text(b)) => a == name && b == table, _ => false }
 }
 
 /// Where the index of a row of the list is, in the table and in its indexes.
 pub fn Catalog.listed(c: Catalog, row: [u8]) -> Option<(u64, u64)> {
-    let values = (try minidb.row.decode(row, list_columns(), [true, true, true, true, true])).ok() ?? return .None
+    let values = (try firecrest.row.decode(row, list_columns(), [true, true, true, true, true])).ok() ?? return .None
     match (values[0], values[1]) {
         (.Text(name), .Text(table)) => {
             let t = c.named(table) ?? return .None
@@ -78,7 +78,7 @@ pub struct Index {
 
 pub struct Table {
     pub name: str
-    pub columns: Vec<minidb.sql.Column>
+    pub columns: Vec<firecrest.sql.Column>
     /// Its first page, which identifies it.
     pub first: u64
     pub since: u64
@@ -107,7 +107,7 @@ pub fn Catalog.at(c: Catalog, first: u64) -> Option<u64> { (try c.firsts.get(fir
 /// A table as the last commit left it.
 pub fn Catalog.newest(c: Catalog, first: u64) -> Option<Table> {
     let i = c.at(first) ?? return .None
-    .Some(c.tables[i].as_of(minidb.pool.NEWEST))
+    .Some(c.tables[i].as_of(firecrest.pool.NEWEST))
 }
 
 /// Whether the tree with this root is of a unique index.
@@ -128,15 +128,15 @@ pub fn Catalog.stamp(mut c: Catalog, lsn: u64) {
 }
 
 /// A table from its row in the catalog. Its primary key, if it has one, is an index without a tree.
-pub fn table(name: str, columns: str, first: u64, since: u64) -> Table fails { minidb.store.Error } {
-    let t = Table { name: name.clone(), columns: minidb.sql.parse_columns(columns)?, first, since, indexes: [] }
-    let key = minidb.sql.key_of(t.columns)
+pub fn table(name: str, columns: str, first: u64, since: u64) -> Table fails { firecrest.store.Error } {
+    let t = Table { name: name.clone(), columns: firecrest.sql.parse_columns(columns)?, first, since, indexes: [] }
+    let key = firecrest.sql.key_of(t.columns)
     if !key.is_empty() { t.indexes.push(Index { name: "", columns: [(c, false) for c in key], unique: true, root: 0, since, until: ALWAYS }) }
     t
 }
 
 /// Whether a statement that sees commit `at` can use it.
-pub fn Index.is_seen(x: Index, at: u64) -> bool { if at == minidb.pool.NEWEST { x.until == ALWAYS } else { x.since <= at && (x.until == ALWAYS || at < x.until) } }
+pub fn Index.is_seen(x: Index, at: u64) -> bool { if at == firecrest.pool.NEWEST { x.until == ALWAYS } else { x.since <= at && (x.until == ALWAYS || at < x.until) } }
 
 /// The table as it was in commit `at`.
 pub fn Table.as_of(t: Table, at: u64) -> Table {
@@ -149,7 +149,7 @@ pub fn Table.as_of(t: Table, at: u64) -> Table {
 pub fn Index.is_same(a: Index, b: Index) -> bool { a.name == b.name }
 
 /// A number for the index, for the locks on its keys.
-pub fn Index.id(x: Index, table: u64) -> u64 { table ^ minidb.locks.hash(x.name) << 32 }
+pub fn Index.id(x: Index, table: u64) -> u64 { table ^ firecrest.locks.hash(x.name) << 32 }
 
 /// How it is called in a message.
 pub fn Index.show(x: Index) -> str { if x.name.is_empty() { "the primary key" } else { "index ${x.name}" } }

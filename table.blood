@@ -1,11 +1,11 @@
 /// Runs statements over the pages.
-namespace minidb
+namespace firecrest
 
 /// The catalog under its public name. It is read like any table and written only by `CREATE TABLE`.
 pub const CATALOG_NAME: str = "sys_tables"
 
-/// In place of the first page, for the tables that are not in pages: `minidb.status` has their rows.
-pub const STATUS: u64 = minidb.tx.OWN - 1
+/// In place of the first page, for the tables that are not in pages: `firecrest.status` has their rows.
+pub const STATUS: u64 = firecrest.tx.OWN - 1
 /// The same for the rows that an index finds, and then the ones that the transaction changed.
 const FOUND: u64 = STATUS - 1
 const CHANGED: u64 = FOUND - 1
@@ -14,11 +14,11 @@ const CHANGED: u64 = FOUND - 1
 /// its transaction. What the statement itself changes on the way is not met again.
 struct Scan {
     /// The conditions tested before reading a row, and the others.
-    gates: minidb.gates.Gates
-    filter: minidb.filter.Filter
+    gates: firecrest.gates.Gates
+    filter: firecrest.filter.Filter
     /// Whether the rows found stay in `row`, instead of only the ones of the last page.
     keep: bool
-    row: minidb.cells.Row
+    row: firecrest.cells.Row
     page_no: u64
     /// The slots of the rows found in this page, and the next one to answer.
     found: Vec<u64>
@@ -32,7 +32,7 @@ struct Scan {
     rows: Vec<Vec<u8>>
     /// The index that finds the rows, or none. What the transaction changed comes after them,
     /// and here is where that is and its end.
-    path: Vec<minidb.paths.Path>
+    path: Vec<firecrest.paths.Path>
     change: u64
     changes: u64
 }
@@ -47,7 +47,7 @@ struct Side {
     own: Vec<u64>
     left: bool
     /// What else `ON` asks of the tables so far.
-    also: minidb.filter.Filter
+    also: firecrest.filter.Filter
     /// The first row for each hash, and the next one after each row, or `NONE`.
     heads: Vec<u64>
     after: Vec<u64>
@@ -63,8 +63,8 @@ struct Joined {
     scan: Scan
     sides: Vec<Side>
     /// What could not be tested before joining, and what subqueries say of the first table alone.
-    rest: minidb.filter.Filter
-    first: minidb.filter.Filter
+    rest: firecrest.filter.Filter
+    first: firecrest.filter.Filter
     /// Whether some condition needs what a subquery gives.
     asks: bool
     /// Whether all of some table is read.
@@ -86,17 +86,17 @@ const HELD: u64 = 4096
 enum Stage { Streaming, Unsorted, Sorted }
 
 /// The rows of a `SELECT`, read as `next` is called. `close` it at the end.
-pub linear struct Rows { priv reading: Reading, priv subs: Vec<minidb.plan.Sub>, priv memo: Memo, pub names: Vec<str>, pub kinds: Vec<minidb.sql.Type>, pub named: Vec<minidb.sql.Alias> }
+pub linear struct Rows { priv reading: Reading, priv subs: Vec<firecrest.plan.Sub>, priv memo: Memo, pub names: Vec<str>, pub kinds: Vec<firecrest.sql.Type>, pub named: Vec<firecrest.sql.Alias> }
 
 pub fn Rows.close(move r: Rows) needs { std.sys.Fs } {
     let Rows { reading, .. } = move r
     reading.close()
 }
 
-pub fn Rows.next(mut r: Rows, db: minidb.store.Db) -> Option<Vec<minidb.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn Rows.next(mut r: Rows, db: firecrest.store.Db) -> Option<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let row = r.reading.next(db, r.subs, mut r.memo)?
     // What was declared always fits, but not a sum of it.
-    if row is .Some(values) { for i in 0..values.len() { if values[i] is .Int(n) { if r.named[i].range() is .Some(most) { if n < most.0 || n > most.1 { fail .Sql("$n does not fit ${minidb.sql.say_named(.Int, r.named[i])}; CAST what it comes from to BIGINT") } } } } }
+    if row is .Some(values) { for i in 0..values.len() { if values[i] is .Int(n) { if r.named[i].range() is .Some(most) { if n < most.0 || n > most.1 { fail .Sql("$n does not fit ${firecrest.sql.say_named(.Int, r.named[i])}; CAST what it comes from to BIGINT") } } } } }
     row
 }
 
@@ -105,19 +105,19 @@ linear struct Reading {
     source: Joined
     /// With `grouped`, all the groups, already complete.
     grouped: bool
-    groups: minidb.report.Groups
+    groups: firecrest.report.Groups
     /// Over the joined row or over the one of a group: what is answered and then what it is sorted by.
-    shape: minidb.plan.Shape
-    having: minidb.filter.Filter
+    shape: firecrest.plan.Shape
+    having: firecrest.filter.Filter
     /// With `DISTINCT`, the rows that were answered already.
     distinct: bool
     seen: Set<Vec<u8>>
     stage: Stage
     /// Unused when `Streaming`.
-    sorter: minidb.sort.Sorter
+    sorter: firecrest.sort.Sorter
     /// Rows still allowed by `LIMIT`.
     left: u64
-    columns: Vec<minidb.sql.Column>
+    columns: Vec<firecrest.sql.Column>
     /// Whether what it answers needs subqueries.
     asks: bool
 }
@@ -127,37 +127,37 @@ fn Reading.close(move r: Reading) needs { std.sys.Fs } {
     sorter.close()
 }
 
-fn catalog() -> minidb.indexes.Table {
-    minidb.indexes.Table {
+fn catalog() -> firecrest.indexes.Table {
+    firecrest.indexes.Table {
         name: CATALOG_NAME.clone()
         columns: [
-            minidb.sql.Column { name: "name", kind: .Text },
-            minidb.sql.Column { name: "columns", kind: .Text },
-            minidb.sql.Column { name: "first_page", kind: .Int },
+            firecrest.sql.Column { name: "name", kind: .Text },
+            firecrest.sql.Column { name: "columns", kind: .Text },
+            firecrest.sql.Column { name: "first_page", kind: .Int },
         ]
-        first: minidb.store.CATALOG, since: 0, indexes: []
+        first: firecrest.store.CATALOG, since: 0, indexes: []
     }
 }
 
-fn find_table(db: minidb.store.Db, name: str) -> Option<minidb.indexes.Table> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn find_table(db: firecrest.store.Db, name: str) -> Option<firecrest.indexes.Table> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let cat = catalog()
     if name == cat.name { return .Some(move cat) }
-    if minidb.status.columns(name) is .Some(columns) { return .Some(minidb.indexes.Table { name: name.clone(), columns: columns.clone(), first: STATUS, since: 0, indexes: [] }) }
-    if minidb.store.table_named(db, name) is .Some(t) { return .Some(t.clone()) }
+    if firecrest.status.columns(name) is .Some(columns) { return .Some(firecrest.indexes.Table { name: name.clone(), columns: columns.clone(), first: STATUS, since: 0, indexes: [] }) }
+    if firecrest.store.table_named(db, name) is .Some(t) { return .Some(t.clone()) }
     // Until there is an index, its list is empty.
-    if name == minidb.indexes.LIST { .Some(minidb.indexes.Table { name: name.clone(), columns: minidb.indexes.list_columns(), first: 0, since: 0, indexes: [] }) } else { .None }
+    if name == firecrest.indexes.LIST { .Some(firecrest.indexes.Table { name: name.clone(), columns: firecrest.indexes.list_columns(), first: 0, since: 0, indexes: [] }) } else { .None }
 }
 
-fn open_table(db: minidb.store.Db, name: str) -> minidb.indexes.Table needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    find_table(db, name)? ?? fail minidb.store.Error.Missing { msg: "no table $name", column: false }
+fn open_table(db: firecrest.store.Db, name: str) -> firecrest.indexes.Table needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    find_table(db, name)? ?? fail firecrest.store.Error.Missing { msg: "no table $name", column: false }
 }
 
-pub fn has_table(db: minidb.store.Db, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn has_table(db: firecrest.store.Db, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     find_table(db, name)? is .Some(_)
 }
 
-fn open_writable(db: minidb.store.Db, name: str) -> minidb.indexes.Table needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    if name == CATALOG_NAME || minidb.status.columns(name) is .Some(_) { fail .Sql("$name is read-only") }
+fn open_writable(db: firecrest.store.Db, name: str) -> firecrest.indexes.Table needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if name == CATALOG_NAME || firecrest.status.columns(name) is .Some(_) { fail .Sql("$name is read-only") }
     if find_table(db, name)? is .None && view_named(db, name, 0)? is .Some(_) { fail .Sql("$name is a view, and only tables can change") }
     open_table(db, name)?
 }
@@ -167,21 +167,21 @@ const VIEWS: str = "sys_views"
 const PIECE: u64 = 1000
 
 /// The query of a view, as a subquery of `FROM`.
-fn view_named(db: minidb.store.Db, name: str, now: i64) -> Option<minidb.sql.Source> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn view_named(db: firecrest.store.Db, name: str, now: i64) -> Option<firecrest.sql.Source> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if name == VIEWS || find_table(db, VIEWS)? is .None { return .None }
-    let rows = select(db, minidb.sql.parse("SELECT text FROM $VIEWS WHERE name = ? ORDER BY piece", [.Text(name.clone())])?)?
+    let rows = select(db, firecrest.sql.parse("SELECT text FROM $VIEWS WHERE name = ? ORDER BY piece", [.Text(name.clone())])?)?
     defer rows.close()
     let text = ""
     while rows.next(db)? is .Some(values) { if values[0] is .Text(s) { text.push(s) } }
     if text.is_empty() { return .None }
-    let .CreateView { view, .. } = minidb.sql.parse(text, [], now)? else { fail minidb.store.Error.Corrupt("the view $name is not one") }
+    let .CreateView { view, .. } = firecrest.sql.parse(text, [], now)? else { fail firecrest.store.Error.Corrupt("the view $name is not one") }
     .Some(view.clone())
 }
 
 /// Reads a new view as it will be read, and answers whether there were others.
-fn check_view(mut db: minidb.store.Db, name: str, view: minidb.sql.Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    minidb.store.begin(mut db)
-    defer minidb.store.end(mut db)
+fn check_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    firecrest.store.begin(mut db)
+    defer firecrest.store.end(mut db)
     if find_table(db, name)? is .Some(_) || view_named(db, name, 0)? is .Some(_) { fail .Sql("table $name already exists") }
     let (p, _) = prepared(db, view.parts[0].q)?
     let titles = if view.titles.is_empty() { p.names.clone() } else { view.titles.clone() }
@@ -193,78 +193,78 @@ fn check_view(mut db: minidb.store.Db, name: str, view: minidb.sql.Source) -> bo
     find_table(db, VIEWS)? is .Some(_)
 }
 
-fn create_view(mut db: minidb.store.Db, name: str, view: minidb.sql.Source, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+fn create_view(mut db: firecrest.store.Db, name: str, view: firecrest.sql.Source, text: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if name.starts_with("sys_") { fail .Sql("$name is read-only") }
     let made = check_view(mut db, name, view)?
-    if !made { let _ = exec(mut db, minidb.sql.parse("CREATE TABLE $VIEWS (name TEXT, piece INT, text TEXT, PRIMARY KEY (name, piece))")?, true)? }
+    if !made { let _ = exec(mut db, firecrest.sql.parse("CREATE TABLE $VIEWS (name TEXT, piece INT, text TEXT, PRIMARY KEY (name, piece))")?, true)? }
     let marks: Vec<str> = []
-    let values: Vec<minidb.row.Value> = []
+    let values: Vec<firecrest.row.Value> = []
     let from: u64 = 0
     while from < text.len() {
         let to = std.num.min(from + PIECE, text.len())
         // Not in the middle of a letter.
         while to < text.len() && text.byte(to) & 0xC0 == 0x80 { to += 1 }
         marks.push("(?, ?, ?)")
-        for v in [minidb.row.Value.Text(name.clone()), .Int(marks.len().to_i64()), .Text(text[from..to].clone())] { values.push(v.clone()) }
+        for v in [firecrest.row.Value.Text(name.clone()), .Int(marks.len().to_i64()), .Text(text[from..to].clone())] { values.push(v.clone()) }
         from = to
     }
-    let _ = exec(mut db, minidb.sql.parse("INSERT INTO $VIEWS VALUES ${std.text.join(marks, ", ")}", values)?, true)?
+    let _ = exec(mut db, firecrest.sql.parse("INSERT INTO $VIEWS VALUES ${std.text.join(marks, ", ")}", values)?, true)?
     0
 }
 
-fn drop_view(mut db: minidb.store.Db, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
-    if !has_table(db, VIEWS)? || exec(mut db, minidb.sql.parse("DELETE FROM $VIEWS WHERE name = ?", [.Text(name.clone())])?, true)? == 0 { fail .Sql("no view $name") }
+fn drop_view(mut db: firecrest.store.Db, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    if !has_table(db, VIEWS)? || exec(mut db, firecrest.sql.parse("DELETE FROM $VIEWS WHERE name = ?", [.Text(name.clone())])?, true)? == 0 { fail .Sql("no view $name") }
     0
 }
 
-fn column_index(t: minidb.indexes.Table, name: str) -> u64 fails { minidb.store.Error } {
+fn column_index(t: firecrest.indexes.Table, name: str) -> u64 fails { firecrest.store.Error } {
     for i in 0..t.columns.len() { if t.columns[i].name == name { return i } }
     fail .Missing { msg: "no column $name in ${t.name}", column: true }
 }
 
 /// `v` as this column stores it.
-fn stored(c: minidb.sql.Column, v: minidb.row.Value) -> minidb.row.Value fails { minidb.store.Error } {
-    let plain = minidb.convert.special(v, c.named) ?? v.clone()
-    let kept = minidb.row.for_store(plain, c.kind) ?? fail .Sql("${minidb.row.show(v)} does not fit column ${c.name}")
-    minidb.convert.limited(move kept, c.named) ?? fail .Sql("${minidb.row.show(v)} does not fit column ${c.name}, which is ${minidb.sql.say_named(c.kind, c.named)}")
+fn stored(c: firecrest.sql.Column, v: firecrest.row.Value) -> firecrest.row.Value fails { firecrest.store.Error } {
+    let plain = firecrest.convert.special(v, c.named) ?? v.clone()
+    let kept = firecrest.row.for_store(plain, c.kind) ?? fail .Sql("${firecrest.row.show(v)} does not fit column ${c.name}")
+    firecrest.convert.limited(move kept, c.named) ?? fail .Sql("${firecrest.row.show(v)} does not fit column ${c.name}, which is ${firecrest.sql.say_named(c.kind, c.named)}")
 }
 
-fn scope_of(t: minidb.indexes.Table) -> Vec<minidb.filter.Source> {
-    [minidb.filter.Source { alias: t.name.clone(), columns: t.columns.clone(), offset: 0 }]
+fn scope_of(t: firecrest.indexes.Table) -> Vec<firecrest.filter.Source> {
+    [firecrest.filter.Source { alias: t.name.clone(), columns: t.columns.clone(), offset: 0 }]
 }
 
-fn everything() -> minidb.filter.Filter { minidb.filter.Filter { parts: [] } }
+fn everything() -> firecrest.filter.Filter { firecrest.filter.Filter { parts: [] } }
 
-fn all_columns(t: minidb.indexes.Table) -> Vec<bool> { Vec.filled(t.columns.len(), true) }
+fn all_columns(t: firecrest.indexes.Table) -> Vec<bool> { Vec.filled(t.columns.len(), true) }
 
 /// The conditions are over the columns of this table alone. `needed` can leave out the columns that only gates use.
 /// With `wanted`, only the rows that have those values may come.
-fn start_scan(db: minidb.store.Db, t: minidb.indexes.Table, move conds: minidb.filter.Filter, move needed: Vec<bool>, wanted: minidb.paths.Wanted = minidb.paths.nothing()) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn start_scan(db: firecrest.store.Db, t: firecrest.indexes.Table, move conds: firecrest.filter.Filter, move needed: Vec<bool>, wanted: firecrest.paths.Wanted = firecrest.paths.nothing()) -> Scan needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let filter = move conds
-    let path: Vec<minidb.paths.Path> = if minidb.paths.choose(db, t, filter.parts, wanted)? is .Some(p) { [p.clone()] } else { [] }
+    let path: Vec<firecrest.paths.Path> = if firecrest.paths.choose(db, t, filter.parts, wanted)? is .Some(p) { [p.clone()] } else { [] }
     let gates = filter.take_gates(t.columns)?
     let own = db.tx.find(t.first)
     let added = if own is .Some(i) { db.tx.tables[i].added.len() } else { 0 }
     Scan {
-        gates: move gates, filter: move filter, keep: false, row: minidb.cells.new(t.columns, needed),
+        gates: move gates, filter: move filter, keep: false, row: firecrest.cells.new(t.columns, needed),
         page_no: 0, found: [], at: 0, next: if path.is_empty() { t.first } else { FOUND }, own, added,
         path: move path, change: 0, changes: if own is .Some(i) { db.tx.tables[i].changes.len() } else { 0 },
         // Without a name it is the one row of a SELECT without FROM.
-        rows: if t.name.is_empty() { [minidb.row.encode([])] } else if t.first == STATUS { db.status.rows(t.name)? } else { [] },
+        rows: if t.name.is_empty() { [firecrest.row.encode([])] } else if t.first == STATUS { db.status.rows(t.name)? } else { [] },
     }
 }
 
 /// Moves `s.row` to the next row that passes the filter.
-fn next_match(db: minidb.store.Db, mut s: Scan) -> Option<Found> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn next_match(db: firecrest.store.Db, mut s: Scan) -> Option<Found> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     while s.at == s.found.len() {
         if s.next == 0 { return .None }
-        minidb.store.go_on(db)?
+        firecrest.store.go_on(db)?
         if !s.keep { s.row.clear() }
         s.page_no = s.next
         s.found.clear()
         s.at = 0
-        if s.page_no == FOUND { s.read_found(db)? } else if s.page_no == CHANGED { s.read_changed(db.tx)? } else if s.page_no == STATUS { s.read_rows()? } else if s.page_no == minidb.tx.OWN { s.read_added(db.tx)? } else {
-            (minidb.store.view(db, s.page_no) { p => try s.read_page(p.view_of(), db.tx) }?)?
+        if s.page_no == FOUND { s.read_found(db)? } else if s.page_no == CHANGED { s.read_changed(db.tx)? } else if s.page_no == STATUS { s.read_rows()? } else if s.page_no == firecrest.tx.OWN { s.read_added(db.tx)? } else {
+            (firecrest.store.view(db, s.page_no) { p => try s.read_page(p.view_of(), db.tx) }?)?
         }
     }
     s.row.at[0] = s.row.count(0) - s.found.len() + s.at
@@ -273,33 +273,33 @@ fn next_match(db: minidb.store.Db, mut s: Scan) -> Option<Found> needs { std.sys
 }
 
 /// Reads the next rows that the index finds, all of one page, without what the transaction changed.
-fn Scan.read_found(mut s: Scan, db: minidb.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Scan.read_found(mut s: Scan, db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if s.path[0].at == s.path[0].places.len() {
         if !s.path[0].fill(db)? { s.next = CHANGED; return }
     }
     let at = s.path[0].at
-    let (first, _) = minidb.locks.place(s.path[0].places[at])
+    let (first, _) = firecrest.locks.place(s.path[0].places[at])
     let slots: Vec<u64> = []
     while at < s.path[0].places.len() {
-        let (page, slot) = minidb.locks.place(s.path[0].places[at])
+        let (page, slot) = firecrest.locks.place(s.path[0].places[at])
         if page != first { break }
         slots.push(slot)
         at += 1
     }
     s.path[0].at = at
     s.page_no = first
-    (minidb.store.view(db, s.page_no) { p => try {
+    (firecrest.store.view(db, s.page_no) { p => try {
         for slot in slots {
             if s.own is .Some(i) { if db.tx.tables[i].at(s.page_no, slot) is .Some(_) { continue } }
-            let .Some(bytes) = minidb.page.row(p.view_of(), slot) else { fail minidb.store.Error.Corrupt("an index has a row that is not there; remove the .idx file with the server stopped") }
+            let .Some(bytes) = firecrest.page.row(p.view_of(), slot) else { fail firecrest.store.Error.Corrupt("an index has a row that is not there; remove the .idx file with the server stopped") }
             s.read_row(bytes, slot)?
         }
     } }?)?
 }
 
 /// Reads the next row that the transaction had changed.
-fn Scan.read_changed(mut s: Scan, tx: minidb.tx.Tx) fails { minidb.store.Error } {
-    if s.change == s.changes { s.next = if s.added > 0 { minidb.tx.OWN } else { 0 }; return }
+fn Scan.read_changed(mut s: Scan, tx: firecrest.tx.Tx) fails { firecrest.store.Error } {
+    if s.change == s.changes { s.next = if s.added > 0 { firecrest.tx.OWN } else { 0 }; return }
     let .Some(i) = s.own else { return }
     s.page_no = tx.tables[i].changes[s.change].page
     if tx.tables[i].changes[s.change].row is .Some(mine) { s.read_row(mine.view_of(), tx.tables[i].changes[s.change].slot)? }
@@ -308,16 +308,16 @@ fn Scan.read_changed(mut s: Scan, tx: minidb.tx.Tx) fails { minidb.store.Error }
 
 /// The page after this one. The rows the transaction added go last.
 fn Scan.after(s: Scan, page: [u8]) -> u64 {
-    let next = minidb.page.next(page)
-    if next == 0 && s.added > 0 { minidb.tx.OWN } else { next }
+    let next = firecrest.page.next(page)
+    if next == 0 && s.added > 0 { firecrest.tx.OWN } else { next }
 }
 
 /// Reads the rows of a page that pass the filter.
-fn Scan.read_page(mut s: Scan, page: [u8], tx: minidb.tx.Tx) fails { minidb.store.Error } {
-    minidb.page.warm(page)
+fn Scan.read_page(mut s: Scan, page: [u8], tx: firecrest.tx.Tx) fails { firecrest.store.Error } {
+    firecrest.page.warm(page)
     s.next = s.after(page)
-    for slot in 0..minidb.page.nslots(page) {
-        let .Some(bytes) = minidb.page.row(page, slot) else { continue }
+    for slot in 0..firecrest.page.nslots(page) {
+        let .Some(bytes) = firecrest.page.row(page, slot) else { continue }
         if s.own is .Some(i) {
             if tx.tables[i].at(s.page_no, slot) is .Some(c) {
                 if tx.tables[i].changes[c].row is .Some(mine) { s.read_row(mine.view_of(), slot)? }
@@ -328,7 +328,7 @@ fn Scan.read_page(mut s: Scan, page: [u8], tx: minidb.tx.Tx) fails { minidb.stor
     }
 }
 
-fn Scan.read_added(mut s: Scan, tx: minidb.tx.Tx) fails { minidb.store.Error } {
+fn Scan.read_added(mut s: Scan, tx: firecrest.tx.Tx) fails { firecrest.store.Error } {
     s.next = 0
     let .Some(i) = s.own else { return }
     for slot in 0..s.added {
@@ -336,81 +336,81 @@ fn Scan.read_added(mut s: Scan, tx: minidb.tx.Tx) fails { minidb.store.Error } {
     }
 }
 
-fn Scan.read_rows(mut s: Scan) fails { minidb.store.Error } {
+fn Scan.read_rows(mut s: Scan) fails { firecrest.store.Error } {
     s.next = 0
     let rows = std.mem.replace(mut s.rows, [])
     for slot in 0..rows.len() { s.read_row(rows[slot].view_of(), slot)? }
 }
 
 @inline
-fn Scan.read_row(mut s: Scan, bytes: [u8], slot: u64) fails { minidb.store.Error } {
+fn Scan.read_row(mut s: Scan, bytes: [u8], slot: u64) fails { firecrest.store.Error } {
     if !s.gates.pass(bytes) { return }
     s.row.read(bytes)
     if s.filter.passes(s.row)? { s.found.push(slot) } else { s.row.unread() }
 }
 
 /// How many rows pass the gates, without reading any. The transaction must not have changed the table.
-fn count_rows(db: minidb.store.Db, mut s: Scan) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn count_rows(db: firecrest.store.Db, mut s: Scan) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let count: i64 = 0
     while s.next != 0 {
-        minidb.store.go_on(db)?
+        firecrest.store.go_on(db)?
         s.page_no = s.next
-        count += minidb.store.view(db, s.page_no) { p => s.count_page(p.view_of()) }?
+        count += firecrest.store.view(db, s.page_no) { p => s.count_page(p.view_of()) }?
     }
     count
 }
 
 fn Scan.count_page(mut s: Scan, page: [u8]) -> i64 {
-    if !s.gates.is_empty() { minidb.page.warm(page) }
-    s.next = minidb.page.next(page)
+    if !s.gates.is_empty() { firecrest.page.warm(page) }
+    s.next = firecrest.page.next(page)
     let count: i64 = 0
-    for slot in 0..minidb.page.nslots(page) {
-        if minidb.page.row(page, slot) is .Some(bytes) { if s.gates.pass(bytes) { count += 1 } }
+    for slot in 0..firecrest.page.nslots(page) {
+        if firecrest.page.row(page, slot) is .Some(bytes) { if s.gates.pass(bytes) { count += 1 } }
     }
     count
 }
 
 /// Gives a query its meaning, with the tables that it names.
-fn prepared(db: minidb.store.Db, q: minidb.sql.Query) -> (minidb.plan.Plan, minidb.expr.Binder) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let tables: Vec<minidb.plan.Known> = []
+fn prepared(db: firecrest.store.Db, q: firecrest.sql.Query) -> (firecrest.plan.Plan, firecrest.expr.Binder) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let tables: Vec<firecrest.plan.Known> = []
     let names = q.reads.clone()
     let at: u64 = 0
     while at < names.len() {
         let name = names[at].clone()
         at += 1
-        if find_table(db, name)? is .Some(t) { tables.push(minidb.plan.Known { name: move name, table: [t.clone()], view: [] }); continue }
-        let view = view_named(db, name, q.now)? ?? fail minidb.store.Error.Missing { msg: "no table $name", column: false }
+        if find_table(db, name)? is .Some(t) { tables.push(firecrest.plan.Known { name: move name, table: [t.clone()], view: [] }); continue }
+        let view = view_named(db, name, q.now)? ?? fail firecrest.store.Error.Missing { msg: "no table $name", column: false }
         for r in view.parts[0].q.reads { if !names.contains(r) { names.push(r.clone()) } }
-        tables.push(minidb.plan.Known { name: move name, table: [], view: [move view] })
+        tables.push(firecrest.plan.Known { name: move name, table: [], view: [move view] })
     }
-    let b = minidb.expr.binder([], "")
+    let b = firecrest.expr.binder([], "")
     b.levels = []
     b.tables = .Some(move tables)
-    let (p, _) = minidb.plan.of(mut b, q, [])?
+    let (p, _) = firecrest.plan.of(mut b, q, [])?
     (move p, move b)
 }
 
 /// The names and types a statement answers, without running it. Empty when it writes.
-pub fn answer_columns(db: minidb.store.Db, stmt: minidb.sql.Stmt) -> Vec<minidb.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+pub fn answer_columns(db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if stmt is .CheckIndexes { return checked_columns() }
     if stmt is .Explain(_) { return explained_columns() }
     let .Select(q) = stmt else { return [] }
     columns_of(prepared(db, q)?.0)
 }
 
-fn kinds_of(p: minidb.plan.Plan) -> Vec<minidb.sql.Type> { [p.outputs[i].kind for i in 0..p.names.len()] }
+fn kinds_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Type> { [p.outputs[i].kind for i in 0..p.names.len()] }
 
-fn names_of(p: minidb.plan.Plan) -> Vec<minidb.sql.Alias> { [minidb.expr.name_of(p.outputs[i]) for i in 0..p.names.len()] }
+fn names_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Alias> { [firecrest.expr.name_of(p.outputs[i]) for i in 0..p.names.len()] }
 
-fn columns_of(p: minidb.plan.Plan) -> Vec<minidb.sql.Column> { [minidb.sql.Column { name: p.names[i].clone(), kind: p.outputs[i].kind, named: minidb.expr.name_of(p.outputs[i]) } for i in 0..p.names.len()] }
+fn columns_of(p: firecrest.plan.Plan) -> Vec<firecrest.sql.Column> { [firecrest.sql.Column { name: p.names[i].clone(), kind: p.outputs[i].kind, named: firecrest.expr.name_of(p.outputs[i]) } for i in 0..p.names.len()] }
 
 /// The type of each parameter: the one of the column it is stored in or of what it is used with.
-pub fn param_kinds(db: minidb.store.Db, p: minidb.sql.Prepared) -> Vec<minidb.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let out: Vec<minidb.sql.Column> = [minidb.sql.Column { name: "", kind: .Text } for _ in 0..p.params]
+pub fn param_kinds(db: firecrest.store.Db, p: firecrest.sql.Prepared) -> Vec<firecrest.sql.Column> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let out: Vec<firecrest.sql.Column> = [firecrest.sql.Column { name: "", kind: .Text } for _ in 0..p.params]
     if p.params == 0 { return out }
     let (scope, found) = match p.stmt {
         .Select(q) | .Explain(q) => {
-            let none: Vec<minidb.filter.Source> = []
+            let none: Vec<firecrest.filter.Source> = []
             (move none, prepared(db, q)?.1.params.clone())
         }
         .Insert { table, .. } => params_of(open_table(db, table)?, .None)?
@@ -421,7 +421,7 @@ pub fn param_kinds(db: minidb.store.Db, p: minidb.sql.Prepared) -> Vec<minidb.sq
     for i in 0..found.len() { if found[i] is .Some(c) { out[i] = c.clone() } }
     for s in p.slots {
         out[s.param] = match s.place {
-            .Column(c) => minidb.filter.column_at(scope, minidb.filter.resolve(scope, c)?).clone()
+            .Column(c) => firecrest.filter.column_at(scope, firecrest.filter.resolve(scope, c)?).clone()
             .Position(i) => if i < scope[0].columns.len() { scope[0].columns[i].clone() } else { fail .Sql("more values than columns") }
         }
     }
@@ -429,16 +429,16 @@ pub fn param_kinds(db: minidb.store.Db, p: minidb.sql.Prepared) -> Vec<minidb.sq
 }
 
 /// The types that a `WHERE` gives to its parameters.
-fn params_of(t: minidb.indexes.Table, conds: Option<minidb.sql.Expr>) -> (Vec<minidb.filter.Source>, Vec<Option<minidb.sql.Column>>) fails { minidb.store.Error } {
-    let b = minidb.expr.binder(scope_of(t), "WHERE")
+fn params_of(t: firecrest.indexes.Table, conds: Option<firecrest.sql.Expr>) -> (Vec<firecrest.filter.Source>, Vec<Option<firecrest.sql.Column>>) fails { firecrest.store.Error } {
+    let b = firecrest.expr.binder(scope_of(t), "WHERE")
     if conds is .Some(e) { let _ = b.condition(e)? }
     (scope_of(t), b.params.clone())
 }
 
 /// Starts a `SELECT`. Finish reading before the next `exec`, which would change the rows underneath.
 /// `sort_memory` is for the rows of `ORDER BY`; what does not fit goes to a temporary file.
-pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = minidb.sort.MEMORY) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    minidb.store.check_usable(db)?
+pub fn select(db: firecrest.store.Db, stmt: firecrest.sql.Stmt, sort_memory: u64 = firecrest.sort.MEMORY) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    firecrest.store.check_usable(db)?
     match stmt {
         .Select(q) => {
             let (p, b) = prepared(db, q)?
@@ -447,34 +447,34 @@ pub fn select(db: minidb.store.Db, stmt: minidb.sql.Stmt, sort_memory: u64 = min
             Rows { reading: move reading, subs: b.subs.clone(), memo: move memo, names: p.names.clone(), kinds: kinds_of(p), named: names_of(p) }
         }
         .CheckIndexes => {
-            let rows = [minidb.row.encode([.Text(c.table.clone()), .Text(c.index.clone()), .Int(c.entries.to_i64()), if c.problem.is_empty() { .Null } else { .Text(c.problem.clone()) }]) for c in minidb.store.check_indexes(db)?]
+            let rows = [firecrest.row.encode([.Text(c.table.clone()), .Text(c.index.clone()), .Int(c.entries.to_i64()), if c.problem.is_empty() { .Null } else { .Text(c.problem.clone()) }]) for c in firecrest.store.check_indexes(db)?]
             listing(db, checked_columns(), rows, sort_memory)?
         }
         .Explain(q) => {
-            listing(db, explained_columns(), [minidb.row.encode([.Text(line.clone())]) for line in explain(db, q)?], sort_memory)?
+            listing(db, explained_columns(), [firecrest.row.encode([.Text(line.clone())]) for line in explain(db, q)?], sort_memory)?
         }
-        _ => fail minidb.store.Error.Sql("not a SELECT")
+        _ => fail firecrest.store.Error.Sql("not a SELECT")
     }
 }
 
-fn explained_columns() -> Vec<minidb.sql.Column> { [minidb.sql.Column { name: "plan", kind: .Text }] }
+fn explained_columns() -> Vec<firecrest.sql.Column> { [firecrest.sql.Column { name: "plan", kind: .Text }] }
 
 /// An index without a name is the primary key, and one as its table has no problem.
-fn checked_columns() -> Vec<minidb.sql.Column> {
-    [minidb.sql.Column { name: "table_name", kind: .Text }, minidb.sql.Column { name: "index_name", kind: .Text }, minidb.sql.Column { name: "entries", kind: .Int }, minidb.sql.Column { name: "problem", kind: .Text }]
+fn checked_columns() -> Vec<firecrest.sql.Column> {
+    [firecrest.sql.Column { name: "table_name", kind: .Text }, firecrest.sql.Column { name: "index_name", kind: .Text }, firecrest.sql.Column { name: "entries", kind: .Int }, firecrest.sql.Column { name: "problem", kind: .Text }]
 }
 
 /// How each table of a query is read, and when its subqueries are worked out.
-fn explain(db: minidb.store.Db, q: minidb.sql.Query) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn explain(db: firecrest.store.Db, q: firecrest.sql.Query) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let (p, b) = prepared(db, q)?
     let memo = memo_for(b.subs)
-    let none: Vec<minidb.row.Value> = []
+    let none: Vec<firecrest.row.Value> = []
     for i in 0..p.conds.parts.len() { p.conds.parts[i] = known(db, b.subs, mut memo, p.conds.parts[i])? }
     let out = read_tables(db, b.subs, mut memo, p, none)?.plans.clone()
     for s in b.subs {
         if s.how == .Rows { continue }
         // With any values, to see whether there are indexes for it.
-        let values = [minidb.expr.constant(minidb.expr.sample(k), k) for k in minidb.plan.outer_kinds(s.parts[0])]
+        let values = [firecrest.expr.constant(firecrest.expr.sample(k), k) for k in firecrest.plan.outer_kinds(s.parts[0])]
         let source = read_tables(db, b.subs, mut memo, s.parts[0].with(values), [v_of(e) for e in values])?
         let when = if values.is_empty() { "once" } else if s.tied is .Some(t) {
             let by = "once for all of them, in a hash by ${t.by.len()} column${if t.by.len() == 1 { "" } else { "s" }}"
@@ -486,15 +486,15 @@ fn explain(db: minidb.store.Db, q: minidb.sql.Query) -> Vec<str> needs { std.sys
     out
 }
 
-fn v_of(e: minidb.sql.Expr) -> minidb.row.Value { if e.what is .Value(v) { v.clone() } else { .Null } }
+fn v_of(e: firecrest.sql.Expr) -> firecrest.row.Value { if e.what is .Value(v) { v.clone() } else { .Null } }
 
 /// Answers rows that are in no table.
-fn listing(db: minidb.store.Db, columns: Vec<minidb.sql.Column>, rows: Vec<Vec<u8>>, sort_memory: u64) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let .Select(q) = minidb.sql.parse("SELECT * FROM x")? else { fail minidb.store.Error.Sql("not a SELECT") }
-    let b = minidb.expr.binder([], "")
+fn listing(db: firecrest.store.Db, columns: Vec<firecrest.sql.Column>, rows: Vec<Vec<u8>>, sort_memory: u64) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let .Select(q) = firecrest.sql.parse("SELECT * FROM x")? else { fail firecrest.store.Error.Sql("not a SELECT") }
+    let b = firecrest.expr.binder([], "")
     b.levels = []
-    b.tables = .Some([minidb.plan.Known { name: "x", table: [minidb.plan.listing(columns.clone())], view: [] }])
-    let (p, _) = minidb.plan.of(mut b, q, [])?
+    b.tables = .Some([firecrest.plan.Known { name: "x", table: [firecrest.plan.listing(columns.clone())], view: [] }])
+    let (p, _) = firecrest.plan.of(mut b, q, [])?
     let memo = memo_for([])
     let reading = begin_query(db, [], mut memo, p, [], sort_memory)?
     reading.source.scan.rows = rows.clone()
@@ -502,8 +502,8 @@ fn listing(db: minidb.store.Db, columns: Vec<minidb.sql.Column>, rows: Vec<Vec<u
 }
 
 /// Starts a query. `outer` is what it reads of the row outside, when it is a subquery.
-fn begin_query(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, query: minidb.plan.Plan, outer: Vec<minidb.row.Value>, sort_memory: u64) -> Reading needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    let p = if outer.is_empty() { query.clone() } else { query.with([minidb.expr.constant(v.clone(), minidb.expr.type_of(v)) for v in outer]) }
+fn begin_query(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, query: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>, sort_memory: u64) -> Reading needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let p = if outer.is_empty() { query.clone() } else { query.with([firecrest.expr.constant(v.clone(), firecrest.expr.type_of(v)) for v in outer]) }
     let left = p.most()?
     let asks = p.asks()
     if asks { for i in 0..p.conds.parts.len() { p.conds.parts[i] = known(db, subs, mut memo, p.conds.parts[i])? } }
@@ -511,49 +511,49 @@ fn begin_query(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
     source.scan.row.outer = outer.clone()
     let answer = p.answer()
     let inputs = p.inputs()
-    let groups = minidb.report.new(p.keys, p.totals)
+    let groups = firecrest.report.new(p.keys, p.totals)
     groups.row.outer = outer.clone()
     if p.grouped {
         if inputs.is_empty() && source.sides.is_empty() && source.scan.filter.parts.is_empty() && source.first.parts.is_empty() && source.scan.own is .None && source.scan.path.is_empty() && source.scan.next != STATUS {
             groups.set_count(count_rows(db, mut source.scan)?)
         } else {
-            let shape = minidb.plan.shape(mut source.scan.row, inputs)
+            let shape = firecrest.plan.shape(mut source.scan.row, inputs)
             while advance(db, subs, mut memo, mut source)? {
                 if asks { fill(db, subs, mut memo, shape, mut source.scan.row)? } else { shape.fill(mut source.scan.row)? }
                 groups.add(source.scan.row, shape.columns.view_of())?
             }
         }
     }
-    let shape = if p.grouped { minidb.plan.shape(mut groups.row, answer) } else { minidb.plan.shape(mut source.scan.row, answer) }
+    let shape = if p.grouped { firecrest.plan.shape(mut groups.row, answer) } else { firecrest.plan.shape(mut source.scan.row, answer) }
     let order: Vec<(u64, bool)> = []
     for i in 0..p.order.len() { order.push((shape.columns[p.outputs.len() + i], p.order[i].1)) }
     shape.columns.truncate(p.outputs.len())
     let columns = columns_of(p)
-    let sorter = minidb.sort.new(db.path, columns, shape.columns, order, left, sort_memory)
+    let sorter = firecrest.sort.new(db.path, columns, shape.columns, order, left, sort_memory)
     let ordered = if source.scan.path.is_empty() { false } else { source.scan.path[0].ordered }
     let stage: Stage = if order.is_empty() || ordered { .Streaming } else { .Unsorted }
     Reading { source: move source, grouped: p.grouped, groups: move groups, shape: move shape, having: p.having.clone(), distinct: p.distinct, seen: Set.new(), stage, sorter: move sorter, left, columns: move columns, asks }
 }
 
 /// Moves to the next row to answer, with its computed columns.
-fn Reading.advance(mut r: Reading, db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Reading.advance(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     while r.move_on(db, subs, mut memo)? {
         if r.grouped && !(if r.asks { holds(db, subs, mut memo, r.having, mut r.groups.row)? } else { r.having.passes(r.groups.row)? }) { continue }
         if !r.distinct { return true }
         let values = r.values()?
         let key = std.bytes.Bytes.new()
-        for v in values { minidb.row.push_key(mut key, v) }
+        for v in values { firecrest.row.push_key(mut key, v) }
         if r.seen.insert(key.into_vec()) { return true }
     }
     false
 }
 
-fn Reading.values(r: Reading) -> Vec<minidb.row.Value> fails { minidb.store.Error } {
+fn Reading.values(r: Reading) -> Vec<firecrest.row.Value> fails { firecrest.store.Error } {
     if r.grouped { r.groups.row.pick(r.shape.columns.view_of())? } else { r.source.scan.row.pick(r.shape.columns.view_of())? }
 }
 
 /// Moves to the next joined row or group.
-fn Reading.move_on(mut r: Reading, db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Reading.move_on(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if r.grouped {
         if !r.groups.next() { return false }
         if r.asks { fill(db, subs, mut memo, r.shape, mut r.groups.row)? } else { r.shape.fill(mut r.groups.row)? }
@@ -564,9 +564,9 @@ fn Reading.move_on(mut r: Reading, db: minidb.store.Db, subs: Vec<minidb.plan.Su
     true
 }
 
-fn Reading.next(mut r: Reading, db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo) -> Option<Vec<minidb.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn Reading.next(mut r: Reading, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo) -> Option<Vec<firecrest.row.Value>> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if r.left == 0 { return .None }
-    minidb.store.go_on(db)?
+    firecrest.store.go_on(db)?
     r.left -= 1
     if r.stage == .Streaming {
         if !r.advance(db, subs, mut memo)? { return .None }
@@ -581,12 +581,12 @@ fn Reading.next(mut r: Reading, db: minidb.store.Db, subs: Vec<minidb.plan.Sub>,
 }
 
 /// Starts reading the tables of a query, in its order when an index has it and few rows are wanted.
-fn read_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, p: minidb.plan.Plan, outer: Vec<minidb.row.Value>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn read_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, p: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let source = join_tables(db, subs, mut memo, p, outer, if p.grouped { p.inputs() } else { p.answer() })?
     let order: Vec<(u64, bool)> = []
     for o in p.order { if o.0.what is .Column(c) { order.push((c, o.1)) } }
     if p.limit is .Some(_) && !order.is_empty() && order.len() == p.order.len() && !p.grouped && !p.distinct && p.from.len() == 1 && source.first.parts.is_empty() && source.rest.parts.is_empty() && source.scan.own is .None {
-        if minidb.paths.in_order(db, p.from[0].table, p.conds.parts, order, p.most()?, source.scan.path)? is .Some(path) {
+        if firecrest.paths.in_order(db, p.from[0].table, p.conds.parts, order, p.most()?, source.scan.path)? is .Some(path) {
             source.scan.path = [path.clone()]
             source.scan.next = FOUND
         }
@@ -600,7 +600,7 @@ fn read_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
 }
 
 /// Starts reading the tables, with the columns that `picked` and the conditions need.
-fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, p: minidb.plan.Plan, outer: Vec<minidb.row.Value>, picked: Vec<minidb.sql.Expr>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn join_tables(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, p: firecrest.plan.Plan, outer: Vec<firecrest.row.Value>, picked: Vec<firecrest.sql.Expr>) -> Joined needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let scope = p.scope
     let tables = p.from
     let last = scope.len() - 1
@@ -608,19 +608,19 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
     for e in picked { need(mut needed, e) }
     // A condition on one table runs while reading it. One of `WHERE` does not on the table of a
     // LEFT JOIN, where it must also see the NULLs of the rows without a match.
-    let early: Vec<Vec<minidb.sql.Expr>> = Vec.filled(tables.len(), [])
+    let early: Vec<Vec<firecrest.sql.Expr>> = Vec.filled(tables.len(), [])
     let rest = everything()
     let first_asks = everything()
     let asks = false
     for e in p.conds.parts {
         let t = only_table(scope, e)
-        if minidb.expr.asks(e) {
+        if firecrest.expr.asks(e) {
             // After reading the row, when it is known what to ask for.
             asks = true
             need(mut needed, e)
             // Of no table at all, or only of the first.
             let used: Vec<u64> = []
-            minidb.expr.columns(e, mut used)
+            firecrest.expr.columns(e, mut used)
             if t is .Some(0) || used.is_empty() { first_asks.parts.push(e.clone()) } else { rest.parts.push(e.clone()) }
             continue
         }
@@ -634,7 +634,7 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
     for j in 0..p.on.len() {
         let side = new_side(tables[j + 1].left)
         for e in p.on[j] {
-            if minidb.expr.asks(e) { asks = true; need(mut needed, e); side.also.parts.push(e.clone()); continue }
+            if firecrest.expr.asks(e) { asks = true; need(mut needed, e); side.also.parts.push(e.clone()); continue }
             if only_table(scope, e) == .Some(j + 1) { set_early(mut early, mut needed, scope, j + 1, e); continue }
             need(mut needed, e)
             let start = scope[j + 1].offset
@@ -658,7 +658,7 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
         plans[0] = "${scope[0].alias}: a subquery"
         if !never { given = derive(db, subs, mut memo, tables[0].derived[0], outer, mut early[0], [], of_first, mut plans)? }
     }
-    let first = minidb.filter.Filter { parts: early[0].clone() }
+    let first = firecrest.filter.Filter { parts: early[0].clone() }
     let scan = start_scan(db, tables[0].table, first.clone(), of_first.clone())?
     if !tables[0].derived.is_empty() { scan.rows = move given }
     if never { scan.next = 0 }
@@ -676,7 +676,7 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
     for t in 1..tables.len() {
         let start = scope[t].offset
         let used = needed.slice(start, start + tables[t].table.columns.len())
-        let wanted = minidb.paths.nothing()
+        let wanted = firecrest.paths.nothing()
         let sought = ""
         if can_seek(tables[t], start, sides[t - 1]) {
             for k in 0..t {
@@ -684,8 +684,8 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
                 wanted = keys_from(mut scan.row, scope, sides[t - 1], k, t)?
                 if wanted.columns.is_empty() { continue }
                 if tables[t].derived.is_empty() {
-                    let by_key = start_scan(db, tables[t].table, minidb.filter.Filter { parts: early[t].clone() }, used.clone(), wanted)?
-                    if by_key.path.is_empty() { wanted = minidb.paths.nothing(); continue }
+                    let by_key = start_scan(db, tables[t].table, firecrest.filter.Filter { parts: early[t].clone() }, used.clone(), wanted)?
+                    if by_key.path.is_empty() { wanted = firecrest.paths.nothing(); continue }
                 }
                 sought = " for ${wanted.rows.len()} keys of ${scope[k].alias}"
                 break
@@ -696,7 +696,7 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
         let found: Vec<Vec<u8>> = []
         let inside = !tables[t].derived.is_empty()
         if inside && !never { found = derive(db, subs, mut memo, tables[t].derived[0], outer, mut early[t], wanted_in(tables[t].table.columns, wanted), used, mut plans)? }
-        let other = start_scan(db, tables[t].table, minidb.filter.Filter { parts: early[t].clone() }, used.clone(), if inside { minidb.paths.nothing() } else { wanted })?
+        let other = start_scan(db, tables[t].table, firecrest.filter.Filter { parts: early[t].clone() }, used.clone(), if inside { firecrest.paths.nothing() } else { wanted })?
         if inside { other.rows = move found }
         if never { other.next = 0 }
         plans[at] = "${scope[t].alias}: ${if inside { "a subquery" } else if other.path.is_empty() { "scan" } else { other.path[0].show(tables[t].table) }}$sought"
@@ -712,7 +712,7 @@ fn join_tables(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, 
 
 /// Whether some index of the table begins with a column that the join looks for. Inside a subquery
 /// there may be one.
-fn can_seek(f: minidb.plan.From, start: u64, s: Side) -> bool {
+fn can_seek(f: firecrest.plan.From, start: u64, s: Side) -> bool {
     if !f.derived.is_empty() { return !s.own.is_empty() }
     for x in f.table.indexes { if s.own.contains(start + x.columns[0].0) { return true } }
     false
@@ -720,12 +720,12 @@ fn can_seek(f: minidb.plan.From, start: u64, s: Side) -> bool {
 
 /// The different values that the rows in memory of table `k` have for the columns of a join, each
 /// with the column of the table `t` that has to be equal. A `NULL` is equal to nothing.
-fn keys_from(mut row: minidb.cells.Row, scope: Vec<minidb.filter.Source>, s: Side, k: u64, t: u64) -> minidb.paths.Wanted fails { minidb.store.Error } {
+fn keys_from(mut row: firecrest.cells.Row, scope: Vec<firecrest.filter.Source>, s: Side, k: u64, t: u64) -> firecrest.paths.Wanted fails { firecrest.store.Error } {
     let from: Vec<u64> = []
-    let out = minidb.paths.nothing()
+    let out = firecrest.paths.nothing()
     for i in 0..s.before.len() {
         // Numbers of other types are equal without having the same bytes.
-        if minidb.filter.table_of(scope, s.before[i]) != k || minidb.filter.column_at(scope, s.before[i]).kind != minidb.filter.column_at(scope, s.own[i]).kind { continue }
+        if firecrest.filter.table_of(scope, s.before[i]) != k || firecrest.filter.column_at(scope, s.before[i]).kind != firecrest.filter.column_at(scope, s.own[i]).kind { continue }
         if out.columns.contains(s.own[i] - scope[t].offset) { continue }
         from.push(s.before[i])
         out.columns.push(s.own[i] - scope[t].offset)
@@ -738,46 +738,46 @@ fn keys_from(mut row: minidb.cells.Row, scope: Vec<minidb.filter.Source>, s: Sid
         let values = row.pick(from.view_of())?
         let key = std.bytes.Bytes.new()
         let empty = false
-        for v in values { if v is .Null { empty = true }; minidb.row.push_key(mut key, v) }
-        if !empty && seen.insert(key.into_vec()) { out.rows.push([minidb.entries.part_of(v) for v in values]) }
+        for v in values { if v is .Null { empty = true }; firecrest.row.push_key(mut key, v) }
+        if !empty && seen.insert(key.into_vec()) { out.rows.push([firecrest.entries.part_of(v) for v in values]) }
     }
     row.at[k] = at
     out
 }
 
-fn need(mut needed: Vec<bool>, e: minidb.sql.Expr) {
+fn need(mut needed: Vec<bool>, e: firecrest.sql.Expr) {
     let used: Vec<u64> = []
-    minidb.expr.columns(e, mut used)
+    firecrest.expr.columns(e, mut used)
     for c in used { needed[c] = true }
 }
 
 /// The table that `e` reads, when it is only one.
-fn only_table(scope: Vec<minidb.filter.Source>, e: minidb.sql.Expr) -> Option<u64> {
+fn only_table(scope: Vec<firecrest.filter.Source>, e: firecrest.sql.Expr) -> Option<u64> {
     let used: Vec<u64> = []
-    minidb.expr.columns(e, mut used)
+    firecrest.expr.columns(e, mut used)
     if used.is_empty() { return .None }
-    let t = minidb.filter.table_of(scope, used[0])
-    for c in used { if minidb.filter.table_of(scope, c) != t { return .None } }
+    let t = firecrest.filter.table_of(scope, used[0])
+    for c in used { if firecrest.filter.table_of(scope, c) != t { return .None } }
     .Some(t)
 }
 
 /// Leaves a condition for the scan of its table. What only a gate reads is not needed in the row.
-fn set_early(mut early: Vec<Vec<minidb.sql.Expr>>, mut needed: Vec<bool>, scope: Vec<minidb.filter.Source>, t: u64, e: minidb.sql.Expr) {
-    if !minidb.filter.is_gate(e) { need(mut needed, e) }
+fn set_early(mut early: Vec<Vec<firecrest.sql.Expr>>, mut needed: Vec<bool>, scope: Vec<firecrest.filter.Source>, t: u64, e: firecrest.sql.Expr) {
+    if !firecrest.filter.is_gate(e) { need(mut needed, e) }
     let own = e.clone()
-    minidb.expr.shift(mut own, scope[t].offset)
+    firecrest.expr.shift(mut own, scope[t].offset)
     early[t].push(move own)
 }
 
 fn new_side(left: bool) -> Side { Side { before: [], own: [], left, also: everything(), heads: [], after: [], either: [] } }
 
 /// For an `OR` that is true only with one of some equalities, all of them.
-fn one_of(e: minidb.sql.Expr, start: u64) -> Vec<Side> {
+fn one_of(e: firecrest.sql.Expr, start: u64) -> Vec<Side> {
     let out: Vec<Side> = []
     if !(e.what is .Or) { return out }
     for a in e.args {
         let side = new_side(false)
-        let parts: Vec<minidb.sql.Expr> = if a.what is .And { a.args.clone() } else { [a.clone()] }
+        let parts: Vec<firecrest.sql.Expr> = if a.what is .And { a.args.clone() } else { [a.clone()] }
         for part in parts {
             if linked(part, start) is .Some(pair) { side.before.push(pair.0); side.own.push(pair.1) }
         }
@@ -789,27 +789,27 @@ fn one_of(e: minidb.sql.Expr, start: u64) -> Vec<Side> {
 
 /// The two columns that `e` says are equal, when a hash table can find them: one of the tables
 /// before, and one of the table that begins at `start`.
-fn linked(e: minidb.sql.Expr, start: u64) -> Option<(u64, u64)> {
+fn linked(e: firecrest.sql.Expr, start: u64) -> Option<(u64, u64)> {
     if e.what != .Compare(.Eq) { return .None }
     let .Column(a) = e.args[0].what else { return .None }
     let .Column(b) = e.args[1].what else { return .None }
-    let numbers = minidb.numbers.is_number(e.args[0].kind) && minidb.numbers.is_number(e.args[1].kind)
+    let numbers = firecrest.numbers.is_number(e.args[0].kind) && firecrest.numbers.is_number(e.args[1].kind)
     if !numbers && e.args[0].kind != e.args[1].kind { return .None }
     if a < start && b >= start { .Some((a, b)) } else if b < start && a >= start { .Some((b, a)) } else { .None }
 }
 
 /// Chains the rows of table `t` by the hash of their key.
-fn Side.index(mut s: Side, mut row: minidb.cells.Row, t: u64) {
+fn Side.index(mut s: Side, mut row: firecrest.cells.Row, t: u64) {
     let count = row.count(t)
     if !s.either.is_empty() {
         for k in 0..s.either.len() { s.either[k].index(mut row, t) }
-        s.after = Vec.filled(count, minidb.cells.NONE)
+        s.after = Vec.filled(count, firecrest.cells.NONE)
         return
     }
     let size: u64 = 16
     while size < count * 2 { size *= 2 }
-    let heads: Vec<u64> = Vec.filled(size, minidb.cells.NONE)
-    let after: Vec<u64> = Vec.filled(count, minidb.cells.NONE)
+    let heads: Vec<u64> = Vec.filled(size, firecrest.cells.NONE)
+    let after: Vec<u64> = Vec.filled(count, firecrest.cells.NONE)
     // Backwards, so each chain has the rows in the order of the table.
     for back in 0..count {
         let i = count - 1 - back
@@ -824,10 +824,10 @@ fn Side.index(mut s: Side, mut row: minidb.cells.Row, t: u64) {
 }
 
 /// Moves table `t` to the first row at `from` or after it, in its chain, that matches the tables before.
-fn match_from(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, from: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn match_from(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64, from: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let i = from
-    while i != minidb.cells.NONE {
-        minidb.store.go_on(db)?
+    while i != firecrest.cells.NONE {
+        firecrest.store.go_on(db)?
         r.scan.row.at[t] = i
         let all = true
         for k in 0..r.sides[t - 1].own.len() {
@@ -841,15 +841,15 @@ fn match_from(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, m
 
 /// Links the rows that one of the equalities of an `OR` finds, in the order of the table, and
 /// answers the first.
-fn Side.link(mut s: Side, row: minidb.cells.Row) -> u64 {
+fn Side.link(mut s: Side, row: firecrest.cells.Row) -> u64 {
     let found: Vec<u64> = []
     for k in 0..s.either.len() {
         let .Some(h) = row.hash(s.either[k].before) else { continue }
         let i = s.either[k].heads[h & (s.either[k].heads.len() - 1)]
-        while i != minidb.cells.NONE { found.push(i); i = s.either[k].after[i] }
+        while i != firecrest.cells.NONE { found.push(i); i = s.either[k].after[i] }
     }
     found.sort_unstable()
-    let next = minidb.cells.NONE
+    let next = firecrest.cells.NONE
     for back in 0..found.len() {
         let i = found[found.len() - 1 - back]
         if i != next { s.after[i] = next; next = i }
@@ -858,7 +858,7 @@ fn Side.link(mut s: Side, row: minidb.cells.Row) -> u64 {
 }
 
 /// Moves table `t` to its first match. A `LEFT JOIN` without one gets a row of `NULL`.
-fn enter(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn enter(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined, t: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if !r.sides[t - 1].either.is_empty() {
         let first = r.sides[t - 1].link(r.scan.row)
         if match_from(db, subs, mut memo, mut r, t, first)? { return true }
@@ -866,13 +866,13 @@ fn enter(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut r:
         let head = r.sides[t - 1].heads[h & (r.sides[t - 1].heads.len() - 1)]
         if match_from(db, subs, mut memo, mut r, t, head)? { return true }
     }
-    r.scan.row.at[t] = minidb.cells.NONE
+    r.scan.row.at[t] = firecrest.cells.NONE
     r.sides[t - 1].left
 }
 
 /// Moves to the next joined row: the last table goes first, and when it has no more matches the
 /// one before it moves.
-fn advance(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut r: Joined) -> bool needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn advance(db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, mut r: Joined) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let last = r.sides.len()
     let t: u64 = if r.started { last } else { 0 }
     r.started = true
@@ -885,7 +885,7 @@ fn advance(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut 
             if next_match(db, mut r.scan)? is .None { return false }
         } else {
             let at = r.scan.row.at[t]
-            let next = if at == minidb.cells.NONE { at } else { r.sides[t - 1].after[at] }
+            let next = if at == firecrest.cells.NONE { at } else { r.sides[t - 1].after[at] }
             if !match_from(db, subs, mut memo, mut r, t, next)? { t -= 1; continue }
         }
         if t == 0 && r.asks && !holds(db, subs, mut memo, r.first, mut r.scan.row)? { continue }
@@ -897,18 +897,18 @@ fn advance(db: minidb.store.Db, subs: Vec<minidb.plan.Sub>, mut memo: Memo, mut 
 
 /// Runs a statement that writes, as one transaction, and answers how many rows it touched.
 /// `system` allows changing the tables that begin with `sys_`.
-pub fn exec(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, minidb.store.Error } {
+pub fn exec(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if stmt is .CreateView { name, view, text } { return create_view(mut db, name, view, text)? }
     if stmt is .DropView(name) { return drop_view(mut db, name)? }
     let count = change(mut db, stmt, system)?
-    minidb.store.commit(mut db)?
+    firecrest.store.commit(mut db)?
     count
 }
 
 /// `exec` without the commit: only this transaction sees the changes. A failure undoes all of it.
-pub fn change(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
-    minidb.store.check_usable(db)?
-    errdefer minidb.store.rollback(mut db)
+pub fn change(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt, system: bool = false) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    firecrest.store.check_usable(db)?
+    errdefer firecrest.store.rollback(mut db)
     let target = match stmt {
         .Create { table, .. } => table.clone()
         .Insert { table, .. } => table.clone()
@@ -923,12 +923,12 @@ pub fn change(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = fal
     if !system && target.starts_with("sys_") { fail .Sql("$target is read-only") }
     if stmt is .Create { .. } {
         // Of two that create the same table, the second waits and then finds it.
-        let _ = db.locks.take(minidb.locks.key(minidb.store.CATALOG, minidb.locks.hash(target)))?
+        let _ = db.locks.take(firecrest.locks.key(firecrest.store.CATALOG, firecrest.locks.hash(target)))?
     }
     // Indexes change one at a time.
-    if stmt is .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) { let _ = db.locks.take(minidb.locks.key(minidb.store.CATALOG, minidb.locks.hash(minidb.indexes.LIST)))? }
-    minidb.store.begin(mut db)
-    defer minidb.store.end(mut db)
+    if stmt is .CreateIndex(_) | .DropIndex { .. } | .Reindex(_) { let _ = db.locks.take(firecrest.locks.key(firecrest.store.CATALOG, firecrest.locks.hash(firecrest.indexes.LIST)))? }
+    firecrest.store.begin(mut db)
+    defer firecrest.store.end(mut db)
     match stmt {
         .Create { table, columns } => create(mut db, table, columns)?
         .CreateIndex(x) => create_index(mut db, x)?
@@ -943,28 +943,28 @@ pub fn change(mut db: minidb.store.Db, stmt: minidb.sql.Stmt, system: bool = fal
         .Insert { table, columns, rows } => insert(mut db, table, columns, rows)?
         .Update { table, sets, conds } => update(mut db, table, sets, conds)?
         .Delete { table, conds } => delete(mut db, table, conds)?
-        _ => fail minidb.store.Error.Sql("this statement does not change rows")
+        _ => fail firecrest.store.Error.Sql("this statement does not change rows")
     }
 }
 
-fn create(mut db: minidb.store.Db, name: str, columns: Vec<minidb.sql.Column>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn create(mut db: firecrest.store.Db, name: str, columns: Vec<firecrest.sql.Column>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if find_table(db, name)? is .Some(_) || view_named(db, name, 0)? is .Some(_) { fail .Sql("table $name already exists") }
-    db.tx.created.push(minidb.tx.NewTable { name: name.clone(), columns: minidb.sql.show_columns(columns) })
+    db.tx.created.push(firecrest.tx.NewTable { name: name.clone(), columns: firecrest.sql.show_columns(columns) })
     0
 }
 
-fn create_index(mut db: minidb.store.Db, x: minidb.sql.IndexOf) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn create_index(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, x.table)?
     let same = t.indexes.find_index { i => i.name == x.name }
     if same is .Some(_) { fail .Sql("index ${x.name} already exists on ${x.table}") }
     for c in x.columns { let _ = column_index(t, c.0)? }
     for c in x.included { let _ = column_index(t, c)? }
-    let list = minidb.tx.NewTable { name: minidb.indexes.LIST, columns: minidb.sql.show_columns(minidb.indexes.list_columns()) }
-    db.tx.index = .Some(.New { row: minidb.indexes.list_row(x), list: move list })
+    let list = firecrest.tx.NewTable { name: firecrest.indexes.LIST, columns: firecrest.sql.show_columns(firecrest.indexes.list_columns()) }
+    db.tx.index = .Some(.New { row: firecrest.indexes.list_row(x), list: move list })
     0
 }
 
-fn insert(mut db: minidb.store.Db, name: str, columns: Vec<str>, rows: Vec<Vec<minidb.row.Value>>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn insert(mut db: firecrest.store.Db, name: str, columns: Vec<str>, rows: Vec<Vec<firecrest.row.Value>>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, name)?
     let targets: Vec<u64> = []
     for c in columns {
@@ -977,7 +977,7 @@ fn insert(mut db: minidb.store.Db, name: str, columns: Vec<str>, rows: Vec<Vec<m
     let keys = new_keys(t)
     for values in rows {
         if values.len() != targets.len() { fail .Sql("${targets.len()} columns but ${values.len()} values") }
-        let full: Vec<minidb.row.Value> = Vec.filled(t.columns.len(), .Null)
+        let full: Vec<firecrest.row.Value> = Vec.filled(t.columns.len(), .Null)
         for i in 0..values.len() {
             full[targets[i]] = stored(t.columns[targets[i]], values[i])?
         }
@@ -990,31 +990,31 @@ fn insert(mut db: minidb.store.Db, name: str, columns: Vec<str>, rows: Vec<Vec<m
     rows.len()
 }
 
-fn encode(values: Vec<minidb.row.Value>) -> Vec<u8> fails { minidb.store.Error } {
-    let bytes = minidb.row.encode(values)
-    if bytes.len() > minidb.page.MAX_ROW { fail .Sql("row of ${bytes.len()} bytes; the limit is ${minidb.page.MAX_ROW}") }
+fn encode(values: Vec<firecrest.row.Value>) -> Vec<u8> fails { firecrest.store.Error } {
+    let bytes = firecrest.row.encode(values)
+    if bytes.len() > firecrest.page.MAX_ROW { fail .Sql("row of ${bytes.len()} bytes; the limit is ${firecrest.page.MAX_ROW}") }
     bytes
 }
 
 /// The keys that a statement gives to a unique index, and the values they come from, for the errors.
-struct NewKeys { index: minidb.indexes.Index, keys: Vec<Vec<u8>>, shown: Vec<str> }
+struct NewKeys { index: firecrest.indexes.Index, keys: Vec<Vec<u8>>, shown: Vec<str> }
 
-fn new_keys(t: minidb.indexes.Table) -> Vec<NewKeys> { [NewKeys { index: x.clone(), keys: [], shown: [] } for x in t.indexes if x.unique] }
+fn new_keys(t: firecrest.indexes.Table) -> Vec<NewKeys> { [NewKeys { index: x.clone(), keys: [], shown: [] } for x in t.indexes if x.unique] }
 
-fn NewKeys.add(mut k: NewKeys, t: minidb.indexes.Table, values: Vec<minidb.row.Value>) fails { minidb.store.Error } {
+fn NewKeys.add(mut k: NewKeys, t: firecrest.indexes.Table, values: Vec<firecrest.row.Value>) fails { firecrest.store.Error } {
     if k.index.name.is_empty() { for c in k.index.columns { if values[c.0] is .Null { fail .Sql("the primary key ${t.columns[c.0].name} cannot be null") } } }
-    k.keys.push(minidb.entries.key_of_values(values, k.index.columns))
+    k.keys.push(firecrest.entries.key_of_values(values, k.index.columns))
     k.shown.push(shown(t, k.index, values))
 }
 
 /// `id 7`, or `a, b (1, 2)`.
-fn shown(t: minidb.indexes.Table, x: minidb.indexes.Index, values: Vec<minidb.row.Value>) -> str {
-    if x.columns.len() == 1 { return "${t.columns[x.columns[0].0].name} ${minidb.row.show(values[x.columns[0].0])}" }
-    "${std.text.join([t.columns[c.0].name.clone() for c in x.columns], ", ")} (${std.text.join([minidb.row.show(values[c.0]) for c in x.columns], ", ")})"
+fn shown(t: firecrest.indexes.Table, x: firecrest.indexes.Index, values: Vec<firecrest.row.Value>) -> str {
+    if x.columns.len() == 1 { return "${t.columns[x.columns[0].0].name} ${firecrest.row.show(values[x.columns[0].0])}" }
+    "${std.text.join([t.columns[c.0].name.clone() for c in x.columns], ", ")} (${std.text.join([firecrest.row.show(values[c.0]) for c in x.columns], ", ")})"
 }
 
 /// What the transaction calls a key of an index.
-fn own_key(x: minidb.indexes.Index, key: [u8]) -> Vec<u8> {
+fn own_key(x: firecrest.indexes.Index, key: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(key.len + x.name.len() + 1)
     out.push_str("${x.name}\0")
     out.push_bytes(key)
@@ -1023,7 +1023,7 @@ fn own_key(x: minidb.indexes.Index, key: [u8]) -> Vec<u8> {
 
 /// Makes sure that these new keys are not repeated nor already in the table, and records them.
 /// Someone else who wants to add or remove one of them waits for this transaction to end.
-fn add_keys(mut db: minidb.store.Db, t: minidb.indexes.Table, all: Vec<NewKeys>) needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn add_keys(mut db: firecrest.store.Db, t: firecrest.indexes.Table, all: Vec<NewKeys>) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     if all.is_empty() { return }
     let own = db.tx.on(t.first)
     let fresh: Vec<Vec<u64>> = []
@@ -1036,7 +1036,7 @@ fn add_keys(mut db: minidb.store.Db, t: minidb.indexes.Table, all: Vec<NewKeys>)
                 // Removed before by this transaction.
                 .Some(false) => {}
                 .None => {
-                    let _ = db.locks.take(minidb.locks.key(k.index.id(t.first), minidb.locks.hash(k.keys[i].view_of())))?
+                    let _ = db.locks.take(firecrest.locks.key(k.index.id(t.first), firecrest.locks.hash(k.keys[i].view_of())))?
                     some.push(i)
                 }
             }
@@ -1046,36 +1046,36 @@ fn add_keys(mut db: minidb.store.Db, t: minidb.indexes.Table, all: Vec<NewKeys>)
     }
     // Over what is committed now: whoever had these locks may have added the keys after this
     // statement began.
-    let before = minidb.store.look_now(mut db)
-    defer minidb.store.look_back(mut db, before)
+    let before = firecrest.store.look_now(mut db)
+    defer firecrest.store.look_back(mut db, before)
     for k in 0..all.len() {
-        let .Some(x) = minidb.store.index_named(db, t.first, all[k].index.name) else { continue }
-        for i in fresh[k] { if minidb.tree.has(db, x.root, all[k].keys[i].view_of())? { fail repeated(t, all[k].index, all[k].shown[i]) } }
+        let .Some(x) = firecrest.store.index_named(db, t.first, all[k].index.name) else { continue }
+        for i in fresh[k] { if firecrest.tree.has(db, x.root, all[k].keys[i].view_of())? { fail repeated(t, all[k].index, all[k].shown[i]) } }
     }
 }
 
 /// Records that a key left a unique index.
-fn remove_key(mut db: minidb.store.Db, t: minidb.indexes.Table, x: minidb.indexes.Index, key: [u8]) fails { minidb.store.Error } {
-    let _ = db.locks.take(minidb.locks.key(x.id(t.first), minidb.locks.hash(key)))?
+fn remove_key(mut db: firecrest.store.Db, t: firecrest.indexes.Table, x: firecrest.indexes.Index, key: [u8]) fails { firecrest.store.Error } {
+    let _ = db.locks.take(firecrest.locks.key(x.id(t.first), firecrest.locks.hash(key)))?
     let own = db.tx.on(t.first)
     db.tx.tables[own].keys.insert(own_key(x, key), false)
 }
 
-fn repeated(t: minidb.indexes.Table, x: minidb.indexes.Index, what: str) -> minidb.store.Error { .Duplicate { msg: "$what already exists in ${t.name}", primary: x.name.is_empty() } }
+fn repeated(t: firecrest.indexes.Table, x: firecrest.indexes.Index, what: str) -> firecrest.store.Error { .Duplicate { msg: "$what already exists in ${t.name}", primary: x.name.is_empty() } }
 
 /// A row this transaction can change, and what it has now.
-struct Claimed { page: u64, slot: u64, values: Vec<minidb.row.Value> }
+struct Claimed { page: u64, slot: u64, values: Vec<firecrest.row.Value> }
 
 /// Locks a row that `scan` found. When someone else changed it since the statement began, takes the
 /// row as it is now, if `again` says it still passes; `.None` when it does not or was deleted.
-fn claim(mut db: minidb.store.Db, scan: Scan, mut again: Scan, f: Found) -> Option<Claimed> needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn claim(mut db: firecrest.store.Db, scan: Scan, mut again: Scan, f: Found) -> Option<Claimed> needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let page = f.page_no
     let slot = f.slot
-    if page == minidb.tx.OWN { return .Some(Claimed { page, slot, values: scan.row.values()? }) }
-    let is_new = db.locks.take(minidb.locks.row(page, slot))?
-    if !is_new || !minidb.store.may_have_changed(db, page) { return .Some(Claimed { page, slot, values: scan.row.values()? }) }
+    if page == firecrest.tx.OWN { return .Some(Claimed { page, slot, values: scan.row.values()? }) }
+    let is_new = db.locks.take(firecrest.locks.row(page, slot))?
+    if !is_new || !firecrest.store.may_have_changed(db, page) { return .Some(Claimed { page, slot, values: scan.row.values()? }) }
     while true {
-        let (now, to) = minidb.store.newest(db, page, slot)?
+        let (now, to) = firecrest.store.newest(db, page, slot)?
         if now is .Some(bytes) {
             again.row.clear()
             again.found.clear()
@@ -1084,7 +1084,7 @@ fn claim(mut db: minidb.store.Db, scan: Scan, mut again: Scan, f: Found) -> Opti
             return .Some(Claimed { page, slot, values: again.row.values()? })
         }
         let .Some(there) = to else { return .None }
-        let place = minidb.locks.place(there)
+        let place = firecrest.locks.place(there)
         page = place.0
         slot = place.1
         let _ = db.locks.take(there)?
@@ -1092,16 +1092,16 @@ fn claim(mut db: minidb.store.Db, scan: Scan, mut again: Scan, f: Found) -> Opti
     .None
 }
 
-fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, conds: Option<minidb.sql.Expr>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn update(mut db: firecrest.store.Db, name: str, sets: Vec<firecrest.sql.Assign>, conds: Option<firecrest.sql.Expr>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, name)?
     let targets: Vec<u64> = []
-    let changes: Vec<minidb.row.Value> = []
+    let changes: Vec<firecrest.row.Value> = []
     for s in sets {
         let i = column_index(t, s.column)?
         changes.push(stored(t.columns[i], s.value)?)
         targets.push(i)
     }
-    let filter = minidb.filter.bind(scope_of(t), conds)?
+    let filter = firecrest.filter.bind(scope_of(t), conds)?
     let scan = start_scan(db, t, filter.clone(), all_columns(t))?
     let again = start_scan(db, t, move filter, all_columns(t))?
     let count: u64 = 0
@@ -1114,8 +1114,8 @@ fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, cond
         let was = values.clone()
         for i in 0..sets.len() { values[targets[i]] = changes[i].clone() }
         for k in 0..keys.len() {
-            let before = minidb.entries.key_of_values(was, keys[k].index.columns)
-            if before == minidb.entries.key_of_values(values, keys[k].index.columns) { continue }
+            let before = firecrest.entries.key_of_values(was, keys[k].index.columns)
+            if before == firecrest.entries.key_of_values(values, keys[k].index.columns) { continue }
             remove_key(mut db, t, keys[k].index, before.view_of())?
             keys[k].add(t, values)?
         }
@@ -1128,16 +1128,16 @@ fn update(mut db: minidb.store.Db, name: str, sets: Vec<minidb.sql.Assign>, cond
     count
 }
 
-fn delete(mut db: minidb.store.Db, name: str, conds: Option<minidb.sql.Expr>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, minidb.store.Error } {
+fn delete(mut db: firecrest.store.Db, name: str, conds: Option<firecrest.sql.Expr>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
     let t = open_writable(db, name)?
-    let filter = minidb.filter.bind(scope_of(t), conds)?
+    let filter = firecrest.filter.bind(scope_of(t), conds)?
     let scan = start_scan(db, t, filter.clone(), all_columns(t))?
     let again = start_scan(db, t, move filter, all_columns(t))?
     let count: u64 = 0
     let keys = new_keys(t)
     while next_match(db, mut scan)? is .Some(found) {
         let .Some(c) = claim(mut db, scan, mut again, found)? else { continue }
-        for k in keys { remove_key(mut db, t, k.index, minidb.entries.key_of_values(c.values, k.index.columns).view_of())? }
+        for k in keys { remove_key(mut db, t, k.index, firecrest.entries.key_of_values(c.values, k.index.columns).view_of())? }
         let own = db.tx.on(t.first)
         db.tx.tables[own].set(c.page, c.slot, .None)
         count += 1

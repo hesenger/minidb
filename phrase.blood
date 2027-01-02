@@ -1,5 +1,5 @@
 /// Expressions: what they are made of and how they are read.
-namespace minidb.sql
+namespace firecrest.sql
 
 @derive(Copy, Eq)
 pub enum Total { Count, Sum, Min, Max }
@@ -9,20 +9,20 @@ pub enum Total { Count, Sum, Min, Max }
 @derive(Copy, Eq)
 pub enum How { Value, Exists, In, Rows }
 
-/// What an expression does with its arguments. `minidb.expr` turns the ones that the parser makes
+/// What an expression does with its arguments. `firecrest.expr` turns the ones that the parser makes
 /// into the ones that can be evaluated.
 @derive(Eq)
 pub enum What {
     /// From the parser only: a name and a parameter, which is `NULL` until its value is known.
     Name { c: ColumnRef }
-    Param { n: u64, v: minidb.row.Value }
+    Param { n: u64, v: firecrest.row.Value }
 
-    Value { v: minidb.row.Value }
+    Value { v: firecrest.row.Value }
     Add, Subtract, Multiply, Divide, Modulo, Negate
     /// A condition and its value, as many times as needed, and then the value when none is true.
     /// Without that one it is `NULL`.
     Case
-    Call { f: minidb.calls.Function }
+    Call { f: firecrest.calls.Function }
     /// The first argument that is not null. `Isnull` has two, and the type of the first one.
     Coalesce, Isnull
     /// To its type, with the limit of a name.
@@ -44,7 +44,7 @@ pub enum What {
     /// A query between parentheses. With `.In` its argument is the value to look for.
     Subquery { how: How, of: Vec<Query> }
 
-    // And these are only made by `minidb.expr`.
+    // And these are only made by `firecrest.expr`.
     /// What a subquery gives, by its number in the statement. Its arguments are what it reads of the
     /// row outside, and for `.In` the value to look for.
     Answer { n: u64, how: How }
@@ -66,10 +66,10 @@ pub enum What {
 pub struct Expr {
     pub what: What
     pub args: Vec<Expr>
-    /// The type of its value, which only `minidb.expr` knows. Conditions have none.
+    /// The type of its value, which only `firecrest.expr` knows. Conditions have none.
     pub kind: Type = .Int
     /// What the type of a column, a parameter or a number that was written is called. What the others
-    /// are follows from these, in `minidb.expr.name_of`.
+    /// are follows from these, in `firecrest.expr.name_of`.
     pub named: Alias = .Plain
 }
 
@@ -78,13 +78,13 @@ pub fn expr(move what: What, move args: Vec<Expr>) -> Expr { Expr { what: move w
 /// Each level takes some of the stack of the thread, when it is read and when it is evaluated.
 const MAX_DEPTH: u64 = 200
 
-fn Parser.deeper(mut p: Parser) fails { minidb.store.Error } {
+fn Parser.deeper(mut p: Parser) fails { firecrest.store.Error } {
     p.depth += 1
     if p.depth > MAX_DEPTH { fail bad("the expression has more than $MAX_DEPTH levels") }
 }
 
 /// A value or a condition, whatever comes.
-fn Parser.expr(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.expr(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let depth = p.depth
     p.deeper()?
     let parts: Vec<Expr> = [p.all_of()?]
@@ -97,13 +97,13 @@ fn joined(move what: What, move parts: Vec<Expr>) -> Expr {
     if parts.len() == 1 { parts[0].clone() } else { expr(move what, move parts) }
 }
 
-fn Parser.all_of(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.all_of(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let parts: Vec<Expr> = [p.negation()?]
     while p.take("and") { parts.push(p.negation()?) }
     joined(.And, move parts)
 }
 
-fn Parser.negation(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.negation(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     if !p.take("not") { return p.comparison()? }
     p.deeper()?
     let a = p.negation()?
@@ -111,7 +111,7 @@ fn Parser.negation(mut p: Parser) -> Expr fails { minidb.store.Error } {
     expr(.Not, [move a])
 }
 
-fn Parser.comparison(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.comparison(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let a = p.sum()?
     if p.take("is") {
         let negated = p.take("not")
@@ -159,7 +159,7 @@ fn Parser.op(mut p: Parser) -> Option<Op> {
     .None
 }
 
-fn Parser.sum(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.sum(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let depth = p.depth
     let a = p.product()?
     while true {
@@ -171,7 +171,7 @@ fn Parser.sum(mut p: Parser) -> Expr fails { minidb.store.Error } {
     a
 }
 
-fn Parser.product(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.product(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let depth = p.depth
     let a = p.signed()?
     while true {
@@ -183,7 +183,7 @@ fn Parser.product(mut p: Parser) -> Expr fails { minidb.store.Error } {
     a
 }
 
-fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.signed(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     if p.peek() == .Symbol("-") && !(p.tokens[p.at + 1] is .Number(_)) {
         p.at += 1
         p.deeper()?
@@ -209,12 +209,12 @@ fn Parser.signed(mut p: Parser) -> Expr fails { minidb.store.Error } {
 }
 
 /// What begins with a word: a column or a function.
-fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
+fn Parser.named(mut p: Parser, word: str) -> Expr fails { firecrest.store.Error } {
     if p.take("case") { return p.cases()? }
     // LEFT and RIGHT are functions too.
     if p.take("select") { fail bad("a subquery goes between parentheses") }
     if p.take("exists") { return expr(.Subquery { how: .Exists, of: [p.subquery()? ?? fail p.fail_at("(SELECT")] }, []) }
-    if is_reserved(word) && !(p.tokens[p.at + 1] == .Symbol("(") && minidb.calls.named(std.text.ascii_lower_str(word)) is .Some(_)) { fail p.fail_at("an expression") }
+    if is_reserved(word) && !(p.tokens[p.at + 1] == .Symbol("(") && firecrest.calls.named(std.text.ascii_lower_str(word)) is .Some(_)) { fail p.fail_at("an expression") }
     if p.tokens[p.at + 1] != .Symbol("(") { return expr(.Name(p.column_ref()?), []) }
     let name = p.name()?
     p.expect("(")?
@@ -261,15 +261,15 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
     }
     if name == "dateadd" || name == "datediff" || name == "datepart" {
         let word = p.name()?
-        let part = minidb.dates.part_named(word) ?? fail bad("$name does not support $word")
+        let part = firecrest.dates.part_named(word) ?? fail bad("$name does not support $word")
         p.expect(",")?
         let args = p.exprs()?
         p.expect(")")?
-        let .Some(c) = minidb.calls.named_with_part(name, part) else { fail bad("no function $name") }
+        let .Some(c) = firecrest.calls.named_with_part(name, part) else { fail bad("no function $name") }
         if args.len() != c.1 { fail bad("$name with ${args.len() + 1} arguments") }
         return expr(.Call(c.0), move args)
     }
-    if minidb.calls.named(name) is .Some(c) {
+    if firecrest.calls.named(name) is .Some(c) {
         let args = p.exprs()?
         p.expect(")")?
         if args.len() < c.1 || args.len() > c.2 { fail bad("$name with ${args.len()} arguments") }
@@ -293,7 +293,7 @@ fn Parser.named(mut p: Parser, word: str) -> Expr fails { minidb.store.Error } {
 }
 
 /// What follows `CASE`.
-fn Parser.cases(mut p: Parser) -> Expr fails { minidb.store.Error } {
+fn Parser.cases(mut p: Parser) -> Expr fails { firecrest.store.Error } {
     let depth = p.depth
     p.deeper()?
     let subject: Option<Expr> = if p.peek() is .Word(s) { if std.text.eq_ignore_ascii_case(s, "when") { .None } else { .Some(p.expr()?) } } else { .Some(p.expr()?) }
@@ -312,7 +312,7 @@ fn Parser.cases(mut p: Parser) -> Expr fails { minidb.store.Error } {
 }
 
 /// Reads a type and converts `of` to it.
-fn Parser.conversion(mut p: Parser, move of: Expr) -> Expr fails { minidb.store.Error } {
+fn Parser.conversion(mut p: Parser, move of: Expr) -> Expr fails { firecrest.store.Error } {
     let (kind, named) = p.named_type(false, true)?
     Expr { what: .Convert { to: named }, args: [move of], kind }
 }

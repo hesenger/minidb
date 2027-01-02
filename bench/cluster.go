@@ -18,7 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"minidb/arbiter/standin"
+	"firecrest/arbiter/standin"
 )
 
 // node is a server that keeps its port when it starts again.
@@ -172,7 +172,7 @@ func measure(clients int, nodes ...*node) float64 {
 
 // cluster measures two nodes on this machine, which share its disk.
 func cluster(program string, megabytes int) {
-	folder, err := os.MkdirTemp("", "minidb")
+	folder, err := os.MkdirTemp("", "firecrest")
 	check(err)
 	a := &node{number: "1", program: program, folder: filepath.Join(folder, "a"), address: freeAddress()}
 	b := &node{number: "2", program: program, folder: filepath.Join(folder, "b"), address: freeAddress()}

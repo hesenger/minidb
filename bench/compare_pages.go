@@ -52,7 +52,7 @@ func buildWith(folder string, limits ...limit) {
 		}
 		check(os.WriteFile(filepath.Join(folder, filepath.Base(f)), text, 0o666))
 	}
-	cmd := exec.Command("blood", "build", "-o", "minidb")
+	cmd := exec.Command("blood", "build", "-o", "firecrest")
 	cmd.Dir = folder
 	if out, err := cmd.CombinedOutput(); err != nil {
 		check(fmt.Errorf("blood build: %w\n%s", err, out))
@@ -112,11 +112,11 @@ func writes(db database, key string, batch, n int) (rate, one float64) {
 	return rate, millis(time.Since(began)) / 100
 }
 
-// comparePages measures minidb with pages of 4, 8 and 16 KB, and SQLite on disk: reports and writes.
+// comparePages measures Firecrest with pages of 4, 8 and 16 KB, and SQLite on disk: reports and writes.
 //
-// minidb runs as a server, with one client, and SQLite inside this process. Both get the same text.
+// Firecrest runs as a server, with one client, and SQLite inside this process. Both get the same text.
 //
-// SQLite uses WAL, synchronous=FULL and fullfsync, which is what minidb guarantees on a Mac. Every
+// SQLite uses WAL, synchronous=FULL and fullfsync, which is what Firecrest guarantees on a Mac. Every
 // read comes from the cache of the system; a cold disk is not measured.
 func comparePages(folder string) {
 	check(os.MkdirAll(filepath.Dir(folder), 0o777))
@@ -135,7 +135,7 @@ func comparePages(folder string) {
 	}
 	servers := make([]server, len(sizes))
 	for i, size := range sizes {
-		servers[i] = start(filepath.Join(source(i), "minidb"), filepath.Join(folder, fmt.Sprintf("data%d", size)))
+		servers[i] = start(filepath.Join(source(i), "firecrest"), filepath.Join(folder, fmt.Sprintf("data%d", size)))
 	}
 
 	var table strings.Builder

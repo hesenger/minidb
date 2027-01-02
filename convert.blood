@@ -1,20 +1,20 @@
 /// From one type to another, as SQL Server converts when it can, and an error when it cannot.
-namespace minidb.convert
+namespace firecrest.convert
 
-fn wrong(v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.store.Error {
-    .Sql("cannot convert ${minidb.row.show(v)} to ${minidb.sql.show_type(kind)}")
+fn wrong(v: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.store.Error {
+    .Sql("cannot convert ${firecrest.row.show(v)} to ${firecrest.sql.show_type(kind)}")
 }
 
 /// `v` as a value of this type. Decimals are rounded, halves away from zero, except to `INT`, which
 /// cuts them. The time is cut off a date, and the empty text is 0 or 1900-01-01.
-pub fn to(v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.row.Value fails { minidb.store.Error } {
+pub fn to(v: firecrest.row.Value, kind: firecrest.sql.Type) -> firecrest.row.Value fails { firecrest.store.Error } {
     if v is .Text(s) {
         if kind is .Text { return v.clone() }
         let text = s.trim()
-        let plain: Option<minidb.row.Value> = match kind {
-            .Int => if text.is_empty() { .Some(.Int(0)) } else { minidb.row.parse_number(text) }
-            .Decimal { .. } => minidb.row.parse_number(text)
-            _ => if minidb.dates.parse(if text.is_empty() { "1900-01-01" } else { text }) is .Some(t) { .Some(.DateTime(t)) } else { .None }
+        let plain: Option<firecrest.row.Value> = match kind {
+            .Int => if text.is_empty() { .Some(.Int(0)) } else { firecrest.row.parse_number(text) }
+            .Decimal { .. } => firecrest.row.parse_number(text)
+            _ => if firecrest.dates.parse(if text.is_empty() { "1900-01-01" } else { text }) is .Some(t) { .Some(.DateTime(t)) } else { .None }
         }
         // `1.5` is not an INT when it is a text.
         if plain is .None || (kind is .Int && plain is .Some(.Decimal { .. })) { fail wrong(v, kind) }
@@ -22,36 +22,36 @@ pub fn to(v: minidb.row.Value, kind: minidb.sql.Type) -> minidb.row.Value fails 
     }
     match (v, kind) {
         (.Null, _) => .Null
-        (_, .Text) => .Text(minidb.row.show(v))
+        (_, .Text) => .Text(firecrest.row.show(v))
         (.Int(_), .Int) | (.Date(_), .Date) | (.DateTime(_), .DateTime) => v.clone()
-        (.Date(days), .DateTime) => .DateTime(days * minidb.dates.DAY)
-        (.DateTime(t), .Date) => .Date(minidb.dates.day_of(t))
-        (.Decimal { units, scale }, .Int) => .Int(units / minidb.row.power(scale))
+        (.Date(days), .DateTime) => .DateTime(days * firecrest.dates.DAY)
+        (.DateTime(t), .Date) => .Date(firecrest.dates.day_of(t))
+        (.Decimal { units, scale }, .Int) => .Int(units / firecrest.row.power(scale))
         (.Int(n), .Decimal { precision, scale }) => decimal(v, n, 0, precision, scale)?
         (.Decimal { units, scale: from }, .Decimal { precision, scale }) => decimal(v, units, from, precision, scale)?
         _ => fail wrong(v, kind)
     }
 }
 
-fn decimal(v: minidb.row.Value, units: i64, from: u64, precision: u64, scale: u64) -> minidb.row.Value fails { minidb.store.Error } {
-    let n = minidb.numbers.rescale(units, from, scale)?
-    let limit = minidb.row.power(precision)
+fn decimal(v: firecrest.row.Value, units: i64, from: u64, precision: u64, scale: u64) -> firecrest.row.Value fails { firecrest.store.Error } {
+    let n = firecrest.numbers.rescale(units, from, scale)?
+    let limit = firecrest.row.power(precision)
     if n >= limit || n <= -limit { fail wrong(v, .Decimal { precision, scale }) }
     .Decimal { units: n, scale }
 }
 
 /// `v` as `CAST` gives it. Only a text that already was one is cut to its size.
-pub fn cast(v: minidb.row.Value, kind: minidb.sql.Type, named: minidb.sql.Alias) -> minidb.row.Value fails { minidb.store.Error } {
+pub fn cast(v: firecrest.row.Value, kind: firecrest.sql.Type, named: firecrest.sql.Alias) -> firecrest.row.Value fails { firecrest.store.Error } {
     let out = to(special(v, named) ?? v.clone(), kind)?
     // Any number but 0 is 1, as in SQL Server.
     if named is .Bit { if out is .Int(n) { return .Int(if n == 0 { 0 } else { 1 }) } }
     if limited(out.clone(), named) is .Some(fits) { return fits }
-    if out is .Text(s) { if v is .Text(_) && named.size() > 0 { return .Text(minidb.texts.left_units(s, named.size())) } }
-    fail .Sql("${minidb.row.show(v)} does not fit ${minidb.sql.say_named(kind, named)}")
+    if out is .Text(s) { if v is .Text(_) && named.size() > 0 { return .Text(firecrest.texts.left_units(s, named.size())) } }
+    fail .Sql("${firecrest.row.show(v)} does not fit ${firecrest.sql.say_named(kind, named)}")
 }
 
 /// What is written in a way that only the types with this name know.
-pub fn special(v: minidb.row.Value, named: minidb.sql.Alias) -> Option<minidb.row.Value> {
+pub fn special(v: firecrest.row.Value, named: firecrest.sql.Alias) -> Option<firecrest.row.Value> {
     let .Text(s) = v else { return .None }
     match named {
         .Bit => match std.text.ascii_lower_str(s.trim()) { "true" | "t" => .Some(.Int(1)), "false" | "f" => .Some(.Int(0)), _ => .None }
@@ -66,19 +66,19 @@ const MOST_SMALL: i64 = 3_453_321_540
 
 /// `v`, which is of its type already, when it is within the limits of the name. `CHAR` is filled
 /// with spaces, and `SMALLDATETIME` has whole minutes.
-pub fn limited(move v: minidb.row.Value, named: minidb.sql.Alias) -> Option<minidb.row.Value> {
+pub fn limited(move v: firecrest.row.Value, named: firecrest.sql.Alias) -> Option<firecrest.row.Value> {
     if v is .Int(n) { if named.range() is .Some(most) { if n < most.0 || n > most.1 { return .None } } }
     if named is .SmallDateTime {
         // To the nearest minute, as in SQL Server, which is what it is for.
         let .DateTime(t) = v else { return .Some(v) }
-        let at = minidb.dates.floor(t + 30, 60) * 60
+        let at = firecrest.dates.floor(t + 30, 60) * 60
         return if at >= LEAST_SMALL && at <= MOST_SMALL { .Some(.DateTime(at)) } else { .None }
     }
     let .Text(s) = v else { return .Some(v) }
     if named is .Uuid { return if uuid(s) is .Some(u) { .Some(.Text(u)) } else { .None } }
     let size = named.size()
     if size == 0 { return .Some(v) }
-    let units = minidb.texts.units(s)
+    let units = firecrest.texts.units(s)
     if units > size { return .None }
     if named is .Char(_) | .NChar(_) { .Some(.Text("$s${" ".repeat(size - units)}")) } else { .Some(v) }
 }

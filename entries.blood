@@ -1,7 +1,7 @@
 /// What an index keeps of a row: its key and then its place, as bytes whose order is the order of
 /// the values. This is the only place that says how two keys compare; a change here needs another
 /// version of the index file.
-namespace minidb.entries
+namespace firecrest.entries
 
 /// What is kept of a longer key, before a hash of all of it.
 const KEPT: u64 = 944
@@ -30,7 +30,7 @@ pub fn push_text(s: [u8], descending: bool, mut key: std.bytes.Bytes) {
     let flip: u8 = if descending { 0xff } else { 0 }
     key.push_byte(1u8 ^ flip)
     // A zero inside a text is followed by 255, and two zeros end it.
-    for b in minidb.row.unpadded(s) {
+    for b in firecrest.row.unpadded(s) {
         key.push_byte(b ^ flip)
         if b == 0 { key.push_byte(255u8 ^ flip) }
     }
@@ -47,7 +47,7 @@ pub fn push(part: Part, descending: bool, mut key: std.bytes.Bytes) {
 }
 
 /// A value of a stored row.
-pub fn part_of(v: minidb.row.Value) -> Part {
+pub fn part_of(v: firecrest.row.Value) -> Part {
     match v {
         .Null => .Null
         .Int(n) => .Number(n)
@@ -76,11 +76,11 @@ pub fn is_cut(key: [u8]) -> bool { key.len > KEPT }
 /// Whether a stored key that begins like this may have lost its end.
 pub fn may_be_cut(key: [u8]) -> bool { key.len >= KEPT }
 
-/// The entry of the row in `row`, a place as `minidb.locks.row` says it.
+/// The entry of the row in `row`, a place as `firecrest.locks.row` says it.
 pub fn entry(key: [u8], row: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(key.len + PLACE)
     out.push_bytes(key)
-    let (page, slot) = minidb.locks.place(row)
+    let (page, slot) = firecrest.locks.place(row)
     out.push_u32_be(page.to_u32())
     out.push_u16_be(slot.to_u16())
     out.into_vec()
@@ -91,11 +91,11 @@ pub fn key_of(entry: [u8]) -> [u8] { entry[0..entry.len - PLACE] }
 /// Where the row of an entry is.
 pub fn row_of(entry: [u8]) -> u64 {
     let at = entry.len - PLACE
-    minidb.locks.row(std.bytes.load_u32_be(entry, at).to_u64(), std.bytes.load_u16_be(entry, at + 4).to_u64())
+    firecrest.locks.row(std.bytes.load_u32_be(entry, at).to_u64(), std.bytes.load_u16_be(entry, at + 4).to_u64())
 }
 
 /// Where each column of a stored row begins, or 0 when it is null.
-pub fn starts(row: [u8], columns: Vec<minidb.sql.Column>) -> Vec<u64> {
+pub fn starts(row: [u8], columns: Vec<firecrest.sql.Column>) -> Vec<u64> {
     let stored = std.bytes.load_u16_le(row, 0).to_u64()
     let at = 2 + (stored + 7) / 8
     let out: Vec<u64> = Vec.with_capacity(columns.len())
@@ -108,7 +108,7 @@ pub fn starts(row: [u8], columns: Vec<minidb.sql.Column>) -> Vec<u64> {
 }
 
 /// The key of a stored row, from `starts`. Each column comes with whether it descends.
-pub fn key(row: [u8], at: Vec<u64>, columns: Vec<minidb.sql.Column>, by: Vec<(u64, bool)>) -> Vec<u8> {
+pub fn key(row: [u8], at: Vec<u64>, columns: Vec<firecrest.sql.Column>, by: Vec<(u64, bool)>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     for c in by {
         let start = at[c.0]
@@ -123,7 +123,7 @@ pub fn key(row: [u8], at: Vec<u64>, columns: Vec<minidb.sql.Column>, by: Vec<(u6
 }
 
 /// The same from the values of a row.
-pub fn key_of_values(values: Vec<minidb.row.Value>, by: Vec<(u64, bool)>) -> Vec<u8> {
+pub fn key_of_values(values: Vec<firecrest.row.Value>, by: Vec<(u64, bool)>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     for c in by { push(part_of(values[c.0]), c.1, mut out) }
     closed(out)

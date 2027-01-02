@@ -117,7 +117,7 @@ func (r random) far(column string) string {
 	}
 }
 
-// index creates one in minidb, or drops it. They change what is read, and never what is answered.
+// index creates one in Firecrest, or drops it. They change what is read, and never what is answered.
 func (r random) index(table string, has map[string]bool) string {
 	name := fmt.Sprintf("%s%d", table, r.IntN(4))
 	has[name] = !has[name]
@@ -402,7 +402,7 @@ var low = []limit{
 	{"tree.blood", "LOT", 3},
 }
 
-// compareSQLite runs random queries in minidb, twice, and in SQLite and compares the answers.
+// compareSQLite runs random queries in Firecrest, twice, and in SQLite and compares the answers.
 // With `driver` tds, through the protocol of SQL Server.
 func compareSQLite(program, driver string, seconds float64, seed int64) {
 	r := random{rand.New(rand.NewPCG(uint64(seed), 0))}
@@ -412,7 +412,7 @@ func compareSQLite(program, driver string, seconds float64, seed int64) {
 	buildWith(filepath.Join(folder, "src"), low...)
 	// As it is, and with low limits.
 	dbs := []database{}
-	for _, program := range []string{program, filepath.Join(folder, "src", "minidb")} {
+	for _, program := range []string{program, filepath.Join(folder, "src", "firecrest")} {
 		if driver == "tds" {
 			dbs = append(dbs, startWith(program, "", "--tds", "0").createTDS("t"))
 		} else {
@@ -505,7 +505,7 @@ func compareSQLite(program, driver string, seconds float64, seed int64) {
 			inOrder := !ordered || slices.EqualFunc(got, expected, first)
 			slices.SortFunc(got, slices.Compare)
 			if !slices.EqualFunc(got, want, slices.Equal) {
-				check(fmt.Errorf("seed %d, %s limits\n%s\nonly minidb %q\nonly sqlite %q", seed, which, sql, only(got, want), only(want, got)))
+				check(fmt.Errorf("seed %d, %s limits\n%s\nonly firecrest %q\nonly sqlite %q", seed, which, sql, only(got, want), only(want, got)))
 			}
 			if !inOrder {
 				check(fmt.Errorf("order, seed %d, %s limits\n%s", seed, which, sql))

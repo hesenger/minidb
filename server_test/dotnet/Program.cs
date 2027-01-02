@@ -1,4 +1,4 @@
-// What an application in .NET does with a SQL Server, done with minidb: check HOST,PORT.
+// What an application in .NET does with a SQL Server, done with firecrest: check HOST,PORT.
 using System.Data;
 using System.Diagnostics;
 using Microsoft.Data.SqlClient;
