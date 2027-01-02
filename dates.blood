@@ -81,7 +81,7 @@ pub fn parse(s: str) -> Option<i64> {
 }
 
 @derive(Copy, Eq)
-pub enum Part { Year, Month, Day, Hour, Minute, Second, Millisecond, Weekday }
+pub enum Part { Year, Month, Day, Hour, Minute, Second, Millisecond, Weekday, Week, YearDay }
 
 /// With the short names of SQL Server.
 pub fn part_named(name: str) -> Option<Part> {
@@ -94,6 +94,8 @@ pub fn part_named(name: str) -> Option<Part> {
         "second" | "ss" | "s" => .Second
         "millisecond" | "ms" => .Millisecond
         "weekday" | "dw" => .Weekday
+        "week" | "wk" | "ww" => .Week
+        "dayofyear" | "dy" | "y" => .YearDay
         _ => return .None
     })
 }
@@ -105,7 +107,9 @@ fn count_to(part: Part, t: i64) -> i64 {
     match part {
         .Year => date.year.to_i64()
         .Month => date.year.to_i64() * 12 + date.month.to_i64() - 1
-        .Day | .Weekday => day_of(t)
+        .Day | .Weekday | .YearDay => day_of(t)
+        // They begin on a Sunday, and 1970-01-01 was a Thursday.
+        .Week => floor(day_of(t) + 4, 7)
         .Hour => floor(t, 3600)
         .Minute => floor(t, 60)
         .Second => t
@@ -126,8 +130,13 @@ pub fn part_of(part: Part, t: i64) -> i64 {
         .Millisecond => 0
         // From 1, a Sunday, as SQL Server in English. 1970-01-01 was a Thursday.
         .Weekday => day_of(t) + 4 - floor(day_of(t) + 4, 7) * 7 + 1
+        .YearDay => day_of(t) - first_of_year(t) + 1
+        // The first one has January 1, so it can be of a few days, as the last one.
+        .Week => count_to(.Week, t) - count_to(.Week, first_of_year(t) * DAY) + 1
     }
 }
+
+fn first_of_year(t: i64) -> i64 { from_parts(count_to(.Year, t), 1, 1) ?? 0 }
 
 /// How many times this part changes between two moments: 1 year from December 31 to January 1.
 /// https://learn.microsoft.com/sql/t-sql/functions/datediff-transact-sql
@@ -148,7 +157,8 @@ pub fn add(part: Part, n: i64, t: i64) -> Option<i64> {
             let day = std.num.min(part_of(.Day, t), std.time.days_in_month(year.to_i32(), m).to_i64())
             (from_parts(year, months - year * 12 + 1, day) ?? 0) * DAY + t - day_of(t) * DAY
         }
-        .Day | .Weekday => if n > LAST - FIRST || n < FIRST - LAST { return .None } else { t + n * DAY }
+        .Week => return add(.Day, n * 7, t)
+        .Day | .Weekday | .YearDay => if n > LAST - FIRST || n < FIRST - LAST { return .None } else { t + n * DAY }
         .Hour => if n > most / 3600 || n < -most / 3600 { return .None } else { t + n * 3600 }
         .Minute => if n > most / 60 || n < -most / 60 { return .None } else { t + n * 60 }
         .Second => t + n
@@ -186,7 +196,8 @@ const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursda
 const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 const MESES: [str; 12] = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
 
-/// A date as `pattern` says: `dd`, `MM`, `MMMM`, `yyyy`, `HH`, `mm`, `ss` and what is not a letter.
+/// A date as `pattern` says: `dd`, `MM`, `MMMM`, `yyyy`, `HH`, `mm`, `ss`, `f` as many times as there
+/// are digits of a second, which are all 0 because a moment has whole ones, and what is not a letter.
 /// `.None` when there is something else in it.
 pub fn format(t: i64, pattern: str, portuguese: bool) -> Option<str> {
     let out = ""
@@ -209,7 +220,8 @@ pub fn format(t: i64, pattern: str, portuguese: bool) -> Option<str> {
             "HH" => out.push(padded(part_of(.Hour, t), 2))
             "mm" => out.push(padded(part_of(.Minute, t), 2))
             "ss" => out.push(padded(part_of(.Second, t), 2))
-            _ => return .None
+            // Alone it is the name of a whole format.
+            part => if c == 'f' && part.len() <= 7 && pattern.len() > 1 { out.push("0".repeat(part.len())) } else { return .None }
         }
         at = end
     }
