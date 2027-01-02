@@ -1,4 +1,4 @@
-// What an application in .NET does with a SQL Server, done with firecrest: check HOST,PORT.
+// What an application in .NET does with a SQL Server, done with firecrest: check HOST,PORT [ENCRYPTION].
 using System.Data;
 using System.Diagnostics;
 using Microsoft.Data.SqlClient;
@@ -7,7 +7,17 @@ using NHibernate.Cfg;
 using NHibernate.Mapping.ByCode;
 using NHibernate.Mapping.ByCode.Conformist;
 
-var at = $"Server={args[0]};Database=x;User Id=any;Password=one;Encrypt=false";
+var at = $"Server={args[0]};Database=x;User Id=any;Password=one;{(args.Length > 1 ? args[1] : "Encrypt=false")}";
+var strict = args.Length > 1;
+// With a third argument it only connects.
+if (args.Length > 2)
+{
+    try { using var c = new SqlConnection(at + ";Connect Timeout=5;ConnectRetryCount=0"); c.Open(); Console.WriteLine("open"); }
+    catch (SqlException e) { Console.WriteLine($"{e.Number}: {e.Message} {e.InnerException?.Message}"); }
+    return 0;
+}
+// With Network.framework .NET waits for threads of the pool inside of calls that are not async.
+if (strict) ThreadPool.SetMinThreads(200, 200);
 var failures = 0;
 
 void Same(object? got, object? want, string what)
@@ -49,7 +59,7 @@ int Number(Action run)
 
 Part("connection strings", () =>
 {
-    foreach (var (more, works) in new[] { ("", true), (";Encrypt=Optional", true), (";Encrypt=false;TrustServerCertificate=true", true), (";Encrypt=Mandatory", false), (";Encrypt=Mandatory;TrustServerCertificate=true", false), (";Encrypt=Strict", false), (";MultipleActiveResultSets=true", true), (";Packet Size=512", true), (";Packet Size=32767", true), (";Pooling=false", true) })
+    foreach (var (more, works) in new[] { ("", true), (";Encrypt=Optional", true), (";Encrypt=false;TrustServerCertificate=true", true), (";Encrypt=Mandatory", false), (";Encrypt=Mandatory;TrustServerCertificate=true", false), (";Encrypt=Strict", strict), (";MultipleActiveResultSets=true", true), (";Packet Size=512", true), (";Packet Size=32767", true), (";Pooling=false", true) })
     {
         var said = "";
         var watch = Stopwatch.StartNew();
@@ -254,7 +264,9 @@ Part("timeouts and cancel", () =>
     const string slow = "SELECT COUNT(*) FROM big a JOIN big b ON a.id + b.id < a.n JOIN big d ON d.id + b.id < a.n";
     const string rows = "SELECT a.id, b.id FROM big a JOIN big b ON a.id + b.id >= 0";
     var watch = Stopwatch.StartNew();
-    Same(Number(() => { using var q = Command(c, slow); q.CommandTimeout = 1; q.ExecuteScalar(); }), -2, "a timeout");
+    // Network.framework, which .NET uses for TLS 1.3 on macOS, has no time limit in calls that are not async.
+    var waits = strict && OperatingSystem.IsMacOS();
+    Same(Number(() => { using var q = Command(c, slow); q.CommandTimeout = 1; if (waits) q.ExecuteScalarAsync().GetAwaiter().GetResult(); else q.ExecuteScalar(); }), -2, "a timeout");
     Same(watch.ElapsedMilliseconds < 3000, true, $"{watch.ElapsedMilliseconds} ms");
     Same(One(c, "SELECT @@SPID"), spid, "the connection after a timeout");
     foreach (var text in new[] { slow, rows })
