@@ -1,0 +1,73 @@
+/// Temporary tables and the variables that are tables. They belong to one connection and stay in its
+/// memory, with the rows that its transaction added, and nothing of them goes to a file.
+namespace firecrest
+
+pub fn is_temp(name: str) -> bool { name.starts_with("#") || name.starts_with("@") }
+
+/// Makes one that goes when the program in this `depth` ends.
+pub fn create_temp(mut db: firecrest.store.Db, name: str, columns: Vec<firecrest.sql.Column>, depth: u64) fails { firecrest.store.Error } {
+    if name.starts_with("##") { fail .Sql("$name would be for every connection, which is not supported") }
+    if db.tx.temp(name) is .Some(i) { if db.tx.temps[i].depth == depth { fail firecrest.store.exists("table $name already exists") } }
+    db.tx.add_temp(firecrest.indexes.table(name, firecrest.sql.show_columns(columns), 0, 0)?, depth)
+}
+
+/// The table, with its indexes only for who changes it: they keep a key from being repeated, and no
+/// row is sought by them.
+fn temp_named(db: firecrest.store.Db, name: str, to_change: bool) -> Option<firecrest.indexes.Table> {
+    let i = db.tx.temp(name) ?? return .None
+    let t = db.tx.temps[i].table.clone()
+    if !to_change { t.indexes = [] }
+    .Some(move t)
+}
+
+fn index_temp(mut db: firecrest.store.Db, x: firecrest.sql.IndexOf) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let i = db.tx.temp(x.table) ?? fail .Missing { msg: "no table ${x.table}", column: false }
+    let t = db.tx.temps[i].table.clone()
+    let same = t.indexes.find_index { o => o.name == x.name }
+    if same is .Some(_) { fail .Numbered { number: 1913, code: "42P07", msg: "index ${x.name} already exists on ${x.table}" } }
+    let columns: Vec<(u64, bool)> = []
+    for c in x.columns { columns.push((column_index(t, c.0)?, c.1)) }
+    let new = firecrest.indexes.Index { name: x.name.clone(), columns: move columns, unique: x.unique, root: 0, since: 0, until: firecrest.indexes.ALWAYS }
+    if x.unique {
+        // The keys of the rows that are there.
+        let keys: Vec<NewKeys> = [NewKeys { index: new.clone(), keys: [], shown: [] }]
+        let scan = start_scan(db, t, everything(), all_columns(t))?
+        while next_match(db, mut scan)? is .Some(_) { keys[0].add(t, scan.row.values()?)? }
+        add_keys(mut db, t, keys)?
+    }
+    db.tx.temps[i].table.indexes.push(move new)
+    0
+}
+
+/// `DROP TABLE` of temporary tables. Answers how many of the names were not there.
+pub fn drop_temps(mut db: firecrest.store.Db, names: Vec<str>, lenient: bool) fails { firecrest.store.Error } {
+    for name in names {
+        if !is_temp(name) { fail .Sql("DROP TABLE is only supported for temporary tables") }
+        let i = db.tx.temp(name) ?? { if lenient { continue }; fail .Numbered { number: 3701, code: "42P01", msg: "there is no table $name to drop" } }
+        db.tx.drop_temp(i)
+    }
+}
+
+/// `SELECT .. INTO #name`. Answers how many rows there were.
+pub fn select_into(mut db: firecrest.store.Db, q: firecrest.sql.Query, name: str, depth: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if !name.starts_with("#") { fail .Sql("SELECT INTO is only supported to a temporary table") }
+    let mark = db.tx.mark()
+    errdefer db.tx.back_to(mark)
+    let all: Vec<Vec<firecrest.row.Value>> = []
+    {
+        firecrest.store.begin(mut db)
+        defer firecrest.store.end(mut db)
+        let columns = answer_columns(db, .Select(q.clone()))?
+        for i in 0..columns.len() {
+            // A key is not copied, as in SQL Server.
+            columns[i].key = 0
+            if columns[i].name.is_empty() { fail .Numbered { number: 1038, code: "42601", msg: "column ${i + 1} of SELECT INTO needs a name" } }
+            for k in 0..i { if columns[k].name == columns[i].name { fail .Numbered { number: 2705, code: "42701", msg: "column ${columns[i].name} appears twice in $name" } } }
+        }
+        create_temp(mut db, name, columns, depth)?
+        let rows = select(db, .Select(q.clone()))?
+        defer rows.close()
+        while rows.next(db)? is .Some(values) { all.push(values.clone()) }
+    }
+    change(mut db, .Insert { table: name.clone(), columns: [], rows: move all })?
+}

@@ -68,7 +68,11 @@ fn run_program(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs:
     let inside = token != 0xFD
     let (trying, caught) = (s.trying, s.caught.len())
     s.depth += 1
-    defer { s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
+    // What is made in a batch stays for the connection, and the variables do not.
+    defer { db.tx.end_temps(s.depth); s.depth -= 1; s.trying = trying; s.caught.truncate(caught) }
+    for t in g.tables() {
+        firecrest.create_temp(mut db, t.0, t.1, s.depth) catch { e => fail Raised { told: told_of(e) } }
+    }
     s.goes_on = true
     let states = g.states()
     let at: u64 = 0
@@ -176,6 +180,23 @@ fn run_at(sock: std.os.Fd, mut s: Session, mut db: firecrest.store.Db, dbs: fire
         }
         _ => match step {
             .Assign { q, to } => s.rows = run_assign(mut db, dbs, mut g, q, to)?
+            .Into { q, table } => {
+                if s.failed { fail undone() }
+                if dbs.is_shared() { dbs.wait_to_answer()? }
+                s.rows = firecrest.select_into(mut db, q, table, if token == 0xFD { 0 } else { s.depth })?
+                if s.open == 0 { db.tx.settle() }
+                s.done(token, more | (if s.nocount { 0 } else { COUNT }), SELECT, if s.nocount { 0 } else { s.rows })
+            }
+            .DropTables { names, lenient } => {
+                firecrest.drop_temps(mut db, names, lenient)?
+                if s.open == 0 { db.tx.settle() }
+                s.done(token, more, 0, 0)
+            }
+            .Run { stmt: .Create { table, columns } } if firecrest.is_temp(table) => {
+                firecrest.create_temp(mut db, table, columns, if token == 0xFD { 0 } else { s.depth })?
+                if s.open == 0 { db.tx.settle() }
+                s.done(token, more, 0, 0)
+            }
             .Exec(call) => run_exec(sock, mut s, mut db, dbs, place, mut g, call, more)?
             .Print(q) => {
                 let text = match values_of(mut db, dbs, q)?[0] { .Text(t) => t.clone(), .Null => " ", v => firecrest.row.show(v) }
@@ -214,7 +235,7 @@ fn Session.back_to(mut s: Session, mut db: firecrest.store.Db, name: str) fails 
         i -= 1
         if s.saves[i].0 != name { continue }
         if s.failed { fail undone() }
-        db.tx.back_to(s.saves[i].1)
+        db.tx.back_to(s.saves[i].1, false)
         s.saves.truncate(i + 1)
         return
     }

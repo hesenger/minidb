@@ -96,6 +96,7 @@ fn Parser.start_statement(mut p: Parser) {
     p.uses = []
     p.clocked = false
     p.assigns = []
+    p.into = .None
     p.depth = 0
     p.inside = 0
 }
@@ -231,6 +232,16 @@ fn Parser.declaration(mut p: Parser, mut code: Vec<Instr>) fails { firecrest.sto
     let name = p.variable_name(n)
     if p.declared(n) { fail .Numbered { number: 134, code: "42723", msg: "the variable @$name is declared twice" } }
     if p.take("cursor") { fail bad("variables for cursors are not supported; write DECLARE name CURSOR") }
+    if p.take("table") {
+        p.expect("(")?
+        p.tables.push(("@$name", p.columns(false)?))
+        p.expect(")")?
+        p.declare(n, .None, .Plain)
+        let b = std.mem.replace(mut p.batch, .None) ?? return
+        b.given[n - 1].is_table = true
+        p.batch = .Some(move b)
+        return
+    }
     // Without parentheses, because a size alone is not read here.
     let variant = p.take("sql_variant")
     let (kind, named): (Option<Type>, Alias) = if variant { (.None, .Plain) } else { let t = p.named_type(false, false)?; (.Some(t.0), t.1) }
@@ -296,7 +307,7 @@ fn Parser.ended(p: Parser) fails { firecrest.store.Error } { if !p.is_ended() { 
 
 /// The number of a variable that can be given a value.
 fn Parser.variable_named(p: Parser, n: u64) -> u64 fails { firecrest.store.Error } {
-    if !p.declared(n) { fail undeclared(p.variable_name(n)) }
+    if p.batch is .Some(b) { b.check(n)? }
     if p.variable_name(n).starts_with("@") { fail bad("@${p.variable_name(n)} cannot be given a value") }
     n
 }
@@ -370,6 +381,9 @@ fn names_variable(e: Expr, vars: Vec<u64>) -> bool {
     for a in e.args { if names_variable(a, vars) { return true } }
     false
 }
+
+/// The variables that are tables, which exist while the program runs, wherever their `DECLARE` is.
+pub fn Program.tables(g: Program) -> Vec<(str, Vec<Column>)> { g.p.tables.clone() }
 
 /// The variables of the system that the program names.
 pub fn Program.states(g: Program) -> Vec<(u64, str)> {

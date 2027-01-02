@@ -15,6 +15,8 @@ pub struct Given {
     pub local: firecrest.row.Value
     /// Whether it exists yet, and after how many changes of variables it got its value.
     pub declared: bool = true
+    /// It is a table, and not a value.
+    pub is_table: bool = false
     pub changed: u64 = 0
 }
 
@@ -51,7 +53,7 @@ fn Parser.hold(mut p: Parser, batch: Batch, text: str, places: Vec<u64>) {
     p.lines.push(line)
 }
 
-fn Batch.check(b: Batch, n: u64) fails { firecrest.store.Error } { if !b.given[n - 1].declared { fail undeclared(b.given[n - 1].name) } }
+fn Batch.check(b: Batch, n: u64) fails { firecrest.store.Error } { if !b.given[n - 1].declared || b.given[n - 1].is_table { fail undeclared(b.given[n - 1].name) } }
 
 fn Batch.stored(b: Batch, n: u64) -> firecrest.row.Value fails { firecrest.store.Error } { b.check(n)?; b.given[n - 1].local.clone() }
 
@@ -76,6 +78,10 @@ pub enum Step {
     Value { of: Query }
     /// `SELECT @a = ..`: the variables that take the columns of each row, and so the ones of the last.
     Assign { q: Query, to: Vec<u64> }
+    /// `SELECT .. INTO #name`
+    Into { q: Query, table: str }
+    /// `DROP TABLE`, which is lenient with `IF EXISTS`.
+    DropTables { names: Vec<str>, lenient: bool }
     Exec { call: Run }
     Print { what: Query }
     /// `RAISERROR`: the text or the number, the severity, the state and what goes in the text.
@@ -138,8 +144,21 @@ fn Parser.step(mut p: Parser) -> Step fails { firecrest.store.Error } {
         return .Throw(.Some(p.asked_all(p.exprs()?)))
     }
     for word in ["alter", "truncate", "merge", "waitfor"] { if p.take(word) { fail bad("${std.text.ascii_upper_str(word)} is not supported") } }
+    let here = p.at
+    if p.take("drop") && p.take("table") {
+        let lenient = p.take("if")
+        if lenient { p.expect("exists")? }
+        let names: Vec<str> = [p.table()?]
+        while p.take(",") { names.push(p.table()?) }
+        return .DropTables { names: move names, lenient }
+    }
+    p.at = here
     let stmt = p.statement()?
     p.check_locks(stmt)?
+    if p.into is .Some(table) {
+        let .Select(q) = stmt else { fail bad("INTO goes in the SELECT of a statement") }
+        return .Into { q: q.clone(), table: table.clone() }
+    }
     if !p.assigns.is_empty() {
         let .Select(q) = stmt else { fail bad("@name = value goes in the SELECT of a statement") }
         if p.assigns.len() != q.outputs.len() { fail bad("a SELECT that gives values to variables cannot answer others") }

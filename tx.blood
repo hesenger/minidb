@@ -5,6 +5,9 @@ namespace firecrest.tx
 /// Instead of a page, for the rows this transaction added; the slot is the place in `added`.
 pub const OWN: u64 = 1u64 << 40
 
+/// In place of the first page, for the temporary tables. Each one has its own number.
+pub const TEMP: u64 = 1u64 << 41
+
 /// The new contents of a row, or `.None` when it was deleted.
 pub struct Change { pub page: u64, pub slot: u64, pub row: Option<Vec<u8>> }
 
@@ -20,6 +23,10 @@ pub struct Writes {
     pub keys: Map<Vec<u8>, bool>
 }
 
+/// A table that only this connection sees. All of its rows are in `Writes.added`. It goes when the
+/// program in this `depth` ends, and 0 is for the connection.
+pub struct Temp { pub table: firecrest.indexes.Table, pub depth: u64 }
+
 pub struct NewTable { pub name: str, pub columns: str }
 
 pub enum IndexChange {
@@ -33,6 +40,10 @@ pub enum IndexChange {
 /// Indexes change alone, in a transaction without anything else.
 pub struct Tx {
     pub tables: Vec<Writes>, pub created: Vec<NewTable>, pub index: Option<IndexChange>
+    /// They stay after the transaction.
+    pub temps: Vec<Temp>
+    /// How many there were.
+    priv numbered: u64
     /// How to undo what it did to the rows and keys, the oldest first.
     priv journal: Vec<Undo>
     /// Where the last mark was put.
@@ -47,28 +58,124 @@ enum Before {
     Row { page: u64, slot: u64, row: Option<Option<Vec<u8>>> }
     Added { rows: u64 }
     Key { key: Vec<u8>, was: Option<bool> }
+    /// A temporary table that was made, or that was dropped.
+    Made
+    Dropped { temp: Temp, rows: Writes }
 }
 
-pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, journal: [], marked: 0 } }
+pub fn new() -> Tx { Tx { tables: [], created: [], index: .None, temps: [], numbered: 0, journal: [], marked: 0 } }
 
 pub fn Tx.is_empty(t: Tx) -> bool {
     if !t.created.is_empty() || t.index is .Some(_) { return false }
-    for w in t.tables { if !w.changes.is_empty() || !w.added.is_empty() { return false } }
+    for w in t.tables { if w.table < TEMP && (!w.changes.is_empty() || !w.added.is_empty()) { return false } }
     true
+}
+
+/// What the commit makes permanent. The temporary tables stay as they are.
+pub fn Tx.take(mut t: Tx) -> Tx {
+    t.settle()
+    let all = std.mem.replace(mut t, new())
+    t.numbered = all.numbered
+    t.temps = std.mem.replace(mut all.temps, [])
+    if t.temps.is_empty() { return all }
+    let (kept, rest): (Vec<Writes>, Vec<Writes>) = ([], [])
+    let written = std.mem.replace(mut all.tables, [])
+    for w in move written { if w.table >= TEMP { kept.push(move w) } else { rest.push(move w) } }
+    t.tables = move kept
+    all.tables = move rest
+    all
+}
+
+/// Forgets how to undo what was done.
+pub fn Tx.settle(mut t: Tx) {
+    t.journal.clear()
+    t.marked = 0
+    for i in 0..t.tables.len() {
+        if t.tables[i].table < TEMP { continue }
+        // What was deleted at the end takes no more room.
+        while !t.tables[i].added.is_empty() && t.tables[i].added[t.tables[i].added.len() - 1] is .None { let n = t.tables[i].added.len(); t.tables[i].added.truncate(n - 1) }
+    }
+}
+
+/// Undoes all. Only the variables that are tables stay as they are.
+pub fn Tx.undo(mut t: Tx) {
+    let dropped = t.journal.find_index { u => u.was is .Dropped { .. } }
+    if t.temps.is_empty() && dropped is .None {
+        let numbered = t.numbered
+        t = new()
+        t.numbered = numbered
+        return
+    }
+    t.back_to(0, false)
+    let _ = t.take()
+}
+
+/// Takes out what was written in a table.
+fn Tx.forget(mut t: Tx, table: u64) -> Option<Writes> {
+    let at = t.find(table) ?? return .None
+    (try t.tables.swap_remove(at)).ok()
+}
+
+/// The last temporary table with this name.
+pub fn Tx.temp(t: Tx, name: str) -> Option<u64> {
+    let i = t.temps.len()
+    while i > 0 { i -= 1; if t.temps[i].table.name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Tx.add_temp(mut t: Tx, move table: firecrest.indexes.Table, depth: u64) {
+    table.first = TEMP + t.numbered
+    t.numbered += 1
+    let _ = t.on(table.first)
+    t.journal.push(Undo { table: table.first, was: .Made })
+    t.temps.push(Temp { table: move table, depth })
+}
+
+pub fn Tx.drop_temp(mut t: Tx, i: u64) {
+    let temp = t.temps.try_remove(i) ?? return
+    let first = temp.table.first
+    let rows = t.forget(first) ?? return
+    t.journal.push(Undo { table: first, was: .Dropped { temp: move temp, rows: move rows } })
+}
+
+/// Drops the ones of the programs in this depth and inside it, for good.
+pub fn Tx.end_temps(mut t: Tx, depth: u64) {
+    while t.temps.len() > 0 {
+        let i = t.temps.find_index { o => o.depth >= depth } ?? return
+        let temp = t.temps.try_remove(i) ?? return
+        let _ = t.forget(temp.table.first)
+    }
 }
 
 /// A place to go back to.
 pub fn Tx.mark(mut t: Tx) -> u64 { t.marked = t.journal.len(); t.marked }
 
-/// Undoes what was done since a mark.
-pub fn Tx.back_to(mut t: Tx, mark: u64) {
+/// Undoes what was done since a mark, in the variables that are tables only when it is a statement
+/// that failed.
+pub fn Tx.back_to(mut t: Tx, mark: u64, variables: bool = true) {
     while t.journal.len() > mark {
         let Undo { table, was } = t.journal.pop() ?? return
+        let was = match move was {
+            .Made => {
+                let made = t.temps.find_index { o => o.table.first == table && (variables || !o.table.name.starts_with("@")) }
+                if made is .Some(k) {
+                    let _ = t.temps.try_remove(k)
+                    let _ = t.forget(table)
+                }
+                continue
+            }
+            .Dropped { temp, rows } => { t.temps.push(move temp); t.tables.push(move rows); continue }
+            other => other
+        }
+        // One that went with its program does not come back.
+        let kept = table >= TEMP && t.temps.find_index({ o => o.table.first == table && (variables || !o.table.name.starts_with("@")) }) is .None
+        if kept { continue }
         let i = t.on(table)
         match move was {
             .Added(rows) => t.tables[i].added.truncate(t.tables[i].added.len() - rows)
             .Key { key, was } => if was is .Some(had) { t.tables[i].keys.insert(move key, had) } else { let _ = t.tables[i].keys.remove(key) }
             .Row { page, slot, row } => t.tables[i].restore(page, slot, move row)
+            _ => {}
         }
     }
     t.marked = mark

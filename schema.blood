@@ -61,6 +61,7 @@ pub fn split_key(key: str) -> (str, str) {
 /// The name of the catalog for what a program wrote in a text, as in `OBJECT_ID('[a].[b]')`.
 pub fn key_of_text(text: str) -> str fails { firecrest.store.Error } {
     let parts = parts_of(std.text.ascii_lower_str(text))
+    if !parts.is_empty() { if parts[parts.len() - 1].starts_with("#") { return parts[parts.len() - 1].clone() } }
     match parts.len() {
         1 => key_named("", parts[0])
         2 => key_named(parts[0], parts[1])
@@ -71,8 +72,19 @@ pub fn key_of_text(text: str) -> str fails { firecrest.store.Error } {
 
 /// The name of a table: as the catalog has it, and without its schema.
 fn Parser.table_and_name(mut p: Parser) -> (str, str) fails { firecrest.store.Error } {
+    if p.peek() is .Param(n) { if p.batch is .Some(b) {
+        if !b.given[n - 1].is_table { fail .Numbered { number: 1087, code: "42P01", msg: "@${b.given[n - 1].name} is not a variable that is a table" } }
+        p.at += 1
+        return ("@${b.given[n - 1].name}", "@${b.given[n - 1].name}")
+    } }
     let name = p.name()?
     if !p.take(".") { return (key_named("", name), name) }
+    if name == "tempdb" {
+        if !p.take(".") { p.expect("dbo")?; p.expect(".")? }
+        let table = p.name()?
+        if !table.starts_with("#") { fail bad("of tempdb there are only the tables whose names begin with #") }
+        return (table.clone(), table)
+    }
     let table = p.name()?
     if p.peek() == .Symbol(".") { fail bad("a table is only looked for in the database of the connection; write $table without $name") }
     (key_named(name, table), table)

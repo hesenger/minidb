@@ -202,6 +202,7 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) {
     s.rows = 0
     s.error = 0
     db.locks.release_named()
+    db.tx.end_temps(0)
     s.prepared = Map.new()
     // As SQL Server, which waits for as long as the client does.
     db.locks.timeout = 0

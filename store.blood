@@ -505,7 +505,7 @@ fn append(mut db: Db, table: u64, row: [u8]) -> u64 needs { std.sys.Fs } fails {
 
 /// Forgets what the transaction changed.
 pub fn rollback(mut db: Db) {
-    db.tx = firecrest.tx.new()
+    db.tx.undo()
     db.locks.release()
 }
 
@@ -565,7 +565,7 @@ fn break_off(db: Db) { Shared.with_mutex(db.common) { mut c => c.broken = true }
 /// the commits that arrived during the last.
 pub fn commit(mut db: Db) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
     defer rollback(mut db)
-    if db.tx.is_empty() { return }
+    if db.tx.is_empty() { db.tx.settle(); return }
     let lsn = stage(mut db)?
     db.log.flush(lsn)?
     db.log.settle(lsn)?
@@ -580,7 +580,7 @@ pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.
     let ticket = Shared.with(db.turn) { q => q.enter() }
     defer Shared.with(db.turn) { q => q.leave(ticket) }
     check_usable(db)?
-    let tx = std.mem.replace(mut db.tx, firecrest.tx.new())
+    let tx = db.tx.take()
     {
         errdefer discard(mut db)
         make(mut db, tx)?

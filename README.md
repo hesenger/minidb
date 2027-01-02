@@ -107,13 +107,14 @@ These have 100 clients of their own, as many as a pool of SqlClient, apart from 
 - A `DATETIME` has whole seconds: the fraction of a parameter is cut. One before 1753 cannot be answered
 - Numbers have up to 18 digits
 
-**What is refused**, with an error that says so: procedures, cursors, tables, `VARBINARY`, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
+**What is refused**, with an error that says so: procedures, cursors, tables as parameters, tables `##a` for every connection, `SELECT INTO` a table that stays, `VARBINARY`, `TIME` and `XML` as parameters, bulk load, distributed transactions, and MARS: with `MultipleActiveResultSets=true` the driver connects, and knows that it has none.
 
 **Batches** have `DECLARE`, `SET @a = ..` and `+=`, `SELECT @a = ..`, `IF` and `ELSE`, `BEGIN` and `END`, `WHILE` with `BREAK` and `CONTINUE`, `RETURN`, `PRINT`, `EXEC ('text')`, `sp_executesql` with `OUTPUT`, `@@ROWCOUNT`, `@@ERROR`, `TRY` and `CATCH` with `ERROR_NUMBER()` and the others, `THROW`, `RAISERROR`, `XACT_STATE()`, `SAVE TRAN` and `ROLLBACK TRAN name`, and the locks with a name, `sp_getapplock` and `sp_releaseapplock`, only in the mode `Exclusive`.
 
 - A variable exists from its `DECLARE` on, also when a `WHILE` passes there again, and then keeps its value unless the `DECLARE` gives one
 - `SELECT @a = ..` leaves the value of the last row, and changes nothing when there are no rows. One that builds on itself, as in `@a = @a + name`, is an error when there is more than one row: `STRING_AGG` and `SUM` say that with an order
 - With `XACT_ABORT ON`, or after a deadlock, an error inside a `TRY` leaves a transaction that can only read and end with `ROLLBACK`, and one that is still open at the end of the batch is undone, with error 3998
+- `CREATE TABLE #a (..)`, `SELECT .. INTO #a`, and `DECLARE @a TABLE (..)`. Their rows stay in the memory of the connection, with no limit, and are read whole: an index of one only keeps its keys from being repeated. `ROLLBACK` undoes what a transaction did to `#a`, and also its `CREATE` and `DROP`, and nothing in `@a`. One made in a batch stays until the connection closes or goes back to its pool, and one made in a command with parameters, or in `EXEC ('text')`, goes at the end of that
 - After `RAISERROR` outside a `TRY` the batch goes on, as in SQL Server
 
 **`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how Firecrest always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
@@ -276,6 +277,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `line.blood`: waiting for a number that grows, such as the last confirmed entry
 - `folder.blood`: which version the folder is of, and refusing one that this program does not read
 - `pool.blood`, `snaps.blood`: the pages in memory. A commit puts new versions of the pages and running statements go on reading the old ones, so reads and writes do not wait for each other
+- `temp.blood`: the temporary tables and the variables that are tables, which are only rows of a transaction that stay after it
 - `tx.blood`, `locks.blood`: transactions. Until the commit, the changes stay out of the pages, with the client that made them. It locks the rows and primary keys it changes, never pages or tables, and reads lock nothing. Of the transactions that wait for each other, one fails with `40P01`. Who waits for a lock for more than 10 seconds fails with `55P03`; `SET lock_timeout = 500` changes that for the connection, in milliseconds, and 0 waits forever
 - `tds.blood`, `session.blood`: the protocol of SQL Server and its connections
 - `batch.blood`, `program.blood`, `run.blood`: what a batch says, as steps that jump to each other, and what runs them

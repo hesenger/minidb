@@ -174,6 +174,9 @@ struct Parser {
     /// whether it asks for the time.
     uses: Vec<u64>
     assigns: Vec<u64>
+    /// Where `SELECT INTO` puts its rows, and the variables that are tables.
+    into: Option<str>
+    tables: Vec<(str, Vec<Column>)>
     clocked: bool
     /// Blocks inside blocks, the step of the `TRY` around and how many `CATCH` are around.
     nested: u64
@@ -186,7 +189,7 @@ struct Parser {
 }
 
 fn Parser.new(text: str, params: Vec<firecrest.row.Value>, preparing: bool, now: i64 = 0, batch: Option<Batch> = .None) -> Parser fails { firecrest.store.Error } {
-    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], clocked: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
+    let p = Parser { tokens: [], at: 0, params: params.clone(), used: 0, highest: 0, preparing, place: .Position(0), slots: [], now, depth: 0, inside: 0, reads: [], named: [], naming: "", batch: .None, text: "", lines: [], uses: [], assigns: [], into: .None, tables: [], clocked: false, nested: 0, guard: .None, catches: 0, locks: 0, written: "" }
     let places: Vec<u64> = []
     p.tokens = scan(text, batch is .Some(_), mut places)?
     if batch is .Some(b) { p.hold(b, text, places) }
@@ -724,7 +727,11 @@ fn Parser.one_select(mut p: Parser) -> Query fails { firecrest.store.Error } {
         if !p.take(",") { break }
     }
     let from = Source { table: "", alias: "" }
-    if p.take("into") { fail bad("SELECT INTO is not supported") }
+    if p.take("into") {
+        if p.batch is .None { fail bad("SELECT INTO is not supported") }
+        if p.inside > 1 { fail bad("INTO goes in the first SELECT of a statement") }
+        p.into = .Some(p.table()?)
+    }
     if !p.take("from") {
         if (outputs.find_index { o => star(o.item) is .Some(_) }) is .Some(_) || !p.ends_select() { p.expect("from")? }
     } else { from = p.source()? }
