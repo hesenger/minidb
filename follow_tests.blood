@@ -16,7 +16,7 @@ fn say(d: firecrest.databases.Databases, name: str, texts: Vec<str>) needs { std
 
 /// The leader: databases that come, go and come again with other things in them.
 fn lead() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
-    let d = firecrest.databases.open("/a", 1_048_576, .Alone)?
+    let d = firecrest.databases.open("/a", firecrest.memory.split(1_048_576 / 2, 1_048_576, 1 << 30), .Alone)?
     defer d.close()
     d.ready()?
     say(d, "main", ["+x", "+gone", "CREATE TABLE m (id INT PRIMARY KEY)", "INSERT INTO m VALUES (1)"])?
@@ -30,7 +30,7 @@ fn lead() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest
 fn follow(most: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     let from = firecrest.wal.open("/a/log")?
     defer from.close()
-    let d = firecrest.databases.open("/b", 1_048_576, .Follows)?
+    let d = firecrest.databases.open("/b", firecrest.memory.split(1_048_576 / 2, 1_048_576, 1 << 30), .Follows)?
     defer d.close()
     let reader = firecrest.wal.read_from("", d.log.first())
     while d.log.last() < from.last() {
@@ -50,7 +50,7 @@ fn follow(most: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError
 fn found() -> str needs { std.sys.Fs, std.sys.Clock } {
     try {
         follow(100)?
-        let d = firecrest.databases.open("/b", 1_048_576, .Leads)?
+        let d = firecrest.databases.open("/b", firecrest.memory.split(1_048_576 / 2, 1_048_576, 1 << 30), .Leads)?
         defer d.close()
         d.log.set_followers([])
         let reader = firecrest.wal.read_from("", d.log.first())
@@ -119,7 +119,7 @@ test "a follower that loses power at any moment goes on from there" {
 /// not, change more than once, and the file grows.
 fn read_frozen() -> str needs { std.sys.Fs, std.sys.Clock } {
     try {
-        let d = firecrest.databases.open("/c", 134_217_728, .Alone)?
+        let d = firecrest.databases.open("/c", firecrest.memory.split(134_217_728 / 2, 134_217_728, 1 << 30), .Alone)?
         defer d.close()
         d.ready()?
         say(d, "main", ["+x", "+y"])?
@@ -178,13 +178,13 @@ test "a data file is read as it was while the database goes on" {
 /// A database that begins as a copy of a file, for the nodes that follow.
 fn lead_with_file() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused } {
     {
-        let d = firecrest.databases.open("/old", 1_048_576, .Alone)?
+        let d = firecrest.databases.open("/old", firecrest.memory.split(1_048_576 / 2, 1_048_576, 1 << 30), .Alone)?
         defer d.close()
         d.ready()?
         say(d, "main", ["+x"])?
         say(d, "x", ["CREATE TABLE u (id INT, t TEXT)", "INSERT INTO u VALUES (1, '${"y".repeat(3000)}')"])?
     }
-    let d = firecrest.databases.open("/a", 1_048_576, .Alone)?
+    let d = firecrest.databases.open("/a", firecrest.memory.split(1_048_576 / 2, 1_048_576, 1 << 30), .Alone)?
     defer d.close()
     d.ready()?
     d.share_with_others()

@@ -45,7 +45,7 @@ fn Chosen.apply(c: Chosen, mut db: firecrest.store.Db, rows: firecrest.memory.Pi
     let held: u64 = 0
     while at.move_on(rows, db.memory)? {
         let .Some(got) = c.f.claim(mut db, at.row(rows), kinds)? else { continue }
-        db.memory.reach(mut held, keep.size())?
+        db.memory.reach_changes(mut held, keep.size())?
         let .Some(w) = c.from.find_index { at => got.values[at] == .Int(1) } else { continue }
         let was = got.values.slice(0, t.columns.len())
         match c.clauses[w].act {
@@ -83,7 +83,7 @@ fn merge(mut db: firecrest.store.Db, m: firecrest.sql.Merge) -> Changed needs { 
     while at.move_on(added, db.memory)? {
         let full = firecrest.row.decode(at.row(added), t.columns, needed) catch { _ => fail firecrest.store.Error.Corrupt("a row of MERGE") }
         keep.add(t, full)?
-        db.memory.reach(mut held, keep.size())?
+        db.memory.reach_changes(mut held, keep.size())?
         tell.add(mut out, full, [], db.memory, "INSERT")?
     }
     keep.finish(mut db, t)?

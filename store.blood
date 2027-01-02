@@ -149,7 +149,7 @@ pub linear struct Db {
 /// Opens or creates the database at `path`, and the log of its folder. Fails `WouldBlock` when
 /// another process has them open.
 pub fn open(path: str) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let memory = firecrest.memory.split(ALONE, firecrest.memory.USUAL / 8 * 3, firecrest.memory.USUAL)
+    let memory = firecrest.memory.new(firecrest.memory.split(ALONE, firecrest.memory.USUAL / 8 * 3, firecrest.memory.USUAL))
     defer memory.close()
     let pool = firecrest.pool.new(memory)
     defer pool.close()
@@ -187,8 +187,9 @@ pub fn open_in(path: str, name: str, log: firecrest.wal.Log, status: firecrest.s
     }
     let data = std.sys.Fs.open(path, .ReadWrite)?
     let index = index_fd(path, owner != COPYING) catch { e => { std.sys.Fs.close_quiet(move data); fail e } }
+    let gate = pool.memory.gate.enter() catch { e => { std.sys.Fs.close_quiet(move data); match move index { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }; fail e } }
     let common = Shared.new_mutex(Common { catalog: firecrest.indexes.new(), before: [], counters: Map.new(), unsaved: Map.new(), last: 0, logged: 0, broken: false })
-    let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), Shared.new(firecrest.queue.new()), firecrest.locks.new())
+    let db = handle(path, name, move data, move index, log.share(), status.share(), pool.share(owner), firecrest.snaps.new(0), move common, Shared.new(firecrest.queue.new()), Shared.new(firecrest.queue.new()), firecrest.locks.new(move gate))
     errdefer close(move db)
     std.sys.Fs.lock(db.data, .ExclusiveNonBlocking)?
     if db.index is .Some(fd) { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
@@ -251,7 +252,7 @@ fn handle(
     path: str, name: str, move data: std.os.Fd, move index: Option<std.os.Fd>, move log: firecrest.wal.Log, move status: firecrest.status.Status, move pool: firecrest.pool.Pool, move snaps: firecrest.snaps.Snaps,
     move common: Shared<Mutex<Common>>, move turn: Shared<firecrest.queue.Queue>, move disk: Shared<firecrest.queue.Queue>, move locks: firecrest.locks.Locks,
 ) -> Db {
-    let memory = pool.memory.account(path)
+    let memory = pool.memory.account(path, locks.gate)
     Db {
         path: path.clone(), name: name.clone(), memory: move memory, data: move data, index: move index, rebuilt: "", rebuilt_in: 0, log: move log, status: move status, pool: move pool, snaps: move snaps, common: move common, turn: move turn, disk: move disk, locks: move locks,
         tx: firecrest.tx.new(), numbers: Numbers { last: .None, scope: .None, given: "" }, now: 0, at: firecrest.pool.NEWEST, changed: [], places: Map.new(), changes: std.bytes.Bytes.new(), moved: [], leaving: [], entering: [], planned: [], table: .None,
@@ -384,6 +385,8 @@ pub fn share(db: Db) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error }
 /// Until `end`, the handle sees the database as it is now, whatever others commit meanwhile.
 pub fn begin(mut db: Db) needs { std.sys.Fs } {
     db.memory.begin()
+    // The requests can have taken some of what was for the pages.
+    if db.pool.memory.is_crowded() { db.pool.trim() }
     db.at = db.snaps.begin()
 }
 
@@ -404,8 +407,8 @@ fn leave(mut db: Db) {
 pub fn close(move db: Db) needs { std.sys.Fs } {
     end(mut db)
     let Db { data, index, log, status, pool, snaps, common, turn, disk, locks, memory, .. } = move db
-    locks.close()
     memory.end()
+    locks.close()
     status.close()
     pool.close()
     snaps.close()
@@ -609,7 +612,7 @@ pub fn look_back(mut db: Db, before: u64) {
 
 /// Fails when the running statement has to end. Only for who reads, and not in a commit.
 @inline
-pub fn go_on(db: Db) fails { Error } { if db.locks.is_stopped() { fail .Cancelled } }
+pub fn go_on(db: Db) fails { Error } { if db.locks.is_stopped() { fail db.locks.gate.why() } }
 
 pub fn check_usable(db: Db) fails { Error } { if db.log.is_broken() || needs_reopening(db) { fail .Poisoned } }
 
@@ -652,7 +655,7 @@ pub fn stage(mut db: Db) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.
     // The record of the log and the changed pages.
     let more = db.tx.committed() * 2
     db.memory.take_beyond(more)?
-    defer db.memory.give(more)
+    defer db.memory.take_beyond(0) catch { _ => {} }
     let tx = db.tx.take(db.memory)
     {
         errdefer discard(mut db)

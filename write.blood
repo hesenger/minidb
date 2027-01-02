@@ -168,10 +168,9 @@ fn Finding.all(f: Finding, db: firecrest.store.Db, alone: bool = false) -> firec
             if alone { fail .Numbered { number: 8672, code: "21000", msg: "MERGE found more than one row for the same row of ${f.t.name}; group them first" } }
             continue
         }
-        if p.from.len() > 1 { db.memory.add(mut held, 32)? }
+        if p.from.len() > 1 { db.memory.reach_changes(mut held, 32 * (out.count + 1))? }
         out.push(firecrest.row.encode(values).view_of(), db.memory)?
     }
-    db.memory.give(held)
     out
 }
 
@@ -244,7 +243,7 @@ fn update(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
         let values = was.clone()
         for i in 0..f.targets.len() { values[f.targets[i]] = stored(t.columns[f.targets[i]], c.values[t.columns.len() + i])? }
         keep.change(mut db, t, c, was, mut values)?
-        db.memory.reach(mut held, keep.size())?
+        db.memory.reach_changes(mut held, keep.size())?
         tell.add(mut out, values, was, db.memory)?
         if w.gives.is_empty() { continue }
         let more = t.columns.len() + f.targets.len()
@@ -348,7 +347,7 @@ fn delete(mut db: firecrest.store.Db, w: firecrest.sql.Write) -> Changed needs {
     while at.move_on(rows, db.memory)? {
         let .Some(c) = f.claim(mut db, at.row(rows), kinds)? else { out.lost = w.q.limit is .Some(_); if out.lost { return out }; continue }
         keep.remove(mut db, t, c)?
-        db.memory.reach(mut held, keep.size())?
+        db.memory.reach_changes(mut held, keep.size())?
         tell.add(mut out, c.values, [], db.memory)?
     }
     keep.finish(mut db, t)?

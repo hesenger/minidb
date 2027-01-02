@@ -30,14 +30,14 @@ linear struct Frame {
 linear struct Shard { places: Map<u64, u64>, frames: Vec<Frame>, turn: u64, count: u64, memory: firecrest.memory.Memory }
 
 /// One handle, for one database. The pages live until the last handle is closed.
-pub linear struct Pool { priv owner: u64, priv room: u64, priv shards: Vec<Shared<Mutex<Shard>>>, pub memory: firecrest.memory.Memory }
+pub linear struct Pool { priv owner: u64, priv shards: Vec<Shared<Mutex<Shard>>>, pub memory: firecrest.memory.Memory }
 
 /// Keeps the pages in their part of `memory`. The ones not saved yet and the old versions still in
 /// use stay even above it.
 pub fn new(memory: firecrest.memory.Memory) -> Pool {
     let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
     for _ in 0..SHARDS { shards.push_linear(Shared.new_mutex(Shard { places: Map.new(), frames: Vec.new_linear<Frame>(), turn: 0, count: 0, memory: memory.share() })) }
-    Pool { owner: 0, room: std.num.max(memory.pages() / firecrest.page.SIZE / SHARDS, 2), shards: move shards, memory: memory.share() }
+    Pool { owner: 0, shards: move shards, memory: memory.share() }
 }
 
 /// Another handle, for the database numbered `owner`, from 1 and in 32 bits.
@@ -46,14 +46,23 @@ pub fn Pool.share(p: Pool, owner: u64) -> Pool {
     assert owner >> 32 == 0
     let shards = Vec.new_linear<Shared<Mutex<Shard>>>()
     for i in 0..SHARDS { shards.push_linear(p.shards[i].share()) }
-    Pool { owner, room: p.room, shards: move shards, memory: p.memory.share() }
+    Pool { owner, shards: move shards, memory: p.memory.share() }
 }
 
 /// Another handle for the same database.
 pub fn Pool.again(p: Pool) -> Pool { p.share(p.owner) }
 
-/// What the pages may take.
-pub fn Pool.limit(p: Pool) -> u64 { p.room * SHARDS * firecrest.page.SIZE }
+/// What the pages may take now.
+pub fn Pool.limit(p: Pool) -> u64 { p.room() * SHARDS * firecrest.page.SIZE }
+
+/// The same for each lock, in pages.
+fn Pool.room(p: Pool) -> u64 { std.num.max(p.memory.pages() / firecrest.page.SIZE / SHARDS, 2) }
+
+/// Lets pages go until the others fit, where they can.
+pub fn Pool.trim(p: Pool) {
+    let room = p.room()
+    for i in 0..SHARDS { Shared.with_mutex(p.shards[i]) { mut s => while s.count > room { if !s.drop_one() { break } } } }
+}
 
 pub fn Pool.close(move p: Pool) {
     let Pool { shards, memory, .. } = move p
@@ -148,7 +157,7 @@ pub fn Pool.get(p: Pool, n: u64, at: u64, load: || -> std.bytes.Bytes fails E) -
     let key = p.key(n)
     let page = Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
         let found = (try s.places.get(key)).ok()
-        if found is .None { let fresh = load()?; let _ = s.add(key, p.room, move fresh) }
+        if found is .None { let fresh = load()?; let _ = s.add(key, p.room(), move fresh) }
         s.version(key, at)
     }
     page
@@ -175,7 +184,7 @@ pub fn Pool.put(p: Pool, n: u64, since: u64, move page: std.bytes.Bytes, load: |
     Shared.with_mutex(p.shards[n % SHARDS]) { mut s =>
         let place = match (try s.places.get(key)).ok() {
             .Some(i) => i
-            .None => { let before = load()?; s.add(key, p.room, move before) }
+            .None => { let before = load()?; s.add(key, p.room(), move before) }
         }
         let before = s.frames[place].since
         let old = std.mem.replace(mut s.frames[place].page, Shared.new(move page))

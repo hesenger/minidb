@@ -28,6 +28,8 @@ const NO_COLUMN: u32 = 207
 const NO_TABLE: u32 = 208
 const DEADLOCK: u32 = 1205
 const LOCK_TIMEOUT: u32 = 1222
+const WAITED_TOO_LONG: u32 = 8645
+const TOO_LONG: u32 = 8649
 const DUPLICATE: u32 = 2601
 const DUPLICATE_KEY: u32 = 2627
 const NO_PROCEDURE: u32 = 2812
@@ -115,6 +117,9 @@ pub struct Session {
     /// What the long texts that run take.
     weight: u64 = 0
     handles: u64
+    /// How long each of its requests may take, in milliseconds, or 0 for no limit, and what it is at first.
+    time: u64 = 0
+    usual_time: u64 = 0
 }
 
 /// `over` is whether there was no memory for it. Then its bytes were read and thrown away.
@@ -262,6 +267,7 @@ fn Session.reset(mut s: Session, mut db: firecrest.store.Db, keep: bool) needs {
     db.numbers = firecrest.store.Numbers { last: .None, scope: .None, given: "" }
     // As SQL Server, which waits for as long as the client does.
     db.locks.timeout = 0
+    s.time = s.usual_time
 }
 
 /// The bits that go with every end of a statement.
@@ -322,6 +328,7 @@ fn run_step(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.sto
                 .Nocount(on) => s.nocount = on
                 .XactAbort(on) => s.xact_abort = on
                 .LockTimeout(ms) => db.locks.timeout = ms
+                .TimeLimit(ms) => { s.time = ms; db.locks.gate.limit(ms) }
                 .Use(name) => {
                     if name != s.database { fail Fault.Refused { number: OTHER, msg: "USE of another database is not supported; connect to $name" } }
                     push_change(mut s.output, 1, name, name)
@@ -559,11 +566,10 @@ fn answer(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
         ended = m.status & RESET != 0
         push_was_reset(mut s.output)
     }
-    db.locks.stop(db.locks.me, false)
-    dbs.stops.runs(s.number, true)
+    dbs.stops.runs(s.number, true, .Some(s.time))
     defer dbs.stops.runs(s.number, false)
     // Its cancel can be here already.
-    if !s.input.is_empty() { db.locks.stop(db.locks.me, true) }
+    if !s.input.is_empty() { db.locks.gate.stop(db.locks.gate.number()) }
     s.ends = false
     let Message { kind, body, over, .. } = move m
     if over {
@@ -668,10 +674,11 @@ pub fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster,
         defer dbs.leave(place)
         let db = dbs.handle(place)?
         defer firecrest.store.close(move db)
-        s.number = dbs.stops.enter(place, db.locks.me, 0, sock.raw_fd())
+        s.number = dbs.stops.enter(db.locks.gate.number(), 0, sock.raw_fd())
         defer dbs.stops.leave(s.number)
         if secure { db.memory.keep(.Tls, firecrest.socket.TLS_BYTES)?; door.enter(s.number, sock) }
         defer door.leave(s.number)
+        s.usual_time = dbs.time_limit
         s.reset(mut db, false)
         let packet = if login.packet == 0 { 4096u64 } else { std.num.clamp(login.packet, 512, if secure { MAX_SECURE_PACKET } else { 32_767 }) }
         push_welcome(mut s.output, s.database, packet, login.packet, secure && login.version == TDS80)

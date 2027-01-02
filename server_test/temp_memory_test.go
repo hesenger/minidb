@@ -31,7 +31,7 @@ func TestTemporaryTablesInATransaction(t *testing.T) {
 	}
 	// The same table again and again.
 	tdsDo(t, tx, "DECLARE @i INT = 0; WHILE @i < 60 BEGIN INSERT INTO #w SELECT TOP 10000 id FROM sale; TRUNCATE TABLE #w; SET @i = @i + 1 END")
-	if left := used(t, tx, "statements"); left > 2<<20 {
+	if left := used(t, tx, "transactions"); left > 2<<20 {
 		t.Errorf("%d bytes after all was emptied", left)
 	}
 	if err := tx.Commit(); err != nil {

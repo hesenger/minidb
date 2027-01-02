@@ -35,10 +35,12 @@ pub linear struct Locks {
     priv table: Shared<Mutex<Table>>
     /// Where each handle sleeps while it waits.
     priv beds: Shared<Vec<std.sync.Semaphore>>
-    /// For each handle, 1 when the statement that it runs has to end.
-    priv stops: Shared<Vec<std.sync.Atomic<u64>>>
+    /// The request of this handle, which gives its slot back while it waits.
+    pub gate: firecrest.requests.Gate
     pub me: u64
     priv mine: Vec<u64>
+    /// How many are set apart.
+    priv apart: u64
     /// The ones that a client asked for by name, which are also in `mine` when they are for the
     /// transaction.
     priv named: Vec<Named>
@@ -66,33 +68,34 @@ pub fn hash(key: [u8]) -> u64 { std.hash.xxh64(key, 0) }
 /// wait for each other more than they should.
 pub fn key(table: u64, hash: u64) -> u64 { std.hash.mix64(hash ^ std.hash.mix64(table)) | KEYS }
 
-pub fn new() -> Locks {
+/// `gate` is the place of the handle, and goes with it.
+pub fn new(move gate: firecrest.requests.Gate) -> Locks {
     let beds: Vec<std.sync.Semaphore> = []
     for _ in 0..HANDLES { beds.push(std.sync.Semaphore.new(0)) }
-    let stops: Vec<std.sync.Atomic<u64>> = []
-    for _ in 0..HANDLES { stops.push(std.sync.Atomic.new(0u64)) }
     let taken: Vec<bool> = Vec.filled(HANDLES, false)
     taken[0] = true
-    Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), stops: Shared.new(move stops), me: 0, mine: [], named: [], timeout: TIMEOUT }
+    Locks { table: Shared.new_mutex(Table { held: Map.new(), wanted: Vec.filled(HANDLES, NOTHING), taken: move taken }), beds: Shared.new(move beds), gate: move gate, me: 0, mine: [], apart: 0, named: [], timeout: TIMEOUT }
 }
 
 pub fn Locks.share(l: Locks) -> Locks fails { firecrest.store.Error } {
+    let gate = l.gate.enter()?
+    errdefer gate.leave()
     let me = Shared.with_mutex(l.table) { mut t =>
         let free = t.taken.find_index { x => !x }
         if free is .Some(i) { t.taken[i] = true }
         free
     }
-    Locks { table: l.table.share(), beds: l.beds.share(), stops: l.stops.share(), me: me ?? fail .Sql("too many handles"), mine: [], named: [], timeout: TIMEOUT }
+    Locks { table: l.table.share(), beds: l.beds.share(), gate: move gate, me: me ?? fail .Sql("too many handles"), mine: [], apart: 0, named: [], timeout: TIMEOUT }
 }
 
 pub fn Locks.close(move l: Locks) {
     l.release_named()
     l.release()
-    let Locks { table, beds, stops, me, .. } = move l
+    let Locks { table, beds, gate, me, .. } = move l
     Shared.with_mutex(table) { mut t => t.taken[me] = false }
     Shared.release_mutex(move table)
     Shared.release(move beds)
-    Shared.release(move stops)
+    gate.leave()
 }
 
 /// How many it has.
@@ -100,10 +103,10 @@ pub fn Locks.count(l: Locks) -> u64 { l.mine.len() }
 
 /// Whether the statement of this handle has to end.
 @inline
-pub fn Locks.is_stopped(l: Locks) -> bool { Shared.with(l.stops) { s => s[l.me].load(.Relaxed) == 1 } }
+pub fn Locks.is_stopped(l: Locks) -> bool { l.gate.is_stopped() }
 
-/// Says whether the statement of the handle `who` has to end.
-pub fn Locks.stop(l: Locks, who: u64, on: bool) { Shared.with(l.stops) { s => s[who].store(if on { 1 } else { 0 }, .Release) } }
+/// Says how many it has, because with them it may not wait for memory.
+fn Locks.note(l: Locks) { l.gate.has_locks(l.mine.len() + l.named.len() + l.apart) }
 
 /// Takes a lock, waiting while another transaction has it, and answers whether it is new here.
 /// Fails when waiting would never end, because someone ahead waits for this one, or when it takes
@@ -112,8 +115,8 @@ pub fn Locks.take(mut l: Locks, what: u64, shared: bool = false) -> bool fails {
     let answer = Shared.with_mutex(l.table) { mut t => t.take(what, l.me, shared) }
     if answer == .Had { return false }
     if answer == .Deadlock { fail .Deadlock }
-    if answer is .Wait | .WaitAlone && !l.sleep(what) { if l.is_stopped() { fail .Cancelled } else { fail .LockTimeout } }
-    if answer != .WaitAlone { l.mine.push(what) }
+    if answer is .Wait | .WaitAlone && !l.sleep(what) { if l.is_stopped() { fail l.gate.why() } else { fail .LockTimeout } }
+    if answer != .WaitAlone { l.mine.push(what); l.note() }
     true
 }
 
@@ -122,6 +125,8 @@ pub fn Locks.share_in(mut l: Locks, what: u64) fails { firecrest.store.Error } {
 
 /// Waits for the lock and answers whether it came in time.
 fn Locks.sleep(l: Locks, what: u64) -> bool {
+    l.gate.sleeps()
+    defer l.gate.wakes()
     Shared.with(l.beds) { b =>
         let waited: u64 = 0
         while !b[l.me].acquire_timeout(1, std.time.millis(SLICE.to_i64())) {
@@ -139,15 +144,16 @@ fn Locks.sleep(l: Locks, what: u64) -> bool {
 }
 
 /// Leaves the locks of the transaction for another one of the same connection, until `join`.
-pub fn Locks.set_apart(mut l: Locks) -> Vec<u64> { std.mem.replace(mut l.mine, []) }
+pub fn Locks.set_apart(mut l: Locks) -> Vec<u64> { l.apart = l.mine.len(); std.mem.replace(mut l.mine, []) }
 
-pub fn Locks.join(mut l: Locks, move mine: Vec<u64>) { l.mine = move mine }
+pub fn Locks.join(mut l: Locks, move mine: Vec<u64>) { l.mine = move mine; l.apart = 0; l.note() }
 
 /// Gives back every lock, except the ones with a name that are for the connection.
 pub fn Locks.release(mut l: Locks) {
     if l.mine.is_empty() { return }
     l.named.retain { n => n.session }
     l.give(std.mem.replace(mut l.mine, []))
+    l.note()
 }
 
 fn Locks.give(l: Locks, some: Vec<u64>) {
@@ -175,10 +181,11 @@ pub fn Locks.take_named(mut l: Locks, what: u64, session: bool, timeout: Option<
         l.timeout = if timeout is .Some(ms) { std.num.max(ms, 1) } else { 0 }
         let came = l.sleep(what)
         l.timeout = usual
-        if !came { if l.is_stopped() { fail .Cancelled } else { return -1 } }
+        if !came { if l.is_stopped() { fail l.gate.why() } else { return -1 } }
     }
     if answer != .Had && !session { l.mine.push(what) }
     l.named.push(Named { what, session, times: 1 })
+    l.note()
     if answer == .Wait { 1 } else { 0 }
 }
 
@@ -188,6 +195,7 @@ pub fn Locks.give_named(mut l: Locks, what: u64, session: bool) -> bool {
     l.named[at].times -= 1
     if l.named[at].times > 0 { return true }
     let _ = l.named.try_remove(at)
+    defer l.note()
     // The other owner can still have it.
     let other = l.named.find_index { n => n.what == what }
     if other is .Some(k) { if !l.named[k].session && !l.mine.contains(what) { l.mine.push(what) }; return true }

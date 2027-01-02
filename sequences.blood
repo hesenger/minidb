@@ -49,11 +49,12 @@ pub fn drawn(mut db: firecrest.store.Db, stmt: firecrest.sql.Stmt) -> Option<fir
         if draws.is_empty() { return .None }
         if source is .Some(q) {
             let given = rows_from(db, q, [t.columns[i].clone() for i in targets])?
-            let held: u64 = 0
+            let (held, size): (u64, u64) = (0, 0)
             while true {
                 let some = given.next(db)?
                 if some.is_empty() { break }
-                for row in some { db.memory.add(mut held, firecrest.memory.of_values(row))?; rows.push(row.clone()) }
+                for row in some { size += firecrest.memory.of_values(row); rows.push(row.clone()) }
+                db.memory.reach_changes(mut held, size)?
             }
         } else { rows = values.clone() }
         // The statement itself says what is wrong.

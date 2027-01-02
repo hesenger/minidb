@@ -2,7 +2,9 @@
 /// port 5433 unless given.
 ///
 /// `--memory MEGABYTES` is how much memory the server may use, 1024 unless given. `memory.blood` has how it
-/// is divided.
+/// is divided. `--requests N` is how many requests may use much of it at once, `--request-memory MEGABYTES` what
+/// each of them may have, 16 when there is enough unless given, and `--request-seconds SECONDS` how long a request may
+/// take, 300 unless given, or 0 for no limit.
 ///
 /// `--tds PORT` also serves the clients of SQL Server, on that port. `--tls-cert FILE` and `--tls-key FILE`
 /// give it a certificate and its key, as PEM files, for the clients that come inside TLS, and with
@@ -36,7 +38,7 @@
 /// empty, and ends with an error when anything is wrong.
 namespace firecrest
 
-const USAGE: str = "usage: firecrest FOLDER [PORT] [--tds PORT [--tls-cert FILE --tls-key FILE [--tls-only]]] [--memory MEGABYTES] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       firecrest FOLDER --token [ADDRESS]\n       firecrest FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       firecrest FOLDER --hand-over [NODE] | --promote [--sure]\n       firecrest FOLDER --drain NODE | --remove NODE\n       firecrest FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       firecrest FOLDER --restore PLACE [--until '2027-01-31 14:30:00'] [--history NAME] [--key-file FILE]\n       firecrest FOLDER --verify PLACE [--history NAME] [--key-file FILE]\n       firecrest --version"
+const USAGE: str = "usage: firecrest FOLDER [PORT] [--tds PORT [--tls-cert FILE --tls-key FILE [--tls-only]]] [--memory MEGABYTES] [--requests N] [--request-memory MEGABYTES] [--request-seconds SECONDS] [--join TOKEN | --join-file FILE] [--address ADDRESS]\n       firecrest FOLDER --token [ADDRESS]\n       firecrest FOLDER --arbiter https://ADDRESS#KEY | --arbiter-file FILE\n       firecrest FOLDER --hand-over [NODE] | --promote [--sure]\n       firecrest FOLDER --drain NODE | --remove NODE\n       firecrest FOLDER --backup PLACE [--backup PLACE] [--key-file FILE] | --backup off | --key-stored\n       firecrest FOLDER --restore PLACE [--until '2027-01-31 14:30:00'] [--history NAME] [--key-file FILE]\n       firecrest FOLDER --verify PLACE [--history NAME] [--key-file FILE]\n       firecrest --version"
 
 fn port_of(text: str) -> u16 fails { firecrest.store.Error } {
     let port = std.num.parse_u64(text) catch { _ => fail firecrest.store.Error.Sql("bad port") }
@@ -64,6 +66,7 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     let cert_key = ""
     let only_tls = false
     let memory = firecrest.memory.USUAL / 1_048_576
+    let (requests, budget, seconds): (u64, u64, u64) = (0, 0, firecrest.memory.SECONDS)
     let key = std.sys.Env.var("FIRECREST_BACKUP_KEY") ?? ""
     let i: u64 = 0
     while i < args.len() {
@@ -76,10 +79,10 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
             "--key-stored" => is_stored = true
             "--tls-only" => only_tls = true
             "--token" => { wants_token = true; address = move next; i += 1 }
-            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" | "--backup" | "--key-file" | "--restore" | "--verify" | "--until" | "--history" | "--tds" | "--memory" | "--tls-cert" | "--tls-key" => {
+            "--join" | "--join-file" | "--address" | "--arbiter" | "--arbiter-file" | "--backup" | "--key-file" | "--restore" | "--verify" | "--until" | "--history" | "--tds" | "--memory" | "--requests" | "--request-memory" | "--request-seconds" | "--tls-cert" | "--tls-key" => {
                 if next.is_empty() { fail .Sql(USAGE) }
                 let value = if args[i].ends_with("-file") { std.bytes.Bytes.from_vec(std.sys.Fs.read(next)?).to_str() ?? "" } else { move next }
-                match args[i] { "--tls-cert" => cert = move value, "--tls-key" => cert_key = move value, "--address" => address = move value, "--join" | "--join-file" => token = move value, "--backup" => backups.push(move value), "--key-file" => key = move value, "--restore" => restores = move value, "--verify" => verifies = move value, "--until" => until = move value, "--history" => history = move value, "--tds" => tds = move value, "--memory" => memory = std.num.parse_u64(value) catch { _ => 0 }, _ => arbiter = if value.is_empty() { "?" } else { move value } }
+                match args[i] { "--tls-cert" => cert = move value, "--tls-key" => cert_key = move value, "--address" => address = move value, "--join" | "--join-file" => token = move value, "--backup" => backups.push(move value), "--key-file" => key = move value, "--restore" => restores = move value, "--verify" => verifies = move value, "--until" => until = move value, "--history" => history = move value, "--tds" => tds = move value, "--memory" => memory = std.num.parse_u64(value) catch { _ => 0 }, "--requests" => requests = std.num.parse_u64(value) catch { _ => 1001 }, "--request-memory" => { budget = std.num.parse_u64(value) catch { _ => 0 }; if budget == 0 { fail .Sql("--request-memory is at least ${firecrest.memory.LEAST_BUDGET / 1_048_576} megabyte") } }, "--request-seconds" => seconds = std.num.parse_u64(value) catch { _ => 86_401 }, _ => arbiter = if value.is_empty() { "?" } else { move value } }
                 i += 1
             }
             a => { if a.starts_with("-") { fail .Sql(USAGE) }; plain.push(a.clone()) }
@@ -126,11 +129,14 @@ fn start(args: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.
     }
     let port = if plain.len() > 1 { port_of(plain[1])? } else { 5433 }
     if memory > 1_048_576 || memory * 1_048_576 < firecrest.memory.LEAST { fail .Sql("--memory goes from ${firecrest.memory.LEAST / 1_048_576} to 1048576 megabytes") }
+    if budget > 1_048_576 { fail .Sql("--request-memory goes up to 1048576 megabytes") }
+    if requests > 1000 || seconds > 86_400 { fail .Sql("--requests goes up to 1000, and --request-seconds up to 86400") }
+    let limits = firecrest.memory.limits(memory * 1_048_576, requests, budget * 1_048_576, seconds)?
     if !token.trim().is_empty() { firecrest.cluster.join(plain[0], token, address)? } else if !address.is_empty() { fail .Sql(USAGE) }
     if tds.is_empty() && (!cert.is_empty() || !cert_key.is_empty() || only_tls) { fail .Sql("--tls-cert, --tls-key and --tls-only are for the port of --tds") }
     let door = firecrest.socket.door(cert, cert_key, only_tls)?
     defer door.close()
-    firecrest.server.serve(plain[0], port, if tds.is_empty() { .None } else { .Some(port_of(tds)?) }, memory * 1_048_576, door, std.sys.Env.snapshot())?
+    firecrest.server.serve(plain[0], port, if tds.is_empty() { .None } else { .Some(port_of(tds)?) }, limits, door, std.sys.Env.snapshot())?
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Dns, std.sys.Process, std.sys.ProcSys } {

@@ -112,6 +112,7 @@ pub enum Step {
     Nocount { on: bool }
     XactAbort { on: bool }
     LockTimeout { ms: u64 }
+    TimeLimit { ms: u64 }
     Use { database: str }
     /// `WAITFOR DELAY '00:00:05'`.
     Wait { how_long: Query }
@@ -244,6 +245,11 @@ fn Parser.setting(mut p: Parser) -> Step fails { firecrest.store.Error } {
             let ms = p.number()?
             if ms < -1 || ms > MAX_TIMEOUT.to_i64() { fail bad("LOCK_TIMEOUT goes up to $MAX_TIMEOUT milliseconds, or -1") }
             return .LockTimeout(if ms < 0 { 0 } else if ms == 0 { 1 } else { ms.to_u64() })
+        }
+        "query_governor_cost_limit" => {
+            let seconds = p.number()?
+            if seconds < 0 || seconds > MAX_TIMEOUT.to_i64() / 1000 { fail bad("QUERY_GOVERNOR_COST_LIMIT goes up to ${MAX_TIMEOUT / 1000} seconds, or 0 for no limit") }
+            return .TimeLimit(seconds.to_u64() * 1000)
         }
         "textsize" => { let n = p.number()?; if n != -1 && n < 2_147_483_647 { fail bad("SET TEXTSIZE is not supported: texts are never cut") }; return .Nothing }
         "rowcount" => { if p.number()? != 0 { fail bad("SET ROWCOUNT is not supported; use TOP") }; return .Nothing }

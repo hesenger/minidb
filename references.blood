@@ -182,7 +182,7 @@ fn Referring.rows(r: Referring, mut db: firecrest.store.Db, keys: Map<Vec<u8>, u
                 out.push((firecrest.locks.row(f.page_no, f.slot), i))
                 if one { return out }
             }
-            db.memory.reach(mut held, 32 * out.len())?
+            db.memory.reach_changes(mut held, 32 * out.len())?
         }
         return out
     }
@@ -193,7 +193,7 @@ fn Referring.rows(r: Referring, mut db: firecrest.store.Db, keys: Map<Vec<u8>, u
         let .Some(i) = (try keys.get(firecrest.entries.key_of_values(scan.row.pick(columns.view_of())?, order))).ok() else { continue }
         out.push((firecrest.locks.row(f.page_no, f.slot), i))
         if one { return out }
-        db.memory.reach(mut held, 32 * out.len())?
+        db.memory.reach_changes(mut held, 32 * out.len())?
     }
     out
 }

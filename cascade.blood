@@ -73,7 +73,7 @@ fn Referring.follow(r: Referring, mut db: firecrest.store.Db) -> Option<(firecre
             for k in 0..columns.len() { values[columns[k]] = if what == .SetNull { .Null } else { stored(t.columns[columns[k]], r.gone[i].now[k])? } }
             keep.change(mut db, t, c, c.values, mut values)?
         }
-        db.memory.reach(mut held, keep.size())?
+        db.memory.reach_changes(mut held, keep.size())?
     }
     keep.settle(mut db, t)?
     .Some((move t, keep.referring.clone()))

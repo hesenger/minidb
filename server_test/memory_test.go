@@ -14,10 +14,10 @@ import (
 	"time"
 )
 
-// small is a server where each connection may have 1.5 MB.
+// small is a server where each request may have 1 MB, and each transaction 6 MB.
 func small(t *testing.T) (*server, *sql.DB) {
 	t.Helper()
-	s, db := freshTDS(t, "--memory", "16")
+	s, db := freshTDS(t, "--memory", "64", "--request-memory", "1")
 	tdsDo(t, db, "CREATE TABLE item (id INT, name VARCHAR(100))")
 	for i := range 30 {
 		lines := []string{}
@@ -44,7 +44,7 @@ func givenBack(t *testing.T, db *sql.DB, after string) {
 	t.Helper()
 	n, files := 0, 0
 	for range 100 {
-		if n, files = used(t, db, "statements"), used(t, db, "files"); n <= 128<<10 && files == 0 {
+		if n, files = used(t, db, "requests")+used(t, db, "transactions"), used(t, db, "files"); n <= 128<<10 && files == 0 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -77,7 +77,7 @@ func TestMemoryOfAStatement(t *testing.T) {
 	wait.Wait()
 	givenBack(t, db, "many errors")
 	// The little that each of them always has can pass the limit, but not by much.
-	if most, limit := used(t, db, "statements_most"), used(t, db, "statements_limit"); most > limit*3/2 {
+	if most, limit := used(t, db, "requests_most"), used(t, db, "requests_limit"); most > limit*3/2 {
 		t.Errorf("the statements had %d bytes of %d", most, limit)
 	}
 }
@@ -97,7 +97,7 @@ func TestMemoryIsGivenBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	tdsDo(t, c, "BEGIN TRANSACTION; SELECT * INTO #some FROM item WHERE id < 2000; INSERT INTO item SELECT * FROM #some; DECLARE c CURSOR FOR SELECT * FROM item; OPEN c")
-	if n := used(t, db, "statements"); n < 256<<10 {
+	if n := used(t, db, "requests") + used(t, db, "transactions"); n < 256<<10 {
 		t.Errorf("an open transaction has only %d bytes", n)
 	}
 	c.Raw(func(any) error { return driver.ErrBadConn })
@@ -106,7 +106,7 @@ func TestMemoryIsGivenBack(t *testing.T) {
 
 func TestMemoryOfATransaction(t *testing.T) {
 	_, db := small(t)
-	for _, q := range []string{"INSERT INTO item SELECT id, name FROM item", "UPDATE item SET name = name + '!'", "DELETE FROM item"} {
+	for _, q := range []string{"INSERT INTO item SELECT a.id, a.name FROM item a JOIN (VALUES (1), (2), (3), (4)) b (n) ON a.id >= 0", "UPDATE item SET name = name + '!'", "DELETE FROM item"} {
 		c, err := db.Conn(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -173,7 +173,7 @@ func TestMemoryOfSortedRows(t *testing.T) {
 
 // A cursor whose rows are in a file goes back to the ones before.
 func TestMemoryOfACursor(t *testing.T) {
-	_, db := freshTDS(t, "--memory", "16")
+	_, db := freshTDS(t, "--memory", "64", "--request-memory", "1")
 	tdsDo(t, db, "CREATE TABLE sale (id INT, name VARCHAR(40))")
 	for i := range 20 {
 		var rows []string

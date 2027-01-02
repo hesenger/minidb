@@ -481,7 +481,7 @@ test "sort keys order as the values do" {
 test "a statement keeps seeing the pages as they were, in any amount of memory" {
     for memory in [1u64, 4_194_304] {
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-            let total = firecrest.memory.split(memory, 1 << 30, 1 << 30)
+            let total = firecrest.memory.new(firecrest.memory.split(memory, 1 << 30, 1 << 30))
             defer total.close()
             let pool = firecrest.pool.new(total)
             defer pool.close()
@@ -526,7 +526,7 @@ test "clients commit while others make checkpoints, and nothing is lost" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         {
             // So little memory that a page leaves it as soon as it is taken for saved.
-            let total = firecrest.memory.split(0, 1 << 30, 1 << 30)
+            let total = firecrest.memory.new(firecrest.memory.split(0, 1 << 30, 1 << 30))
             defer total.close()
             let pool = firecrest.pool.new(total)
             defer pool.close()

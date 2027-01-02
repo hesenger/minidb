@@ -43,6 +43,8 @@ pub linear struct Databases {
     priv log: firecrest.wal.Log
     pub status: firecrest.status.Status
     pub stops: firecrest.stops.Stops
+    /// How long a request may take, in milliseconds, or 0 for no limit.
+    pub time_limit: u64
     priv pages: firecrest.pool.Pool
     /// The databases that are open, and room for more. Each client has its own handle.
     priv slots: Vec<Mutex<Option<firecrest.store.Db>>>
@@ -76,20 +78,20 @@ pub struct Place { slot: u64, owner: u64 }
 @derive(Copy, Eq)
 pub enum Role { Alone, Leads, Follows }
 
-/// Opens the folder, creating it and `main` when they are not there. `memory` is how many bytes it may use.
+/// Opens the folder, creating it and `main` when they are not there. `limits` is the memory it may use.
 /// Clients enter after `ready`.
-pub fn open(folder: str, memory: u64, role: Role) -> Databases needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+pub fn open(folder: str, limits: firecrest.memory.Limits, role: Role) -> Databases needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
     if std.sys.Fs.exists(folder)? && !(std.sys.Fs.stat(folder)?.kind is .Dir) {
         fail .Sql("$folder is a file, and firecrest serves a folder")
     }
     std.sys.Fs.make_dir_all(folder)?
     let log = firecrest.wal.open(firecrest.store.log_folder("$folder/$MAIN.db"))?
-    let total = firecrest.memory.new(memory)
+    let total = firecrest.memory.new(limits.clone())
     defer total.close()
     let slots = Vec.new_linear<Mutex<Option<firecrest.store.Db>>>()
     for _ in 0..SLOTS { slots.push_linear(Mutex.new(Option<firecrest.store.Db>.None)) }
     let d = Databases {
-        folder: folder.clone(), log: move log, status: firecrest.status.new(folder), stops: firecrest.stops.new(), pages: firecrest.pool.new(total), slots: move slots, admin: firecrest.queue.new(), saving: firecrest.queue.new(), closed: Mutex.new("the server is starting"), 
+        folder: folder.clone(), log: move log, status: firecrest.status.new(folder), stops: firecrest.stops.new(total.gate), time_limit: limits.time, pages: firecrest.pool.new(total), slots: move slots, admin: firecrest.queue.new(), saving: firecrest.queue.new(), closed: Mutex.new("the server is starting"), 
         shared: std.sync.Atomic.new(role != .Alone), follows: std.sync.Atomic.new(role != .Alone),
         until: std.sync.Atomic.new(if role == .Alone { std.u64.MAX } else { 0u64 }), until_wall: std.sync.Atomic.new(0u64), lack: Mutex.new(""), all_load: std.sync.Atomic.new(false), backed: std.sync.Atomic.new(false),
         registry: Mutex.new(Registry { making: [], known: [], names: Vec.filled(SLOTS, ""), uses: Vec.filled(SLOTS, Use { users: 0, owner: 0 }), owners: 0, skipped: [] }),
@@ -593,9 +595,6 @@ pub fn Databases.handle(d: Databases, p: Place) -> firecrest.store.Db needs { st
         if held is .Some(db) { firecrest.store.share(db)? } else { fail firecrest.store.Error.Corrupt("the database is not open") }
     }
 }
-
-/// Ends the statement that the handle with this number runs there.
-pub fn Databases.stop_statement(d: Databases, p: Place, handle: u64) { d.slots[p.slot].with { mut held => if held is .Some(db) { db.locks.stop(handle, true) } } }
 
 /// Letters without accents, digits and `_`, so a name never leads out of the folder.
 pub fn is_name(name: str) -> bool {

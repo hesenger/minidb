@@ -1,21 +1,39 @@
 /// The memory of the server: one limit for all of it, which `--memory` says.
 ///
-/// Running out of memory would end every client at once, so what can grow is counted before it does.
-/// Half is for the pages (`firecrest.pool`) and a fourth part of that is left for the program itself:
-/// its threads, what it sends and receives, and what the allocator does not give back. The rest is
-/// for the work of the statements. Each connection has an account. A statement takes what it needs as it
-/// goes, gives it back when it ends, however it ends, and may have at most a part of the whole, so
-/// one of them does not stop the others. What does not fit goes to temporary files, or ends that
-/// statement alone with an error.
+/// Running out of memory would end every client at once, so what can grow is counted before it does. It is in
+/// four parts. One is for the program itself: its threads, what it sends and receives, and what the
+/// allocator does not give back. One is for the requests, which have a budget each, as `requests.blood`
+/// says. One is for what stays from one request to the next: what the transactions changed, temporary
+/// tables, cursors and prepared statements. The rest is for the pages (`firecrest.pool`).
+///
+/// Each connection has an account. A request takes what it needs as it goes, and gives it back when it ends,
+/// however it ends. What does not fit goes to temporary files, or ends that request alone with an error.
 ///
 /// Pages that cannot leave, because the disk does not have them yet or a statement still reads an
-/// old version, may pass their half. Then there is that much less for the statements.
+/// old version, may pass their part. Then there is that much less for what stays.
 namespace firecrest.memory
 
 /// Unless the server is told another size.
 pub const USUAL: u64 = 1_073_741_824
-/// With less than this the pages and the statements of a few clients do not fit.
-pub const LEAST: u64 = 16_777_216
+/// With less than this the pages and the requests of a few clients do not fit.
+pub const LEAST: u64 = 67_108_864
+/// For the program itself.
+const PROGRAM: u64 = 33_554_432
+/// What a request may have, and the least of it.
+const BUDGET: u64 = 16_777_216
+pub const LEAST_BUDGET: u64 = 1_048_576
+const MEGABYTE: u64 = 1_048_576
+/// How many requests may have that at once, unless there is room for fewer.
+const AT_ONCE: u64 = 16
+/// The requests have one part in `PART` of the memory. With less than `SMALL` in all, `FEW` of them share one part
+/// in `SMALL_PART`.
+const PART: u64 = 4
+const SMALL: u64 = 268_435_456
+const SMALL_PART: u64 = 8
+const FEW: u64 = 4
+/// What stays may have one part in this many of the memory, and that of one connection three parts in this many.
+const STAYS: u64 = 4
+const ALONE: u64 = 32
 /// An account takes at least this much at a time from what is for all, so that most of the counting
 /// touches nothing that others touch.
 const CHUNK: u64 = 65_536
@@ -26,11 +44,9 @@ const FIRST: u64 = 4096
 const TRIMMED: u64 = 1_048_576
 /// Less than this is not worth a note.
 const NOTED: u64 = 1_048_576
-/// One connection may have one part in this many of what is for the statements.
-const PART: u64 = 4
-/// What can use a temporary file may have one part in this many of what its connection can have, and the
+/// What can use a temporary file may have three parts in this many of the budget of its request, and the
 /// rest is for what is done with the rows.
-const ROOM: u64 = 2
+const ROOM: u64 = 4
 /// The temporary files may take this many times the memory.
 const FILES: u64 = 16
 /// What an allocation takes besides what is in it, and what a value and a list of them take.
@@ -40,47 +56,78 @@ const LIST: u64 = 24
 
 /// What a connection keeps from one statement to the next.
 @derive(Copy, Eq)
-pub enum Kept { Transaction, Cursors, Rows, Statements, Message, Texts, Values, Bound, Tls }
+pub enum Kept { Transaction, Cursors, Rows, Statements, Message, Texts, Values, Bound, Tls, Commit, Changes }
+
+/// How the memory is divided, and how long each request may take in milliseconds. `spare` is what the requests may
+/// take of the pages. `asked` are the `requests` and the `budget` that someone asked for, or 0.
+pub struct Limits { pub total: u64, pub pages: u64, pub spare: u64, pub requests: u64, pub budget: u64, pub stays: u64, pub alone: u64, pub files: u64, pub asked: (u64, u64), pub time: u64 }
+
+/// How long a request may take in seconds, unless the server is told something else.
+pub const SECONDS: u64 = 300
+
+/// Divides `total`. What is 0 of `requests` and `budget` is as there is room for. Fails when they do not fit.
+pub fn limits(total: u64, requests: u64 = 0, budget: u64 = 0, seconds: u64 = SECONDS) -> Limits fails { firecrest.store.Error } {
+    let (stays, least) = (total / STAYS, total / 8)
+    let rest = if total > PROGRAM + stays + least { total - PROGRAM - stays - least } else { 0 }
+    let part = if total < SMALL { total / SMALL_PART } else { total / PART }
+    let each = if budget > 0 { budget } else { std.num.clamp(part / (if requests > 0 { requests } else if total < SMALL { FEW } else { 1 }) / MEGABYTE * MEGABYTE, LEAST_BUDGET, BUDGET) }
+    let many = if requests > 0 { requests } else { std.num.clamp(part / each, 1, AT_ONCE) }
+    if many * each > rest {
+        fail .Sql("$many requests of ${size(each)} do not fit in --memory ${total / MEGABYTE}: ${size(PROGRAM)} are for the program, ${size(stays)} for what transactions change, and at least ${size(least)} for the pages, so there are ${size(rest)}. Give more --memory, or less with --requests and --request-memory")
+    }
+    let pages = total - PROGRAM - stays - many * each
+    Limits { total, pages, spare: pages / 2, requests: many, budget: each, stays, alone: total / ALONE * 3, files: total * FILES, asked: (requests, budget), time: seconds * 1000 }
+}
+
+/// For who starts the server.
+pub fn Limits.show(l: Limits) -> str {
+    let time = if l.time == 0 { "without a limit of time" } else { "for ${l.time / 1000} seconds at most" }
+    "memory: ${size(l.total)}, of which ${size(l.pages)} for pages, ${size(l.stays)} for transactions and ${size(PROGRAM)} for the program. ${l.requests} requests may have ${size(l.budget)} each at once, $time"
+}
+
+/// Only for the tests: each part apart.
+pub fn split(pages: u64, work: u64, files: u64) -> Limits { Limits { total: pages + work, pages, spare: work, requests: AT_ONCE, budget: work / 4, stays: work, alone: work / 4, files, asked: (0, 0), time: 0 } }
 
 struct Total {
-    /// For the pages, for the statements, for one connection, and for the temporary files.
-    pages: u64
-    work: u64
-    part: u64
-    files: u64
+    limits: Limits
     /// What is taken of each now, and the most there was.
-    used: std.sync.Atomic<u64>
-    most: std.sync.Atomic<u64>
     paged: std.sync.Atomic<u64>
+    worked: std.sync.Atomic<u64>
+    most: std.sync.Atomic<u64>
+    stays: std.sync.Atomic<u64>
     written: std.sync.Atomic<u64>
     most_written: std.sync.Atomic<u64>
-    /// How many times a statement ended because there was no more for it.
+    /// How many times a request ended because there was no more for it.
     refused: std.sync.Atomic<u64>
 }
 
 /// A handle of the memory of the server.
-pub linear struct Memory { priv total: Shared<Total> }
+pub linear struct Memory { priv total: Shared<Total>, pub gate: firecrest.requests.Gate }
 
-/// `bytes` is for everything.
-pub fn new(bytes: u64) -> Memory { split(bytes / 2, bytes / 8 * 3, bytes * FILES) }
-
-/// The same with its parts apart, for the tests.
-pub fn split(pages: u64, work: u64, files: u64) -> Memory {
-    Memory { total: Shared.new(Total {
-        pages, work, part: work / PART, files, used: std.sync.Atomic.new(0u64), most: std.sync.Atomic.new(0u64), paged: std.sync.Atomic.new(0u64),
-        written: std.sync.Atomic.new(0u64), most_written: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64),
-    }) }
+pub fn new(move l: Limits) -> Memory {
+    let (requests, budget, spare) = (l.requests, l.budget, l.spare)
+    Memory {
+        total: Shared.new(Total {
+            limits: move l, paged: std.sync.Atomic.new(0u64), worked: std.sync.Atomic.new(0u64), most: std.sync.Atomic.new(0u64), stays: std.sync.Atomic.new(0u64),
+            written: std.sync.Atomic.new(0u64), most_written: std.sync.Atomic.new(0u64), refused: std.sync.Atomic.new(0u64),
+        }),
+        gate: firecrest.requests.new(requests, budget, spare),
+    }
 }
 
-pub fn Memory.share(m: Memory) -> Memory { Memory { total: m.total.share() } }
+pub fn Memory.share(m: Memory) -> Memory { Memory { total: m.total.share(), gate: m.gate.same() } }
 
 pub fn Memory.close(move m: Memory) {
-    let Memory { total } = move m
+    let Memory { total, gate } = move m
     Shared.release(move total)
+    gate.close()
 }
 
-/// How much is for the pages.
-pub fn Memory.pages(m: Memory) -> u64 { Shared.with(m.total) { t => t.pages } }
+/// How much is for the pages now, without what the requests took of it.
+pub fn Memory.pages(m: Memory) -> u64 {
+    let (all, extra) = (Shared.with(m.total) { t => t.limits.pages }, m.gate.extra())
+    if all > extra { all - extra } else { 0 }
+}
 
 /// Notes that there are `n` more bytes of pages.
 pub fn Memory.add_pages(m: Memory, n: u64) { Shared.with(m.total) { t => let _ = t.paged.fetch_add(n, .Relaxed) } }
@@ -88,22 +135,23 @@ pub fn Memory.add_pages(m: Memory, n: u64) { Shared.with(m.total) { t => let _ =
 pub fn Memory.drop_pages(m: Memory, n: u64) { Shared.with(m.total) { t => let _ = t.paged.fetch_sub(n, .Relaxed) } }
 
 /// Whether the pages take more than their part.
-pub fn Memory.is_crowded(m: Memory) -> bool { Shared.with(m.total) { t => t.paged.load(.Relaxed) > t.pages } }
+pub fn Memory.is_crowded(m: Memory) -> bool { Shared.with(m.total) { t => t.paged.load(.Relaxed) } > m.pages() }
 
 struct Own {
-    /// What the statement that runs has, and what stays after it.
+    /// What the statement that runs has, what was taken for it from what is for all, and the most of it since
+    /// the last one ended.
     work: std.sync.Atomic<u64>
-    kept: std.sync.Atomic<u64>
-    /// The parts of `kept`, by the number of each `Kept`.
-    parts: Vec<std.sync.Atomic<u64>>
-    /// What was taken for both from what is for all, and the most that it may be.
     held: std.sync.Atomic<u64>
-    /// The most of it since the last statement ended.
     peak: std.sync.Atomic<u64>
+    /// What stays after it, and its parts, by the number of each `Kept`.
+    kept: std.sync.Atomic<u64>
+    parts: Vec<std.sync.Atomic<u64>>
+    /// The most that each of the two may be.
     part: std.sync.Atomic<u64>
-    /// The last time that something did not fit: whether it was for the part of a connection, and not
-    /// for what all of them have, and whether it was the transaction.
-    alone: std.sync.Atomic<bool>
+    alone: std.sync.Atomic<u64>
+    /// The last time that something did not fit: whether it was too much for one, and not for what all of
+    /// them have, and whether it was the transaction.
+    own: std.sync.Atomic<bool>
     too_much: std.sync.Atomic<bool>
     /// How many files are open.
     files: std.sync.Atomic<u64>
@@ -113,24 +161,31 @@ struct Own {
 pub linear struct Account {
     priv total: Shared<Total>
     priv own: Shared<Own>
+    priv gate: firecrest.requests.Gate
     /// Its temporary files, and before their names.
     priv files: Shared<Mutex<Files>>
     priv path: str
 }
 
-/// `path` is where its temporary files begin.
-pub fn Memory.account(m: Memory, path: str) -> Account {
+/// `path` is where its temporary files begin, and `gate` the place of its requests.
+pub fn Memory.account(m: Memory, path: str, gate: firecrest.requests.Gate) -> Account {
     let parts: Vec<std.sync.Atomic<u64>> = []
-    for _ in 0..9u64 { parts.push(std.sync.Atomic.new(0u64)) }
-    Account { total: m.total.share(), own: Shared.new(Own { work: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), parts: move parts, held: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), part: std.sync.Atomic.new(Shared.with(m.total) { t => t.part }), alone: std.sync.Atomic.new(false), too_much: std.sync.Atomic.new(false), files: std.sync.Atomic.new(0u64) }), files: no_files(), path: path.clone() }
+    for _ in 0..11u64 { parts.push(std.sync.Atomic.new(0u64)) }
+    let (part, alone) = Shared.with(m.total) { t => (t.limits.budget, t.limits.alone) }
+    let own = Shared.new(Own {
+        work: std.sync.Atomic.new(0u64), held: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), parts: move parts,
+        part: std.sync.Atomic.new(part), alone: std.sync.Atomic.new(alone), own: std.sync.Atomic.new(false), too_much: std.sync.Atomic.new(false), files: std.sync.Atomic.new(0u64),
+    })
+    Account { total: m.total.share(), own: move own, gate: gate.same(), files: no_files(), path: path.clone() }
 }
 
 /// Another handle of the same account.
-pub fn Account.share(a: Account) -> Account { Account { total: a.total.share(), own: a.own.share(), files: a.files.share(), path: a.path.clone() } }
+pub fn Account.share(a: Account) -> Account { Account { total: a.total.share(), own: a.own.share(), gate: a.gate.same(), files: a.files.share(), path: a.path.clone() } }
 
 /// Closes a handle that `share` gave.
 pub fn Account.close(move a: Account) needs { std.sys.Fs } {
-    let Account { total, own, files, .. } = move a
+    let Account { total, own, gate, files, .. } = move a
+    gate.close()
     Shared.release(move total)
     Shared.release(move own)
     Shared.release_mutex_with(move files) { move f => let Files { open, .. } = move f; Vec.drain_with(move open) { move o => close(move o) } }
@@ -139,18 +194,24 @@ pub fn Account.close(move a: Account) needs { std.sys.Fs } {
 /// Gives back everything, when the connection ends.
 pub fn Account.end(move a: Account) needs { std.sys.Fs } {
     a.close_files(.Connection)
-    Shared.with(a.total) { t => Shared.with(a.own) { o => let _ = t.used.fetch_sub(o.held.swap(0, .Relaxed), .Relaxed) } }
+    Shared.with(a.total) { t => Shared.with(a.own) { o =>
+        let _ = t.worked.fetch_sub(o.held.swap(0, .Relaxed), .Relaxed)
+        let _ = t.stays.fetch_sub(o.kept.swap(0, .Relaxed), .Relaxed)
+    } }
+    let _ = a.gate.claim(0, true)
     a.close()
 }
 
-/// The rows of `sys_memory`, in bytes except the last one.
+/// The rows of `sys_memory`, in bytes except the last three.
 pub fn Account.state(a: Account) -> Vec<Vec<u8>> {
     let all: Vec<(str, u64)> = Shared.with(a.total) { t =>
+        let l = t.limits
         [
-            ("pages", t.paged.load(.Relaxed)), ("pages_limit", t.pages),
-            ("statements", t.used.load(.Relaxed)), ("statements_most", t.most.load(.Relaxed)), ("statements_limit", t.work), ("connection_limit", t.part),
-            ("files", t.written.load(.Relaxed)), ("files_most", t.most_written.load(.Relaxed)), ("files_limit", t.files),
-            ("refused", t.refused.load(.Relaxed)),
+            ("limit", l.total), ("pages", t.paged.load(.Relaxed)), ("pages_limit", l.pages),
+            ("requests", t.worked.load(.Relaxed)), ("requests_most", t.most.load(.Relaxed)), ("requests_limit", l.requests * l.budget), ("request_limit", l.budget),
+            ("transactions", t.stays.load(.Relaxed)), ("transactions_limit", l.stays), ("transaction_limit", l.alone),
+            ("files", t.written.load(.Relaxed)), ("files_most", t.most_written.load(.Relaxed)), ("files_limit", l.files),
+            ("requests_at_once", l.requests), ("request_seconds", l.time / 1000), ("refused", t.refused.load(.Relaxed)),
         ]
     }
     [firecrest.row.encode([.Text(x.0.clone()), .Int(x.1.to_i64())]) for x in all]
@@ -160,8 +221,18 @@ pub fn Account.state(a: Account) -> Vec<Vec<u8>> {
 pub fn Account.try_take(a: Account, n: u64) -> bool {
     Shared.with(a.own) { o =>
         let work = o.work.load(.Relaxed) + n
-        let all = work + o.kept.load(.Relaxed)
-        if all > o.held.load(.Relaxed) && !a.hold(o, all, .Part) { return false }
+        if work > o.held.load(.Relaxed) && !a.hold(o, work, o.part.load(.Relaxed), false) { return false }
+        o.work.store(work, .Relaxed)
+        true
+    }
+}
+
+/// Takes `n` bytes for what cannot go to a file, like a long value. That can be more than what a request may have, up
+/// to what a connection may keep, when the others leave enough: what is beyond it comes from the pages.
+fn Account.take_whole(a: Account, n: u64) -> bool {
+    Shared.with(a.own) { o =>
+        let work = o.work.load(.Relaxed) + n
+        if work > o.held.load(.Relaxed) && !a.hold(o, work, std.num.max(o.part.load(.Relaxed), o.alone.load(.Relaxed)), false) { return false }
         o.work.store(work, .Relaxed)
         true
     }
@@ -172,22 +243,21 @@ pub fn Account.try_take(a: Account, n: u64) -> bool {
 pub fn Account.take_anyway(a: Account, n: u64) {
     Shared.with(a.own) { o =>
         let work = o.work.load(.Relaxed) + n
-        let all = work + o.kept.load(.Relaxed)
-        if all > o.held.load(.Relaxed) { let _ = a.hold(o, all, .Always) }
+        if work > o.held.load(.Relaxed) { let _ = a.hold(o, work, 0, true) }
         o.work.store(work, .Relaxed)
     }
 }
 
 /// Gives this connection less than the others can have, to see what happens then.
-pub fn Account.narrow(a: Account, bytes: u64) { Shared.with(a.own) { o => o.part.store(bytes, .Relaxed) } }
+pub fn Account.narrow(a: Account, bytes: u64) { Shared.with(a.own) { o => o.part.store(bytes, .Relaxed); o.alone.store(bytes, .Relaxed) } }
 
-/// What one connection can have.
+/// What one request can have.
 pub fn Account.part(a: Account) -> u64 { Shared.with(a.own) { o => o.part.load(.Relaxed) } }
 
 /// What something that can use a temporary file may take.
-pub fn Account.room(a: Account) -> u64 { a.part() / ROOM }
+pub fn Account.room(a: Account) -> u64 { a.part() / ROOM * 3 }
 
-/// What each thing that can use temporary files always has: a little of what the connection can have.
+/// What each thing that can use temporary files always has: a little of what the request can have.
 pub fn Account.little(a: Account) -> u64 { std.num.clamp(a.part() / 32, 1, LITTLE) }
 
 /// Takes more for something that can use a file instead, and has `held` by now. Answers `false` when it
@@ -213,41 +283,28 @@ pub fn Account.fit(a: Account, mut held: u64, now: u64, most: u64) -> bool {
 /// What the statement that runs has now.
 pub fn Account.work(a: Account) -> u64 { Shared.with(a.own) { o => o.work.load(.Relaxed) } }
 
-/// What something may have: a part, what there is for all of the connections, or whatever it asks for.
-@derive(Copy, Eq)
-enum Most { Part, All, Always }
-
-/// Makes what the account holds at least `all`.
-fn Account.hold(a: Account, o: Own, all: u64, most: Most) -> bool {
+/// Makes what the account holds for the statement at least `all`, if that is not over `most` or has to be. Here the
+/// request can wait for its budget.
+fn Account.hold(a: Account, o: Own, all: u64, most: u64, always: bool) -> bool {
+    if all > most && !always { o.own.store(true, .Relaxed); return false }
+    let held = o.held.load(.Relaxed)
+    let more = (all - held + CHUNK - 1) / CHUNK * CHUNK
+    if !a.gate.claim(held + more, always) { o.own.store(false, .Relaxed); return false }
+    o.held.store(held + more, .Relaxed)
+    if held + more > o.peak.load(.Relaxed) { o.peak.store(held + more, .Relaxed) }
     Shared.with(a.total) { t =>
-        if most == .Part && all > o.part.load(.Relaxed) { o.alone.store(true, .Relaxed); return false }
-        let held = o.held.load(.Relaxed)
-        let more = (all - held + CHUNK - 1) / CHUNK * CHUNK
-        let before = t.used.fetch_add(more, .Relaxed)
-        let pages = t.paged.load(.Relaxed)
-        if before + more + (if pages > t.pages { pages - t.pages } else { 0 }) > t.work && most != .Always { let _ = t.used.fetch_sub(more, .Relaxed); o.alone.store(false, .Relaxed); return false }
-        o.held.store(held + more, .Relaxed)
-        if held + more > o.peak.load(.Relaxed) { o.peak.store(held + more, .Relaxed) }
-        if before + more > t.most.load(.Relaxed) { t.most.store(before + more, .Relaxed) }
-        true
+        let now = t.worked.fetch_add(more, .Relaxed) + more
+        if now > t.most.load(.Relaxed) { t.most.store(now, .Relaxed) }
     }
+    true
 }
 
-/// The same, where the work cannot go on without them.
-pub fn Account.take(a: Account, n: u64) fails { firecrest.store.Error } { if !a.try_take(n) { fail a.refusal(false) } }
+/// Takes `n` bytes where the work cannot go on without them.
+pub fn Account.take(a: Account, n: u64) fails { firecrest.store.Error } { if !a.take_whole(n) { fail a.refusal(.None) } }
 
 /// Takes `n` bytes for a commit, which are beyond the part of the connection: only one commit of a database
-/// at a time has them, and for a moment.
-pub fn Account.take_beyond(a: Account, n: u64) fails { firecrest.store.Error } {
-    let fits = Shared.with(a.own) { o =>
-        let work = o.work.load(.Relaxed) + n
-        let all = work + o.kept.load(.Relaxed)
-        if all > o.held.load(.Relaxed) && !a.hold(o, all, .All) { return false }
-        o.work.store(work, .Relaxed)
-        true
-    }
-    if !fits { fail a.refusal(true) }
-}
+/// at a time has them, and for a moment. 0 gives them back.
+pub fn Account.take_beyond(a: Account, n: u64) fails { firecrest.store.Error } { if !a.keep_up_to(.Commit, n, .All) { fail a.refusal(.Some(.Commit)) } }
 
 /// Takes what is missing for something that has `held` to be `now` this size.
 @inline
@@ -262,6 +319,18 @@ pub fn Account.reach(a: Account, mut held: u64, now: u64) fails { firecrest.stor
 pub fn Account.add(a: Account, mut held: u64, n: u64) fails { firecrest.store.Error } {
     a.take(n)?
     held += n
+}
+
+/// The same for what a statement has to know of each row that it is going to change. It is counted with what the
+/// transaction changed, as both have to fit in memory. It comes in steps, and goes when the statement ends.
+@inline
+pub fn Account.reach_changes(a: Account, mut held: u64, now: u64) fails { firecrest.store.Error } {
+    if now <= held { return }
+    let all = (now + FIRST - 1) / FIRST * FIRST
+    let noted = Shared.with(a.own) { o => o.parts[8].load(.Relaxed) }
+    // What a statement inside this one ended can have given back some.
+    if !a.try_keep(.Changes, all + (if noted > held { noted - held } else { 0 })) { fail a.refusal(.Some(.Changes)) }
+    held = all
 }
 
 /// Takes what this thread got from the allocator since `before`, which `std.perf.heap_bytes` said. It is for
@@ -285,6 +354,7 @@ pub fn Account.give(a: Account, n: u64) {
 /// The statement ended, and with it all that it took.
 pub fn Account.finish(a: Account) needs { std.sys.Fs } {
     a.close_files(.Statement)
+    let _ = a.try_keep(.Changes, 0)
     Shared.with(a.own) { o =>
         o.work.store(0, .Relaxed)
         a.lower(o)
@@ -299,16 +369,21 @@ pub fn Account.begin(a: Account) needs { std.sys.Fs } { a.close_files(.Answer) }
 
 /// Gives back what is held and not used.
 fn Account.lower(a: Account, o: Own) {
-    let (held, all) = (o.held.load(.Relaxed), o.work.load(.Relaxed) + o.kept.load(.Relaxed))
+    let (held, all) = (o.held.load(.Relaxed), o.work.load(.Relaxed))
     let wanted = (all + CHUNK - 1) / CHUNK * CHUNK
     // A little more than needed while it works, not to go and come.
     if held <= wanted || all > 0 && held <= wanted + CHUNK { return }
-    let _ = Shared.with(a.total) { t => t.used.fetch_sub(held - wanted, .Relaxed) }
+    let _ = Shared.with(a.total) { t => t.worked.fetch_sub(held - wanted, .Relaxed) }
     o.held.store(wanted, .Relaxed)
+    let _ = a.gate.claim(wanted, true)
 }
 
+/// What something that stays may have: a part, what there is for all of the connections, or whatever it asks for.
+@derive(Copy, Eq)
+enum Most { Part, All, Always }
+
 /// What the connection keeps of a kind is `now` this size. Less always fits.
-pub fn Account.keep(a: Account, what: Kept, now: u64) fails { firecrest.store.Error } { if !a.try_keep(what, now) { fail a.refusal(what == .Transaction) } }
+pub fn Account.keep(a: Account, what: Kept, now: u64) fails { firecrest.store.Error } { if !a.try_keep(what, now) { fail a.refusal(.Some(what)) } }
 
 /// The same, or answers `false` when it does not fit.
 pub fn Account.try_keep(a: Account, what: Kept, now: u64) -> bool { a.keep_up_to(what, now, .Part) }
@@ -317,16 +392,23 @@ pub fn Account.try_keep(a: Account, what: Kept, now: u64) -> bool { a.keep_up_to
 pub fn Account.keep_anyway(a: Account, what: Kept, now: u64) { let _ = a.keep_up_to(what, now, .Always) }
 
 fn Account.keep_up_to(a: Account, what: Kept, now: u64, most: Most) -> bool {
-    let i = match what { .Transaction => 0u64, .Cursors => 1, .Rows => 2, .Statements => 3, .Message => 4, .Texts => 5, .Values => 6, .Bound => 7, .Tls => 8 }
+    let i = match what { .Transaction => 0u64, .Cursors => 1, .Rows => 2, .Statements => 3, .Message => 4, .Texts => 5, .Values => 6, .Bound => 7, .Changes => 8, .Commit => 9, .Tls => 10 }
     Shared.with(a.own) { o =>
         let was = o.parts[i].load(.Relaxed)
         if now == was { return true }
         let kept = o.kept.load(.Relaxed) + now - was
-        let all = kept + o.work.load(.Relaxed)
-        if now > was && all > o.held.load(.Relaxed) && !a.hold(o, all, most) { return false }
+        if now > was && most == .Part && kept > o.alone.load(.Relaxed) { o.own.store(true, .Relaxed); return false }
+        let fits = Shared.with(a.total) { t =>
+            if now < was { let _ = t.stays.fetch_sub(was - now, .Relaxed); return true }
+            let all = t.stays.fetch_add(now - was, .Relaxed) + now - was
+            let pages = t.paged.load(.Relaxed)
+            if most == .Always || all + (if pages > t.limits.pages { pages - t.limits.pages } else { 0 }) <= t.limits.stays { return true }
+            let _ = t.stays.fetch_sub(now - was, .Relaxed)
+            false
+        }
+        if !fits { o.own.store(false, .Relaxed); return false }
         o.parts[i].store(now, .Relaxed)
         o.kept.store(kept, .Relaxed)
-        if now < was { a.lower(o) }
         true
     }
 }
@@ -335,12 +417,17 @@ fn Account.keep_up_to(a: Account, what: Kept, now: u64, most: Most) -> bool {
 pub fn Account.was_too_much(a: Account) -> bool { Shared.with(a.own) { o => o.too_much.swap(false, .Relaxed) } }
 
 /// Why there is no more for this connection.
-fn Account.refusal(a: Account, transaction: bool) -> firecrest.store.Error {
-    let alone = Shared.with(a.own) { o => o.too_much.store(transaction, .Relaxed); o.alone.load(.Relaxed) }
-    let whose = if transaction { "what the transaction changed, with the temporary tables," } else { "the statement" }
+fn Account.refusal(a: Account, kept: Option<Kept>) -> firecrest.store.Error {
+    if a.gate.is_stopped() { return a.gate.why() }
+    let transaction = kept is .Some(.Transaction | .Commit)
+    let own = Shared.with(a.own) { o => o.too_much.store(transaction, .Relaxed); o.own.load(.Relaxed) }
+    let (part, alone) = Shared.with(a.own) { o => (o.part.load(.Relaxed), o.alone.load(.Relaxed)) }
     let msg = Shared.with(a.total) { t =>
         let _ = t.refused.fetch_add(1, .Relaxed)
-        if alone { "$whose needs more than the ${size(a.part())} of memory that a connection can have; --memory of the server sets it" } else { "there is no memory for $whose now: the ${size(t.work)} for all the connections are in use; --memory of the server sets them" }
+        if kept is .Some(k) {
+            let what = if transaction { "what the transaction changed, with its temporary tables," } else if k == .Changes { "what the statement is going to change" } else { "what the connection keeps, as the text that it sent, its variables and its cursors," }
+            if own { "$what needs more than the ${size(alone)} of memory that a connection can have for it; --memory of the server sets it" } else { "there is no memory for $what now: the ${size(t.limits.stays)} for all of them are in use; --memory of the server sets it" }
+        } else if own { "the request needs more than ${size(std.num.max(part, alone))} of memory for something that cannot go to a file, like a long value; --memory of the server sets it" } else { "there is no memory for the request now, because others are using it; --memory of the server sets it" }
     }
     .Numbered { number: 701, code: "53200", msg: move msg }
 }
@@ -351,15 +438,16 @@ fn size(bytes: u64) -> str { if bytes >= 1_048_576 { "${bytes / 1_048_576} MB" }
 pub fn Account.write_more(a: Account, n: u64) fails { firecrest.store.Error } {
     let limit = Shared.with(a.total) { t =>
         let now = t.written.fetch_add(n, .Relaxed) + n
-        if now > t.files { let _ = t.written.fetch_sub(n, .Relaxed); return t.files }
+        if now > t.limits.files { let _ = t.written.fetch_sub(n, .Relaxed); return t.limits.files }
         if now > t.most_written.load(.Relaxed) { t.most_written.store(now, .Relaxed) }
         0u64
     }
+    if limit == 0 { a.gate.has_files(n, 0) }
     if limit > 0 { fail .Numbered { number: 1105, code: "53400", msg: "the temporary files of the statements would pass ${size(limit)}, which is $FILES times --memory" } }
 }
 
 /// Notes that `n` bytes of temporary files are gone.
-pub fn Account.wrote(a: Account, n: u64) { Shared.with(a.total) { t => let _ = t.written.fetch_sub(n, .Relaxed) } }
+pub fn Account.wrote(a: Account, n: u64) { Shared.with(a.total) { t => let _ = t.written.fetch_sub(n, .Relaxed) }; a.gate.has_files(0, n) }
 
 /// What a row takes when it is kept as it is stored.
 pub fn of_bytes(row: Vec<u8>) -> u64 { LIST + EACH + row.len() }
@@ -369,4 +457,14 @@ pub fn of_values(row: Vec<firecrest.row.Value>) -> u64 {
     let n = LIST + EACH + row.len() * VALUE
     for v in row { if v is .Text(s) { if s.len() > LIST { n += EACH + s.len() } } else if v is .Binary(b) { n += EACH + b.len() } }
     n
+}
+
+test "what was not asked for follows from the memory" {
+    for (total, requests, budget, pages) in [(64u64, 4u64, 2u64, 8u64), (128, 4, 4, 48), (255, 4, 7, 132), (256, 4, 16, 96), (512, 8, 16, 224), (1024, 16, 16, 480), (4096, 16, 16, 2784)] {
+        let l = limits(total * MEGABYTE)?
+        assert l.requests == requests && l.budget == budget * MEGABYTE && (l.pages + MEGABYTE - 1) / MEGABYTE == pages
+    }
+    assert limits(1024 * MEGABYTE, 64)?.budget == 4 * MEGABYTE && limits(1024 * MEGABYTE, 4)?.budget == BUDGET
+    assert limits(1024 * MEGABYTE, 0, 64 * MEGABYTE)?.requests == 4 && limits(64 * MEGABYTE, 0, MEGABYTE)?.requests == 8
+    assert (try limits(64 * MEGABYTE, 20)) is .Err(_)
 }

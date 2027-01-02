@@ -21,8 +21,8 @@ pub fn rows_of_temp(mut db: firecrest.store.Db, name: str) -> Vec<Vec<firecrest.
     let t = temp_named(db, name, false) ?? fail .Missing { msg: "no table $name", column: false }
     let out: Vec<Vec<firecrest.row.Value>> = []
     let scan = start_scan(db, t, everything(), all_columns(t))?
-    let held: u64 = 0
-    while next_match(db, mut scan)? is .Some(_) { let row = scan.row.values()?; db.memory.add(mut held, firecrest.memory.of_values(row))?; out.push(move row) }
+    let (held, size): (u64, u64) = (0, 0)
+    while next_match(db, mut scan)? is .Some(_) { let row = scan.row.values()?; size += firecrest.memory.of_values(row); db.memory.reach_changes(mut held, size)?; out.push(move row) }
     out
 }
 

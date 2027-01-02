@@ -187,18 +187,40 @@ Each database has a data file in the folder and its own locks. They share one lo
 
 ## Memory
 
-`--memory MEGABYTES` is the limit for the whole server: 1024 unless it says otherwise, and at least 16. Half is for the pages, an eighth for the process itself, and the rest is for the work of the statements. What can grow is counted before it does, because a process without memory ends every client at once.
+`--memory MEGABYTES` is the limit for the whole server: 1024 unless it says otherwise, and at least 64. What can grow is counted before it does, because a process without memory ends every client at once. It is divided in four:
 
-- A connection may have a fourth of what is for the statements: 96 MB of the 1024. It is what its statement uses, what its transaction changed, and its temporary tables, cursors and prepared statements. Everything comes back when each of them ends, also after an error, a cancel or a lost connection
+| | With 1024 | |
+|---|---|---|
+| The program itself | 32 | Threads, connections, and what the allocator keeps |
+| Requests | 256 | 16 places of 16 MB: `--requests N` times `--request-memory MEGABYTES` |
+| What stays after a request | 256 | What open transactions changed, temporary tables, cursors, prepared statements. One connection may have 96 |
+| Pages of the databases | 480 | The rest |
+
+**Without options** a request may have 16 MB, and there are as many places as fit in a fourth of `--memory`, up to 16. With less than 256 there are 4 places, which share an eighth of it: with 64 they have 2 MB each. With only one of the two options the other follows from the same part of the memory.
+
+The server does not start when that does not fit, and says the numbers. When it starts it writes the ones in use, and `sys_memory` has them too.
+
+A request is what a client sends at once, with everything it runs: a batch, or a call with the procedures inside it.
+
+- It begins at once, with up to 256 KB. Most never need more, so a search by a key never waits for the reports of others. **So `--requests` limits the requests that use much memory, and not all the ones that run.** What the small ones take is counted too and leaves that much less for the pages. When together they have half of that part, the next ones also wait for a place
+- One that needs more asks for one of the `--requests` places, and waits in order of arrival while all are taken. From then on it has its `--request-memory`, for all that it runs together, and what does not fit goes to temporary files. What cannot go to a file, like a document of some megabytes, may take more, up to 3/32 of `--memory`, which leaves less for the pages. The place is free again when the request ends, not when the connection or its transaction does
+- **One that has locks does not wait for a place**, because who has one may be waiting for it. It goes on with memory of the pages, at most half of them. One that waits for a lock gives its place to others
+- **It may take 300 seconds**, also counting what it waited: `--request-seconds SECONDS`, or 0 for no limit. Then it ends with error 8649, or 8645 if it was still waiting for a place, and its transaction is undone. A `CATCH` does not catch it. `SET QUERY_GOVERNOR_COST_LIMIT SECONDS` changes it for one connection, from the start of the request that runs, and 0 takes it away, as for long work at night. In SQL Server that is an estimate made before the query begins; **here it is the time that passes**
+- A cancel, or a client that leaves, ends a request at once, also while it waits
+- `SELECT * FROM sys_requests` has the ones that run now: the client, whether it is `running` or `waiting`, and for `memory` or a `lock`, its time in milliseconds, its memory, and its temporary files in bytes
+
+What goes to temporary files, and what has to fit:
+
 - Sorting goes to temporary files when it needs more, and so do the rows that `INSERT .. SELECT`, `UPDATE`, `DELETE`, `SELECT .. INTO`, cursors and subqueries in `FROM` have to hold
 - Joins keep all tables but the first in memory. One that does not fit goes to temporary files with what was joined before it, both in parts by the values that have to be equal, and one part at a time is joined. `EXPLAIN` says `in parts`. A value that repeats too much, or an `ON` without `=`, takes longer and still works
 - Groups, the different rows of `DISTINCT` and `COUNT(DISTINCT ..)`, and the rows of a part of `OVER` go to temporary files too, and so does what is remembered of a subquery. `INTERSECT` and `EXCEPT` read the first rows again for each lot of the second ones. The text that `STRING_AGG` gives for one group has to fit
-- Temporary tables and variables that are tables go to a file when they take half of what the connection can have, with where their unique keys are, and so does how to undo what the transaction did. Some 64 bytes stay in memory for each 16 KB of them. `TRUNCATE TABLE` and `DROP TABLE` give the memory and the file back at once, also in a transaction, unless going back to its start or to a savepoint needs the rows. As a measure: 1.5 million keys through five such tables, joined with each other and with a table of the database in one transaction, take 9 seconds with `--memory 1024`, 95 MB for the statements and 344 MB in files
-- What a transaction adds or changes in tables that stay is all in memory until it ends. A short row that it adds takes some 110 bytes, and 600 with a primary key, and the commit takes as much again for a moment, which is also counted before. So 96 MB are some 800,000 rows without a key, or 150,000 with one: change more than that in parts. A transaction that fills a table and gives it to another with `SWITCH` needs it too: the `SWITCH` moves nothing, but the rows before it are of the transaction
-- These also have to fit: the rows that `UPDATE`, `DELETE` and `MERGE` found and remember to change once, the keys that a foreign key or a cascade looks for, where the rows of a cursor are, the rows of `INSERT .. EXEC`, the different rows of a recursive `WITH` that uses `UNION`, the text of a statement, the values of its parameters and variables, prepared statements, and the long text of one group of `STRING_AGG`
+- Temporary tables and variables that are tables go to a file when they take more than three fourths of `--request-memory`, with where their unique keys are, and so does how to undo what the transaction did. Some 64 bytes stay in memory for each 16 KB of them. `TRUNCATE TABLE` and `DROP TABLE` give the memory and the file back at once, also in a transaction, unless going back to its start or to a savepoint needs the rows. As a measure: 1.5 million keys through five such tables, joined with each other and with a table of the database in one transaction, take 9 seconds, less than 100 MB of memory and 344 MB in files
+- What a transaction adds or changes in tables that stay is all in memory until it ends. A short row that it adds takes some 110 bytes, and 600 with a primary key, and the commit takes as much again for a moment, which is also counted before. So the 96 MB of one connection are some 800,000 rows without a key, or 150,000 with one: change more than that in parts. A transaction that fills a table and gives it to another with `SWITCH` needs it too: the `SWITCH` moves nothing, but the rows before it are of the transaction
+- These also have to fit, in the same 96 MB: the rows that `UPDATE`, `DELETE` and `MERGE` found and remember to change once, the keys that a foreign key or a cascade looks for, where the rows of a cursor are, the rows of `INSERT .. EXEC`, the text of a statement, the values of its parameters and variables, and prepared statements
+- And these in the memory of the request: the different rows of a recursive `WITH` that uses `UNION`, and the text of one group of `STRING_AGG`
 - What does not fit ends with error 701, or `53200` in Postgres. The transaction that needed it is undone, and the others go on
 - The temporary files may have 16 times the memory. Past that, or without room in the disk, the statement ends with error 1105. They have no names, so nothing of them stays, whatever ends the process
-- `SELECT * FROM sys_memory` has the bytes in use, the most there were, the limits, and how many statements were refused
+- `SELECT * FROM sys_memory` has the bytes in use, the most there were, the limits, and how many requests were refused
 
 ## Clients of SQL Server
 
@@ -277,7 +299,7 @@ What is different is in [a part of its own](#where-it-differs-from-sql-server). 
 - One that gives a value is for a statement as a subquery is: it sees the same rows, and for the same arguments it runs once. It changes nothing, and can call itself up to 32 deep
 - One that gives rows goes in the place of its query, as a view, so its conditions use indexes. Its arguments are values and not columns
 
-**`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say. These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how Firecrest always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
+**`SET`**: `NOCOUNT`, `XACT_ABORT`, `LOCK_TIMEOUT` and `TRANSACTION ISOLATION LEVEL` do what they say, and `QUERY_GOVERNOR_COST_LIMIT` is [how long a request may take](#memory). These are accepted and change nothing: `ARITHABORT`, `ARITHIGNORE`, `QUOTED_IDENTIFIER`, `CURSOR_CLOSE_ON_COMMIT`, `ANSI_NULL_DFLT_ON` and `_OFF`, `FORCEPLAN`, `DATEFIRST`, `DATEFORMAT`, `LANGUAGE` and `DEADLOCK_PRIORITY`. Others are only accepted with the value that is how Firecrest always works, such as `ANSI_NULLS ON`, `IMPLICIT_TRANSACTIONS OFF`, `ROWCOUNT 0` and `TEXTSIZE -1`, and the rest are refused.
 
 **Errors** have the numbers of SQL Server when a program looks for them: 102 for what cannot be read or is not supported, 207, 208 and 2760 for a column, a table and a schema that do not exist, 515 for a `NULL` in a key, 8134 for a division by zero, 1205 for a deadlock, 2714 and 1913 for a table and an index that already exist, 1222 for a lock that took too long, 2627 and 2601 for a repeated key, 2812 for a procedure, 137 for a variable that was not declared, 3902, 3903, 3930 and 3998 for transactions, 217 for more than 32 calls one inside another, 4060 for a database, 8178 for a parameter that lacks, 17809 for too many clients and 40613 when no node leads. Any other is 50000.
 
@@ -286,6 +308,7 @@ What is different is in [a part of its own](#where-it-differs-from-sql-server). 
 Every database has two more tables to read:
 
 - `sys_events`: what the server decided or noticed, when, and why. It is the file `events.txt` in the folder
+- `sys_requests` and `sys_memory`: what [runs and waits](#memory) now, and the memory in use
 - `sys_alerts`: what is wrong or missing now. The server also writes each alert to its error output, when it begins and when it ends
 
 Without a backup, there is always one alert that says so.
@@ -478,7 +501,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `joining.blood`: joins of tables that do not fit in memory
 - `parts.blood`, `different.blood`, `filed.blood`: rows in files by the hash of a value, for joins and groups, the different rows, and what a subquery gives in the order of a key
 - `sort.blood`: `ORDER BY`, going to a temporary file when the rows do not fit
-- `memory.blood`, `files.blood`: how much each connection has, and the temporary files
+- `memory.blood`, `files.blood`, `requests.blood`: how much each connection has, the temporary files, and which requests may have much memory
 - `index_file.blood`, `index_upkeep.blood`: `NAME.idx`, the indexes of each database in a file that is made again when it is missing or in doubt, and how they follow the rows. The plan is in [INDEXES.md](INDEXES.md)
 - `tree.blood`, `node.blood`, `entries.blood`: the B+ tree, its pages, and the keys as bytes whose order is the order of the values
 - `paths.blood`: which index finds the rows of a statement, if one is better than reading the table

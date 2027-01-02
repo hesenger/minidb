@@ -9,7 +9,9 @@
 namespace firecrest.server
 
 pub const MAX_CLIENTS: u64 = 60
-/// Threads. The ones over `MAX_CLIENTS` turn clients away.
+/// Threads. The ones over `MAX_CLIENTS` turn clients away. Each client has one while it is connected, and so has
+/// each part of the server that goes on by itself. `carrier_limit` of the runtime says how many a program may
+/// have, 254 in a machine with up to 16 processors, and `serve` does not begin when all of them do not fit.
 pub const THREADS: u64 = 64
 const MAX_MESSAGE: u64 = 67_108_864
 /// Answered bytes gathered before sending.
@@ -101,7 +103,7 @@ fn greet(sock: firecrest.socket.Socket, mut c: Client, dbs: firecrest.databases.
             flush(sock, mut c)?
         } else if code == CANCEL_REQUEST {
             let number = f.int32()?
-            dbs.stops.stop(number.to_u64(), f.int32()?.to_u64(), dbs)
+            dbs.stops.stop(number.to_u64(), f.int32()?.to_u64())
             return .None
         } else if code == PROTOCOL_3 {
             let database = firecrest.databases.MAIN.clone()
@@ -205,7 +207,7 @@ fn send_rows(sock: firecrest.socket.Socket, mut c: Client, db: firecrest.store.D
 fn run(sock: firecrest.socket.Socket, mut c: Client, mut db: firecrest.store.Db, dbs: firecrest.databases.Databases, place: firecrest.databases.Place, p: Portal, described: bool)
     needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error, firecrest.databases.Refused, Gone } {
     if firecrest.sql.is_blank(p.text)? { firecrest.wire.push_empty(mut c.output, 'I'); return }
-    db.locks.stop(db.locks.me, false)
+    db.locks.gate.go()
     dbs.stops.runs(c.number, true)
     defer dbs.stops.runs(c.number, false)
     if p.text.len() >= firecrest.tds.LARGE { db.memory.keep(.Texts, firecrest.sql.weight(p.text))? }
@@ -470,7 +472,7 @@ fn attend(sock: firecrest.socket.Socket, cluster: firecrest.cluster.Cluster, dbs
                 let db = dbs.handle(place)?
                 defer firecrest.store.close(move db)
                 let secret = secret()?
-                c.number = dbs.stops.enter(place, db.locks.me, secret, -1)
+                c.number = dbs.stops.enter(db.locks.gate.number(), secret, -1)
                 defer dbs.stops.leave(c.number)
                 welcome(mut c.output, c.number, secret)
                 push_ready(mut c)
@@ -532,10 +534,10 @@ fn work(part: u64, folder: str, cluster: firecrest.cluster.Cluster, dbs: firecre
 /// in its own place, macOS may end a write of before a moment later, and only then lets go of it.
 const SOON: u64 = 3000
 
-fn open(folder: str, memory: u64, role: firecrest.databases.Role) -> firecrest.databases.Databases needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error } {
+fn open(folder: str, limits: firecrest.memory.Limits, role: firecrest.databases.Role) -> firecrest.databases.Databases needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, firecrest.store.Error } {
     let until = firecrest.databases.clock() + SOON
     loop {
-        try { return firecrest.databases.open(folder, memory, role)? } catch {
+        try { return firecrest.databases.open(folder, limits, role)? } catch {
             std.sys.IoError { path, kind } => if !(kind is .WouldBlock) || firecrest.databases.clock() > until { fail std.sys.IoError { path, kind } }
             e => fail e
         }
@@ -578,7 +580,7 @@ fn close_all(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } { for l in mo
 /// safe: opening a database replays its log. `memory` is for all of it, in bytes.
 /// Clients of SQL Server are served on the port `tds`, if it is given. `environment` is to start again
 /// with.
-pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, door: firecrest.socket.Door, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, firecrest.store.Error } {
+pub fn serve(folder: str, port: u16, tds: Option<u16>, limits: firecrest.memory.Limits, door: firecrest.socket.Door, environment: std.sys.EnvMap) needs { std.sys.Fs, std.sys.Net, tls.Tls, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, std.sys.ProcSys, http.Client } fails { std.sys.IoError, firecrest.store.Error } {
     let why = firecrest.restore.in_the_way(folder)?
     if !why.is_empty() { fail .Sql(why) }
     // Each of these is there until the end, and one that does not fit would never begin.
@@ -589,7 +591,7 @@ pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, door: firecr
     let cluster = firecrest.cluster.open(folder)?
     defer cluster.close()
     let role = cluster.role()
-    let dbs = open(folder, memory, role)?
+    let dbs = open(folder, limits, role)?
     defer dbs.close()
     dbs.status.set_seed(std.sys.Random.bytes(32) catch { _ => fail .Sql("this machine gives no random numbers") })
     firecrest.backup.prepare(folder, dbs)
@@ -599,21 +601,24 @@ pub fn serve(folder: str, port: u16, tds: Option<u16>, memory: u64, door: firecr
     let clients = std.sync.Atomic.new(0u64)
     let others_clients = std.sync.Atomic.new(0u64)
     // When it loses the lead it starts again, in the same place.
-    let args: Vec<str> = [folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "--memory", "${memory / 1_048_576}"]
+    let args: Vec<str> = [folder.clone(), "${std.sys.Net.local_port(listener) ?? port}", "--memory", "${limits.total / 1_048_576}", "--request-seconds", "${limits.time / 1000}"]
+    if limits.asked.0 > 0 { args.push("--requests"); args.push("${limits.asked.0}") }
+    if limits.asked.1 > 0 { args.push("--request-memory"); args.push("${limits.asked.1 / 1_048_576}") }
     let tds_port = if others.is_empty() { 0 } else { std.sys.Net.local_port(others[0]) ?? 0 }
     if tds_port > 0 { args.push("--tds"); args.push("$tds_port") }
     for a in door.args() { args.push(a.clone()) }
     cluster.starts_again_with(args, environment)
-    // On a terminal only errors are shown.
+    // On a terminal only errors are shown, and how the memory is divided.
     if !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening on 127.0.0.1:${std.sys.Net.local_port(listener) ?? port}") }
     if tds_port > 0 && !std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("listening for clients of SQL Server on 127.0.0.1:$tds_port") }
+    std.sys.Stdio.eprintln(limits.show())
     // In groups, because one cannot have this many threads.
     let groups: u64 = if tds_port > 0 { 4 } else { 2 }
     std.tasks.for_n_unordered(groups, groups) { group =>
         if group == 0 { std.tasks.for_n_unordered(PARTS, PARTS) { part => work(part, folder, cluster, dbs) } } else if group > 1 {
             std.tasks.for_n_unordered(firecrest.tds.THREADS / 2, firecrest.tds.THREADS / 2) { _ => receive_clients(others[0], cluster, dbs, others_clients, true, door) }
         } else {
-            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs, door) } else if i == 1 { dbs.stops.watch(dbs, door) } else { receive_clients(listener, cluster, dbs, clients, false, door) } }
+            std.tasks.for_n_unordered(THREADS, THREADS) { i => if i == 0 { look_after(dbs, door) } else if i == 1 { dbs.stops.watch(door) } else { receive_clients(listener, cluster, dbs, clients, false, door) } }
         }
     }
     std.sys.Net.close_quiet(move listener)

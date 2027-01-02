@@ -571,7 +571,7 @@ func TestStrictThroughFollower(t *testing.T) {
 func TestMemoryOfTLS(t *testing.T) {
 	p := makePaper(t, t.TempDir(), "item", nil, nil)
 	s, clear := freshTDS(t, p.args()...)
-	before := used(t, clear, "statements")
+	before := used(t, clear, "transactions")
 	db := s.strictDB(t, p.cert, "")
 	conns := []*sql.Conn{}
 	for range 20 {
@@ -581,7 +581,7 @@ func TestMemoryOfTLS(t *testing.T) {
 		}
 		conns = append(conns, c)
 	}
-	if more := used(t, clear, "statements") - before; more < 20*64<<10 {
+	if more := used(t, clear, "transactions") - before; more < 20*64<<10 {
 		t.Errorf("20 connections count %d bytes", more)
 	}
 	for _, c := range conns {

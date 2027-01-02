@@ -128,9 +128,9 @@ fn run_program(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.
         }
         let t = told ?? told_plain(OTHER, 16, "")
         if t.line == 0 { t.line = g.code[at].line; t.procedure = s.procedure.clone() }
-        // Who cancelled does not want what CATCH would do.
+        // Who cancelled does not want what CATCH would do, and there is no more time for it.
         let .Some(begins) = guard else { fail Raised { told: move t } }
-        if t.number == CANCELLED { fail Raised { told: move t } }
+        if t.number is CANCELLED | TOO_LONG | WAITED_TOO_LONG { fail Raised { told: move t } }
         let .Try(to) = g.code[begins].act else { fail Raised { told: move t } }
         s.caught.truncate(caught + g.code[begins].catches)
         s.error = t.number
@@ -165,7 +165,7 @@ fn Session.done(mut s: Session, token: u8, status: u64, command: u64, count: u64
 /// and until then can only read.
 fn Session.settle(mut s: Session, mut db: firecrest.store.Db, move t: Told) -> Told needs { std.sys.Fs } {
     let too_much = db.memory.was_too_much()
-    let all = too_much || t.number == DEADLOCK || s.ends || s.xact_abort && t.severity > 10 && !t.raised
+    let all = too_much || t.number is DEADLOCK | TOO_LONG | WAITED_TOO_LONG || s.ends || s.xact_abort && t.severity > 10 && !t.raised
     if s.open == 0 { firecrest.store.rollback(mut db) } else if all {
         if s.trying > 0 { s.failed = true } else { s.undo(mut db) }
     }
@@ -256,7 +256,7 @@ fn run_at(sock: firecrest.socket.Socket, mut s: Session, mut db: firecrest.store
             .Wait(how_long) => {
                 let ms = pause_of(values_of(mut db, dbs, how_long)?[0])?
                 while ms > 0 {
-                    if db.locks.is_stopped() { fail firecrest.store.Error.Cancelled }
+                    if db.locks.is_stopped() { fail db.locks.gate.why() }
                     let some = std.num.min(ms, 50)
                     std.tasks.sleep(std.time.millis(some)) catch { _ => fail Left {} }
                     ms -= some

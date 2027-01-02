@@ -54,7 +54,7 @@ fn read_all(mut db: firecrest.store.Db, q: firecrest.sql.Query) -> Read needs { 
     all.columns = [firecrest.sql.Column { name: "", kind: k } for k in rows.kinds]
     while rows.next(db)? is .Some(values) {
         all.places.push(all.pile.length())
-        if all.places.len() % 1024 == 0 { db.memory.reach(mut held, 16 * all.places.len())? }
+        if all.places.len() % 1024 == 0 { db.memory.reach_changes(mut held, 16 * all.places.len())? }
         all.pile.push(firecrest.row.encode(values).view_of(), db.memory)?
     }
     all

@@ -1,0 +1,334 @@
+/// The requests of the clients: which of them may use much memory at once, and for how long each runs.
+///
+/// A request is what a client sends at once, with everything that it runs. It begins at once, with a
+/// little memory, and most of them never need more. One that does, or that comes when the ones without a
+/// slot already take all that they may together, asks for a slot, which has a fixed
+/// budget. There are few slots, and who asks for one when all are taken waits, in order of arrival. So what
+/// all the clients take together has a limit, and a short request never waits for the long ones.
+///
+/// Who has locks does not wait here, because the ones that have the slots may be waiting for it. It goes on
+/// without a slot, and what it takes leaves that much less for the pages. So does one that waited for a
+/// lock, as it gives its slot back while it waits.
+namespace firecrest.requests
+
+/// The most handles of databases there can be, among them the clients.
+const SEATS: u64 = 1024
+/// How often who waits looks whether it has to end, in milliseconds.
+const SLICE: u64 = 25
+/// A request begins with one part in this many of a budget, or with this much.
+const FIRST: u64 = 64
+const LEAST: u64 = 65_536
+
+// How a request goes: none is running, it has only what it began with, it waits for a slot, it has one, or
+// it goes on without one.
+const NONE: u64 = 0
+const SHORT: u64 = 1
+const WAITS: u64 = 2
+const SLOT: u64 = 3
+const LOCKED: u64 = 4
+
+// Why it has to end.
+const CANCELLED: u64 = 1
+const TOO_LONG: u64 = 2
+const WAITED_TOO_LONG: u64 = 3
+
+struct Seat {
+    /// Where it sleeps while it waits for a slot.
+    bed: std.sync.Semaphore
+    how: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<u64>
+    /// How many locks it has, and whether it is waiting for one.
+    locks: std.sync.Atomic<u64>
+    asleep: std.sync.Atomic<bool>
+    /// Who sent it, when it came, and for how long it may run, in milliseconds. 0 is for no limit.
+    client: std.sync.Atomic<u64>
+    since: std.sync.Atomic<u64>
+    limit: std.sync.Atomic<u64>
+    /// What it takes in memory, how much of that is not in a slot, and what it has in files.
+    memory: std.sync.Atomic<u64>
+    extra: std.sync.Atomic<u64>
+    files: std.sync.Atomic<u64>
+}
+
+struct All {
+    slots: u64
+    budget: u64
+    small: u64
+    /// How much all of them may take out of the slots, and what they do.
+    spare: u64
+    extra: std.sync.Atomic<u64>
+    seats: Vec<Seat>
+}
+
+/// How many slots are taken, who waits for one, and the seats that nobody has.
+struct Line { taken: u64, waiting: Vec<u64>, free: Vec<u64> }
+
+/// The place of one handle of a database.
+pub linear struct Gate { priv all: Shared<All>, priv line: Shared<Mutex<Line>>, priv me: u64 }
+
+/// Lends the seat `i`.
+@inline
+fn All.seat<R>(a: All, i: u64, use: |Seat| -> R from { use }) -> R { use(a.seats[i]) }
+
+fn new_seat() -> Seat {
+    Seat {
+        bed: std.sync.Semaphore.new(0), how: std.sync.Atomic.new(NONE), stop: std.sync.Atomic.new(0u64), locks: std.sync.Atomic.new(0u64), asleep: std.sync.Atomic.new(false),
+        client: std.sync.Atomic.new(0u64), since: std.sync.Atomic.new(0u64), limit: std.sync.Atomic.new(0u64), memory: std.sync.Atomic.new(0u64), extra: std.sync.Atomic.new(0u64), files: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn new(slots: u64, budget: u64, spare: u64) -> Gate {
+    let seats: Vec<Seat> = []
+    let free: Vec<u64> = []
+    for i in 0..SEATS { seats.push(new_seat()); if i > 0 { free.push(SEATS - i) } }
+    Gate { all: Shared.new(All { slots, budget, small: std.num.max(budget / FIRST, LEAST), spare, extra: std.sync.Atomic.new(0u64), seats: move seats }), line: Shared.new_mutex(Line { taken: 0, waiting: [], free: move free }), me: 0 }
+}
+
+/// A place for another handle.
+pub fn Gate.enter(g: Gate) -> Gate fails { firecrest.store.Error } {
+    let me = Shared.with_mutex(g.line) { mut l => (try l.free.pop()).ok() } ?? fail .Sql("too many handles")
+    Gate { all: g.all.share(), line: g.line.share(), me }
+}
+
+/// Gives the place back. What `same` gave has to be closed before.
+pub fn Gate.leave(move g: Gate) {
+    g.end_in(g.me)
+    let me = g.me
+    Shared.with_mutex(g.line) { mut l => l.free.push(me) }
+    g.close()
+}
+
+/// The same place, for another part of the same handle.
+pub fn Gate.same(g: Gate) -> Gate { Gate { all: g.all.share(), line: g.line.share(), me: g.me } }
+
+pub fn Gate.close(move g: Gate) {
+    let Gate { all, line, .. } = move g
+    Shared.release(move all)
+    Shared.release_mutex(move line)
+}
+
+/// The number of its place.
+pub fn Gate.number(g: Gate) -> u64 { g.me }
+
+/// A request of a client begins in the place `who`.
+pub fn Gate.begin_in(g: Gate, who: u64, client: u64, now: u64, limit: u64) {
+    Shared.with(g.all) { a => a.seat(who) { s =>
+        s.stop.store(0, .Relaxed)
+        s.client.store(client, .Relaxed)
+        s.limit.store(limit, .Relaxed)
+        s.how.store(SHORT, .Relaxed)
+        s.since.store(now, .Release)
+    } }
+}
+
+/// It ended, and the first one that waits has its slot.
+pub fn Gate.end_in(g: Gate, who: u64) {
+    Shared.with(g.all) { a => a.seat(who) { s =>
+        s.since.store(0, .Relaxed)
+        if s.how.swap(NONE, .Relaxed) != SLOT { return }
+        // Something may be left, to send.
+        let left = s.memory.load(.Relaxed)
+        let _ = a.extra.fetch_add(left - std.num.min(left, s.extra.load(.Relaxed)), .Relaxed)
+        s.extra.store(left, .Relaxed)
+        g.pass_on()
+    } }
+}
+
+/// From now on, how long the request that runs may take, from when it came.
+pub fn Gate.limit(g: Gate, ms: u64) { Shared.with(g.all) { a => a.seat(g.me) { s => s.limit.store(ms, .Relaxed) } } }
+
+fn Gate.memory(g: Gate) -> u64 { Shared.with(g.all) { a => a.seat(g.me) { s => s.memory.load(.Relaxed) } } }
+
+/// How many locks it has now. With none it may wait.
+@inline
+pub fn Gate.has_locks(g: Gate, n: u64) { Shared.with(g.all) { a => a.seat(g.me) { s => s.locks.store(n, .Relaxed) } } }
+
+/// Whether what runs here has to end.
+@inline
+pub fn Gate.is_stopped(g: Gate) -> bool { Shared.with(g.all) { a => a.seat(g.me) { s => s.stop.load(.Relaxed) != 0 } } }
+
+/// Forgets that the last one had to.
+pub fn Gate.go(g: Gate) { Shared.with(g.all) { a => a.seat(g.me) { s => s.stop.store(0, .Release) } } }
+
+/// Ends what runs in the place `who`, because its client wants so.
+pub fn Gate.stop(g: Gate, who: u64) { Shared.with(g.all) { a => a.seat(who) { s => s.stop.store(CANCELLED, .Release) } } }
+
+/// Ends the request in the place `who` if it is there for longer than it may.
+pub fn Gate.look_at(g: Gate, who: u64, now: u64) {
+    Shared.with(g.all) { a => a.seat(who) { s =>
+        let (since, limit) = (s.since.load(.Acquire), s.limit.load(.Relaxed))
+        if since == 0 || limit == 0 || now < since + limit || s.stop.load(.Relaxed) != 0 { return }
+        s.stop.store(if s.how.load(.Relaxed) == WAITS { WAITED_TOO_LONG } else { TOO_LONG }, .Release)
+    } }
+}
+
+/// Why it has to end, for its client.
+pub fn Gate.why(g: Gate) -> firecrest.store.Error {
+    Shared.with(g.all) { a => a.seat(g.me) { s =>
+        let time = "${s.limit.load(.Relaxed) / 1000} seconds"
+        match s.stop.load(.Relaxed) {
+            TOO_LONG => .Numbered { number: 8649, code: "57014", msg: "the request was stopped because it took more than $time; --request-seconds of the server sets it, and SET QUERY_GOVERNOR_COST_LIMIT for one connection" }
+            WAITED_TOO_LONG => .Numbered { number: 8645, code: "57014", msg: "the request waited $time for memory and was stopped: ${a.slots} others were using what there is; --requests of the server sets how many" }
+            _ => .Cancelled
+        }
+    } }
+}
+
+/// What it takes is `now` this much. It can wait for a slot here. Answers `false` when it may not have that
+/// much, unless it is for something that has to be: `always`.
+pub fn Gate.claim(g: Gate, now: u64, always: bool) -> bool {
+    Shared.with(g.all) { a => a.seat(g.me) { s =>
+        let short = s.how.load(.Relaxed) == SHORT && now > s.memory.load(.Relaxed)
+        if short && now > a.small {
+            if !g.ask() && !always { return false }
+        } else if g.note(now, always) { return true } else if !short || !g.ask() { return false }
+        g.note(now, always)
+    } }
+}
+
+/// Counts that it takes `now`, if that fits or has to be.
+fn Gate.note(g: Gate, now: u64, always: bool) -> bool {
+    Shared.with(g.all) { a => a.seat(g.me) { s =>
+        let own = if s.how.load(.Relaxed) == SLOT { a.budget } else { 0 }
+        let (was, extra) = (s.extra.load(.Relaxed), if now > own { now - own } else { 0 })
+        if extra > was {
+            let all = a.extra.fetch_add(extra - was, .Relaxed) + extra - was
+            if all > a.spare && !always { let _ = a.extra.fetch_sub(extra - was, .Relaxed); return false }
+        } else if extra < was { let _ = a.extra.fetch_sub(was - extra, .Relaxed) }
+        s.extra.store(extra, .Relaxed)
+        s.memory.store(now, .Relaxed)
+        true
+    } }
+}
+
+/// What the requests take beyond the slots.
+pub fn Gate.extra(g: Gate) -> u64 { Shared.with(g.all) { a => a.extra.load(.Relaxed) } }
+
+/// Notes what it has in files.
+pub fn Gate.has_files(g: Gate, more: u64, less: u64) { Shared.with(g.all) { a => a.seat(g.me) { s => let _ = s.files.fetch_add(more, .Relaxed); let _ = s.files.fetch_sub(less, .Relaxed) } } }
+
+/// Asks for a slot. Answers `false` when it had to stop while it waited.
+fn Gate.ask(g: Gate) -> bool {
+    Shared.with(g.all) { a => a.seat(g.me) { s =>
+        if s.stop.load(.Relaxed) != 0 { return false }
+        let how = Shared.with_mutex(g.line) { mut l =>
+            let how = if l.taken < a.slots { l.taken += 1; SLOT } else if s.locks.load(.Relaxed) > 0 { LOCKED } else { l.waiting.push(g.me); WAITS }
+            s.how.store(how, .Relaxed)
+            how
+        }
+        if how != WAITS { return true }
+        while !s.bed.acquire_timeout(1, std.time.millis(SLICE.to_i64())) {
+            if s.stop.load(.Relaxed) == 0 { continue }
+            let gave_up = Shared.with_mutex(g.line) { mut l =>
+                let n = l.waiting.len()
+                l.waiting.retain { w => w != g.me }
+                if l.waiting.len() < n { s.how.store(SHORT, .Relaxed) }
+                l.waiting.len() < n
+            }
+            if gave_up { return false }
+            // It came at the last moment, and the signal with it.
+            s.bed.acquire(1)
+            break
+        }
+        true
+    } }
+}
+
+/// Gives a slot to the first one that waits.
+fn Gate.pass_on(g: Gate) {
+    Shared.with(g.all) { a =>
+        let next = Shared.with_mutex(g.line) { mut l =>
+            let who = l.waiting.try_remove(0)
+            if who is .Some(n) { a.seat(n) { s => s.how.store(SLOT, .Relaxed) } } else { l.taken -= 1 }
+            who
+        }
+        if next is .Some(n) { a.seat(n) { s => s.bed.release(1) } }
+    }
+}
+
+/// It waits for a lock from now on, without its slot.
+pub fn Gate.sleeps(g: Gate) {
+    let had = Shared.with(g.all) { a => a.seat(g.me) { s =>
+        s.asleep.store(true, .Relaxed)
+        let had = s.how.load(.Relaxed) == SLOT
+        if had { s.how.store(LOCKED, .Relaxed) }
+        had
+    } }
+    if !had { return }
+    let _ = g.claim(g.memory(), true)
+    g.pass_on()
+}
+
+pub fn Gate.wakes(g: Gate) { Shared.with(g.all) { a => a.seat(g.me) { s => s.asleep.store(false, .Relaxed) } } }
+
+/// The rows of `sys_requests`.
+pub fn Gate.state(g: Gate, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    Shared.with(g.all) { a =>
+        for i in 0..a.seats.len() {
+            let row: Option<Vec<u8>> = a.seat(i) { s =>
+                let since = s.since.load(.Acquire)
+                if since == 0 { return .None }
+                let wait: firecrest.row.Value = if s.how.load(.Relaxed) == WAITS { .Text("memory") } else if s.asleep.load(.Relaxed) { .Text("lock") } else { .Null }
+                .Some(firecrest.row.encode([
+                    .Int(s.client.load(.Relaxed).to_i64()), .Text(if wait is .Null { "running" } else { "waiting" }), wait.clone(), .Int((if now > since { now - since } else { 0 }).to_i64()),
+                    .Int(s.memory.load(.Relaxed).to_i64()), .Int(s.files.load(.Relaxed).to_i64()),
+                ]))
+            }
+            if row is .Some(r) { out.push(r.clone()) }
+        }
+    }
+    out
+}
+
+/// The slots that are taken, for the tests.
+fn Gate.taken(g: Gate) -> (u64, u64) { Shared.with_mutex(g.line) { mut l => (l.taken, l.waiting.len()) } }
+
+test "a slot passes on, and what is out of the slots is counted and given back" {
+    let door = new(1, 1_048_576, 2_097_152)
+    defer door.close()
+    let (a, b, c) = (door.enter()?, door.enter()?, door.enter()?)
+    defer a.leave()
+    defer b.leave()
+    defer c.leave()
+    for g in [a.number(), b.number(), c.number()] { door.begin_in(g, g, 1, 1000) }
+    // A little needs no slot, and the first one that needs more has it.
+    assert a.claim(65_536, false) && b.claim(65_536, false) && door.taken() == (0, 0) && door.extra() == 131_072
+    assert a.claim(1_048_576, false) && door.taken() == (1, 0) && door.extra() == 65_536
+    // One with locks goes on without one, up to what there is for those.
+    b.has_locks(1)
+    assert b.claim(1_048_576, false) && door.taken() == (1, 0) && door.extra() == 1_048_576
+    assert !b.claim(2_097_153, false) && door.extra() == 1_048_576
+    // Who waits leaves the line when it has to stop, and gets nothing.
+    c.look_at(c.number(), 500)
+    assert !c.is_stopped()
+    c.stop(c.number())
+    assert !c.claim(262_144, false) && door.taken() == (1, 0) && c.why() is .Cancelled
+    c.go()
+    // Who waits for a lock gives its slot back and keeps its memory.
+    a.sleeps()
+    assert door.taken() == (0, 0) && door.extra() == 2_097_152
+    a.wakes()
+    assert c.claim(262_144, false) && door.taken() == (1, 0)
+    c.look_at(c.number(), 1001)
+    assert c.is_stopped() && c.why() is .Numbered { number: 8649, .. }
+    for g in [a.number(), b.number(), c.number()] { door.end_in(g) }
+    assert door.taken() == (0, 0)
+    for always in [a.claim(0, true), b.claim(0, true), c.claim(0, true)] { assert always }
+    assert door.extra() == 0
+}
+
+test "the short ones together have a limit, and then they wait for a slot" {
+    let door = new(1, 1_048_576, 100_000)
+    defer door.close()
+    let (a, b, c) = (door.enter()?, door.enter()?, door.enter()?)
+    defer a.leave()
+    defer b.leave()
+    defer c.leave()
+    for g in [a.number(), b.number(), c.number()] { door.begin_in(g, g, 1, 0) }
+    assert a.claim(60_000, false) && b.claim(60_000, false)
+    assert door.taken() == (1, 0) && door.extra() == 60_000
+    c.stop(c.number())
+    assert !c.claim(60_000, false) && door.taken() == (1, 0) && door.extra() == 60_000
+    for always in [a.claim(0, true), b.claim(0, true)] { assert always }
+}

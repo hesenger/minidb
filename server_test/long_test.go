@@ -147,3 +147,17 @@ func TestLongValuesAfterKills(t *testing.T) {
 		t.Errorf("%s rows after the restore", n)
 	}
 }
+
+// A document may take more than the budget of a request, in every statement that has one.
+func TestDocumentOverTheBudget(t *testing.T) {
+	_, db := freshTDS(t, "--request-memory", "4")
+	tdsDo(t, db, "CREATE TABLE doc (id INT PRIMARY KEY, body VARBINARY(MAX))")
+	tdsDo(t, db, `CREATE PROCEDURE put (@id INT, @b VARBINARY(MAX)) AS
+		IF EXISTS (SELECT 1 FROM doc WHERE id = @id) UPDATE doc SET body = @b WHERE id = @id ELSE INSERT INTO doc SELECT @id, @b`)
+	file := bytes.Repeat([]byte{7}, 5_000_000)
+	for _, q := range []string{"INSERT INTO doc SELECT @p1, @p2", "UPDATE doc SET body = @p2 WHERE id = @p1", "EXEC put @p1, @p2"} {
+		tdsDo(t, db, q, 1, file)
+	}
+	tdsDo(t, db, "EXEC put @p1, @p2", 2, file)
+	tdsIs(t, ask(t, db, "SELECT COUNT(*) FROM doc WHERE body = @p1", file), "2")
+}

@@ -9,28 +9,29 @@ namespace firecrest.stops
 /// is never looked at, so the quick ones pay nothing.
 pub const TICK: u64 = 50
 
-/// A client, and since when its statement runs, or 0 when none does.
+/// A client, by its place among the requests, and since when its statement runs, or 0 when none does.
 @derive(Copy)
-struct Seat { place: firecrest.databases.Place, handle: u64, secret: u64, fd: i32, since: u64 }
+struct Seat { place: u64, secret: u64, fd: i32, since: u64 }
 
 /// By the number of the client, which is not given again.
 struct Table { seats: Map<u64, Seat>, last: u64 }
 
-pub linear struct Stops { priv table: Mutex<Table> }
+pub linear struct Stops { priv table: Mutex<Table>, priv gate: firecrest.requests.Gate }
 
-pub fn new() -> Stops { Stops { table: Mutex.new(Table { seats: Map.new(), last: 0 }) } }
+pub fn new(gate: firecrest.requests.Gate) -> Stops { Stops { table: Mutex.new(Table { seats: Map.new(), last: 0 }), gate: gate.same() } }
 
 pub fn Stops.close(move s: Stops) {
-    let Stops { table } = move s
+    let Stops { table, gate } = move s
+    gate.close()
     let _ = Mutex.into_inner(move table)
 }
 
-/// A new client, who works in `place` with the handle that has this number there. Anything that comes
+/// A new client, whose requests are in this `place`. Anything that comes
 /// from `fd` while a statement runs ends it, unless that is -1.
-pub fn Stops.enter(s: Stops, place: firecrest.databases.Place, handle: u64, secret: u64, fd: i32) -> u64 {
+pub fn Stops.enter(s: Stops, place: u64, secret: u64, fd: i32) -> u64 {
     s.table.with { mut t =>
         t.last += 1
-        t.seats.insert(t.last, Seat { place, handle, secret, fd, since: 0 })
+        t.seats.insert(t.last, Seat { place, secret, fd, since: 0 })
         t.last
     }
 }
@@ -38,26 +39,34 @@ pub fn Stops.enter(s: Stops, place: firecrest.databases.Place, handle: u64, secr
 /// Before the client gives its handle back.
 pub fn Stops.leave(s: Stops, n: u64) { s.table.with { mut t => let _ = t.seats.remove(n) } }
 
-/// A statement of the client begins now, or ends when it is not `on`.
-pub fn Stops.runs(s: Stops, n: u64, on: bool) {
+/// A statement of the client begins now, or ends when it is not `on`. With `limit` it is a request, which may
+/// take that long in milliseconds, or as long as it needs when that is 0.
+pub fn Stops.runs(s: Stops, n: u64, on: bool, limit: Option<u64> = .None) {
     let now = if on { firecrest.databases.clock() } else { 0 }
-    s.table.with { mut t => if (try t.seats.get(n)).ok() is .Some(old) { let seat = old; seat.since = now; t.seats.insert(n, seat) } }
+    s.table.with { mut t =>
+        if (try t.seats.get(n)).ok() is .Some(old) {
+            let seat = old
+            seat.since = now
+            t.seats.insert(n, seat)
+            if limit is .Some(ms) { s.gate.begin_in(seat.place, n, now, ms) } else if !on { s.gate.end_in(seat.place) }
+        }
+    }
 }
 
 /// Stops what the client `n` runs, for who knows its secret.
-pub fn Stops.stop(s: Stops, n: u64, secret: u64, dbs: firecrest.databases.Databases) {
-    s.table.with { mut t => if (try t.seats.get(n)).ok() is .Some(seat) { if seat.secret == secret && seat.since > 0 { dbs.stop_statement(seat.place, seat.handle) } } }
+pub fn Stops.stop(s: Stops, n: u64, secret: u64) {
+    s.table.with { mut t => if (try t.seats.get(n)).ok() is .Some(seat) { if seat.secret == secret && seat.since > 0 { s.gate.stop(seat.place) } } }
 }
 
-/// Stops the statements whose clients said something or left, until the process ends.
-pub fn Stops.watch(s: Stops, dbs: firecrest.databases.Databases, door: firecrest.socket.Door) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, tls.Tls } {
+/// Stops the statements whose clients said something or left, and the requests that took too long, until the process ends.
+pub fn Stops.watch(s: Stops, door: firecrest.socket.Door) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, tls.Tls } {
     while true {
         try {
             let p = std.sys.Poll.open()?
             defer { std.sys.Poll.close(mut p) catch { _ => {} } }
             while true {
                 std.tasks.sleep(std.time.millis(TICK.to_i64())) catch { _ => return }
-                s.look(mut p, dbs, door)?
+                s.look(mut p, door)?
             }
         } catch { std.sys.IoError { .. } => {} }
         std.tasks.sleep(std.time.millis(TICK.to_i64())) catch { _ => return }
@@ -66,17 +75,18 @@ pub fn Stops.watch(s: Stops, dbs: firecrest.databases.Databases, door: firecrest
 
 /// Looks once at the connections of the statements that run for some time. While it does none of them
 /// can end, so each connection is still the one of its client.
-fn Stops.look(s: Stops, mut p: std.sys.Poller, dbs: firecrest.databases.Databases, door: firecrest.socket.Door) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
+fn Stops.look(s: Stops, mut p: std.sys.Poller, door: firecrest.socket.Door) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
     let now = firecrest.databases.clock()
     s.table.with { mut t =>
         let slow: Vec<Seat> = []
         let who: Vec<u64> = []
+        t.seats.for_each { _, seat => s.gate.look_at(seat.place, now) }
         t.seats.for_each { n, seat => if seat.fd >= 0 && seat.since > 0 && now >= seat.since + TICK { slow.push(seat); who.push(n) } }
         if slow.is_empty() { return }
         for i in 0..slow.len() { std.sys.Poll.register(mut p, slow[i].fd, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))? }
         let events: Vec<std.sys.PollEvent> = []
         let _ = std.sys.Poll.wait(mut p, mut events, .Some(0u64))?
-        for e in events { if door.has_said(who[e.token.raw]) { dbs.stop_statement(slow[e.token.raw].place, slow[e.token.raw].handle) } }
+        for e in events { if door.has_said(who[e.token.raw]) { s.gate.stop(slow[e.token.raw].place) } }
         for seat in slow { std.sys.Poll.deregister(mut p, seat.fd)? }
     }
 }
