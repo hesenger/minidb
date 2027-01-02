@@ -44,7 +44,11 @@ func makePaper(t *testing.T, folder, name string, by *paper, change func(*x509.C
 		}
 		private, public = k, &k.PublicKey
 	} else {
-		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		curve := elliptic.P256()
+		if strings.Contains(name, "p384") {
+			curve = elliptic.P384()
+		}
+		k, err := ecdsa.GenerateKey(curve, rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,7 +134,7 @@ func TestStrict(t *testing.T) {
 	folder := t.TempDir()
 	root := makePaper(t, folder, "root", nil, authority)
 	middle := makePaper(t, folder, "middle", root, authority)
-	for _, name := range []string{"item", "item-rsa"} {
+	for _, name := range []string{"item", "item-rsa", "item-p384"} {
 		p := makePaper(t, folder, name, middle, nil)
 		b, _ := os.ReadFile(middle.cert)
 		own, _ := os.ReadFile(p.cert)
@@ -262,6 +266,11 @@ func TestCertificateThatDoesNotServe(t *testing.T) {
 	good, other := makePaper(t, folder, "item", nil, nil), makePaper(t, folder, "other", nil, nil)
 	open := makePaper(t, folder, "open", nil, nil)
 	os.Chmod(open.key, 0o640)
+	signer, client := makePaper(t, folder, "signer", nil, authority), makePaper(t, folder, "client", nil, func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth} })
+	mixed := filepath.Join(folder, "mixed.pem")
+	one, _ := os.ReadFile(good.cert)
+	two, _ := os.ReadFile(signer.cert)
+	writeFile(t, mixed, append(one, two...), 0o644)
 	junk := filepath.Join(folder, "junk.pem")
 	writeFile(t, junk, []byte("nothing"), 0o600)
 	for _, c := range []struct {
@@ -277,6 +286,9 @@ func TestCertificateThatDoesNotServe(t *testing.T) {
 		{[]string{"--tls-cert", open.cert, "--tls-key", open.key}, "others can read the key"},
 		{[]string{"--tls-cert", junk, "--tls-key", good.key}, "has no certificate as PEM"},
 		{[]string{"--tls-cert", good.cert, "--tls-key", junk}, "has no private key as PEM"},
+		{[]string{"--tls-cert", signer.cert, "--tls-key", signer.key}, "CA:FALSE"},
+		{[]string{"--tls-cert", client.cert, "--tls-key", client.key}, "is not for a server"},
+		{[]string{"--tls-cert", mixed, "--tls-key", good.key}, "signed by the next one"},
 	} {
 		out, err := command(append([]string{t.TempDir(), "0", "--tds", "0"}, c.args...)...)
 		if err == nil || !strings.Contains(out, c.want) {

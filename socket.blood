@@ -361,9 +361,15 @@ fn read(cert: str, key: str) -> tls.Server needs { std.sys.Fs, tls.Tls } fails {
     let identity = tls.ServerIdentity.from_pem(chain, secret, []) catch {
         tls.ServerConfigError.KeyMismatch => fail firecrest.store.Error.Sql("the key $key is not the one of the certificate $cert")
         tls.ServerConfigError.EncryptedKey => fail firecrest.store.Error.Sql("the key $key has a password, which is not supported")
-        tls.ServerConfigError.UnsupportedKey => fail firecrest.store.Error.Sql("the key $key is of a kind that is not supported; RSA and EC P-256 are")
+        tls.ServerConfigError.UnsupportedKey => fail firecrest.store.Error.Sql("the key $key is of a kind that is not supported; RSA and EC with P-256 or P-384 are")
         tls.ServerConfigError.BadPem => fail firecrest.store.Error.Sql("$key has no private key as PEM")
-        _ => fail firecrest.store.Error.Sql("the certificates of $cert do not serve: each one has to be signed by the next one")
+        tls.ServerConfigError.BadChain { fault, .. } => fail firecrest.store.Error.Sql(match fault {
+            .CaAsLeaf => "the first certificate of $cert is one to sign others, CA:TRUE, and has to be the one of the server, with CA:FALSE"
+            .KeyUsage | .ExtendedKeyUsage => "the first certificate of $cert is not for a server, by its key usage"
+            .UnknownIssuer | .BadSignature | .NotCa => "the certificates of $cert do not go together: each one has to be signed by the next one"
+            f => "a certificate of $cert does not serve ($f)"
+        })
+        _ => fail firecrest.store.Error.Sql("the certificates of $cert do not serve")
     }
     tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: [PROTOCOL] }) catch {
         _ => fail firecrest.store.Error.Sql("the certificate $cert and the key $key do not serve for TLS")
