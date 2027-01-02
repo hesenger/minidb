@@ -170,7 +170,7 @@ fn Parser.catalog_call(mut p: Parser, name: str) -> Expr fails { firecrest.store
         "col_length" => p.lookup("sys.known_columns", "known length", [("known key", expr(.Call(.TableKey), [args[0].clone()])), ("known name", expr(.Call(.Lower), [args[1].clone()]))])
         _ => {
             let conds: Vec<(str, Expr)> = [("known key", expr(.Call(.TableKey), [args[0].clone()]))]
-            if args.len() == 2 { conds.push(("known type", args[1].clone())) }
+            if args.len() == 2 { conds.push(("known type", expr(.Call(.Upper), [args[1].clone()]))) }
             p.lookup("sys.known_objects", "known id", conds)
         }
     }

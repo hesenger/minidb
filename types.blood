@@ -16,6 +16,8 @@ pub enum Alias {
     /// The number is how many bytes fit.
     Binary { size: u64 }, VarBinary { size: u64 }
     Uuid
+    /// What something in the catalog is called, as `NVARCHAR(128)`. Capitals do not count when it is compared.
+    Name
     DateTime2, SmallDateTime, Timestamp
 }
 
@@ -123,6 +125,7 @@ pub fn show_named(kind: Type, named: Alias) -> str {
         .Digits(most) => "DECIMAL($most,${if kind is .Decimal { scale, .. } { scale } else { 0 }})"
         .VarChar(n) => sized("VARCHAR", n)
         .NVarChar(n) => sized("NVARCHAR", n)
+        .Name => "NVARCHAR(128)"
         .Char(n) => sized("CHAR", n)
         .NChar(n) => sized("NCHAR", n)
         .Binary(n) => sized("BINARY", n)
@@ -146,7 +149,7 @@ pub fn Alias.range(n: Alias) -> Option<(i64, i64)> {
 }
 
 /// How many characters or bytes fit, or 0 when there is no limit.
-pub fn Alias.size(n: Alias) -> u64 { match n { .Binary(k) | .VarBinary(k) => k, .VarChar(k) | .NVarChar(k) | .Char(k) | .NChar(k) => k, _ => 0 } }
+pub fn Alias.size(n: Alias) -> u64 { match n { .Binary(k) | .VarBinary(k) => k, .VarChar(k) | .NVarChar(k) | .Char(k) | .NChar(k) => k, .Name => 128, _ => 0 } }
 
 fn is_wide(n: Alias, kind: Type) -> bool { kind is .Int && n is .Plain | .BigInt }
 

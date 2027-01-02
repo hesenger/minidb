@@ -118,7 +118,7 @@ pub fn oid(kind: firecrest.sql.Type, named: firecrest.sql.Alias) -> u32 {
         .Bit => return BOOL
         .Int => return INT4
         .SmallInt | .TinyInt => return INT2
-        .VarChar(_) | .NVarChar(_) => return VARCHAR
+        .VarChar(_) | .NVarChar(_) | .Name => return VARCHAR
         .Char(_) | .NChar(_) => return CHAR
         .Uuid => return UUID
         _ => {}

@@ -235,8 +235,8 @@ fn Binder.bind(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
             settled(make(e.what.clone(), move args))
         }
         .IsNull => make(.IsNull, [b.value(e.args[0])?])
-        .Compare(op) => { let args = same_rule(e.args)?; b.compared(op, args[0], args[1])? }
-        .In => b.among(firecrest.sql.expr(.In, same_rule(e.args)?))?
+        .Compare(op) => { let (args, exact) = same_rule(e.args)?; b.compared(op, args[0], args[1], exact)? }
+        .In => { let (args, exact) = same_rule(e.args)?; b.among(args, exact)? }
         .Like { .. } => b.like(e)?
         // Outside a comparison the text is the same.
         .Collate { exact } => {
@@ -284,12 +284,25 @@ fn Binder.like(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails
 }
 
 /// What is compared, without the `COLLATE` in it, which is of the comparison wherever it is written. Where
-/// capitals and accents do not count, the texts are compared without them.
-fn same_rule(es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> fails { firecrest.store.Error } {
+/// capitals and accents do not count, the texts are compared without them. Also whether it says that they do.
+fn same_rule(es: Vec<firecrest.sql.Expr>) -> (Vec<firecrest.sql.Expr>, bool) fails { firecrest.store.Error } {
     let rule: Option<bool> = .None
     let out: Vec<firecrest.sql.Expr> = []
     for e in es { out.push(without_rule(e, mut rule)?) }
-    if rule == .Some(false) { [firecrest.sql.expr(.Alike, [e.clone()]) for e in out] } else { out }
+    if rule == .Some(false) { ([firecrest.sql.expr(.Alike, [e.clone()]) for e in out], false) } else { (out, rule == .Some(true)) }
+}
+
+/// Whether it is the name of something in the catalog, or a text made with one.
+fn is_name(e: firecrest.sql.Expr) -> bool {
+    if !(e.kind is .Text) || is_condition(e) { return false }
+    e.named == .Name || (e.args.find_index { a => is_name(a) }) is .Some(_)
+}
+
+/// What is compared, without capitals when one of them is the name of something: those are not texts of
+/// whoever asks, and no one has to know how each was written.
+pub fn as_names(es: Vec<firecrest.sql.Expr>) -> Vec<firecrest.sql.Expr> {
+    if (es.find_index { e => is_name(e) }) is .None { return es.clone() }
+    [if e.kind is .Text { folded(make(.Call(.Lower), [e.clone()], .Text)) } else { e.clone() } for e in es]
 }
 
 fn without_rule(e: firecrest.sql.Expr, mut rule: Option<bool>) -> firecrest.sql.Expr fails { firecrest.store.Error } {
@@ -446,7 +459,7 @@ fn Binder.call(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Function
         let how = converted(b.param(e.args[0], .Text)?, .Text)
         let a = b.value(e.args[1])?
         if !(a.kind is .Text | .Binary) { fail .Sql("HASHBYTES needs a text or a binary, not ${firecrest.sql.show_type(a.kind)}; use CAST") }
-        let wide = name_of(a) is .NVarChar(_) | .NChar(_)
+        let wide = name_of(a) is .NVarChar(_) | .NChar(_) | .Name
         return make(.Call(.HashBytes { wide }), [move how, move a], .Binary)
     }
     if f is .Round | .Ceiling | .Floor | .Power { return b.rounded(e, f)? }
@@ -557,7 +570,7 @@ fn Binder.rounded(mut b: Binder, e: firecrest.sql.Expr, f: firecrest.calls.Funct
 fn length_of(a: firecrest.sql.Expr) -> firecrest.calls.Function fails { firecrest.store.Error } {
     match (a.kind, name_of(a)) {
         (.Text, .VarChar(_)) | (.Text, .Char(_)) => .DataLength { bytes: 1, each: true }
-        (.Text, .NVarChar(_)) | (.Text, .NChar(_)) => .DataLength { bytes: 2, each: true }
+        (.Text, .NVarChar(_)) | (.Text, .Name) | (.Text, .NChar(_)) => .DataLength { bytes: 2, each: true }
         (.Int, .Bit) | (.Int, .TinyInt) => .DataLength { bytes: 1, each: false }
         (.Int, .SmallInt) => .DataLength { bytes: 2, each: false }
         (.Int, .Int) => .DataLength { bytes: 4, each: false }
@@ -716,8 +729,9 @@ fn as_other(move e: firecrest.sql.Expr, kind: firecrest.sql.Type, sent: bool) ->
 
 fn mirrored(op: firecrest.sql.Op) -> firecrest.sql.Op { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op } }
 
-fn Binder.compared(mut b: Binder, op: firecrest.sql.Op, x: firecrest.sql.Expr, y: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+fn Binder.compared(mut b: Binder, op: firecrest.sql.Op, x: firecrest.sql.Expr, y: firecrest.sql.Expr, exact: bool) -> firecrest.sql.Expr fails { firecrest.store.Error } {
     let both = b.matched([x.clone(), y.clone()])?
+    if !exact { both = as_names(both) }
     let (a, c) = (both[0].clone(), both[1].clone())
     if is_null(a) || is_null(c) { return make(.Known(.None), []) }
     // A column goes first.
@@ -745,8 +759,9 @@ fn cell_of(v: firecrest.row.Value, kind: firecrest.sql.Type) -> Option<i64> {
     }
 }
 
-fn Binder.among(mut b: Binder, e: firecrest.sql.Expr) -> firecrest.sql.Expr fails { firecrest.store.Error } {
-    let args = b.matched(e.args)?
+fn Binder.among(mut b: Binder, es: Vec<firecrest.sql.Expr>, exact: bool) -> firecrest.sql.Expr fails { firecrest.store.Error } {
+    let args = b.matched(es)?
+    if !exact { args = as_names(args) }
     if is_null(args[0]) { return make(.Known(.None), []) }
     let cells: Vec<i64> = []
     let unknown = false

@@ -21,7 +21,10 @@ pub fn property(name: str) -> firecrest.row.Value {
     }
 }
 
-fn text(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.clone(), kind: .Text, named: .NVarChar(128) } }
+fn text(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.clone(), kind: .Text, named: .Name } }
+
+/// What is looked for has no capitals already.
+fn key(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.clone(), kind: .Text, named: .NVarChar(128) } }
 
 fn number(name: str) -> firecrest.sql.Column { firecrest.sql.Column { name: name.clone(), kind: .Int, named: .Int } }
 
@@ -46,11 +49,11 @@ pub fn columns(table: str) -> Option<Vec<firecrest.sql.Column>> {
         "information_schema.tables" => .Some([text("table_catalog"), text("table_schema"), text("table_name"), text("table_type")])
         "information_schema.columns" => .Some([text("table_catalog"), text("table_schema"), text("table_name"), text("column_name"), number("ordinal_position"), text("is_nullable"), text("data_type"), number("character_maximum_length"), number("numeric_precision"), number("numeric_scale")])
         // For the functions that look something up. The first column is the one that is looked for.
-        "sys.known_database" => .Some([text("known name")])
-        "sys.known_types" => .Some([text("known key"), number("known id")])
-        "sys.known_schemas" => .Some([text("known name"), number("known id")])
-        "sys.known_objects" => .Some([text("known key"), number("known id"), text("known schema"), text("known name"), text("known type")])
-        "sys.known_columns" => .Some([text("known key"), text("known name"), number("known length")])
+        "sys.known_database" => .Some([key("known name")])
+        "sys.known_types" => .Some([key("known key"), number("known id")])
+        "sys.known_schemas" => .Some([key("known name"), number("known id")])
+        "sys.known_objects" => .Some([key("known key"), number("known id"), key("known schema"), key("known name"), key("known type")])
+        "sys.known_columns" => .Some([key("known key"), key("known name"), number("known length")])
         _ => .None
     }
 }
@@ -69,6 +72,7 @@ pub const TYPES: [(str, i64, i64, i64, i64); 19] = [
 pub fn described(kind: firecrest.sql.Type, named: firecrest.sql.Alias) -> (str, i64, i64, i64) {
     match named {
         .VarChar(n) => return ("varchar", if n == 0 { -1 } else { n.to_i64() }, 0, 0)
+        .Name => return ("nvarchar", 256, 0, 0)
         .NVarChar(n) => return ("nvarchar", if n == 0 { -1 } else { 2 * n.to_i64() }, 0, 0)
         .Char(n) => return ("char", n.to_i64(), 0, 0)
         .NChar(n) => return ("nchar", 2 * n.to_i64(), 0, 0)

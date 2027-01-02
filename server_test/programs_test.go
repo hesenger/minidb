@@ -179,3 +179,30 @@ func TestSchemas(t *testing.T) {
 	_, err := c.Exec(ctx, "CREATE TABLE c.item (id INT)")
 	tdsIs(t, code(err), "3F000")
 }
+
+// The names of what is in the catalog are not texts of whoever asks: capitals do not count in them.
+func TestNamesInTheCatalog(t *testing.T) {
+	s, db := freshTDS(t)
+	tdsDo(t, db, "CREATE TABLE Item (Id BIGINT PRIMARY KEY, Name NVARCHAR(50))")
+	tdsDo(t, db, "INSERT INTO item VALUES (1, 'ITEM'), (2, 'item'); CREATE SEQUENCE dbo.ItemSeq08 START WITH 40")
+	for q, want := range map[string]string{
+		"SELECT COUNT(*) FROM sys.sequences WHERE name = 'ITEMSEQ08'":                                                              "1",
+		"DECLARE @e VARCHAR(50) = 'ITEM'; SELECT COUNT(*) FROM sys.tables WHERE schema_id = SCHEMA_ID(N'dbo') AND name = @e":       "1",
+		"SELECT COUNT(*) FROM sys.tables WHERE 'ITEM' = name AND name IN ('a', 'iTem') AND name IN (SELECT 'ITEM') AND type = 'u'": "1",
+		"SELECT COUNT(*) FROM sys.tables WHERE name <> 'ITEM' OR name = NULL":                                                      "0",
+		"SELECT COUNT(*) FROM sys.tables WHERE name = 'ITEM' COLLATE Latin1_General_BIN2":                                          "0",
+		"SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'ITEM' AND COLUMN_NAME = 'NAME'":                    "Name",
+		"SELECT i.Id FROM item i JOIN sys.tables t ON t.name = i.Name ORDER BY i.Id":                                               "1\n2",
+		"SELECT COUNT(*) FROM (SELECT name AS n FROM sys.tables) x WHERE n = 'ITEM' AND QUOTENAME(n) = '[ITEM]'":                   "1",
+		"SELECT Id FROM item WHERE Name = 'ITEM'":                                                                                  "1",
+		"SELECT OBJECT_ID('ITEM', 'u') - OBJECT_ID('item', 'U')":                                                                   "0",
+		"SELECT name INTO #t FROM sys.tables; SELECT COUNT(*) FROM #t WHERE name = 'ITEM'":                                         "0",
+	} {
+		tdsIs(t, ask(t, db, q), want)
+	}
+	pg := s.on(t, "x")
+	var n int
+	if err := pg.QueryRow(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'ITEM'").Scan(&n); err != nil || n != 1 {
+		t.Error(n, err)
+	}
+}

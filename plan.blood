@@ -399,7 +399,9 @@ pub fn subquery(mut b: firecrest.expr.Binder, how: firecrest.sql.How, q: firecre
             left = firecrest.expr.converted(move left, both)
             p.outputs[0] = firecrest.expr.converted(p.outputs[0].clone(), both)
         }
-        args.push(move left)
+        let both = firecrest.expr.as_names([move left, p.outputs[0].clone()])
+        p.outputs[0] = both[1].clone()
+        args.push(both[0].clone())
         kind = .Int
     }
     let tied = tie(p, how)
