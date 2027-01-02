@@ -321,7 +321,7 @@ fn repeat(mut db: Db, log: firecrest.wal.Log) needs { std.sys.Fs } fails { std.s
     let first = log.pending(db.name) ?? return
     let saved = lsn(db)
     let reader = firecrest.wal.read_from(db.name, std.num.max(first, saved + 1))
-    while log.next(mut reader)? is .Some(commit) { redo_all(mut db, commit.lsn, commit.rest.view_of())? }
+    while log.next(mut reader)? is .Some(commit) { db.memory.look()?; redo_all(mut db, commit.lsn, commit.rest.view_of())? }
 }
 
 /// Makes the changes of commit `lsn` again.
@@ -612,7 +612,10 @@ pub fn look_back(mut db: Db, before: u64) {
 
 /// Fails when the running statement has to end. Only for who reads, and not in a commit.
 @inline
-pub fn go_on(db: Db) fails { Error } { if db.locks.is_stopped() { fail db.locks.gate.why() } }
+pub fn go_on(db: Db) needs { std.sys.Fs } fails { Error } {
+    if db.locks.is_stopped() { fail db.locks.gate.why() }
+    db.memory.look()?
+}
 
 pub fn check_usable(db: Db) fails { Error } { if db.log.is_broken() || needs_reopening(db) { fail .Poisoned } }
 

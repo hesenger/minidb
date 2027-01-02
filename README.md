@@ -228,6 +228,14 @@ What goes to temporary files, and what has to fit:
 - The temporary files may have 16 times the memory. Past that, or without room in the disk, the statement ends with error 1105. They have no names, so nothing of them stays, whatever ends the process
 - `SELECT * FROM sys_memory` has the bytes in use, the most there were, the limits, and how many requests were refused
 
+**What is not counted.** Everything that is known to grow is counted before it does. A fault could still leave something out, so a request also looks at what the process really has, each time that it got 4 MB, where it also looks whether it has to stop. When the server has a fourth more than `--memory`, and at least 64 MB more, and this request is what grew, it ends with error 701, which says that it is a fault in Firecrest. A backup, a node that follows, and the log that is read at the start or for a copy look too, and wait or fail. A checkpoint does not, as it is what gives memory back. Nothing else watches the memory, and the server never ends itself because of it. This does not catch everything:
+
+- A loop that takes memory without getting to one of those points
+- On macOS, what the system compressed is not seen, so it can miss growth when the machine is already short of memory
+- On Linux what is in memory and in the swap is counted, but none of this was tried on Linux yet
+
+**In production, give the process a limit of the system too**, like `MemoryMax` of systemd or the limit of the container, with room over `--memory` for that fourth. It is the last protection, and nothing in Firecrest works for it
+
 ## Clients of SQL Server
 
 The server speaks TDS, the protocol of SQL Server, on port 1433 or the one that follows the folder. A program written for SQL Server connects with its own driver, and only its connection string changes.

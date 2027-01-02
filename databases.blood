@@ -367,6 +367,9 @@ fn Databases.is_past(d: Databases, e: firecrest.wal.Entry) -> bool needs { std.s
     std.sys.Fs.exists(path)? && firecrest.store.saved_in(path)? >= e.lsn
 }
 
+/// For work that can be done later: fails while the process has far more memory than it may.
+pub fn Databases.check_memory(d: Databases) needs { std.sys.Fs } fails { firecrest.store.Error } { d.pages.memory.check()? }
+
 /// Makes the commit `e` again, and the ones after it in the same database: taking up a database costs
 /// more than a small commit does. Answers the first entry that it did not follow.
 fn Databases.follow_changes(d: Databases, e: firecrest.wal.Entry, mut reader: firecrest.wal.Reader) -> Option<firecrest.wal.Entry> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
@@ -397,6 +400,7 @@ fn Databases.follow_changes(d: Databases, e: firecrest.wal.Entry, mut reader: fi
     let next = d.done_with(e.lsn, mut reader)?
     while next is .Some(n) {
         if n.kind != firecrest.wal.CHANGES || n.name != e.name { break }
+        db.memory.look()?
         firecrest.store.follow(mut db, n.lsn, n.rest.view_of())?
         next = d.done_with(n.lsn, mut reader)?
     }

@@ -11,6 +11,9 @@
 ///
 /// Pages that cannot leave, because the disk does not have them yet or a statement still reads an
 /// old version, may pass their part. Then there is that much less for what stays.
+///
+/// What nobody counts would pass all of this. So who works looks now and then at what the process really has, at
+/// the points where it also looks whether it has to stop: see `Account.look`. Nothing looks by itself.
 namespace firecrest.memory
 
 /// Unless the server is told another size.
@@ -23,6 +26,12 @@ const PROGRAM: u64 = 33_554_432
 const BUDGET: u64 = 16_777_216
 pub const LEAST_BUDGET: u64 = 1_048_576
 const MEGABYTE: u64 = 1_048_576
+/// Who works looks at the real size of the process each time that it got this much from the allocator.
+const LOOKS: u64 = 4_194_304
+/// How much over its memory the process may be: one part in `OVER`, and at least `SLACK`. The allocator keeps some of
+/// what was given back, and little things are not counted.
+const OVER: u64 = 4
+const SLACK: u64 = 67_108_864
 /// How many requests may have that at once, unless there is room for fewer.
 const AT_ONCE: u64 = 16
 /// The requests have one part in `PART` of the memory. With less than `SMALL` in all, `FEW` of them share one part
@@ -59,8 +68,8 @@ const LIST: u64 = 24
 pub enum Kept { Transaction, Cursors, Rows, Statements, Message, Texts, Values, Bound, Tls, Commit, Changes }
 
 /// How the memory is divided, and how long each request may take in milliseconds. `spare` is what the requests may
-/// take of the pages. `asked` are the `requests` and the `budget` that someone asked for, or 0.
-pub struct Limits { pub total: u64, pub pages: u64, pub spare: u64, pub requests: u64, pub budget: u64, pub stays: u64, pub alone: u64, pub files: u64, pub asked: (u64, u64), pub time: u64 }
+/// take of the pages, and `real` is what the process may really have, or 0 when nobody looks. `asked` are the `requests` and the `budget` that someone asked for, or 0.
+pub struct Limits { pub total: u64, pub pages: u64, pub spare: u64, pub requests: u64, pub budget: u64, pub stays: u64, pub alone: u64, pub files: u64, pub asked: (u64, u64), pub time: u64, pub real: u64 }
 
 /// How long a request may take in seconds, unless the server is told something else.
 pub const SECONDS: u64 = 300
@@ -76,7 +85,7 @@ pub fn limits(total: u64, requests: u64 = 0, budget: u64 = 0, seconds: u64 = SEC
         fail .Sql("$many requests of ${size(each)} do not fit in --memory ${total / MEGABYTE}: ${size(PROGRAM)} are for the program, ${size(stays)} for what transactions change, and at least ${size(least)} for the pages, so there are ${size(rest)}. Give more --memory, or less with --requests and --request-memory")
     }
     let pages = total - PROGRAM - stays - many * each
-    Limits { total, pages, spare: pages / 2, requests: many, budget: each, stays, alone: total / ALONE * 3, files: total * FILES, asked: (requests, budget), time: seconds * 1000 }
+    Limits { total, pages, spare: pages / 2, requests: many, budget: each, stays, alone: total / ALONE * 3, files: total * FILES, asked: (requests, budget), time: seconds * 1000, real: total + std.num.max(total / OVER, SLACK) }
 }
 
 /// For who starts the server.
@@ -86,7 +95,7 @@ pub fn Limits.show(l: Limits) -> str {
 }
 
 /// Only for the tests: each part apart.
-pub fn split(pages: u64, work: u64, files: u64) -> Limits { Limits { total: pages + work, pages, spare: work, requests: AT_ONCE, budget: work / 4, stays: work, alone: work / 4, files, asked: (0, 0), time: 0 } }
+pub fn split(pages: u64, work: u64, files: u64) -> Limits { Limits { total: pages + work, pages, spare: work, requests: AT_ONCE, budget: work / 4, stays: work, alone: work / 4, files, asked: (0, 0), time: 0, real: 0 } }
 
 struct Total {
     limits: Limits
@@ -141,6 +150,32 @@ pub fn Memory.drop_pages(m: Memory, n: u64) { Shared.with(m.total) { t => let _ 
 /// Whether the pages take more than their part.
 pub fn Memory.is_crowded(m: Memory) -> bool { Shared.with(m.total) { t => t.paged.load(.Relaxed) } > m.pages() }
 
+/// What the process has, as the system says it, or 0 when it does not. On Linux also what is out on the disk. On macOS
+/// without what it compressed, so it says less when the machine has little memory left.
+fn really() -> u64 needs { std.sys.Fs } {
+    let n = std.perf.rss_bytes() ?? 0
+    if std.os.target() is .Linux { n += swapped(std.sys.Fs.read_text("/proc/self/status") catch { _ => "" }) }
+    n
+}
+
+fn swapped(status: str) -> u64 {
+    let at = status.find("VmSwap:") catch { _ => return 0 }
+    let n: u64 = 0
+    for b in std.bytes.of_str(status[at + 7..status.len()]).view_of() { if b >= 48 && b <= 57 { n = n * 10 + (b - 48).to_u64() } else if b == 10 { break } }
+    n * 1024
+}
+
+test "what Linux says that is out on the disk" { assert swapped("VmRSS:\t  300 kB\nVmSwap:\t     20 kB\nThreads:\t8\n") == 20 * 1024 && swapped("VmRSS:\t  300 kB\n") == 0 }
+
+/// For work that is not of a client and can be done later: fails when the process has far more memory than it may.
+pub fn Memory.check(m: Memory) needs { std.sys.Fs } fails { firecrest.store.Error } {
+    let real = Shared.with(m.total) { t => t.limits.real }
+    if real == 0 || really() <= real { return }
+    let _ = std.mem.trim_heap()
+    let has = really()
+    if has > real { fail .Numbered { number: 701, msg: "the server has ${size(has)} of memory and may have ${size(real)}; this waits until there is less" } }
+}
+
 struct Own {
     /// What the statement that runs has, what was taken for it from what is for all, and the most of it since
     /// the last one ended.
@@ -162,6 +197,12 @@ struct Own {
     /// Whether something went to a file and no statement has the blame yet, and what the connection kept then.
     spilled: std.sync.Atomic<bool>
     passed: std.sync.Atomic<u64>
+    /// When it looks again, by what its thread got from the allocator. Then what that was and what the process had
+    /// without the pages, when it looked last. And how much the process grew between looks, as far as this can be the one.
+    next: std.sync.Atomic<u64>
+    got: std.sync.Atomic<u64>
+    had: std.sync.Atomic<u64>
+    grew: std.sync.Atomic<u64>
 }
 
 /// What one connection takes. Only its thread uses it.
@@ -183,6 +224,7 @@ pub fn Memory.account(m: Memory, path: str, gate: firecrest.requests.Gate) -> Ac
         work: std.sync.Atomic.new(0u64), held: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), kept: std.sync.Atomic.new(0u64), parts: move parts,
         part: std.sync.Atomic.new(part), alone: std.sync.Atomic.new(alone), own: std.sync.Atomic.new(false), too_much: std.sync.Atomic.new(false), files: std.sync.Atomic.new(0u64),
         spilled: std.sync.Atomic.new(false), passed: std.sync.Atomic.new(0u64),
+        next: std.sync.Atomic.new(0u64), got: std.sync.Atomic.new(0u64), had: std.sync.Atomic.new(0u64), grew: std.sync.Atomic.new(0u64),
     })
     Account { total: m.total.share(), own: move own, gate: gate.same(), files: no_files(), path: path.clone() }
 }
@@ -348,6 +390,40 @@ pub fn Account.reach_changes(a: Account, mut held: u64, now: u64) fails { firecr
 pub fn Account.take_since(a: Account, before: u64) fails { firecrest.store.Error } {
     let n = std.perf.heap_bytes() - before
     if n > NOTED { a.take(n)? }
+}
+
+/// Ends this work when the process has far more memory than it may, and this is what grew without counting it. Nearly
+/// always it only compares two numbers.
+@inline
+pub fn Account.look(a: Account) needs { std.sys.Fs } fails { firecrest.store.Error } {
+    let next = Shared.with(a.own) { o => o.next.load(.Relaxed) }
+    if std.perf.heap_bytes() >= next { a.look_well()? }
+}
+
+/// What the allocator gave only goes up, so it says when to look and not how much there is. The system says that. It
+/// does not say who has it, so what the process grew between two looks is of this one up to what it got meanwhile.
+@inline(never)
+fn Account.look_well(a: Account) needs { std.sys.Fs } fails { firecrest.store.Error } {
+    let got = std.perf.heap_bytes()
+    let (real, paged) = Shared.with(a.total) { t => (t.limits.real, t.paged.load(.Relaxed)) }
+    let has = if real > 0 { really() } else { 0 }
+    let blame = Shared.with(a.own) { o =>
+        let (first, before) = (o.next.load(.Relaxed) == 0, o.had.load(.Relaxed))
+        o.next.store(if has > 0 { got + LOOKS } else { std.u64.MAX }, .Relaxed)
+        let other = if has > paged { has - paged } else { 0 }
+        let grew = o.grew.load(.Relaxed)
+        if first { grew = 0 } else if other > before { grew += std.num.min(other - before, got - std.num.min(got, o.got.load(.Relaxed))) } else { grew -= std.num.min(grew, before - other) }
+        o.got.store(got, .Relaxed)
+        o.had.store(other, .Relaxed)
+        o.grew.store(grew, .Relaxed)
+        has > real && grew > o.work.load(.Relaxed) + o.kept.load(.Relaxed) + (has - real) / 2
+    }
+    if !blame { return }
+    // What was given back can still be with the allocator.
+    let _ = std.mem.trim_heap()
+    if really() <= real { return }
+    let _ = Shared.with(a.total) { t => t.refused.fetch_add(1, .Relaxed) }
+    fail .Numbered { number: 701, msg: "the server has ${size(has)} of memory and may have ${size(real)}, and this is what grew. It used memory that is not counted, which is a fault of Firecrest: please report what ran" }
 }
 
 /// Gives back `n` bytes of the ones that the statement took.
