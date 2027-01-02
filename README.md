@@ -137,6 +137,7 @@ Each database has a data file in the folder and its own locks. They share one lo
 
 - A connection may have a fourth of what is for the statements: 96 MB of the 1024. It is what its statement uses, what its transaction changed, and its temporary tables, cursors and prepared statements. Everything comes back when each of them ends, also after an error, a cancel or a lost connection
 - Sorting goes to temporary files when it needs more, and so do the rows that `INSERT .. SELECT`, `UPDATE`, `DELETE`, `SELECT .. INTO`, cursors and subqueries in `FROM` have to hold
+- Joins keep all tables but the first in memory. One that does not fit goes to temporary files with what was joined before it, both in parts by the values that have to be equal, and one part at a time is joined. `EXPLAIN` says `in parts`. A value that repeats too much, or an `ON` without `=`, takes longer and still works
 - Anything else that needs more ends with error 701, or `53200` in Postgres, and only that statement. An open transaction that is too large is undone. A row that it adds or changes takes some 200 bytes besides its text, and 700 with a unique key, so 96 MB are some 100,000 rows with a key: change more than that in parts
 - The temporary files may have 16 times the memory. Past that, or without room in the disk, the statement ends with error 1105. They have no names, so nothing of them stays, whatever ends the process
 - `SELECT * FROM sys_memory` has the bytes in use, the most there were, the limits, and how many statements were refused
@@ -385,6 +386,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `stops.blood`: ending a statement that runs, when its client asks for it, as drivers do for a timeout: from another connection with Postgres, and in the same one with SQL Server. Who reads or waits for a lock ends at once; a commit that began, or the making of an index, does not
 - `dml.blood`, `write.blood`, `merge.blood`, `merging.blood`: reading and running the statements that write
 - `cells.blood`, `table.blood`: scans that read only the columns in use, straight from the page, and hash joins, also when `ON` is an `OR` of equalities
+- `joining.blood`: joins of tables that do not fit in memory
 - `sort.blood`: `ORDER BY`, going to a temporary file when the rows do not fit
 - `memory.blood`, `files.blood`: how much each connection has, and the temporary files
 - `index_file.blood`, `index_upkeep.blood`: `NAME.idx`, the indexes of each database in a file that is made again when it is missing or in doubt, and how they follow the rows. The plan is in [INDEXES.md](INDEXES.md)
@@ -402,7 +404,7 @@ The indexes took 43 to 49 MB, for 107 to 114 MB of data.
 - `sql.blood`, `plan.blood`, `filter.blood`, `report.blood`, `window.blood`: the parser, what a `SELECT` has to do, `WHERE`, totals, and values over several rows
 - `subquery.blood`, `apply.blood`: subqueries that read the row outside, and what they gave before
 
-Joined tables, except the first, groups, and the different rows of `DISTINCT` have to fit in the memory of a connection.
+Groups and the different rows of `DISTINCT` have to fit in the memory of a connection.
 
 ## Tests
 

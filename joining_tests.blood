@@ -1,0 +1,68 @@
+/// Joins with so little memory that the tables go to disk in parts. They must answer what they do with plenty.
+namespace firecrest.tests
+
+const SCANT: u64 = 60_000
+
+fn in_any_order(rows: str) -> Vec<str> {
+    let out = [s.clone() for s in rows.split(";")]
+    out.sort_unstable()
+    out
+}
+
+/// Asks the same with little memory and with plenty, and answers what is wrong. There must be at
+/// least `least` rows.
+fn in_parts(db: firecrest.store.Db, query: str, least: u64, divided: bool = true) -> str needs { std.sys.Fs } {
+    try {
+        let (few, many) = (in_any_order(all(db, query, [], SCANT)?), in_any_order(all(db, query)?))
+        if few != many { return "${few.len()} rows, and with memory ${many.len()}: $query" }
+        if many.len() < least { return "only ${many.len()} rows: $query" }
+        let plan = all(db, "EXPLAIN $query", [], SCANT)?
+        if plan.contains("in parts") == divided { "" } else { "$plan: $query" }
+    } catch { firecrest.store.Error.Sql(msg) | firecrest.store.Error.Numbered { msg: msg, .. } | firecrest.store.Error.Missing { msg: msg, .. } | firecrest.store.Error.Corrupt(msg) => "$msg: $query", _ => "another error: $query" }
+}
+
+/// Gives a table the rows that `of` says for each number.
+fn fill_with(mut db: firecrest.store.Db, table: str, count: u64, of: (u64) -> str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, firecrest.store.Error } {
+    let rows: Vec<str> = []
+    for i in 0..count {
+        rows.push("(${of(i)})")
+        if rows.len() == 200 || i + 1 == count { run(mut db, "INSERT INTO $table VALUES ${std.text.join(rows, ", ")}")?; rows.clear() }
+    }
+}
+
+test "joins that do not fit in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = firecrest.store.open("/t.db")?
+        defer firecrest.store.close(move db)
+        run(mut db, "CREATE TABLE item (id INT PRIMARY KEY, code INT, name VARCHAR(40))")?
+        run(mut db, "CREATE TABLE sale (id INT PRIMARY KEY, item DECIMAL(9,2), qty INT, note VARCHAR(20))")?
+        run(mut db, "CREATE TABLE shop (id INT PRIMARY KEY, sale INT, city VARCHAR(20))")?
+        fill_with(mut db, "item", 900) { i => "$i, ${if i % 10 == 0 { "NULL" } else { "${i % 300}" }}, 'item number ${i % 450}'" }?
+        // One code is in a third of them, which no hash separates.
+        fill_with(mut db, "sale", 1200) { i => "$i, ${if i % 11 == 0 { "NULL" } else if i % 3 == 0 { "7" } else { "${i % 500}.00" }}, ${i % 13}, ${if i % 7 == 0 { "NULL" } else { "'item number ${i % 600}  '" }}" }?
+        fill_with(mut db, "shop", 700) { i => "$i, ${i * 2}, 'city ${i % 20}'" }?
+        for how in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+            assert in_parts(db, "SELECT i.id, i.name, s.id, s.qty, s.note FROM item i $how sale s ON s.item = i.code", 900) == ""
+            assert in_parts(db, "SELECT s.id, s.qty, i.id, i.name FROM sale s $how item i ON s.item = i.code AND s.qty > i.id % 10", 900) == ""
+            assert in_parts(db, "SELECT i.id, s.id, s.note FROM item i $how sale s ON s.note = i.name AND s.qty <> 3", 300) == ""
+            assert in_parts(db, "SELECT i.id, s.id, h.city FROM item i $how sale s ON s.item = i.code $how shop h ON h.sale = s.id", 100) == ""
+            assert in_parts(db, "SELECT i.id, s.id, h.city, j.name FROM item i $how sale s ON s.item = i.code LEFT JOIN shop h ON h.sale = s.id $how item j ON j.id = h.id WHERE COALESCE(s.qty, 1) < 9", 100) == ""
+            // Nothing to be equal.
+            assert in_parts(db, "SELECT i.id, s.id FROM item i $how sale s ON s.qty * 100 > i.id AND s.id < 20 + i.id", 900) == ""
+            assert in_parts(db, "SELECT i.id, s.id FROM item i $how sale s ON s.item = i.code AND s.qty = 2 OR s.id = i.id", 900) == ""
+        }
+        assert in_parts(db, "SELECT i.id, s.id, x.n FROM item i LEFT JOIN sale s ON s.item = i.code OUTER APPLY (SELECT COUNT(*) AS n FROM shop h WHERE h.id = s.id AND h.id < 90) x", 900) == ""
+        assert in_parts(db, "SELECT i.id, s.id FROM item i LEFT JOIN sale s ON s.item = i.code AND s.qty IN (SELECT id FROM shop WHERE id < 6) WHERE NOT EXISTS (SELECT 1 FROM shop h WHERE h.sale = i.id AND h.id < 90)", 400) == ""
+        assert in_parts(db, "SELECT a.id, b.name FROM (SELECT id, code FROM item) a JOIN (SELECT id, name, code FROM item) b ON b.code = a.code", 900) == ""
+        // What fits stays in memory.
+        assert in_parts(db, "SELECT i.id, h.city FROM item i JOIN shop h ON h.sale = i.id WHERE h.id < 50", 50, false) == ""
+        assert all(db, "SELECT TOP 3 i.id, s.id FROM item i LEFT JOIN sale s ON s.item = i.code ORDER BY i.id DESC, s.id", [], SCANT)? == all(db, "SELECT TOP 3 i.id, s.id FROM item i LEFT JOIN sale s ON s.item = i.code ORDER BY i.id DESC, s.id")?
+        // Each row that changes is found by where it is stored.
+        let few = all(db, "SELECT COUNT(DISTINCT i.id) FROM sale s JOIN item i ON s.item = i.code WHERE s.qty = 2 AND s.id > i.id")?
+        db.memory.narrow(SCANT)
+        let count = run(mut db, "UPDATE i SET name = 'sold' FROM sale s JOIN item i ON s.item = i.code WHERE s.qty = 2 AND s.id > i.id")?
+        db.memory.narrow(ENOUGH)
+        assert "$count" == few && count > 20
+        assert all(db, "SELECT COUNT(*) FROM item WHERE name = 'sold'")? == few
+    }
+}

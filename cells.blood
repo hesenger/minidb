@@ -34,6 +34,9 @@ pub struct Row { priv places: Vec<Place>, priv batches: Vec<Batch>, pub at: Vec<
     pub outer: Vec<firecrest.row.Value>
     /// What subqueries gave for this row, by their numbers.
     pub answers: Vec<(u64, firecrest.row.Value)>
+    /// Where each row is stored: by the place of its batch, or in a cell, when the rows of several tables
+    /// were put together in one.
+    priv stored: Vec<Place>
 }
 
 /// A row of one table, which only has the `needed` columns; the others read as `NULL`.
@@ -52,14 +55,31 @@ pub fn new(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>) -> Row {
     // Nothing after the last used column needs reading.
     steps.truncate(used)
     let batch = Batch { steps: move steps, width, len: 0, cells: [], nulls: [], text: std.bytes.Bytes.new(), places: [] }
-    Row { places: move places, batches: [move batch], at: [NONE], computed: [], outer: [], answers: [] }
+    Row { places: move places, batches: [move batch], at: [NONE], computed: [], outer: [], answers: [], stored: [Place { table: 0, cell: NONE, kind: .Int }] }
+}
+
+/// A row of one table that takes the place of several. After their columns, it has where the rows
+/// of the `marked` ones are stored.
+pub fn together(columns: Vec<firecrest.sql.Column>, needed: Vec<bool>, marked: Vec<bool>) -> Row {
+    let (all, used) = (columns.clone(), needed.clone())
+    for m in marked { if m { all.push(firecrest.sql.Column { name: "", kind: .Int }); used.push(true) } }
+    let r = new(all, used)
+    let at = columns.len()
+    r.stored = []
+    for m in marked {
+        r.stored.push(if m { r.places[at] } else { Place { table: 0, cell: NONE, kind: .Int } })
+        if m { at += 1 }
+    }
+    r.places.truncate(columns.len())
+    r
 }
 
 /// Puts the tables of `other` after the ones here.
 pub fn Row.join(mut r: Row, move other: Row) {
     let tables = r.batches.len()
-    let Row { places, batches, .. } = move other
+    let Row { places, batches, stored, .. } = move other
     for p in places { r.places.push(Place { table: tables + p.table, cell: p.cell, kind: p.kind }) }
+    for s in stored { r.stored.push(Place { table: tables + s.table, cell: s.cell, kind: .Int }) }
     for b in move batches { r.batches.push(move b); r.at.push(NONE) }
 }
 
@@ -135,7 +155,14 @@ fn Batch.read(mut b: Batch, bytes: [u8]) {
 pub fn Row.mark(mut r: Row, place: u64) { r.batches[0].places.push(place) }
 
 /// Where the row of a table is stored, or `NULL` when a join found none.
-pub fn Row.place(r: Row, table: u64) -> firecrest.row.Value { if r.at[table] == NONE { .Null } else { .Int(r.batches[table].places[r.at[table]].to_i64()) } }
+pub fn Row.place(r: Row, table: u64) -> firecrest.row.Value {
+    let s = r.stored[table]
+    let at = r.at[s.table]
+    if at == NONE { return .Null }
+    if s.cell == NONE { return .Int(r.batches[s.table].places[at].to_i64()) }
+    let cell = at * r.batches[s.table].width + s.cell
+    if r.batches[s.table].nulls[cell] { .Null } else { .Int(r.batches[s.table].cells[cell]) }
+}
 
 /// Undoes the last `read`.
 pub fn Row.unread(mut r: Row) {

@@ -135,9 +135,7 @@ pub fn Pile.push(mut p: Pile, row: [u8], a: Account) needs { std.sys.Fs } fails 
 
 fn Pile.grow(mut p: Pile, a: Account) -> bool {
     if p.life != .Statement { return p.size() <= a.little() }
-    // The rest is for what is done with the rows.
-    while p.size() > p.held { if !a.grow(mut p.held, a.part() / 4) { return false } }
-    true
+    a.fit(mut p.held, p.size(), a.room() / 2)
 }
 
 /// Writes the rows that are in memory.
@@ -193,7 +191,7 @@ pub fn Reader.move_on(mut r: Reader, p: Pile, a: Account) -> bool needs { std.sy
 
 /// Makes sure that the `n` bytes that come next are in the buffer.
 fn Reader.fetch(mut r: Reader, p: Pile, a: Account, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
-    if r.next + n <= r.from + r.buffer.len() { return }
+    if r.next >= r.from && r.next + n <= r.from + r.buffer.len() { return }
     r.buffer.clear()
     r.from = r.next
     r.buffer.push_bytes(a.read(p.file, r.next, std.num.min(std.num.max(n, PIECE), p.written - r.next))?.view_of())

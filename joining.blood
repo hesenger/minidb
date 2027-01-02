@@ -1,0 +1,196 @@
+/// Joins whose rows do not fit in memory. What is joined so far, and the rows of the next table, go
+/// to temporary files in parts, by the hash of the columns that have to be equal. Rows that match are
+/// in parts with the same number, so one at a time of the table is in memory. From there on, what was
+/// joined is the first table.
+namespace firecrest
+
+struct Parted {
+    /// Whether the first table is in parts.
+    used: bool
+    /// What is joined so far, and the table after it, which is the first of `sides`.
+    before: firecrest.memory.Parts
+    own: firecrest.memory.Parts
+    /// The part that is being joined, the next of its rows, and how many were read before this one.
+    part: u64
+    reader: firecrest.memory.PartReader
+    row: u64
+    /// Dividing does not help with a value that repeats too much. Then the part of the table is read a
+    /// block at a time, all the rows before pass by each one, and this is where the next block begins.
+    block: firecrest.memory.PartReader
+    /// Whether this is the last block, and which of the rows before had a match in others.
+    ends: bool
+    met: Vec<bool>
+    /// What was taken for the block, and for `met`.
+    held: u64
+    noted: u64
+}
+
+fn not_parted() -> Parted { Parted { used: false, before: firecrest.memory.no_parts(), own: firecrest.memory.no_parts(), part: 0, reader: firecrest.memory.read_part(0), row: 0, block: firecrest.memory.read_part(0), ends: true, met: [], held: 0, noted: 0 } }
+
+fn Parted.free(mut d: Parted, a: firecrest.memory.Account) needs { std.sys.Fs } {
+    d.before.free(a)
+    d.own.free(a)
+    a.give(d.held + d.noted)
+    d = not_parted()
+}
+
+/// What the tables that stay in memory may take. Next to one in parts, which needs some too, it is less.
+fn Joined.room(r: Joined, memory: firecrest.memory.Account) -> u64 { memory.room() / (if r.parted.used { 2 } else { 1 }) }
+
+/// The rows of a table, or of several already joined, going to parts.
+struct Parting {
+    parts: firecrest.memory.Parts
+    /// The columns whose hash says the part, and the ones to write: the ones of the row, and after them
+    /// where the rows of some of its tables are stored, each with the table.
+    by: Vec<u64>
+    columns: Vec<u64>
+    places: Vec<(u64, u64)>
+    /// Whether the rows with a `NULL` in `by`, which match nothing, are needed.
+    all: bool
+    text: std.bytes.Bytes
+}
+
+fn parting(mut row: firecrest.cells.Row, count: u64, by: Vec<u64>, marked: Vec<u64>, all: bool, a: firecrest.memory.Account) -> Parting {
+    let columns: Vec<u64> = []
+    for c in 0..count { columns.push(c) }
+    let places: Vec<(u64, u64)> = []
+    for t in marked { let c = row.compute(.Int); places.push((t, c)); columns.push(c) }
+    // Without columns to be equal, all the rows meet.
+    Parting { parts: a.parts(by.is_empty()), by: by.clone(), columns: move columns, places: move places, all, text: std.bytes.Bytes.new() }
+}
+
+fn Parting.add(mut p: Parting, mut row: firecrest.cells.Row, a: firecrest.memory.Account) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let hash = row.hash(p.by)
+    if hash is .None && !p.all { return }
+    for (t, c) in p.places { let at = row.place(t); row.set(c, move at) }
+    p.text.clear()
+    row.pack(p.columns, mut p.text)
+    p.parts.push(hash ?? 0, p.text.view_of(), a)?
+}
+
+/// Writes the rows of a table in parts. Some of them were read already.
+fn part_table(db: firecrest.store.Db, move of: Scan, by: Vec<u64>, all: bool) -> firecrest.memory.Parts needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let p = parting(mut of.row, of.needed.len(), by, if of.marks { [0] } else { [] }, all, db.memory)
+    for i in 0..of.row.count(0) { of.row.at[0] = i; p.add(mut of.row, db.memory)? }
+    of.keep = false
+    of.at = of.found.len()
+    while next_match(db, mut of)? is .Some(_) { p.add(mut of.row, db.memory)? }
+    of.rows.free(db.memory)
+    p.parts.seal(db.memory)?
+    p.parts
+}
+
+/// Joins all that is before table `t`, which is in `own`, and begins again with both in parts.
+fn Joined.divide(mut r: Joined, db: firecrest.store.Db, subs: Vec<firecrest.plan.Sub>, mut memo: Memo, scope: Vec<firecrest.filter.Source>, needed: Vec<bool>, marked: Vec<u64>, move side: Side, move own: firecrest.memory.Parts, t: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let start = scope[t].offset
+    let p = parting(mut r.scan.row, start, side.before, [m for m in marked if m < t], side.left, db.memory)
+    while advance(db, subs, mut memo, mut r)? { p.add(mut r.scan.row, db.memory)? }
+    p.parts.seal(db.memory)?
+    r.scan.rows.free(db.memory)
+    r.parted.free(db.memory)
+    db.memory.give(r.taken + r.applied())
+    let columns: Vec<firecrest.sql.Column> = []
+    for s in scope.slice(0, t) { for c in s.columns { columns.push(c.clone()) } }
+    let outer = r.scan.row.outer.clone()
+    r.scan = start_scan(db, firecrest.plan.listing([]), everything(), [])?
+    r.scan.next = 0
+    r.scan.row = firecrest.cells.together(columns, needed.slice(0, start), [marked.contains(i) for i in 0..t])
+    r.scan.row.outer = move outer
+    r.scan.row.join(firecrest.cells.together(scope[t].columns, needed.slice(start, start + scope[t].columns.len()), [marked.contains(t)]))
+    r.sides = [move side]
+    r.parted = not_parted()
+    r.parted.used = true
+    r.parted.before = p.parts.clone()
+    r.parted.own = move own
+    // What was asked of the first table alone was asked already.
+    r.first = everything()
+    r.started = false
+    r.held = false
+    r.next = 0
+    r.around = 0
+    r.taken = 0
+}
+
+/// Moves the first table, which is in parts, to its next row of this part.
+fn Joined.next_before(mut r: Joined, db: firecrest.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    if r.parted.part == 0 || !r.parted.reader.move_on(r.parted.before, db.memory)? { return false }
+    r.scan.row.clear(0)
+    r.scan.row.read(r.parted.reader.row())
+    r.parted.row += 1
+    true
+}
+
+/// Whether the first table has to be answered without a row of the second one: no block had a match.
+fn Parted.is_lonely(d: Parted) -> bool { !d.used || d.ends && (d.met.is_empty() || !d.met[d.row - 1]) }
+
+/// Reads the next block of the second table, and goes back to the first row of its part in the first.
+fn Joined.next_block(mut r: Joined, db: firecrest.store.Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    while true {
+        let begins = r.parted.ends
+        if begins {
+            if r.parted.part == r.parted.own.len() { return false }
+            r.parted.block = firecrest.memory.read_part(r.parted.part)
+            r.parted.met = []
+            r.parted.part += 1
+        }
+        let i = r.parted.part - 1
+        // Nothing comes of it.
+        if r.parted.before.count(i) == 0 && !r.sides[0].right || r.parted.own.count(i) == 0 && !r.sides[0].left { continue }
+        r.read_block(db)?
+        if begins && !r.parted.ends {
+            if !r.parted.own.is_solid(i) { r.divide_part(db, i)?; continue }
+            if r.sides[0].left {
+                db.memory.reach(mut r.parted.noted, r.parted.before.count(i))?
+                r.parted.met = Vec.filled(r.parted.before.count(i), false)
+            }
+        }
+        r.sides[0].index(mut r.scan.row, 1)
+        r.parted.reader = firecrest.memory.read_part(i)
+        r.parted.row = 0
+        return true
+    }
+    false
+}
+
+/// Reads rows of the second table while they fit, and at least one.
+fn Joined.read_block(mut r: Joined, db: firecrest.store.Db) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let most = db.memory.room()
+    r.scan.row.clear(1)
+    while r.parted.block.move_on(r.parted.own, db.memory)? {
+        firecrest.store.go_on(db)?
+        r.scan.row.add(1, r.parted.block.row())
+        let now = r.scan.row.size(1) + r.sides[0].size(r.scan.row.count(1))
+        if !db.memory.fit(mut r.parted.held, now, if most > r.taken { most - r.taken } else { 0 }) {
+            db.memory.take_anyway(now - r.parted.held)
+            r.parted.held = now
+            break
+        }
+    }
+    r.parted.ends = r.parted.block.is_last(r.parted.own)
+}
+
+/// Divides part `i`, which does not fit, in others that come after all there are.
+fn Joined.divide_part(mut r: Joined, db: firecrest.store.Db, i: u64) needs { std.sys.Fs } fails { std.sys.IoError, firecrest.store.Error } {
+    let level = r.parted.own.level(i) + 1
+    r.parted.before.divide(level, db.memory)
+    let from = firecrest.memory.read_part(i)
+    while from.move_on(r.parted.before, db.memory)? {
+        firecrest.store.go_on(db)?
+        r.scan.row.clear(0)
+        r.scan.row.read(from.row())
+        r.parted.before.push(r.scan.row.hash(r.sides[0].before) ?? 0, from.row(), db.memory)?
+    }
+    r.parted.before.seal(db.memory)?
+    r.parted.own.divide(level, db.memory)
+    from = firecrest.memory.read_part(i)
+    r.scan.row.at[1] = 0
+    while from.move_on(r.parted.own, db.memory)? {
+        firecrest.store.go_on(db)?
+        r.scan.row.clear(1)
+        r.scan.row.add(1, from.row())
+        r.parted.own.push(r.scan.row.hash(r.sides[0].own) ?? 0, from.row(), db.memory)?
+    }
+    r.parted.own.seal(db.memory)?
+    r.parted.own.weigh(i)
+    r.parted.ends = true
+}

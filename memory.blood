@@ -26,6 +26,9 @@ const FIRST: u64 = 4096
 const NOTED: u64 = 1_048_576
 /// One connection may have one part in this many of what is for the statements.
 const PART: u64 = 4
+/// What can use a temporary file may have one part in this many of what its connection can have, and the
+/// rest is for what is done with the rows.
+const ROOM: u64 = 2
 /// The temporary files may take this many times the memory.
 const FILES: u64 = 16
 /// What an allocation takes besides what is in it, and what a value and a list of them take.
@@ -177,6 +180,9 @@ pub fn Account.narrow(a: Account, bytes: u64) { Shared.with(a.own) { o => o.part
 /// What one connection can have.
 pub fn Account.part(a: Account) -> u64 { Shared.with(a.own) { o => o.part.load(.Relaxed) } }
 
+/// What something that can use a temporary file may take.
+pub fn Account.room(a: Account) -> u64 { a.part() / ROOM }
+
 /// What each thing that can use temporary files always has: a little of what the connection can have.
 pub fn Account.little(a: Account) -> u64 { std.num.clamp(a.part() / 32, 1, LITTLE) }
 
@@ -190,6 +196,13 @@ pub fn Account.grow(a: Account, mut held: u64, most: u64) -> bool {
         a.take_anyway(more)
     }
     held += more
+    true
+}
+
+/// Takes what is missing for something that can use a file instead, and has `held`, to be `now` this size.
+@inline
+pub fn Account.fit(a: Account, mut held: u64, now: u64, most: u64) -> bool {
+    while now > held { if !a.grow(mut held, most) { return false } }
     true
 }
 
